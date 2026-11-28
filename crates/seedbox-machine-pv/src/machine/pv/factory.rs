@@ -31,7 +31,8 @@ impl Factory {
     ///
     /// `epoch_seconds` is the realtime epoch of every machine this factory
     /// creates: on every boot, before Ready, the guest sets `CLOCK_REALTIME` to
-    /// the epoch plus the machine counter (its time base). Use one epoch for
+    /// the epoch plus the machine counter (its time base) plus the boot's
+    /// realtime offset, which derives from its boot seed. Use one epoch for
     /// all machines of a run, including spawned machines; it is part of each
     /// machine's boot inputs and snapshots, not a Driver setting.
     pub fn new(worker: &Path, guest_assets: &Path, epoch_seconds: u32) -> io::Result<Self> {
@@ -262,9 +263,15 @@ mod guest {
     /// ARM exclusives become compare-and-swap with software reservations.
     /// The application's `IC IVAU` invalidates rewritten code, rather than
     /// code-page write protection and sandboxing; reads of `CTR_EL0` clear
-    /// DIC, so applications cannot legally omit that `IC IVAU`.
-    pub(super) const TRANSLATOR_OPTIONS: &[&str] =
-        &["-ldstex2cas", "-no_hw_cache_consistency", "-fake_ctr_dic"];
+    /// DIC, so applications cannot legally omit that `IC IVAU`. A block that
+    /// runs a syscall inside the code cache is shared like any other block,
+    /// so it links with its neighbours instead of leaving the cache twice.
+    pub(super) const TRANSLATOR_OPTIONS: &[&str] = &[
+        "-ldstex2cas",
+        "-no_hw_cache_consistency",
+        "-fake_ctr_dic",
+        "-shared_ignorable_syscall_bbs",
+    ];
     pub(super) fn kernel(bytes: &[u8]) -> std::io::Result<()> {
         seedbox_machine::machine::assets::kernel(bytes)
     }
