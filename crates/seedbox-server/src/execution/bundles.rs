@@ -1,55 +1,70 @@
-//! Portable checkpoint files. Evidence I/O and deletion share a lock; no
-//! archive field is ever used to derive a host path or launch work on import.
+//! Portable checkpoint files. Neither direction holds a server-wide lock while
+//! bytes cross the connection; no archive field is ever used to derive a host
+//! path or launch work on import.
 use super::*;
 use seedbox_artifacts::archive::{self, Options};
 use std::io::Read;
 
 impl ExecutionService {
     /// Export an independent resumable checkpoint, including every binary input.
-    pub fn export_checkpoint_bundle(
+    /// `output` learns the file's exact length before any byte is written.
+    /// The evidence lock covers only resolving and planning the file; its
+    /// objects stay pinned while they stream, so a deletion meanwhile neither
+    /// waits for the client nor shortens the file.
+    pub fn export_checkpoint_bundle<W: Write>(
         &self,
         id: &SimulationId,
         checkpoint: &str,
-        output: impl Write,
         options: &Options,
+        output: impl FnOnce(u64) -> Result<W, Error>,
     ) -> Result<(), Error> {
-        let _guard = self
-            .evidence
-            .lock()
-            .map_err(|_| catalogue::Error::StorageFailed)?;
-        let resource = self.checkpoint_definition_locked(id, checkpoint, &mut |_| {
-            if options.cancellation.is_cancelled() {
-                Err(std::io::Error::other("checkpoint export cancelled"))
-            } else {
-                Ok(())
-            }
-        })?;
-        // The public spec serializer folds the authoritative input program
-        // (including recorded external controls) into the resolved definition.
-        // Reading spec.inputs directly would lose those timeline edits.
-        let definition: seedbox_spec::definition::Definition = serde_json::from_value(
-            serde_json::to_value(resource.spec).map_err(|e| Error::Bundle(e.to_string()))?,
-        )
-        .map_err(|e| Error::Bundle(e.to_string()))?;
-        archive::export_checkpoint(&definition, &self.store, output, options)
-            .map_err(|e| Error::Bundle(e.to_string()))
+        let bundle = |e: seedbox_artifacts::Error| Error::Bundle(e.to_string());
+        let (export, _pin) = {
+            let _guard = self
+                .evidence
+                .lock()
+                .map_err(|_| catalogue::Error::StorageFailed)?;
+            let resource = self.checkpoint_definition_locked(id, checkpoint, &mut |_| {
+                if options.cancellation.is_cancelled() {
+                    Err(std::io::Error::other("checkpoint export cancelled"))
+                } else {
+                    Ok(())
+                }
+            })?;
+            // The public spec serializer folds the authoritative input program
+            // (including recorded external controls) into the resolved definition.
+            // Reading spec.inputs directly would lose those timeline edits.
+            let definition: seedbox_spec::definition::Definition = serde_json::from_value(
+                serde_json::to_value(resource.spec).map_err(|e| Error::Bundle(e.to_string()))?,
+            )
+            .map_err(|e| Error::Bundle(e.to_string()))?;
+            let export =
+                archive::checkpoint_export(&definition, &self.store, options).map_err(bundle)?;
+            let pin = self.pin_transfer(export.objects().cloned().collect())?;
+            (export, pin)
+        };
+        export
+            .write_to(&self.store, output(export.size())?, options)
+            .map_err(bundle)
     }
 
     /// Restore complete binary inputs without registering or launching a simulation.
+    /// The file is read into unnamed files in the store first; `references` is
+    /// held only to name its objects and pin them, never while the transfer runs.
     pub fn import_checkpoint_bundle(
         &self,
         input: impl Read,
         options: &Options,
     ) -> Result<seedbox_spec::definition::Definition, Error> {
+        let bundle = |e: seedbox_artifacts::Error| Error::Bundle(e.to_string());
+        let staged = archive::read_checkpoint(input, &self.store, options).map_err(bundle)?;
         // Its owned binaries stay pinned until a submission names them.
         let _references = self
             .references
             .read()
             .map_err(|_| catalogue::Error::StorageFailed)?;
-        let definition = archive::import_checkpoint(input, &self.store, options)
-            .map_err(|e| Error::Bundle(e.to_string()))?;
-        seedbox_application::definition::prepared(&definition, &self.store)
-            .map_err(|e| Error::Bundle(e.to_string()))?;
+        let definition = staged.publish(options).map_err(bundle)?;
+        seedbox_application::definition::prepared(&definition, &self.store).map_err(bundle)?;
         self.pin_upload(&definition)?;
         Ok(definition)
     }

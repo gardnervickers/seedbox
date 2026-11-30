@@ -110,7 +110,6 @@ where
             .prefix(&format!("checkpoint-{request_id}-bodies-"))
             .tempdir_in(&output)?;
         let final_dir = staging.path().to_path_buf();
-        let inventory = copy_inventory(capture.inventory, staging.path(), &final_dir)?;
         // Publish exactly once before native capture. A failed publisher has lost
         // the drained suffix: distinguish it from a recoverable capture refusal.
         if let Err(error) = publish(capture.state, driver.drain_observations()) {
@@ -148,7 +147,9 @@ where
         let envelope = wire::Checkpoint {
             contract: wire::CONTRACT.into(),
             version: wire::ENVELOPE_VERSION,
-            inventory,
+            // Factory inputs are store objects: the envelope names them by
+            // digest and length at this run's own paths, and does not copy them.
+            inventory: capture.inventory.clone(),
             driver: metadata,
             machines: artifacts,
             state: capture.state.clone(),
@@ -280,37 +281,6 @@ pub(super) fn verified(artifact: &Artifact) -> Result<BufReader<File>> {
     file.rewind()?;
     Ok(BufReader::new(file))
 }
-fn copy_inventory(inventory: &Inventory, staging: &Path, published: &Path) -> Result<Inventory> {
-    let mut index = 0;
-    let mut copy = |artifact: &Artifact| -> Result<Artifact> {
-        let name = format!("factory-{index}.bin");
-        index += 1;
-        let mut input = verified(artifact)?;
-        write_artifact(&staging.join(&name), &published.join(name), |output| {
-            let count = io::copy(
-                &mut (&mut input).take(artifact.length.saturating_add(1)),
-                output,
-            )?;
-            if count != artifact.length {
-                return Err(integrity("factory artifact changed during copy"));
-            }
-            Ok(())
-        })
-        .and_then(|copied| {
-            if copied.sha256 != artifact.sha256 || copied.length != artifact.length {
-                return Err(integrity("factory artifact changed during copy"));
-            }
-            Ok(copied)
-        })
-    };
-    let mut retained = inventory.clone();
-    super::inventory::visit(&mut retained, |artifact| {
-        *artifact = copy(artifact)?;
-        Ok(())
-    })?;
-    Ok(retained)
-}
-
 /// Decode and validate the service envelope only. No body is opened or hashed
 /// here: [`open`] verifies the whole referenced closure, once, before any
 /// backend decode or native restore. Service JSON has a finite byte envelope;

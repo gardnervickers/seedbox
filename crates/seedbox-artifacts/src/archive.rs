@@ -4,14 +4,14 @@
 //! `objects/<sha256>` regular files. Archive paths are never extracted; any
 //! descriptive host paths in retained diagnostics are never followed on import.
 use crate::{
-    store::{ContentDigest, ContentStore},
+    store::{ContentDigest, ContentStore, Staged},
     Error, Result,
 };
 use seedbox_spec::definition::{Asset, Definition, Start};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Seek, Write},
+    io::{Read, Write},
 };
 
 const MAX_OBJECTS: usize = 8192;
@@ -174,73 +174,157 @@ impl<T: Write> Write for Transfer<T> {
     }
 }
 
-fn export_payload(
-    manifest: &[u8],
-    assets: BTreeSet<ContentDigest>,
-    store: &ContentStore,
-    output: impl Write,
-    options: &Options,
-) -> Result<()> {
-    options.check()?;
-    let max_bytes = options.max_bytes;
-    if manifest.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(Error::Integrity("archive manifest exceeds 16 MiB".into()));
-    }
-    let mut total = manifest.len() as u64;
-    for asset in &assets {
-        total = total
-            .checked_add(store.size(asset)?)
-            .ok_or_else(|| Error::Integrity("archive size overflow".into()))?;
-    }
-    if total > max_bytes {
-        return Err(Error::Integrity(format!(
-            "archive payload exceeds {max_bytes} bytes"
-        )));
-    }
-    let mut archive = tar::Builder::new(Transfer {
-        inner: output,
-        remaining: max_bytes,
-        cancellation: options.cancellation.clone(),
-    });
-    append(&mut archive, MANIFEST, manifest.len() as u64, manifest)?;
-    // Spooling one object avoids loading guest RAM or a kernel into memory. The
-    // store verifies the source while copying; object entries use only digests.
-    for asset in assets {
-        let mut file = tempfile::tempfile()?;
-        store.copy_to(
-            &asset,
-            &mut Transfer {
-                inner: &mut file,
-                remaining: max_bytes,
-                cancellation: options.cancellation.clone(),
-            },
-        )?;
-        let size = file.metadata()?.len();
-        file.rewind()?;
-        append(
-            &mut archive,
-            &format!("objects/{}", asset.hex()),
-            size,
-            file,
-        )?;
-    }
-    archive.finish()?;
-    Ok(())
+/// tar's block size: headers, padding and the end blocks are whole blocks.
+const BLOCK: u64 = 512;
+
+/// A checkpoint file ready to stream from the store. Its exact length is known
+/// before the first byte, so a transfer can declare it and a reader can refuse
+/// a short file.
+pub struct Export {
+    manifest: Vec<u8>,
+    objects: Vec<(ContentDigest, u64)>,
+    size: u64,
 }
 
-fn append<W: Write>(
-    archive: &mut tar::Builder<W>,
+impl Export {
+    fn new(
+        manifest: Vec<u8>,
+        assets: BTreeSet<ContentDigest>,
+        store: &ContentStore,
+        options: &Options,
+    ) -> Result<Self> {
+        options.check()?;
+        if manifest.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(Error::Integrity("archive manifest exceeds 16 MiB".into()));
+        }
+        // A header and the padded bytes per entry, then two zero end blocks.
+        let entry = |size: u64| size.div_ceil(BLOCK).checked_add(1)?.checked_mul(BLOCK);
+        let overflow = || Error::Integrity("archive size overflow".into());
+        let mut size = entry(manifest.len() as u64)
+            .and_then(|size| size.checked_add(2 * BLOCK))
+            .ok_or_else(overflow)?;
+        let mut objects = Vec::with_capacity(assets.len());
+        for asset in assets {
+            let length = store.size(&asset)?;
+            size = entry(length)
+                .and_then(|entry| size.checked_add(entry))
+                .ok_or_else(overflow)?;
+            objects.push((asset, length));
+        }
+        if size > options.max_bytes {
+            return Err(Error::Integrity(format!(
+                "archive exceeds {} bytes",
+                options.max_bytes
+            )));
+        }
+        Ok(Self {
+            manifest,
+            objects,
+            size,
+        })
+    }
+
+    /// The objects the file carries.
+    pub fn objects(&self) -> impl Iterator<Item = &ContentDigest> {
+        self.objects.iter().map(|(digest, _)| digest)
+    }
+
+    /// Total wire bytes, including tar headers, padding and end blocks.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Stream each object straight from the store, verifying it as it is read.
+    /// An object that no longer matches its digest or length fails within
+    /// `size` bytes: the output is then short, never long, and must not be
+    /// published.
+    pub fn write_to(
+        &self,
+        store: &ContentStore,
+        output: impl Write,
+        options: &Options,
+    ) -> Result<()> {
+        options.check()?;
+        let mut output = Transfer {
+            inner: output,
+            remaining: self.size,
+            cancellation: options.cancellation.clone(),
+        };
+        entry(
+            &mut output,
+            MANIFEST,
+            self.manifest.len() as u64,
+            |output| Ok(output.write_all(&self.manifest)?),
+        )?;
+        for (digest, size) in &self.objects {
+            let path = format!("objects/{}", digest.hex());
+            entry(&mut output, &path, *size, |output| {
+                let mut exact = Exact {
+                    inner: output,
+                    remaining: *size,
+                };
+                store.copy_to(digest, &mut exact)?;
+                if exact.remaining != 0 {
+                    return Err(Error::Integrity(
+                        "archive object changed during export".into(),
+                    ));
+                }
+                Ok(())
+            })?;
+        }
+        output.write_all(&[0; 2 * BLOCK as usize])?;
+        output.flush()?;
+        Ok(())
+    }
+}
+
+/// Exactly the entry's declared bytes; more is an error.
+struct Exact<W> {
+    inner: W,
+    remaining: u64,
+}
+impl<W: Write> Write for Exact<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(std::io::Error::other(
+                "archive object changed during export",
+            ));
+        }
+        let count = self.inner.write(bytes)?;
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// One regular-file entry, as `tar::Builder::append_data` writes it.
+fn entry<W: Write>(
+    output: &mut W,
     path: &str,
     size: u64,
-    input: impl Read,
+    body: impl FnOnce(&mut W) -> Result<()>,
 ) -> Result<()> {
     let mut header = tar::Header::new_ustar();
+    header.set_path(path)?;
     header.set_size(size);
     header.set_mode(0o600);
     header.set_entry_type(tar::EntryType::Regular);
     header.set_cksum();
-    archive.append_data(&mut header, path, input)?;
+    output.write_all(header.as_bytes())?;
+    body(output)?;
+    let padding = (BLOCK - size % BLOCK) % BLOCK;
+    output.write_all(&[0; BLOCK as usize][..padding as usize])?;
     Ok(())
+}
+
+/// An archive's objects, each written and hashed once into an unnamed file in
+/// the directory it will be named in. Nothing is named until `publish`;
+/// dropping this removes the files.
+struct Staging {
+    store: ContentStore,
+    objects: Vec<Staged>,
 }
 
 fn import_payload<T>(
@@ -248,11 +332,9 @@ fn import_payload<T>(
     store: &ContentStore,
     options: &Options,
     decode: impl FnOnce(&[u8]) -> Result<(T, BTreeSet<ContentDigest>, BTreeSet<ContentDigest>)>,
-) -> Result<T> {
+) -> Result<(T, Staging)> {
     options.check()?;
     let max_bytes = options.max_bytes;
-    let staging = tempfile::tempdir()?;
-    let staged = ContentStore::new(staging.path());
     let mut archive = tar::Archive::new(Transfer {
         inner: input,
         remaining: max_bytes,
@@ -284,6 +366,7 @@ fn import_payload<T>(
     }
     let (payload, expected, binaries) = decode(&bytes)?;
     let mut seen = BTreeSet::new();
+    let mut objects = Vec::with_capacity(expected.len());
     let mut total = size;
     for entry in entries {
         let mut entry = entry?;
@@ -313,9 +396,14 @@ fn import_payload<T>(
                 "archive payload exceeds {max_bytes} bytes"
             )));
         }
-        if staged.put_reader(&mut entry)? != digest {
+        // Imported binaries the cache does not already hold are owned: the
+        // server reclaims them once no resource names them.
+        let binary = binaries.contains(&digest);
+        let object = store.stage(&mut entry, binary, binary)?;
+        if *object.digest() != digest {
             return Err(Error::Integrity("archive object checksum mismatch".into()));
         }
+        objects.push(object);
     }
     if seen != expected {
         return Err(Error::Integrity(
@@ -331,37 +419,24 @@ fn import_payload<T>(
             "invalid archive end blocks or trailing data".into(),
         ));
     }
-    for digest in expected {
-        options.check()?;
-        let mut file = tempfile::tempfile()?;
-        staged.copy_to(
-            &digest,
-            &mut Transfer {
-                inner: &mut file,
-                remaining: max_bytes,
-                cancellation: options.cancellation.clone(),
-            },
-        )?;
-        file.rewind()?;
-        let reader = Transfer {
-            inner: file,
-            remaining: max_bytes,
-            cancellation: options.cancellation.clone(),
-        };
-        // Imported binaries the cache does not already hold are owned: the
-        // server reclaims them once no resource names them.
-        let published = if binaries.contains(&digest) {
-            store.put_reader_owned(reader)?
-        } else {
-            store.put_reader_unsynced(reader)?
-        };
-        if published != digest {
-            return Err(Error::Integrity(
-                "archive object changed during publication".into(),
-            ));
+    Ok((
+        payload,
+        Staging {
+            store: store.clone(),
+            objects,
+        },
+    ))
+}
+
+impl Staging {
+    /// Name each object: a rename, or a verify of one already present.
+    fn publish(self, options: &Options) -> Result<()> {
+        for object in self.objects {
+            options.check()?;
+            self.store.publish(object)?;
         }
+        Ok(())
     }
-    Ok(payload)
 }
 
 /// A resumable checkpoint contains only execution inputs and their binary closure.
@@ -390,6 +465,22 @@ fn checkpoint_assets(definition: &Definition) -> Result<BTreeSet<ContentDigest>>
     Ok(assets)
 }
 
+/// Plan a checkpoint file with all runtime, machine and captured-state
+/// binaries; `Export::write_to` streams it.
+pub fn checkpoint_export(
+    definition: &Definition,
+    store: &ContentStore,
+    options: &Options,
+) -> Result<Export> {
+    let assets = checkpoint_assets(definition)?;
+    let manifest = serde_json::to_vec(&CheckpointManifest {
+        format: "seedbox-checkpoint-v1".into(),
+        sha256: ContentDigest::of(&serde_json::to_vec(definition)?),
+        definition: definition.clone(),
+    })?;
+    Export::new(manifest, assets, store, options)
+}
+
 /// Save a checkpoint with all runtime, machine and captured-state binaries.
 pub fn export_checkpoint(
     definition: &Definition,
@@ -397,29 +488,40 @@ pub fn export_checkpoint(
     output: impl Write,
     options: &Options,
 ) -> Result<()> {
-    let assets = checkpoint_assets(definition)?;
-    let manifest = serde_json::to_vec(&CheckpointManifest {
-        format: "seedbox-checkpoint-v1".into(),
-        sha256: ContentDigest::of(&serde_json::to_vec(definition)?),
-        definition: definition.clone(),
-    })?;
-    export_payload(&manifest, assets, store, output, options)
+    checkpoint_export(definition, store, options)?.write_to(store, output, options)
 }
 
-/// Validate the entire archive before publishing any assets into `store`.
-/// Duplicate, undeclared, missing, corrupt and non-regular entries are errors.
-/// Files are streamed into an isolated staging store, never extracted by path.
-/// A failed publication may leave verified cache objects, but no resource is
-/// registered here.
-///
-/// Validate and restore checkpoint binaries into an empty content store.
-/// Returns independent inputs for a new submission; never registers a resource.
-pub fn import_checkpoint(
+/// A checkpoint file read and validated, its objects in private staging.
+/// Reading takes as long as the transfer; publishing only the local copies.
+pub struct StagedCheckpoint {
+    definition: Definition,
+    staging: Staging,
+}
+
+impl StagedCheckpoint {
+    pub fn definition(&self) -> &Definition {
+        &self.definition
+    }
+
+    /// Name every object in the store it was read into and return the
+    /// definition. A failed publication may leave verified cache objects, but
+    /// no resource is registered here.
+    pub fn publish(self, options: &Options) -> Result<Definition> {
+        self.staging.publish(options)?;
+        Ok(self.definition)
+    }
+}
+
+/// Validate the entire archive, naming nothing in `store`. Duplicate,
+/// undeclared, missing, corrupt and non-regular entries are errors. Each
+/// object is streamed into an unnamed file in the store, never extracted by
+/// path; a failed read removes those files.
+pub fn read_checkpoint(
     input: impl Read,
     store: &ContentStore,
     options: &Options,
-) -> Result<Definition> {
-    import_payload(input, store, options, |bytes| {
+) -> Result<StagedCheckpoint> {
+    let (definition, staging) = import_payload(input, store, options, |bytes| {
         let manifest: CheckpointManifest = serde_json::from_slice(bytes)?;
         if manifest.format != "seedbox-checkpoint-v1"
             || ContentDigest::of(&serde_json::to_vec(&manifest.definition)?) != manifest.sha256
@@ -430,7 +532,22 @@ pub fn import_checkpoint(
         }
         let assets = checkpoint_assets(&manifest.definition)?;
         Ok((manifest.definition, assets.clone(), assets))
+    })?;
+    Ok(StagedCheckpoint {
+        definition,
+        staging,
     })
+}
+
+/// Validate and restore checkpoint binaries into a content store: the whole
+/// archive is validated before any object is published.
+/// Returns independent inputs for a new submission; never registers a resource.
+pub fn import_checkpoint(
+    input: impl Read,
+    store: &ContentStore,
+    options: &Options,
+) -> Result<Definition> {
+    read_checkpoint(input, store, options)?.publish(options)
 }
 
 #[cfg(test)]
@@ -438,6 +555,7 @@ mod tests {
     use super::*;
     use crate::execution::{ExecutionProfile, SemanticParameters, WitnessMode};
     use seedbox_spec::definition::*;
+    use std::io::Seek;
 
     fn fixture(store: &ContentStore) -> Definition {
         let binary = store.put(b"guest-binary").unwrap();
@@ -534,6 +652,18 @@ mod tests {
         }
         builder.into_inner().unwrap()
     }
+    /// Every file in a store's object directory: objects and staged files.
+    fn files(root: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(root.join("sha256"))
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
     #[test]
     fn checkpoint_file_survives_source_deletion_and_rejects_missing_or_corrupt_state() {
         let source = tempfile::tempdir().unwrap();
@@ -614,9 +744,10 @@ mod tests {
             assert!(
                 import_checkpoint(pack(&case).as_slice(), &store, &Options::default()).is_err()
             );
-            assert!(
-                !destination.path().join("objects").exists(),
-                "invalid archive published content"
+            assert_eq!(
+                files(destination.path()),
+                Vec::<String>::new(),
+                "invalid archive left objects or staged files"
             );
         }
         let mut trailer = bytes.clone();
@@ -625,6 +756,48 @@ mod tests {
         assert!(
             import_checkpoint(&bytes[..bytes.len() - 513], &store, &Options::default()).is_err()
         );
+    }
+
+    #[test]
+    fn import_names_each_object_once_and_never_repairs_an_existing_corrupt_one() {
+        let source = tempfile::tempdir().unwrap();
+        let store = ContentStore::new(source.path());
+        let definition = checkpoint(&store, b"checkpoint-memory");
+        let bytes = encode(&definition, &store);
+        let mut objects: Vec<String> = checkpoint_assets(&definition)
+            .unwrap()
+            .iter()
+            .map(|digest| digest.hex().to_owned())
+            .collect();
+        objects.sort();
+        let destination = tempfile::tempdir().unwrap();
+        let target = ContentStore::new(destination.path()).with_owned_objects();
+        import_checkpoint(bytes.as_slice(), &target, &Options::default()).unwrap();
+        // Exactly the objects, with no staged file left beside them, owned
+        // because the store did not hold them before.
+        assert_eq!(files(destination.path()), objects);
+        assert_eq!(
+            target.owned_objects(),
+            checkpoint_assets(&definition).unwrap()
+        );
+
+        let state = ContentDigest::of(b"checkpoint-memory");
+        let destination = tempfile::tempdir().unwrap();
+        let target = ContentStore::new(destination.path());
+        target.put(b"checkpoint-memory").unwrap();
+        std::fs::write(
+            destination.path().join("sha256").join(state.hex()),
+            b"checkpoint-memorx",
+        )
+        .unwrap();
+        assert!(import_checkpoint(bytes.as_slice(), &target, &Options::default()).is_err());
+        assert_eq!(
+            std::fs::read(destination.path().join("sha256").join(state.hex())).unwrap(),
+            b"checkpoint-memorx"
+        );
+        assert!(files(destination.path())
+            .iter()
+            .all(|name| ContentDigest::try_from(name.clone()).is_ok()));
     }
 
     #[test]
@@ -671,6 +844,35 @@ mod tests {
                 .collect(),
         };
         assert!(checkpoint_assets(&definition).is_err());
+    }
+
+    #[test]
+    fn streamed_file_has_its_planned_length_and_a_changed_object_ends_it_short() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ContentStore::new(directory.path());
+        let definition = checkpoint(&store, b"checkpoint-memory");
+        let export = checkpoint_export(&definition, &store, &Options::default()).unwrap();
+        let mut bytes = Vec::new();
+        export
+            .write_to(&store, &mut bytes, &Options::default())
+            .unwrap();
+        assert_eq!(bytes.len() as u64, export.size());
+        // The entries tar's own builder writes for the same files.
+        assert_eq!(pack(&entries(&bytes)), bytes);
+        let state = directory
+            .path()
+            .join("sha256")
+            .join(ContentDigest::of(b"checkpoint-memory").hex());
+        for changed in [&b"checkpoint-memorx"[..], b"checkpoint-memory, longer"] {
+            let export = checkpoint_export(&definition, &store, &Options::default()).unwrap();
+            std::fs::write(&state, changed).unwrap();
+            let mut bytes = Vec::new();
+            assert!(export
+                .write_to(&store, &mut bytes, &Options::default())
+                .is_err());
+            assert!((bytes.len() as u64) < export.size());
+            std::fs::write(&state, b"checkpoint-memory").unwrap();
+        }
     }
 
     #[test]
@@ -733,6 +935,6 @@ mod tests {
             &cancelled
         )
         .is_err());
-        assert!(!destination.path().join("objects").exists());
+        assert_eq!(files(destination.path()), Vec::<String>::new());
     }
 }

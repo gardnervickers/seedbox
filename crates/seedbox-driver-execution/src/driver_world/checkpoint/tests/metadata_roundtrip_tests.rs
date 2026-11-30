@@ -134,7 +134,7 @@ fn pv_optional_policy_roundtrips_envelope_and_driver_metadata_without_defaulting
     }
 }
 #[test]
-fn complete_boot_factory_authority_survives_checkpoint_source_deletion() {
+fn complete_boot_factory_authority_is_named_by_digest_and_retained_from_the_store() {
     let root = tempfile::tempdir().unwrap();
     let authority = root.path().join("authority");
     let mut inventory = fixture_inventory(&authority);
@@ -146,6 +146,10 @@ fn complete_boot_factory_authority_survives_checkpoint_source_deletion() {
         unreachable!()
     };
     boot_archives.insert("future-machine".into(), artifact.clone());
+    let store = crate::store::ContentStore::new(root.path().join("store"));
+    super::retain_inventory(&store, &inventory);
+    let output = root.path().join("output");
+    fs::create_dir(&output).unwrap();
     let mut driver = driver(1, Arc::default(), Arc::default(), None);
     let mut state = state(1);
     let path = capture(
@@ -155,22 +159,31 @@ fn complete_boot_factory_authority_survives_checkpoint_source_deletion() {
             state: &mut state,
             prepared: false,
         },
-        root.path(),
+        &output,
         "complete-boot",
         publish,
         encode,
     )
     .unwrap();
-    fs::remove_dir_all(&authority).unwrap();
     let envelope = load(&path).unwrap();
     let wire::Inventory::Pv { boot_archives, .. } = &envelope.inventory else {
         unreachable!()
     };
-    let retained = &boot_archives["future-machine"];
-    assert_eq!(retained.sha256, artifact.sha256);
-    assert_ne!(retained.artifact, artifact.artifact);
-    assert_eq!(fs::read(&retained.artifact).unwrap(), bytes);
+    assert_eq!(boot_archives["future-machine"], artifact);
     super::super::open(&envelope, limits()).unwrap();
+    let start = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap();
+    let seedbox_spec::definition::Start::Checkpoint { manifest, assets } = start else {
+        panic!("checkpoint expected")
+    };
+    fs::remove_dir_all(&authority).unwrap();
+    let name = manifest
+        .pointer("/inventory/boot_archives/future-machine/artifact")
+        .and_then(|v| v.as_str())
+        .and_then(|v| v.strip_prefix("asset:"))
+        .unwrap();
+    assert_eq!(assets[name].0, format!("sha256:{}", artifact.sha256));
+    let digest = crate::store::ContentDigest::try_from(artifact.sha256).unwrap();
+    assert_eq!(store.read(&digest).unwrap(), bytes);
 }
 #[test]
 fn distinct_runtime_closure_bytes_are_retained_and_exported_independently() {
@@ -203,6 +216,7 @@ fn distinct_runtime_closure_bytes_are_retained_and_exported_independently() {
     )
     .unwrap();
     let store = crate::store::ContentStore::new(root.path().join("store"));
+    super::retain_inventory(&store, &inventory);
     let start = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap();
     let seedbox_spec::definition::Start::Checkpoint { manifest, assets } = start else {
         panic!("checkpoint expected")
@@ -272,7 +286,6 @@ fn config_artifact_map_above_64_entries_keeps_large_contents_outside_metadata() 
         encode,
     )
     .unwrap();
-    fs::remove_dir_all(authority).unwrap();
     let restored = load(&path).unwrap();
     let wire::Inventory::Pv { environments, .. } = restored.inventory else {
         unreachable!()
