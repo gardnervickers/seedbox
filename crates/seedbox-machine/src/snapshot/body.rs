@@ -51,11 +51,19 @@ pub struct Encoded {
     decoded: u64,
     bytes: Vec<u8>,
 }
+/// An encoder writing after `prefix` bytes reserved at the front of its
+/// buffer, for a frame of at most `bytes` source bytes. The worst case is
+/// reserved up front: an incompressible body would otherwise double the
+/// buffer as it grows, holding up to three times its size at once. Capacity
+/// never written costs no memory, and a body lives only until it is written.
 fn encoder(
     frame: Frame,
     size: Option<u64>,
+    bytes: usize,
+    prefix: usize,
 ) -> io::Result<zstd::stream::write::Encoder<'static, Vec<u8>>> {
-    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+    let output = Vec::with_capacity(prefix + zstd::zstd_safe::compress_bound(bytes));
+    let mut encoder = zstd::stream::write::Encoder::new(output, 1)?;
     encoder.include_checksum(true)?;
     encoder.set_pledged_src_size(size)?;
     if frame != Frame::Plain {
@@ -77,7 +85,7 @@ impl Encoded {
         if frame == Frame::Pages {
             return Self::pages(bytes);
         }
-        let mut encoder = encoder(frame, Some(bytes.len() as u64))?;
+        let mut encoder = encoder(frame, Some(bytes.len() as u64), bytes.len(), 0)?;
         encoder.write_all(bytes)?;
         Ok(Self {
             kind: ZSTD,
@@ -88,14 +96,17 @@ impl Encoded {
     /// One scan: stored units stream into the frame as they are found, so
     /// the frame does not declare its size; the run list bounds it.
     fn pages(bytes: &[u8]) -> io::Result<Self> {
-        let mut frame = encoder(Frame::Pages, None)?;
+        // The run list goes in front of the frame once it is known, moved
+        // within the same buffer: at most one run per unit.
+        let runs = 8 + RUN_BYTES as usize * (bytes.len() / UNIT);
+        let mut frame = encoder(Frame::Pages, None, bytes.len(), runs)?;
         let mut scanner = Scanner::new();
         scanner.push(bytes, |stored| frame.write_all(stored))?;
         let runs = scanner.finish();
-        let frame = frame.finish()?;
-        let mut out = Vec::with_capacity(runs.encoded_len() as usize + frame.len());
-        runs.write(&mut out)?;
-        out.extend_from_slice(&frame);
+        let mut list = Vec::with_capacity(runs.encoded_len() as usize);
+        runs.write(&mut list)?;
+        let mut out = frame.finish()?;
+        out.splice(0..0, list);
         Ok(Self {
             kind: PAGES,
             decoded: bytes.len() as u64,
