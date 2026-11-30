@@ -69,7 +69,8 @@ pub async fn serve(
     let http_shutdown = shutdown.clone();
     let http_finished = shutdown.clone();
     let http = async move {
-        let result = axum::serve(listener, router)
+        use axum::serve::ListenerExt;
+        let result = axum::serve(listener.tap_io(widen_buffers), router)
             .with_graceful_shutdown(async move {
                 while !http_shutdown.is_cancelled() {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -91,6 +92,29 @@ pub async fn serve(
     seeds?;
     http?;
     Ok(())
+}
+
+/// macOS gives a Unix stream socket 8 KiB buffers, and a sender has at most
+/// its send buffer in flight: a 14 GB checkpoint file would cross in 1.7
+/// million reads. Raise both buffers on each connection; a host limit below
+/// this size keeps that limit.
+#[cfg(unix)]
+fn widen_buffers(stream: &mut tokio::net::UnixStream) {
+    use std::os::fd::AsRawFd;
+    const SIZE: libc::c_int = 4 * 1024 * 1024;
+    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        // SAFETY: an open socket, and an option value of the size given. A
+        // refusal leaves the default buffer, which only costs speed.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                std::ptr::from_ref(&SIZE).cast(),
+                std::mem::size_of_val(&SIZE) as libc::socklen_t,
+            );
+        }
+    }
 }
 
 #[cfg(unix)]

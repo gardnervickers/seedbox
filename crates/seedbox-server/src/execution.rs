@@ -348,13 +348,20 @@ impl ExecutionService {
             .references
             .read()
             .map_err(|_| catalogue::Error::StorageFailed)?;
-        definition.start = seedbox_application::definition::capture_start_observed(
+        let (start, copied) = seedbox_application::definition::capture_start_observed(
             &path,
             &attempt,
             &self.store,
             progress,
         )?;
+        definition.start = start;
         self.pin_export(id, name, &definition.start)?;
+        // Pinned while the source remains, so the worker's copies can go: a
+        // later fetch finds the objects. Before the pin they stay, for a
+        // retry to copy again; a failed removal only leaves a second copy.
+        for file in copied {
+            let _ = fs::remove_file(file);
+        }
         progress(0)?;
         resource
             .metadata
