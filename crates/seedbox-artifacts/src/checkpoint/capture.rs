@@ -13,7 +13,7 @@ pub fn capture_start(
     owned: &std::path::Path,
     store: &ContentStore,
 ) -> Result<Start> {
-    capture_start_observed(path, owned, store, &mut |_| Ok(()))
+    capture_start_observed(path, owned, store, &mut |_| Ok(())).map(|(start, _)| start)
 }
 
 /// Capture with cooperative byte-work observation, including verification passes.
@@ -23,12 +23,17 @@ pub fn capture_start(
 /// its factory inputs at the run's own paths. Any other binary must lie inside
 /// `owned` and match its recorded digest and length; it is retained and owned
 /// by the resources that reference it (`put_reader_owned`).
+///
+/// Also returns the files it copied into the store. Once something keeps the
+/// start's objects from reclamation, the caller may remove them: a later
+/// capture of the same checkpoint finds the objects and reads no file.
+/// Until then they are what a retry copies again.
 pub fn capture_start_observed(
     path: &std::path::Path,
     owned: &std::path::Path,
     store: &ContentStore,
     progress: &mut impl FnMut(u64) -> std::io::Result<()>,
-) -> Result<Start> {
+) -> Result<(Start, Vec<std::path::PathBuf>)> {
     progress(0)?;
     let mut manifest: serde_json::Value = serde_json::from_reader(std::fs::File::open(path)?)?;
     let owned = owned.canonicalize()?;
@@ -38,6 +43,7 @@ pub fn capture_start_observed(
         owned: &std::path::Path,
         store: &ContentStore,
         assets: &mut BTreeMap<String, Asset>,
+        copied: &mut Vec<std::path::PathBuf>,
         progress: &mut impl FnMut(u64) -> std::io::Result<()>,
     ) -> Result<()> {
         progress(0)?;
@@ -81,28 +87,37 @@ pub fn capture_start_observed(
                         ));
                     }
                     store.put_file_owned_named(&path, &recorded, length, progress)?;
+                    copied.push(path);
                 }
                 let name = format!("state-{}", assets.len() + 1);
                 assets.insert(name.clone(), asset(&recorded));
                 values.insert(key.into(), format!("asset:{name}").into());
                 for value in values.values_mut() {
-                    visit(value, owned, store, assets, progress)?;
+                    visit(value, owned, store, assets, copied, progress)?;
                 }
             }
             serde_json::Value::Array(values) => {
                 for v in values {
-                    visit(v, owned, store, assets, progress)?;
+                    visit(v, owned, store, assets, copied, progress)?;
                 }
             }
             serde_json::Value::Object(values) => {
                 for v in values.values_mut() {
-                    visit(v, owned, store, assets, progress)?;
+                    visit(v, owned, store, assets, copied, progress)?;
                 }
             }
             _ => {}
         }
         Ok(())
     }
-    visit(&mut manifest, &owned, store, &mut assets, progress)?;
-    Ok(Start::Checkpoint { manifest, assets })
+    let mut copied = Vec::new();
+    visit(
+        &mut manifest,
+        &owned,
+        store,
+        &mut assets,
+        &mut copied,
+        progress,
+    )?;
+    Ok((Start::Checkpoint { manifest, assets }, copied))
 }

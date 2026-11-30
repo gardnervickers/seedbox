@@ -337,3 +337,46 @@ fn a_branch_whose_state_was_reclaimed_is_refused_before_admission_until_its_file
         .unwrap();
     execution.submit(request).unwrap();
 }
+
+/// A fetch copies the captured files into the store and removes them only
+/// once its checkpoint is pinned. One that fails partway leaves them all, so
+/// a reclamation in between cannot lose what a retry needs.
+#[test]
+fn a_fetch_removes_captured_files_only_after_pinning_what_it_copied() {
+    let root = tempfile::tempdir().unwrap();
+    let (manager, execution, store, source) = server(root.path());
+    let attempt = root
+        .path()
+        .join("runs")
+        .join(source.as_str())
+        .join("attempt");
+    let ram = std::path::absolute(attempt.join("ram.bin")).unwrap();
+    let disk = std::path::absolute(attempt.join("disk.bin")).unwrap();
+    fs::write(&disk, b"changed after capture").unwrap();
+    // Visited in key order: the RAM is copied before the disk fails.
+    let native = serde_json::json!({
+        "state": {"world": {"input_program": {"inputs": [], "next": 0, "admissions": [], "rejections": []}}},
+        "a_ram": {"path": ram, "sha256": ContentDigest::of(RAM).hex()},
+        "b_disk": {"path": disk, "sha256": ContentDigest::of(b"captured disk").hex()},
+    });
+    fs::write(
+        attempt.join("output/machines/checkpoint-capture.json"),
+        serde_json::to_vec(&native).unwrap(),
+    )
+    .unwrap();
+    assert!(execution.checkpoint_definition(&source, "capture").is_err());
+    assert!(ram.exists() && disk.exists());
+    // Nothing pinned the RAM's object, so an unrelated deletion reclaims it.
+    let unrelated = complete(&manager, &execution, "unrelated", None);
+    execution.delete(&unrelated).unwrap();
+    assert!(store.verify(&ContentDigest::of(RAM)).is_err());
+    fs::write(&disk, b"captured disk").unwrap();
+    let branched = branch(&manager, &execution, &source, "branch");
+    assert!(!ram.exists() && !disk.exists());
+    // A second fetch finds the objects and needs no file.
+    let replayed = branch(&manager, &execution, &source, "replay");
+    for id in [branched, replayed, source] {
+        execution.delete(&id).unwrap();
+    }
+    assert!(store.owned_objects().is_empty());
+}

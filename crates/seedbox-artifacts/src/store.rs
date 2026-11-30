@@ -383,7 +383,7 @@ impl ContentStore {
         path: &Path,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
-        self.put_file_with(path, false, None, progress)
+        self.put_file_with(path, false, progress)
     }
 
     /// `put_file_observed` for an object that belongs to a resource
@@ -393,12 +393,13 @@ impl ContentStore {
         path: &Path,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
-        self.put_file_with(path, true, None, progress)
+        self.put_file_with(path, true, progress)
     }
 
     /// `put_file_owned_observed` for a file another process named: it must
     /// have `length` bytes, when given, and hash to `expected`, both checked
-    /// before anything is published.
+    /// before anything is published. Its bytes are read once, hashed as they
+    /// are copied into the store; an object already there is verified instead.
     pub fn put_file_owned_named(
         &self,
         path: &Path,
@@ -406,14 +407,25 @@ impl ContentStore {
         length: Option<u64>,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<()> {
-        let digest = self.put_file_with(path, true, Some((expected, length)), progress)?;
-        // The file can still change between its hash and its copy.
-        if digest != *expected {
+        progress(0)?;
+        let mut file = fs::File::open(path)?;
+        let before = Stamp::of(&file)?;
+        if length.is_some_and(|length| before.len != length) {
+            return Err(Error::Integrity(format!(
+                "{}: length differs from its recorded length",
+                path.display()
+            )));
+        }
+        let staged = self.stage_observed(&mut file, true, true, progress)?;
+        // Checked on the bytes copied, so a file that changes meanwhile is
+        // refused rather than named.
+        if staged.digest != *expected || Stamp::of(&file)? != before {
             return Err(Error::Integrity(format!(
                 "{}: content differs from its recorded digest",
                 path.display()
             )));
         }
+        self.publish_observed(staged, progress)?;
         Ok(())
     }
 
@@ -421,29 +433,14 @@ impl ContentStore {
         &self,
         path: &Path,
         owned: bool,
-        expected: Option<(&ContentDigest, Option<u64>)>,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
         progress(0)?;
         let mut file = fs::File::open(path)?;
-        if let Some((_, Some(length))) = expected {
-            if file.metadata()?.len() != length {
-                return Err(Error::Integrity(format!(
-                    "{}: length differs from its recorded length",
-                    path.display()
-                )));
-            }
-        }
         // External files can be rewritten or have their inode reused without
         // changing a coarse filesystem timestamp. Read their bytes each time.
         let digest = transfer_observed(&mut file, &mut io::sink(), progress)?;
         progress(0)?;
-        if expected.is_some_and(|(expected, _)| *expected != digest) {
-            return Err(Error::Integrity(format!(
-                "{}: content differs from its recorded digest",
-                path.display()
-            )));
-        }
         let existing = {
             let mut objects = self.owned_lock();
             if !owned {
