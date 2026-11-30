@@ -73,7 +73,11 @@ impl OciPreparer {
         context: &PreparationContext,
     ) -> Result<RuntimeDigests> {
         context.check()?;
-        RuntimeDigests::new(store.put_file(&self.engine)?, runtime, store)
+        RuntimeDigests::new(
+            seedbox_driver_execution::settled::store_file(store, &self.engine)?,
+            runtime,
+            store,
+        )
     }
     fn prepare_with_factory<F: BootFactory>(
         &self,
