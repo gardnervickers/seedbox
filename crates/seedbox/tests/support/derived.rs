@@ -569,7 +569,13 @@ pub fn checkpoint_file_on_empty_server(
             .map_err(|e| e.to_string())?;
         session
             .client
-            .export_checkpoint_bundle(&id, &checkpoint, &mut output, 1 << 40, || false)
+            .export_checkpoint_bundle(
+                &id,
+                &checkpoint,
+                &mut output,
+                seedbox_api::BUNDLE_MAX_BYTES,
+                || false,
+            )
             .await
             .map_err(|e| format!("export {checkpoint}: {e}"))
     })?;
