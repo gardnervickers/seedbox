@@ -74,27 +74,34 @@ fn bodies_round_trip_exactly() {
     let bytes = fixture();
     let long = Encoded::new(&bytes, Frame::Long).unwrap();
     let plain = Encoded::new(&bytes, Frame::Plain).unwrap();
+    let pages = Encoded::new(&bytes, Frame::Pages).unwrap();
     let empty = Encoded::new(&[], Frame::Long).unwrap();
     assert!(empty.is_empty() && empty.len() == 0);
     assert!(
         long.len() < plain.len(),
         "long matching finds the far repeat"
     );
-    let [a, b, c] = decode::<3>(&wire(&[&long, &empty, &plain]), &limits()).unwrap();
+    let [a, b, c, d] = decode::<4>(&wire(&[&long, &empty, &plain, &pages]), &limits()).unwrap();
     assert_eq!(a, bytes);
     assert!(b.is_empty());
     assert_eq!(c, bytes);
+    assert_eq!(d, bytes);
+    for image in [vec![0u8; 64 * UNIT], vec![0x6bu8; 64 * UNIT]] {
+        let pages = Encoded::new(&image, Frame::Pages).unwrap();
+        assert!(pages.len() < 200, "{}", pages.len());
+        assert_eq!(decode::<1>(&wire(&[&pages]), &limits()).unwrap()[0], image);
+    }
 }
 
 #[test]
 fn one_snapshot_encodes_to_the_same_bytes_every_time() {
     let bytes = fixture();
-    for frame in [Frame::Long, Frame::Plain] {
+    for frame in [Frame::Long, Frame::Plain, Frame::Pages] {
         let first = Encoded::new(&bytes, frame).unwrap();
         let again = Encoded::new(&bytes, frame).unwrap();
-        let [threaded, _] = Encoded::all([(&bytes[..], frame), (&bytes[..1], frame)]).unwrap();
-        assert_eq!(first.frame, again.frame);
-        assert_eq!(first.frame, threaded.frame);
+        let [threaded, _] = Encoded::all([(&bytes[..], frame), (&bytes[..UNIT], frame)]).unwrap();
+        assert_eq!(first.bytes, again.bytes);
+        assert_eq!(first.bytes, threaded.bytes);
     }
 }
 
@@ -110,6 +117,10 @@ fn a_fixed_input_encodes_to_its_checked_in_digest() {
     assert_eq!(
         digest(&Encoded::new(&bytes, Frame::Plain).unwrap()),
         "05d7697f0c08c5be4db9ab519f9e541552aeaa9c6a0686e8c61d00e4fc65c718"
+    );
+    assert_eq!(
+        digest(&Encoded::new(&bytes, Frame::Pages).unwrap()),
+        "c8579aab34238ffbd4381e091024c8628609db6e6a9a39be4e4d20e288cee66a"
     );
 }
 
@@ -165,7 +176,7 @@ fn frames_that_yield_more_or_less_than_declared_are_refused() {
     ] {
         let lying = Encoded {
             decoded: decoded as u64,
-            frame: body.frame.clone(),
+            ..body.clone()
         };
         assert!(matches!(
             decode::<1>(&wire(&[&lying]), &limits()),
@@ -178,15 +189,15 @@ fn frames_that_yield_more_or_less_than_declared_are_refused() {
 fn a_body_must_end_where_its_frame_does() {
     let bytes = fixture();
     let body = Encoded::new(&bytes, Frame::Plain).unwrap();
-    let frame = body.frame.clone().unwrap();
+    let frame = body.bytes.clone();
     let mut trailing = frame.clone();
     trailing.push(0);
     let mut truncated = frame.clone();
     truncated.pop();
     for frame in [trailing, truncated] {
         let changed = Encoded {
-            decoded: body.decoded,
-            frame: Some(frame),
+            bytes: frame,
+            ..body.clone()
         };
         assert!(matches!(
             decode::<1>(&wire(&[&changed]), &limits()),
@@ -197,13 +208,39 @@ fn a_body_must_end_where_its_frame_does() {
     let middle = corrupt.len() / 2;
     corrupt[middle] ^= 0xff;
     let corrupt = Encoded {
-        decoded: body.decoded,
-        frame: Some(corrupt),
+        bytes: corrupt,
+        ..body.clone()
     };
     assert!(matches!(
         decode::<1>(&wire(&[&corrupt]), &limits()),
         Err(CodecError::Invalid(_))
     ));
+}
+
+#[test]
+fn page_bodies_check_their_runs_and_frame() {
+    let bytes = fixture();
+    let pages = Encoded::new(&bytes, Frame::Pages).unwrap();
+    // Declared one unit longer, the run list no longer covers the body.
+    let longer = Encoded {
+        decoded: pages.decoded + UNIT as u64,
+        ..pages.clone()
+    };
+    assert!(matches!(
+        decode::<1>(&wire(&[&longer]), &limits()),
+        Err(CodecError::Invalid("page runs do not cover the body"))
+    ));
+    let partial = Encoded {
+        decoded: pages.decoded - 1,
+        ..pages.clone()
+    };
+    assert!(matches!(
+        decode::<1>(&wire(&[&partial]), &limits()),
+        Err(CodecError::Invalid("page body length"))
+    ));
+    let mut truncated = pages.clone();
+    truncated.bytes.pop();
+    assert!(decode::<1>(&wire(&[&truncated]), &limits()).is_err());
 }
 
 #[test]
@@ -215,8 +252,9 @@ fn a_frame_that_asks_for_a_larger_window_is_refused() {
     encoder.long_distance_matching(true).unwrap();
     encoder.write_all(&bytes).unwrap();
     let wide = Encoded {
+        kind: ZSTD,
         decoded: bytes.len() as u64,
-        frame: Some(encoder.finish().unwrap()),
+        bytes: encoder.finish().unwrap(),
     };
     assert!(matches!(
         decode::<1>(&wire(&[&wide]), &limits()),

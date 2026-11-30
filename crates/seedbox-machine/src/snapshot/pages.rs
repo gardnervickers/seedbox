@@ -1,0 +1,214 @@
+//! Page runs: a memory image cut into 4 KiB units on every architecture.
+//! Each unit is zero, a repeat of the last stored unit, or stored. A run list
+//! is a LE u64 run count, then one `(kind u8, count LE u32)` pair per run;
+//! the stored units follow it, concatenated, in order.
+//!
+//! A run list is validated whole, against the image's unit count, before any
+//! unit is written.
+use super::{CodecError, Result};
+use std::io::{self, Read};
+
+/// Bytes in one unit.
+pub const UNIT: usize = 4096;
+const ZERO: u8 = 0;
+const REPEAT: u8 = 1;
+const STORED: u8 = 2;
+/// Bytes of one encoded run.
+pub const RUN_BYTES: u64 = 5;
+
+/// What a run of units holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Zero,
+    /// Each unit equals the last stored unit before the run.
+    Repeat,
+    Stored,
+}
+impl Kind {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Zero => ZERO,
+            Self::Repeat => REPEAT,
+            Self::Stored => STORED,
+        }
+    }
+}
+
+/// Maximal runs of one kind, in image order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Runs {
+    runs: Vec<(Kind, u32)>,
+    units: u64,
+    stored: u64,
+}
+impl Runs {
+    pub fn units(&self) -> u64 {
+        self.units
+    }
+    /// Units that are stored, which is how many follow the run list.
+    pub fn stored(&self) -> u64 {
+        self.stored
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (Kind, u32)> + '_ {
+        self.runs.iter().copied()
+    }
+    /// The encoded run list's length.
+    pub fn encoded_len(&self) -> u64 {
+        8 + RUN_BYTES * self.runs.len() as u64
+    }
+    pub fn write(&self, out: &mut impl io::Write) -> io::Result<()> {
+        out.write_all(&(self.runs.len() as u64).to_le_bytes())?;
+        for &(kind, count) in &self.runs {
+            out.write_all(&[kind.tag()])?;
+            out.write_all(&count.to_le_bytes())?;
+        }
+        Ok(())
+    }
+    /// Read a run list of at most `limit` encoded bytes that must cover
+    /// exactly `units` units. A caller charges at most one run per unit.
+    pub fn read(input: &mut impl Read, limit: u64, units: u64) -> Result<Self> {
+        let mut count = [0u8; 8];
+        input.read_exact(&mut count)?;
+        let count = u64::from_le_bytes(count);
+        if limit < 8 || count > (limit - 8) / RUN_BYTES || count > units {
+            return Err(CodecError::Invalid("page run count"));
+        }
+        let mut runs = Runs::default();
+        runs.runs
+            .try_reserve_exact(count as usize)
+            .map_err(|_| CodecError::Limit("allocation failed"))?;
+        let mut previous = None;
+        for _ in 0..count {
+            let mut run = [0u8; RUN_BYTES as usize];
+            input.read_exact(&mut run)?;
+            let kind = match run[0] {
+                ZERO => Kind::Zero,
+                REPEAT => Kind::Repeat,
+                STORED => Kind::Stored,
+                _ => return Err(CodecError::Invalid("page run kind")),
+            };
+            let n = u32::from_le_bytes(run[1..].try_into().expect("four bytes"));
+            // Runs are maximal, so equal neighbours never occur; a repeat
+            // needs a stored unit before it.
+            if n == 0 || previous == Some(kind) || (kind == Kind::Repeat && runs.stored == 0) {
+                return Err(CodecError::Invalid("page run"));
+            }
+            previous = Some(kind);
+            runs.units += u64::from(n);
+            if kind == Kind::Stored {
+                runs.stored += u64::from(n);
+            }
+            if runs.units > units {
+                return Err(CodecError::Invalid("page runs exceed the body"));
+            }
+            runs.runs.push((kind, n));
+        }
+        if runs.units != units {
+            return Err(CodecError::Invalid("page runs do not cover the body"));
+        }
+        Ok(runs)
+    }
+    /// Write the units these runs describe into `out`, which must already be
+    /// zero, reading stored units from `stored` in order.
+    pub fn expand(&self, stored: &mut impl Read, out: &mut [u8]) -> Result<()> {
+        if out.len() as u64 != self.units * UNIT as u64 {
+            return Err(CodecError::Invalid("page run body length"));
+        }
+        let mut at = 0usize;
+        let mut last = None;
+        for &(kind, count) in &self.runs {
+            let length = count as usize * UNIT;
+            match kind {
+                Kind::Zero => {}
+                Kind::Stored => {
+                    stored.read_exact(&mut out[at..at + length])?;
+                    last = Some(at + length - UNIT);
+                }
+                Kind::Repeat => {
+                    let last = last.expect("validated: a repeat follows a stored unit");
+                    for unit in 0..count as usize {
+                        out.copy_within(last..last + UNIT, at + unit * UNIT);
+                    }
+                }
+            }
+            at += length;
+        }
+        Ok(())
+    }
+}
+
+/// Classifies an image's units in order as its bytes are pushed.
+#[derive(Default)]
+pub struct Scanner {
+    runs: Runs,
+    last: Option<Box<[u8; UNIT]>>,
+}
+impl Scanner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Classify `bytes`, a whole number of units that follow everything
+    /// pushed before, calling `stored` with each span of stored units in
+    /// order.
+    pub fn push(
+        &mut self,
+        bytes: &[u8],
+        mut stored: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !bytes.len().is_multiple_of(UNIT) {
+            return Err(io::Error::other("page runs need whole units"));
+        }
+        let mut span: Option<usize> = None;
+        for (index, unit) in bytes.chunks_exact(UNIT).enumerate() {
+            let kind = if unit.iter().all(|&b| b == 0) {
+                Kind::Zero
+            } else if self.last.as_deref().is_some_and(|last| &last[..] == unit) {
+                Kind::Repeat
+            } else {
+                Kind::Stored
+            };
+            match (kind, span) {
+                (Kind::Stored, None) => span = Some(index * UNIT),
+                (Kind::Stored, Some(_)) => {}
+                (_, Some(start)) => {
+                    stored(&bytes[start..index * UNIT])?;
+                    span = None;
+                }
+                (_, None) => {}
+            }
+            if kind == Kind::Stored {
+                self.last
+                    .get_or_insert_with(|| Box::new([0; UNIT]))
+                    .copy_from_slice(unit);
+            }
+            self.add(kind)?;
+        }
+        if let Some(start) = span {
+            stored(&bytes[start..])?;
+        }
+        Ok(())
+    }
+    fn add(&mut self, kind: Kind) -> io::Result<()> {
+        let runs = &mut self.runs;
+        runs.units += 1;
+        if kind == Kind::Stored {
+            runs.stored += 1;
+        }
+        match runs.runs.last_mut() {
+            // 2^32 units are 16 TiB, more than any machine's memory.
+            Some((last, count)) if *last == kind => {
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("page run too long"))?
+            }
+            _ => runs.runs.push((kind, 1)),
+        }
+        Ok(())
+    }
+    pub fn finish(self) -> Runs {
+        self.runs
+    }
+}
+
+#[cfg(test)]
+mod tests;

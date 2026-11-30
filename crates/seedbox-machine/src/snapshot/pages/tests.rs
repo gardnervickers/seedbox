@@ -1,0 +1,120 @@
+use super::*;
+
+fn units(kinds: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0u8; kinds.len() * UNIT];
+    for (unit, &fill) in bytes.chunks_mut(UNIT).zip(kinds) {
+        unit.fill(fill);
+        if fill != 0 {
+            unit[17] = fill.wrapping_add(1);
+        }
+    }
+    bytes
+}
+
+/// Scan `bytes` as two pushes split at `split` units, then expand.
+fn round_trip(bytes: &[u8], split: usize) -> Runs {
+    let mut stored = vec![];
+    let mut scanner = Scanner::new();
+    let (first, second) = bytes.split_at(split * UNIT);
+    for part in [first, second] {
+        scanner
+            .push(part, |span| {
+                stored.extend_from_slice(span);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let runs = scanner.finish();
+    assert_eq!(stored.len() as u64, runs.stored() * UNIT as u64);
+    let mut list = vec![];
+    runs.write(&mut list).unwrap();
+    assert_eq!(list.len() as u64, runs.encoded_len());
+    let read = Runs::read(&mut &list[..], list.len() as u64, runs.units()).unwrap();
+    assert_eq!(read, runs);
+    let mut out = vec![0u8; bytes.len()];
+    read.expand(&mut &stored[..], &mut out).unwrap();
+    assert_eq!(out, bytes);
+    runs
+}
+
+#[test]
+fn zero_repeat_and_mixed_images_round_trip_exactly() {
+    let zero = round_trip(&units(&[0; 16]), 7);
+    assert_eq!(zero.iter().collect::<Vec<_>>(), [(Kind::Zero, 16)]);
+    let repeat = round_trip(&units(&[9; 16]), 3);
+    assert_eq!(
+        repeat.iter().collect::<Vec<_>>(),
+        [(Kind::Stored, 1), (Kind::Repeat, 15)]
+    );
+    // A repeat is of the last stored unit, across pushes and zero runs.
+    let mixed = round_trip(&units(&[0, 4, 4, 5, 0, 0, 5, 5, 6, 7, 7, 0]), 5);
+    assert_eq!(
+        mixed.iter().collect::<Vec<_>>(),
+        [
+            (Kind::Zero, 1),
+            (Kind::Stored, 1),
+            (Kind::Repeat, 1),
+            (Kind::Stored, 1),
+            (Kind::Zero, 2),
+            (Kind::Repeat, 2),
+            (Kind::Stored, 2),
+            (Kind::Repeat, 1),
+            (Kind::Zero, 1),
+        ]
+    );
+    assert_eq!(mixed.stored(), 4);
+    round_trip(&[], 0);
+}
+
+fn list(runs: &[(u8, u32)]) -> Vec<u8> {
+    let mut out = (runs.len() as u64).to_le_bytes().to_vec();
+    for &(kind, count) in runs {
+        out.push(kind);
+        out.extend_from_slice(&count.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn run_lists_that_do_not_cover_the_body_or_break_the_rules_are_refused() {
+    let read = |runs: &[(u8, u32)], units: u64| {
+        let bytes = list(runs);
+        Runs::read(&mut &bytes[..], bytes.len() as u64, units)
+    };
+    read(&[(STORED, 1), (REPEAT, 2), (ZERO, 1)], 4).unwrap();
+    for (runs, units, expected) in [
+        (&[(STORED, 2)][..], 3, "page runs do not cover the body"),
+        (&[(STORED, 2), (ZERO, 2)], 3, "page runs exceed the body"),
+        (&[(REPEAT, 1)], 1, "page run"),
+        (&[(ZERO, 0), (STORED, 1)], 2, "page run"),
+        (&[(STORED, 1), (STORED, 1)], 2, "page run"),
+        (&[(3, 1)], 1, "page run kind"),
+        (&[(ZERO, 1), (STORED, 1)], 1, "page run count"),
+    ] {
+        assert!(
+            matches!(read(runs, units), Err(CodecError::Invalid(found)) if found == expected),
+            "{runs:?}"
+        );
+    }
+    // A count the encoded bytes or the units cannot hold is refused before
+    // any run is read.
+    let mut huge = list(&[(STORED, 1)]);
+    huge[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(matches!(
+        Runs::read(&mut &huge[..], huge.len() as u64, 1),
+        Err(CodecError::Invalid("page run count"))
+    ));
+    let two = list(&[(STORED, 1), (ZERO, 1)]);
+    assert!(matches!(
+        Runs::read(&mut &two[..], two.len() as u64, 1),
+        Err(CodecError::Invalid("page run count"))
+    ));
+}
+
+#[test]
+fn partial_units_are_refused() {
+    let mut scanner = Scanner::new();
+    assert!(scanner.push(&[1; UNIT + 1], |_| Ok(())).is_err());
+    let runs = Runs::read(&mut &list(&[(ZERO, 1)])[..], 13, 1).unwrap();
+    assert!(runs.expand(&mut &[][..], &mut [0; UNIT + 1]).is_err());
+}
