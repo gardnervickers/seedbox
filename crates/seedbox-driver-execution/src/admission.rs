@@ -11,7 +11,7 @@ pub fn check_kvm_access() -> Result<()> {
 }
 
 /// Bound guest/runtime asset hashing before OCI preparation or host state changes.
-const RUNTIME_INPUT_LIMIT: u64 = 256 * 1024 * 1024;
+pub(crate) const RUNTIME_INPUT_LIMIT: u64 = 256 * 1024 * 1024;
 
 pub fn file_digest(path: &Path) -> Result<ContentDigest> {
     digest(path, Some(RUNTIME_INPUT_LIMIT))

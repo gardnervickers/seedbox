@@ -196,3 +196,29 @@ fn large_sparse_disks_digest_written_chunks_with_constant_zero_chunks() {
     expected.update(Sha256::new().finalize());
     assert_eq!(digest(&store), crate::machine::hex(&expected.finalize()));
 }
+
+#[test]
+fn a_store_digests_like_its_overlays_rebuilt_over_its_base() {
+    // A PV worker digests the store it holds; the client used to rebuild the
+    // same store from its exported overlays first. Both must agree.
+    for empty in [
+        Store::zeroed(SECTORS).unwrap(),
+        Store::from_image(image()).unwrap(),
+    ] {
+        let mut store = empty.clone();
+        store.write(0, &[1; SECTOR]).unwrap();
+        store.write(CHUNK, &[2; SECTOR * 3]).unwrap();
+        store.flush();
+        store.write(CHUNK + 1, &[3; SECTOR]).unwrap();
+        store.write(SECTORS - 1, &[0; SECTOR]).unwrap();
+        let mut rebuilt = empty.clone();
+        rebuilt.replace_overlays(&store.encode_overlays()).unwrap();
+        for torn in [false, true] {
+            assert_eq!(
+                store.state_digest(torn).unwrap(),
+                rebuilt.state_digest(torn).unwrap()
+            );
+        }
+        check(&store);
+    }
+}
