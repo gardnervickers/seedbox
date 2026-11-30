@@ -3,40 +3,24 @@
 //! checkpoints become checkpoint files.
 #![cfg(unix)]
 use seedbox_api::*;
-use seedbox_application::{definition, execution::PreparedInputs, store::ContentStore};
+use seedbox_application::{
+    definition,
+    store::{ContentDigest, ContentStore},
+};
 use seedbox_artifacts::{
     archive::{self, Options},
-    execution::*,
+    execution::CancellationToken,
     record::*,
 };
-use seedbox_server::test_support;
+use seedbox_server::test_support::{self, checkpoint::NeverExecute};
 use seedbox_server::{
     catalogue::Catalogue,
-    execution::{BackendProvider, Backends, ExecutionService},
+    execution::ExecutionService,
+    http::{router, ApiState},
     manager::Manager,
 };
-use std::{collections::BTreeMap, sync::Arc};
-
-struct NeverExecute;
-impl BackendProvider for NeverExecute {
-    fn project(
-        &self,
-        _: &seedbox_application::config::Simulation,
-        _: seedbox_spec::backend::CpuBackend,
-        _: &ContentStore,
-        _: &CancellationToken,
-    ) -> seedbox_application::Result<Backends> {
-        panic!("checkpoint import must not prepare images or execute")
-    }
-    fn retained(
-        &self,
-        _: &PreparedInputs,
-        _: &ContentStore,
-    ) -> seedbox_application::Result<Box<dyn seedbox_application::execution::ExecutionBackend>>
-    {
-        panic!("checkpoint import must not launch retained guests")
-    }
-}
+use std::{collections::BTreeMap, io::Write, path::Path, sync::Arc};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 #[test]
 fn checkpoint_file_restores_inputs_on_empty_server_without_source_resource() {
@@ -223,67 +207,206 @@ fn terminated_pending_checkpoints_never_become_branchable() {
             "{name}"
         );
         assert!(execution
-            .export_checkpoint_bundle(&id, name, Vec::new(), &Options::default())
+            .export_checkpoint_bundle(&id, name, &Options::default(), |_| Ok(Vec::new()))
             .is_err());
     }
     execution.delete(&id).unwrap();
 }
 
-/// A file of several transfer blocks and a partial one uploads whole over the
-/// server's HTTP interface.
-#[tokio::test]
-async fn a_checkpoint_file_larger_than_a_transfer_block_imports_over_http() {
-    let source = tempfile::tempdir().unwrap();
-    let store = ContentStore::new(source.path().join("cache"));
-    store.put(b"catalogue-only-binary").unwrap();
-    let InputSource::Resolved { definition } =
-        test_support::resolved_request("archive-source").spec.inputs
-    else {
-        unreachable!()
-    };
-    let mut definition = *definition;
-    let ram: Vec<u8> = (0..9 * 1024 * 1024 + 7)
-        .map(|i: u32| (i % 251) as u8)
-        .collect();
-    let digest = store.put(&ram).unwrap();
-    definition.start = seedbox_spec::definition::Start::Checkpoint {
-        manifest: serde_json::json!({"state":{"world":{"input_program":{"inputs":[],"next":0,"admissions":[],"rejections":[]}}}, "ram":{"path":"asset:ram", "sha256":digest.hex()}}),
-        assets: BTreeMap::from([(
-            "ram".into(),
-            seedbox_spec::definition::Asset(format!("sha256:{}", digest.hex())),
-        )]),
-    };
-    let mut file = tempfile::tempfile().unwrap();
-    archive::export_checkpoint(&definition, &store, &mut file, &Options::default()).unwrap();
-    std::io::Seek::rewind(&mut file).unwrap();
+/// Serve `execution` over HTTP on a Unix socket in `root`; `shutdown` is the
+/// server's shutdown token.
+fn serve(
+    root: &Path,
+    manager: Arc<Manager>,
+    execution: ExecutionService,
+    shutdown: &CancellationToken,
+) -> seedbox_client::Client {
+    let socket = root.join("api.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (submissions, _) = tokio::sync::mpsc::channel(1);
+    let state = ApiState::new(manager, submissions)
+        .with_execution(Arc::new(execution))
+        .with_shutdown(shutdown.clone());
+    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    seedbox_client::Client::connect_to(&socket).unwrap()
+}
 
-    let destination = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+/// An empty server that never executes.
+fn empty(root: &Path) -> (Arc<Manager>, ExecutionService, ContentStore) {
     let manager = Arc::new(Manager::new(Catalogue::in_memory()));
-    let store = ContentStore::new(destination.path().join("cache"));
+    let store = ContentStore::with_ephemeral_evidence(root.join("cache"), root.join("evidence"));
     let execution = ExecutionService::new(
         manager.clone(),
-        destination.path().into(),
+        root.into(),
         store.clone(),
         Arc::new(NeverExecute),
     )
     .unwrap();
-    let socket = destination.path().join("api.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let (submissions, _) = tokio::sync::mpsc::channel(1);
-    let state = seedbox_server::http::ApiState::new(manager, submissions)
-        .with_execution(Arc::new(execution));
-    tokio::spawn(async move {
-        axum::serve(listener, seedbox_server::http::router(state))
-            .await
-            .unwrap();
-    });
-    let restored = seedbox_client::Client::connect_to(&socket)
-        .unwrap()
-        .import_checkpoint_bundle(tokio::fs::File::from_std(file), BUNDLE_MAX_BYTES, || false)
+    (manager, execution, store)
+}
+
+/// Captured state larger than a transfer block, so blocks fill and the last
+/// one is partial.
+fn large_ram() -> Vec<u8> {
+    (0..5 * 1024 * 1024 + 7)
+        .map(|i: u32| (i % 251) as u8)
+        .collect()
+}
+
+#[tokio::test]
+async fn checkpoint_files_stream_over_http_without_spools_in_both_directions() {
+    let ram = large_ram();
+    let source = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (manager, execution, _store, id) =
+        test_support::checkpoint::captured_source(source.path(), &ram);
+    let client = serve(source.path(), manager, execution, &Default::default());
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+    let size = client
+        .export_checkpoint_bundle(&id, "capture", &mut file, BUNDLE_MAX_BYTES, || false)
         .await
         .unwrap();
-    assert_eq!(restored, definition);
+    assert_eq!(file.metadata().await.unwrap().len(), size);
+
+    let destination = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (manager, execution, store) = empty(destination.path());
+    let client = serve(destination.path(), manager, execution, &Default::default());
+    file.rewind().await.unwrap();
+    let restored = client
+        .import_checkpoint_bundle(file, BUNDLE_MAX_BYTES, || false)
+        .await
+        .unwrap();
+    let digest = ContentDigest::of(&ram);
+    assert!(archive::checkpoint_export(&restored, &store, &Options::default()).is_ok());
     let mut copy = Vec::new();
     store.copy_to(&digest, &mut copy).unwrap();
-    assert!(copy == ram, "the imported object differs");
+    assert_eq!(copy, ram);
+
+    // An invalid upload is answered with the reader's error, not a dropped
+    // connection, even though the reader stops before the body ends.
+    let mut invalid = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+    tokio::io::AsyncWriteExt::write_all(&mut invalid, &vec![1; 3 * 1024 * 1024])
+        .await
+        .unwrap();
+    invalid.rewind().await.unwrap();
+    let error = client
+        .import_checkpoint_bundle(invalid, BUNDLE_MAX_BYTES, || false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, seedbox_client::Error::Rejected { .. }),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn an_object_that_fails_verification_ends_the_export_short_and_the_client_refuses_it() {
+    let ram = large_ram();
+    let source = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (manager, execution, _store, id) =
+        test_support::checkpoint::captured_source(source.path(), &ram);
+    // The closure's catalogue binary is read only by the export itself.
+    let binary = source
+        .path()
+        .join("cache/sha256")
+        .join(ContentDigest::of(b"catalogue-only-binary").hex());
+    let mut bytes = std::fs::read(&binary).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&binary, bytes).unwrap();
+    let client = serve(source.path(), manager, execution, &Default::default());
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+    let error = client
+        .export_checkpoint_bundle(&id, "capture", &mut file, BUNDLE_MAX_BYTES, || false)
+        .await
+        .unwrap_err();
+    assert!(
+        !matches!(error, seedbox_client::Error::Rejected { .. }),
+        "the length was declared before the object was read: {error}"
+    );
+    let mut written = Vec::new();
+    file.rewind().await.unwrap();
+    file.read_to_end(&mut written).await.unwrap();
+    assert!(!written.ends_with(&[0; 1024]), "the end blocks were sent");
+}
+
+/// Deleting the source while its checkpoint file streams waits for nothing
+/// and removes nothing the file still needs; the object goes at the next
+/// reclamation instead.
+#[test]
+fn a_deletion_during_an_export_neither_waits_for_it_nor_shortens_it() {
+    struct DeleteOnFirstWrite<'a> {
+        execution: &'a ExecutionService,
+        source: &'a SimulationId,
+        deleted: bool,
+        bytes: Vec<u8>,
+    }
+    impl Write for DeleteOnFirstWrite<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if !self.deleted {
+                // On this thread: it would deadlock if the export still held
+                // the evidence lock.
+                self.execution.delete(self.source).unwrap();
+                self.deleted = true;
+            }
+            self.bytes.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let ram = large_ram();
+    let source = tempfile::tempdir().unwrap();
+    let (_manager, execution, store, id) =
+        test_support::checkpoint::captured_source(source.path(), &ram);
+    let mut output = DeleteOnFirstWrite {
+        execution: &execution,
+        source: &id,
+        deleted: false,
+        bytes: Vec::new(),
+    };
+    execution
+        .export_checkpoint_bundle(&id, "capture", &Options::default(), |_| Ok(&mut output))
+        .unwrap();
+    assert!(output.deleted);
+    let destination = tempfile::tempdir().unwrap();
+    let (_manager, imported, target) = empty(destination.path());
+    imported
+        .import_checkpoint_bundle(output.bytes.as_slice(), &Options::default())
+        .unwrap();
+    let digest = ContentDigest::of(&ram);
+    target.verify(&digest).unwrap();
+    store.verify(&digest).unwrap();
+    assert_eq!(execution.reclaim_content().unwrap(), vec![digest.clone()]);
+    assert!(store.verify(&digest).is_err());
+}
+
+/// A client that stops sending mid-upload gets an answer when the server
+/// shuts down, instead of holding the request.
+#[tokio::test]
+async fn shutdown_answers_an_upload_whose_client_stopped_sending() {
+    let destination = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (manager, execution, _store) = empty(destination.path());
+    let shutdown = CancellationToken::default();
+    let _client = serve(destination.path(), manager, execution, &shutdown);
+    let socket = destination.path().join("api.sock");
+    let mut stream = tokio::task::spawn_blocking(move || {
+        let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        write!(
+            stream,
+            "POST /v1/checkpoint-bundles HTTP/1.1\r\nHost: seedbox\r\nContent-Type: {CHECKPOINT_CONTENT_TYPE}\r\nContent-Length: 100000000\r\n\r\n"
+        )
+        .unwrap();
+        stream.write_all(&[0; 4096]).unwrap();
+        stream
+    })
+    .await
+    .unwrap();
+    shutdown.cancel();
+    let status = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(&mut stream), &mut line).unwrap();
+        line
+    })
+    .await
+    .unwrap();
+    assert!(status.starts_with("HTTP/1.1 503"), "{status}");
 }
