@@ -192,7 +192,7 @@ impl<B: Backend> Machine<B> {
         Ok(pages.len())
     }
     /// Write a version as the snapshot file a capture would have written
-    /// when it was taken.
+    /// when it was taken: the same writer, fed the version's pages.
     pub(super) fn export(&self, id: u64, path: &Path) -> Result<()> {
         let version = self.versions.held.get(&id).ok_or(UNKNOWN)?;
         write_snapshot(
@@ -200,8 +200,19 @@ impl<B: Backend> Machine<B> {
             &version.capture,
             &version.page,
             self.ram.layout()?,
-            |file, offset, count| version.ram.write(offset, count, file),
+            |offset, count, each| version.ram.write(offset, count, &mut Each(each)),
             version.disk.as_ref(),
         )
+    }
+}
+/// Hands each slice a version writes to a callback.
+struct Each<'a>(&'a mut dyn FnMut(&[u8]) -> std::io::Result<()>);
+impl std::io::Write for Each<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        (self.0)(bytes)?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }

@@ -15,7 +15,7 @@
 //! fixed parameters, with zstd pinned by `Cargo.lock`, so equal snapshots
 //! encode to equal bytes on every host.
 use super::{
-    pages::{Runs, Scanner, RUN_BYTES, UNIT},
+    pages::{Runs, RUN_BYTES, UNIT},
     CodecError, Reader, Result, Writer,
 };
 use std::io::{self, Read, Write};
@@ -37,10 +37,10 @@ pub enum Frame {
     /// Level 1 with zstd's default window, for bodies that long matching only
     /// slows, such as disk sectors.
     Plain,
-    /// Page runs of a memory image, its stored units in one [`Frame::Long`]
-    /// frame. Zero units cost nothing and a unit that repeats the one stored
-    /// before it costs nothing more; long matching finds the copies that are
-    /// not unit-aligned.
+    /// A memory image in [run form](super::pages): the body is its run list
+    /// and its stored units in one [`Frame::Long`] frame. Zero units cost
+    /// nothing and a unit that repeats the one stored before it costs nothing
+    /// more; long matching finds the copies that are not unit-aligned.
     Pages,
 }
 
@@ -93,24 +93,18 @@ impl Encoded {
             bytes: encoder.finish()?,
         })
     }
-    /// One scan: stored units stream into the frame as they are found, so
-    /// the frame does not declare its size; the run list bounds it.
-    fn pages(bytes: &[u8]) -> io::Result<Self> {
-        // The run list goes in front of the frame once it is known, moved
-        // within the same buffer: at most one run per unit.
-        let runs = 8 + RUN_BYTES as usize * (bytes.len() / UNIT);
-        let mut frame = encoder(Frame::Pages, None, bytes.len(), runs)?;
-        let mut scanner = Scanner::new();
-        scanner.push(bytes, |stored| frame.write_all(&bytes[stored]))?;
-        let runs = scanner.finish();
-        let mut list = Vec::with_capacity(runs.encoded_len() as usize);
-        runs.write(&mut list)?;
-        let mut out = frame.finish()?;
-        out.splice(0..0, list);
+    /// `form` is an image in run form. The frame does not declare its size;
+    /// the run list bounds it.
+    fn pages(form: &[u8]) -> io::Result<Self> {
+        let (runs, stored) = Runs::split(form).map_err(io::Error::other)?;
+        let list = &form[..form.len() - stored.len()];
+        let mut frame = encoder(Frame::Pages, None, stored.len(), list.len())?;
+        frame.get_mut().extend_from_slice(list);
+        frame.write_all(stored)?;
         Ok(Self {
             kind: PAGES,
-            decoded: bytes.len() as u64,
-            bytes: out,
+            decoded: runs.units() * UNIT as u64,
+            bytes: frame.finish()?,
         })
     }
     /// Encode several bodies, each on its own thread. Every frame is still
@@ -236,6 +230,51 @@ impl<R: Read> Reader<'_, R> {
         if descriptor.kind == EMPTY {
             return Ok(());
         }
+        self.decode(descriptor, |source| match descriptor.kind {
+            PAGES => {
+                let units = (descriptor.decoded / UNIT) as u64;
+                let runs = Runs::read(source, descriptor.encoded, units)?;
+                Ok(Box::new(move |mut stored: &mut dyn Read| {
+                    runs.expand(&mut stored, out)
+                }))
+            }
+            _ => Ok(Box::new(|stored: &mut dyn Read| {
+                stored.read_exact(out).map_err(CodecError::Io)
+            })),
+        })
+    }
+    /// Decode a page-run body in run form. `place` gets its validated runs
+    /// and returns where the run form goes: exactly the run list's length
+    /// plus the stored units'.
+    pub fn page_body<'o>(
+        &mut self,
+        descriptor: &Descriptor,
+        place: impl FnOnce(&Runs) -> Result<&'o mut [u8]>,
+    ) -> Result<()> {
+        if descriptor.kind != PAGES {
+            return Err(CodecError::Invalid("body is not page runs"));
+        }
+        self.decode(descriptor, |source| {
+            let units = (descriptor.decoded / UNIT) as u64;
+            let runs = Runs::read(source, descriptor.encoded, units)?;
+            let list = runs.encoded_len() as usize;
+            let out = place(&runs)?;
+            if out.len() as u64 != list as u64 + runs.stored() * UNIT as u64 {
+                return Err(CodecError::Invalid("page run form length"));
+            }
+            runs.write(&mut &mut out[..list])?;
+            Ok(Box::new(move |stored: &mut dyn Read| {
+                stored.read_exact(&mut out[list..]).map_err(CodecError::Io)
+            }))
+        })
+    }
+    /// Decode one nonempty body: `start` reads what precedes its frame and
+    /// returns what fills from the frame.
+    fn decode<'o>(
+        &mut self,
+        descriptor: &Descriptor,
+        start: impl FnOnce(&mut Source<'_, '_, R>) -> Result<Fill<'o>>,
+    ) -> Result<()> {
         if descriptor.encoded > self.remaining {
             return Err(CodecError::Invalid("truncated body"));
         }
@@ -244,35 +283,19 @@ impl<R: Read> Reader<'_, R> {
             left: descriptor.encoded,
             error: None,
         };
-        let result = (|| {
-            let runs = match descriptor.kind {
-                PAGES => Some(Runs::read(
-                    &mut source,
-                    descriptor.encoded,
-                    (descriptor.decoded / UNIT) as u64,
-                )?),
-                _ => None,
-            };
-            inflate(&mut source, runs.as_ref(), out)
-        })();
+        let result = start(&mut source).and_then(|fill| inflate(&mut source, fill));
         if let Some(error) = source.error.take() {
             return Err(error.into());
         }
         result
     }
 }
-fn inflate<R: Read>(
-    source: &mut Source<'_, '_, R>,
-    runs: Option<&Runs>,
-    out: &mut [u8],
-) -> Result<()> {
+/// Fills a body from its frame's decoded bytes.
+type Fill<'o> = Box<dyn FnOnce(&mut dyn Read) -> Result<()> + 'o>;
+fn inflate<R: Read>(source: &mut Source<'_, '_, R>, fill: Fill<'_>) -> Result<()> {
     let mut decoder = zstd::stream::read::Decoder::new(&mut *source)?.single_frame();
     decoder.window_log_max(WINDOW_LOG_MAX)?;
-    match runs {
-        None => decoder.read_exact(out).map_err(CodecError::Io),
-        Some(runs) => runs.expand(&mut decoder, out),
-    }
-    .map_err(|error| match error {
+    fill(&mut decoder).map_err(|error| match error {
         CodecError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
             CodecError::Invalid("compressed body shorter than declared")
         }

@@ -1,7 +1,10 @@
 //! Page runs: a memory image cut into 4 KiB units on every architecture.
 //! Each unit is zero, a repeat of the last stored unit, or stored. A run list
-//! is a LE u64 run count, then one `(kind u8, count LE u32)` pair per run;
-//! the stored units follow it, concatenated, in order.
+//! is a LE u64 run count, then one `(kind u8, count LE u32)` pair per run.
+//! An image's *run form* is its run list, then its stored units, concatenated
+//! in order. The PV worker writes and reads RAM in run form, a PV snapshot
+//! holds it, and a snapshot body is its run list and one frame of the stored
+//! units.
 //!
 //! A run list is validated whole, against the image's unit count, before any
 //! unit is written.
@@ -67,6 +70,22 @@ impl Runs {
     /// Read a run list of at most `limit` encoded bytes that must cover
     /// exactly `units` units. A caller charges at most one run per unit.
     pub fn read(input: &mut impl Read, limit: u64, units: u64) -> Result<Self> {
+        let runs = Self::read_within(input, limit, units)?;
+        if runs.units != units {
+            return Err(CodecError::Invalid("page runs do not cover the body"));
+        }
+        Ok(runs)
+    }
+    /// An image in run form, as its runs and its stored units.
+    pub fn split(form: &[u8]) -> Result<(Self, &[u8])> {
+        let mut input = form;
+        let runs = Self::read_within(&mut input, form.len() as u64, u64::MAX / UNIT as u64)?;
+        if input.len() as u64 != runs.stored * UNIT as u64 {
+            return Err(CodecError::Invalid("page run stored units"));
+        }
+        Ok((runs, input))
+    }
+    fn read_within(input: &mut impl Read, limit: u64, units: u64) -> Result<Self> {
         let mut count = [0u8; 8];
         input.read_exact(&mut count)?;
         let count = u64::from_le_bytes(count);
@@ -102,9 +121,6 @@ impl Runs {
                 return Err(CodecError::Invalid("page runs exceed the body"));
             }
             runs.runs.push((kind, n));
-        }
-        if runs.units != units {
-            return Err(CodecError::Invalid("page runs do not cover the body"));
         }
         Ok(runs)
     }
@@ -159,10 +175,10 @@ impl Scanner {
             return Err(io::Error::other("page runs need whole units"));
         }
         let mut span: Option<usize> = None;
-        for (index, unit) in bytes.chunks_exact(UNIT).enumerate() {
+        for (index, unit) in bytes.as_chunks::<UNIT>().0.iter().enumerate() {
             let kind = if unit.iter().all(|&b| b == 0) {
                 Kind::Zero
-            } else if self.last.as_deref().is_some_and(|last| &last[..] == unit) {
+            } else if self.last.as_deref() == Some(unit) {
                 Kind::Repeat
             } else {
                 Kind::Stored

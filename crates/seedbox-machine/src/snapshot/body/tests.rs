@@ -1,4 +1,5 @@
 use super::*;
+use crate::snapshot::pages::Scanner;
 use crate::snapshot::DecodeLimits;
 use sha2::{Digest, Sha256};
 
@@ -35,6 +36,22 @@ fn fixture() -> Vec<u8> {
     let (first, rest) = bytes.split_at_mut(1 << 20);
     rest[..1 << 20].copy_from_slice(first);
     bytes
+}
+
+/// `bytes` in run form, as the PV worker writes RAM.
+fn form(bytes: &[u8]) -> Vec<u8> {
+    let mut scanner = Scanner::new();
+    let mut stored = vec![];
+    scanner
+        .push(bytes, |span| {
+            stored.extend_from_slice(&bytes[span]);
+            Ok(())
+        })
+        .unwrap();
+    let mut form = vec![];
+    scanner.finish().write(&mut form).unwrap();
+    form.extend(stored);
+    form
 }
 
 /// Descriptors, then bodies, as a codec writes them.
@@ -74,7 +91,7 @@ fn bodies_round_trip_exactly() {
     let bytes = fixture();
     let long = Encoded::new(&bytes, Frame::Long).unwrap();
     let plain = Encoded::new(&bytes, Frame::Plain).unwrap();
-    let pages = Encoded::new(&bytes, Frame::Pages).unwrap();
+    let pages = Encoded::new(&form(&bytes), Frame::Pages).unwrap();
     let empty = Encoded::new(&[], Frame::Long).unwrap();
     assert!(empty.is_empty());
     assert!(
@@ -87,7 +104,7 @@ fn bodies_round_trip_exactly() {
     assert_eq!(c, bytes);
     assert_eq!(d, bytes);
     for image in [vec![0u8; 64 * UNIT], vec![0x6bu8; 64 * UNIT]] {
-        let pages = Encoded::new(&image, Frame::Pages).unwrap();
+        let pages = Encoded::new(&form(&image), Frame::Pages).unwrap();
         assert!(pages.len() < 200, "{}", pages.len());
         assert_eq!(decode::<1>(&wire(&[&pages]), &limits()).unwrap()[0], image);
     }
@@ -96,10 +113,17 @@ fn bodies_round_trip_exactly() {
 #[test]
 fn one_snapshot_encodes_to_the_same_bytes_every_time() {
     let bytes = fixture();
-    for frame in [Frame::Long, Frame::Plain, Frame::Pages] {
-        let first = Encoded::new(&bytes, frame).unwrap();
-        let again = Encoded::new(&bytes, frame).unwrap();
-        let [threaded, _] = Encoded::all([(&bytes[..], frame), (&bytes[..UNIT], frame)]).unwrap();
+    let pages = form(&bytes);
+    let small = form(&bytes[..UNIT]);
+    for (bytes, frame) in [
+        (&bytes, Frame::Long),
+        (&bytes, Frame::Plain),
+        (&pages, Frame::Pages),
+    ] {
+        let first = Encoded::new(bytes, frame).unwrap();
+        let again = Encoded::new(bytes, frame).unwrap();
+        let [threaded, _] =
+            Encoded::all([(&bytes[..], frame), (&small[..], Frame::Pages)]).unwrap();
         assert_eq!(first.bytes, again.bytes);
         assert_eq!(first.bytes, threaded.bytes);
     }
@@ -119,7 +143,7 @@ fn a_fixed_input_encodes_to_its_checked_in_digest() {
         "05d7697f0c08c5be4db9ab519f9e541552aeaa9c6a0686e8c61d00e4fc65c718"
     );
     assert_eq!(
-        digest(&Encoded::new(&bytes, Frame::Pages).unwrap()),
+        digest(&Encoded::new(&form(&bytes), Frame::Pages).unwrap()),
         "c8579aab34238ffbd4381e091024c8628609db6e6a9a39be4e4d20e288cee66a"
     );
 }
@@ -220,7 +244,7 @@ fn a_body_must_end_where_its_frame_does() {
 #[test]
 fn page_bodies_check_their_runs_and_frame() {
     let bytes = fixture();
-    let pages = Encoded::new(&bytes, Frame::Pages).unwrap();
+    let pages = Encoded::new(&form(&bytes), Frame::Pages).unwrap();
     // Declared one unit longer, the run list no longer covers the body.
     let longer = Encoded {
         decoded: pages.decoded + UNIT as u64,
@@ -241,6 +265,31 @@ fn page_bodies_check_their_runs_and_frame() {
     let mut truncated = pages.clone();
     truncated.bytes.pop();
     assert!(decode::<1>(&wire(&[&truncated]), &limits()).is_err());
+}
+
+#[test]
+fn page_bodies_decode_to_their_run_form() {
+    let bytes = fixture();
+    let form = form(&bytes);
+    let wire = wire(&[&Encoded::new(&form, Frame::Pages).unwrap()]);
+    let mut input = &wire[..];
+    let mut r = Reader::new(&mut input, wire.len() as u64, 0, &limits()).unwrap();
+    let [descriptor] = r.descriptors::<1>().unwrap();
+    assert_eq!(descriptor.decoded(), bytes.len());
+    let mut out = vec![];
+    r.page_body(&descriptor, |runs| {
+        assert_eq!(runs.units() * UNIT as u64, bytes.len() as u64);
+        out.resize(
+            runs.encoded_len() as usize + runs.stored() as usize * UNIT,
+            0,
+        );
+        Ok(&mut out[..])
+    })
+    .unwrap();
+    r.finish().unwrap();
+    assert_eq!(out, form);
+    // A run form that is not one is refused before encoding.
+    assert!(Encoded::new(&form[..form.len() - 1], Frame::Pages).is_err());
 }
 
 #[test]

@@ -334,3 +334,101 @@ fn kernel_argument_byte_limit_prevents_silent_linux_truncation() {
         assert!(super::boot::arguments(&line).is_ok());
     }
 }
+
+/// A copy of a whole capture whose PV page and RAM, expanded from run form,
+/// `change` rewrites; the copy holds them in run form again.
+fn rewrite_ram(
+    snapshot: &Snapshot,
+    change: impl FnOnce(&boot::RamLayout, &[u8], &[u8], &mut [u8]),
+) -> Snapshot {
+    use seedbox_machine::snapshot::pages::{Runs, Scanner, UNIT};
+    let whole = snapshot.image().unwrap();
+    let mut input = &whole[..];
+    let capture: Capture = protocol::receive(&mut input).unwrap().unwrap();
+    let kernel = read_blob(&mut input).unwrap();
+    let initrd = read_blob(&mut input).unwrap();
+    let image_at = whole.len() - input.len();
+    let image = read_blob(&mut input).unwrap();
+    let rest = input;
+    let mut body = image;
+    worker::snapshot::Header::from_private(&mut body).unwrap();
+    let header = &image[..image.len() - body.len()];
+    let layout = boot::RamLayout::native(capture.memory_bytes).unwrap();
+    let units = (16384 + capture.memory_bytes) / UNIT as u64;
+    let runs = Runs::read(&mut &body[..], body.len() as u64, units).unwrap();
+    let form = (runs.encoded_len() + runs.stored() * UNIT as u64) as usize;
+    let mut raw = vec![0u8; units as usize * UNIT];
+    runs.expand(&mut &body[runs.encoded_len() as usize..form], &mut raw)
+        .unwrap();
+    change(&layout, kernel, initrd, &mut raw);
+    let mut scanner = Scanner::new();
+    let mut stored = vec![];
+    scanner
+        .push(&raw, |span| {
+            stored.extend_from_slice(&raw[span]);
+            Ok(())
+        })
+        .unwrap();
+    let mut changed = header.to_vec();
+    scanner.finish().write(&mut changed).unwrap();
+    changed.extend(stored);
+    changed.extend_from_slice(&body[form..]);
+    let mut bytes = whole[..image_at].to_vec();
+    bytes.extend_from_slice(&(changed.len() as u64).to_le_bytes());
+    bytes.extend(changed);
+    bytes.extend_from_slice(rest);
+    Snapshot {
+        body: Body::Image(Arc::new(bytes)),
+        aux: snapshot.aux.clone(),
+        disk: snapshot.disk.clone(),
+    }
+}
+
+/// Where `address` lies in a capture's PV page and RAM, as page runs cover them.
+fn image_offset(layout: &boot::RamLayout, address: u64) -> usize {
+    let mut at = 16384;
+    for segment in &layout.segments {
+        if segment.contains(&address) {
+            return (at + address - segment.start) as usize;
+        }
+        at += segment.end - segment.start;
+    }
+    panic!("{address:#x} is not RAM")
+}
+
+#[test]
+#[ignore = "requires a native PV hypervisor and SEEDBOX_PV_WORKER"]
+fn native_restore_writes_zero_where_the_boot_loaded_and_recaptures_the_same_bytes() {
+    let executable = std::env::var_os("SEEDBOX_PV_WORKER").expect("set SEEDBOX_PV_WORKER");
+    let executable = Path::new(&executable);
+    let clock = Arc::new(crate::clock::SimulationClock::new(0));
+    let mut machine = PVMachine::new(
+        executable,
+        program(&[Op::Ready, Op::Idle]),
+        vec![0x5a; 256 << 10],
+        SeededRng::new(7),
+        clock.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        machine.run(&mut (), at(100)).unwrap(),
+        StopReason::Blocked { .. }
+    ));
+    let captured = machine.snapshot().unwrap();
+    drop(machine);
+    // A restore, captured again before it runs, gives back the same bytes.
+    let mut restored = PVMachine::from_snapshot(executable, &captured, clock.clone()).unwrap();
+    assert_eq!(restored.snapshot().unwrap().image(), captured.image());
+    drop(restored);
+    // A guest can clear memory the boot loaded, such as its initrd. A restore
+    // loads the initrd again before the saved pages, so those zero units must
+    // be written, not skipped.
+    let cleared = rewrite_ram(&captured, |layout, kernel, initrd, raw| {
+        let (_, address) = boot::layout_for(layout, kernel, initrd).unwrap();
+        let start = image_offset(layout, address);
+        raw[start..start + initrd.len()].fill(0);
+    });
+    assert_ne!(cleared.image(), captured.image());
+    let mut restored = PVMachine::from_snapshot(executable, &cleared, clock).unwrap();
+    assert_eq!(restored.snapshot().unwrap().image(), cleared.image());
+}
