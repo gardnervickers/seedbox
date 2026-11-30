@@ -148,7 +148,10 @@ impl PreparationBackend for Preparer {
             docker: self.inputs.docker.clone(),
             cancellation: cancellation.clone(),
             progress: preparation_progress,
-            export_cache: Some(store.put_file(&self.inputs.engine)?),
+            export_cache: Some(seedbox_driver_execution::settled::store_file(
+                store,
+                &self.inputs.engine,
+            )?),
         };
         self.inputs.prepare_spawn(
             simulation,
