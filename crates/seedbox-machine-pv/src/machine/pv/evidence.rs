@@ -182,6 +182,13 @@ impl PVMachine {
             .map_err(|e| format!("PV disk evidence overlays: {e:?}"))?;
         Ok(Some(store))
     }
+    /// The digest of the disk the live worker holds, computed there.
+    pub(super) fn worker_disk_digest(&mut self, torn: bool) -> Result<String, String> {
+        match self.worker()?.call(Request::DiskDigest { torn })? {
+            Response::DiskDigest(digest) => Ok(digest),
+            _ => Err("PV disk digest acknowledgement".into()),
+        }
+    }
     pub(super) fn capture_evidence(
         &mut self,
         boot: u64,
