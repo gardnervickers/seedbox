@@ -308,7 +308,9 @@ fn serve_inner(
                 runtimes: Default::default(),
             }),
         )
-        .map_err(setup)?,
+        .map_err(setup)?
+        // Beside the binary cache: the engine stays one file across sessions.
+        .with_executables(root.join("cache").join("executables")),
     );
     let shutdown = CancellationToken::default();
     let _signals = Signals::register(&shutdown)?;

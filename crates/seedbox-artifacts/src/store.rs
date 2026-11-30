@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs,
     io::{self, Read, Seek, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -517,9 +517,15 @@ impl ContentStore {
     /// already materialized into `directory` is not copied again: while that
     /// file is the same file, unchanged since, the call returns it. Executions
     /// only read and execute it, so callers may share one directory between
-    /// them. macOS assesses an executable on the first launch through each new
-    /// path, so a stable path also keeps later launches fast, where a fresh
-    /// copy or link per execution would not.
+    /// them. macOS assesses an executable on the first launch of each new
+    /// file, which takes over a second for the engine, so a stable file also
+    /// keeps later launches fast, where a fresh copy or link per execution
+    /// would not.
+    ///
+    /// A file this process did not materialize, such as one an earlier
+    /// server left in a directory that outlives it, is kept when it is a
+    /// regular file whose bytes hash to `digest`; it is made executable
+    /// (0o500) if it is not. Anything else there is replaced.
     pub fn materialize_executable(
         &self,
         digest: &ContentDigest,
@@ -534,6 +540,9 @@ impl ContentStore {
             if unchanged {
                 return Ok(path);
             }
+        } else if let Some(stamp) = Self::intact_executable(digest, &path)? {
+            materialized.insert(path.clone(), stamp);
+            return Ok(path);
         }
         // A changed, removed or unknown file is replaced in one rename by a
         // copy already executable, so an execution that holds the path finds
@@ -548,6 +557,31 @@ impl ContentStore {
         }
         materialized.insert(path.clone(), Stamp::of_metadata(&fs::metadata(&path)?));
         Ok(path)
+    }
+
+    /// The stamp of the regular file at `path`, made executable, if its
+    /// bytes hash to `digest` and did not change while they were hashed.
+    fn intact_executable(digest: &ContentDigest, path: &Path) -> Result<Option<Stamp>> {
+        let mut file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(_) => return Ok(None),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        let before = Stamp::of_metadata(&metadata);
+        if transfer(&mut file, &mut io::sink())? != *digest || Stamp::of(&file)? != before {
+            return Ok(None);
+        }
+        if metadata.permissions().mode() & 0o7777 != 0o500 {
+            file.set_permissions(fs::Permissions::from_mode(0o500))?;
+        }
+        Ok(Some(Stamp::of(&file)?))
     }
 }
 

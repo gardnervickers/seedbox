@@ -348,19 +348,63 @@ fn an_executable_is_copied_once_into_a_directory_while_unchanged() {
         (bytes.to_vec(), 0o500)
     );
 
-    // So is a removed one, and a file another store materialized there.
+    // So is a removed one.
     fs::remove_file(&first).unwrap();
     assert_eq!(
         store.materialize_executable(&digest, &shared).unwrap(),
         first
     );
-    let unrelated = ContentStore::new(directory.path().join("store"));
-    assert_eq!(
-        unrelated.materialize_executable(&digest, &shared).unwrap(),
-        first
-    );
     assert_eq!(
         (fs::read(&first).unwrap(), mode(&first)),
+        (bytes.to_vec(), 0o500)
+    );
+}
+
+#[test]
+fn an_intact_executable_another_process_left_is_kept_and_anything_else_replaced() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let directory = tempfile::tempdir().unwrap();
+    let bytes = b"#!/bin/sh\nexit 0\n";
+    let shared = directory.path().join("shared");
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let inode = |path: &std::path::Path| fs::metadata(path).unwrap().ino();
+    let earlier = ContentStore::new(directory.path().join("store"));
+    let digest = earlier.put(bytes).unwrap();
+    let path = earlier.materialize_executable(&digest, &shared).unwrap();
+    let kept = inode(&path);
+    // A later process (a store without this one's memory) keeps the same
+    // file, so macOS does not assess a new one, and restores its mode.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let later = ContentStore::new(directory.path().join("store"));
+    assert_eq!(
+        later.materialize_executable(&digest, &shared).unwrap(),
+        path
+    );
+    assert_eq!((inode(&path), mode(&path)), (kept, 0o500));
+    // Other bytes under the name, or a link, are replaced by the retained bytes.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&path, b"#!/bin/sh\nexit 1\n").unwrap();
+    let replaced = ContentStore::new(directory.path().join("store"));
+    assert_eq!(
+        replaced.materialize_executable(&digest, &shared).unwrap(),
+        path
+    );
+    assert_eq!(
+        (fs::read(&path).unwrap(), mode(&path)),
+        (bytes.to_vec(), 0o500)
+    );
+    let target = directory.path().join("target");
+    fs::write(&target, bytes).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let linked = ContentStore::new(directory.path().join("store"));
+    assert_eq!(
+        linked.materialize_executable(&digest, &shared).unwrap(),
+        path
+    );
+    assert!(fs::symlink_metadata(&path).unwrap().is_file());
+    assert_eq!(
+        (fs::read(&path).unwrap(), mode(&path)),
         (bytes.to_vec(), 0o500)
     );
 }
