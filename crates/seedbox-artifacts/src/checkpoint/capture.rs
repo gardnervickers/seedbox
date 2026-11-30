@@ -1,8 +1,11 @@
 //! Offline capture of a checkpoint and its owned binary assets.
-use crate::{store::ContentStore, Error, Result};
+use crate::{
+    store::{ContentDigest, ContentStore},
+    Error, Result,
+};
 use seedbox_spec::definition::{Asset, Start};
 use std::collections::BTreeMap;
-fn asset(d: &crate::store::ContentDigest) -> Asset {
+fn asset(d: &ContentDigest) -> Asset {
     Asset(format!("sha256:{}", d.hex()))
 }
 pub fn capture_start(
@@ -15,8 +18,10 @@ pub fn capture_start(
 
 /// Capture with cooperative byte-work observation, including verification passes.
 /// An observer error stops capture without returning a partial starting state.
-/// Already retained immutable assets remain reusable in the shared store; new
-/// ones are owned by the resources that reference them (`put_reader_owned`).
+/// A binary whose digest the store already holds is referenced, not read: a
+/// checkpoint names its factory inputs at the run's own paths. Any other binary
+/// must lie inside `owned`; it is retained and owned by the resources that
+/// reference it (`put_reader_owned`).
 pub fn capture_start_observed(
     path: &std::path::Path,
     owned: &std::path::Path,
@@ -49,17 +54,31 @@ pub fn capture_start_observed(
                 let text = values[key].as_str().ok_or_else(|| {
                     Error::Integrity("checkpoint binary path is not a string".into())
                 })?;
-                let path = std::path::Path::new(text).canonicalize()?;
-                if !path.starts_with(owned) {
-                    return Err(Error::Integrity(
-                        "checkpoint binary refers outside its owned execution directory".into(),
-                    ));
-                }
+                let held = values
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| ContentDigest::try_from(v.to_owned()).ok())
+                    .filter(|digest| store.size(digest).is_ok());
+                let digest = match held {
+                    // An object the store holds, such as a factory input, is
+                    // named by its digest; the file at `text` is not read.
+                    Some(digest) => {
+                        store.verify(&digest)?;
+                        digest
+                    }
+                    None => {
+                        let path = std::path::Path::new(text).canonicalize()?;
+                        if !path.starts_with(owned) {
+                            return Err(Error::Integrity(
+                                "checkpoint binary refers outside its owned execution directory"
+                                    .into(),
+                            ));
+                        }
+                        store.put_file_owned_observed(&path, progress)?
+                    }
+                };
                 let name = format!("state-{}", assets.len() + 1);
-                assets.insert(
-                    name.clone(),
-                    asset(&store.put_file_owned_observed(&path, progress)?),
-                );
+                assets.insert(name.clone(), asset(&digest));
                 values.insert(key.into(), format!("asset:{name}").into());
                 for value in values.values_mut() {
                     visit(value, owned, store, assets, progress)?;
