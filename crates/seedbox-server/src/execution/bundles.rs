@@ -49,21 +49,21 @@ impl ExecutionService {
     }
 
     /// Restore complete binary inputs without registering or launching a simulation.
-    /// The file is read into private staging first; `references` is held only
-    /// to publish its objects and pin them, never while the transfer runs.
+    /// The file is read into unnamed files in the store first; `references` is
+    /// held only to name its objects and pin them, never while the transfer runs.
     pub fn import_checkpoint_bundle(
         &self,
         input: impl Read,
         options: &Options,
     ) -> Result<seedbox_spec::definition::Definition, Error> {
         let bundle = |e: seedbox_artifacts::Error| Error::Bundle(e.to_string());
-        let staged = archive::read_checkpoint(input, options).map_err(bundle)?;
+        let staged = archive::read_checkpoint(input, &self.store, options).map_err(bundle)?;
         // Its owned binaries stay pinned until a submission names them.
         let _references = self
             .references
             .read()
             .map_err(|_| catalogue::Error::StorageFailed)?;
-        let definition = staged.publish(&self.store, options).map_err(bundle)?;
+        let definition = staged.publish(options).map_err(bundle)?;
         seedbox_application::definition::prepared(&definition, &self.store).map_err(bundle)?;
         self.pin_upload(&definition)?;
         Ok(definition)
