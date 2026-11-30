@@ -70,8 +70,7 @@ pub(super) async fn import(
     body: axum::body::Body,
 ) -> Result<(StatusCode, Json<seedbox_spec::definition::Definition>), HttpError> {
     use futures_util::StreamExt;
-    use std::io::Seek;
-    use tokio::io::AsyncWriteExt;
+    use std::io::{Seek, Write};
     let mut options = bundle_options(query)?;
     options.cancellation = state.shutdown.owned();
     let _cancel = Cancel(options.cancellation.clone());
@@ -91,9 +90,17 @@ pub(super) async fn import(
             "execution service unavailable",
         )
     })?;
-    let mut file = tokio::fs::File::from_std(
-        tempfile::tempfile().map_err(|e| HttpError::internal(e.to_string()))?,
-    );
+    // Received bytes reach the spool in blocks of `BLOCK`, one blocking write
+    // each, rather than one blocking-pool round trip per socket read.
+    const BLOCK: usize = 4 * 1024 * 1024;
+    let write = |mut file: std::fs::File, block: Vec<u8>| async move {
+        tokio::task::spawn_blocking(move || file.write_all(&block).map(|()| file))
+            .await
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .map_err(|e| HttpError::internal(e.to_string()))
+    };
+    let mut file = tempfile::tempfile().map_err(|e| HttpError::internal(e.to_string()))?;
+    let mut block = Vec::with_capacity(BLOCK);
     let mut stream = body.into_data_stream();
     let mut total = 0u64;
     while let Some(bytes) = stream.next().await {
@@ -102,14 +109,13 @@ pub(super) async fn import(
             .checked_add(bytes.len() as u64)
             .filter(|total| *total <= options.max_bytes)
             .ok_or_else(|| HttpError::invalid("bundle exceeds wire byte limit"))?;
-        file.write_all(&bytes)
-            .await
-            .map_err(|e| HttpError::internal(e.to_string()))?;
+        block.extend_from_slice(&bytes);
+        if block.len() >= BLOCK {
+            let full = std::mem::replace(&mut block, Vec::with_capacity(BLOCK));
+            file = write(file, full).await?;
+        }
     }
-    file.flush()
-        .await
-        .map_err(|e| HttpError::internal(e.to_string()))?;
-    let mut file = file.into_std().await;
+    let mut file = write(file, block).await?;
     file.rewind()
         .map_err(|e| HttpError::internal(e.to_string()))?;
     let resource =

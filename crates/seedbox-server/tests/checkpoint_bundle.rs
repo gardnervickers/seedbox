@@ -228,3 +228,62 @@ fn terminated_pending_checkpoints_never_become_branchable() {
     }
     execution.delete(&id).unwrap();
 }
+
+/// A file of several transfer blocks and a partial one uploads whole over the
+/// server's HTTP interface.
+#[tokio::test]
+async fn a_checkpoint_file_larger_than_a_transfer_block_imports_over_http() {
+    let source = tempfile::tempdir().unwrap();
+    let store = ContentStore::new(source.path().join("cache"));
+    store.put(b"catalogue-only-binary").unwrap();
+    let InputSource::Resolved { definition } =
+        test_support::resolved_request("archive-source").spec.inputs
+    else {
+        unreachable!()
+    };
+    let mut definition = *definition;
+    let ram: Vec<u8> = (0..9 * 1024 * 1024 + 7)
+        .map(|i: u32| (i % 251) as u8)
+        .collect();
+    let digest = store.put(&ram).unwrap();
+    definition.start = seedbox_spec::definition::Start::Checkpoint {
+        manifest: serde_json::json!({"state":{"world":{"input_program":{"inputs":[],"next":0,"admissions":[],"rejections":[]}}}, "ram":{"path":"asset:ram", "sha256":digest.hex()}}),
+        assets: BTreeMap::from([(
+            "ram".into(),
+            seedbox_spec::definition::Asset(format!("sha256:{}", digest.hex())),
+        )]),
+    };
+    let mut file = tempfile::tempfile().unwrap();
+    archive::export_checkpoint(&definition, &store, &mut file, &Options::default()).unwrap();
+    std::io::Seek::rewind(&mut file).unwrap();
+
+    let destination = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let manager = Arc::new(Manager::new(Catalogue::in_memory()));
+    let store = ContentStore::new(destination.path().join("cache"));
+    let execution = ExecutionService::new(
+        manager.clone(),
+        destination.path().into(),
+        store.clone(),
+        Arc::new(NeverExecute),
+    )
+    .unwrap();
+    let socket = destination.path().join("api.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (submissions, _) = tokio::sync::mpsc::channel(1);
+    let state = seedbox_server::http::ApiState::new(manager, submissions)
+        .with_execution(Arc::new(execution));
+    tokio::spawn(async move {
+        axum::serve(listener, seedbox_server::http::router(state))
+            .await
+            .unwrap();
+    });
+    let restored = seedbox_client::Client::connect_to(&socket)
+        .unwrap()
+        .import_checkpoint_bundle(tokio::fs::File::from_std(file), BUNDLE_MAX_BYTES, || false)
+        .await
+        .unwrap();
+    assert_eq!(restored, definition);
+    let mut copy = Vec::new();
+    store.copy_to(&digest, &mut copy).unwrap();
+    assert!(copy == ram, "the imported object differs");
+}
