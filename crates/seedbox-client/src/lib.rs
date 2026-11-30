@@ -47,6 +47,7 @@ pub enum Error {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    socket: std::path::PathBuf,
 }
 
 impl Client {
@@ -64,6 +65,7 @@ impl Client {
                 .retry(reqwest::retry::never())
                 .connect_timeout(Duration::from_secs(2))
                 .build()?,
+            socket: socket.to_owned(),
         })
     }
 
@@ -423,14 +425,21 @@ impl Client {
             }
             bytes.extend_from_slice(&chunk);
         }
+        document(success, &bytes)
+    }
+}
+
+/// A response body: the document on success, the server's error otherwise.
+fn document<T: DeserializeOwned>(success: bool, bytes: &[u8]) -> Result<T, Error> {
+    {
         if !success {
-            let error: ApiError = serde_json::from_slice(&bytes)?;
+            let error: ApiError = serde_json::from_slice(bytes)?;
             return Err(Error::Rejected {
                 code: error.code,
                 message: error.message,
             });
         }
-        Ok(serde_json::from_slice(&bytes)?)
+        Ok(serde_json::from_slice(bytes)?)
     }
 }
 

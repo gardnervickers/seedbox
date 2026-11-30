@@ -49,20 +49,19 @@ impl PVMachine {
             return Ok(None);
         };
         // Current surviving bytes are observed separately: never use pre-loss
-        // disk evidence from the native endpoint cache.
-        let disk = self
-            .stopped_store()?
+        // disk evidence from the native endpoint cache. The disk is digested
+        // where it is: a live worker digests the store it holds, so its
+        // written sectors never cross to this process just to be hashed.
+        let torn = self
+            .aux
+            .policy
             .as_ref()
-            .map(|store| {
-                evidence::disk_digest(
-                    store,
-                    self.aux
-                        .policy
-                        .as_ref()
-                        .is_some_and(|p| p.settings.torn_writes),
-                )
-            })
-            .transpose()?;
+            .is_some_and(|p| p.settings.torn_writes);
+        let disk = match self.disk.as_ref().map(|disk| disk.store.as_ref()) {
+            None => None,
+            Some(Some(store)) => Some(evidence::disk_digest(store, torn)?),
+            Some(None) => Some(self.worker_disk_digest(torn)?),
+        };
         let result = ExecutionEvidence {
             boot,
             disposition,
