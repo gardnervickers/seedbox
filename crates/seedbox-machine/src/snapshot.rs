@@ -283,6 +283,7 @@ impl<'a, W: Write> Writer<'a, W> {
     }
 }
 
+pub mod body;
 mod record;
 pub(crate) use record::charge_index;
 pub use record::Record;

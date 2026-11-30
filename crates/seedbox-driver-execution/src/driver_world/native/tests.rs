@@ -35,7 +35,7 @@ fn tcg_codec_policy_and_name_refuse_before_native_reconstruction() {
     let snapshot = machine.snapshot().unwrap();
     let mut encoded = vec![];
     snapshot.write_to(&mut encoded).unwrap();
-    assert_eq!(&encoded[..8], b"SBXTCG01");
+    assert_eq!(&encoded[..8], b"SBXTCG02");
     assert_eq!(&encoded[8..12], &1u32.to_le_bytes());
     let missing = root.path().join("must-not-be-created");
     let artifact = wire::Artifact {

@@ -7,7 +7,10 @@ use seedbox_machine::{
     definition::*,
     machine::{disk::Store, Machine},
     pv::bridge::GuestBridge,
-    snapshot::{CodecError, DecodeLimits, Writer},
+    snapshot::{
+        body::{Encoded, Frame},
+        CodecError, DecodeLimits, Writer,
+    },
 };
 use seedbox_machine_tcg::machine::tcg::{Factory, Snapshot, TcgMachine};
 use std::{
@@ -275,15 +278,26 @@ impl Fixture {
         }
         mark!("client");
         b.push(u8::from(self.client));
+        // The codec's frames: long matching for boot inputs only.
         let bodies = [
-            &self.kernel[..],
-            &self.initrd,
-            &self.firmware,
-            self.image.as_deref().unwrap_or(&[]),
-            &self.overlay,
-            &self.base,
-        ];
-        for (key, body) in [
+            (&self.kernel[..], Frame::Long),
+            (&self.initrd, Frame::Long),
+            (&self.firmware, Frame::Long),
+            (self.image.as_deref().unwrap_or(&[]), Frame::Plain),
+            (&self.overlay, Frame::Plain),
+            (&self.base, Frame::Plain),
+        ]
+        .map(|(bytes, frame)| {
+            let mut out = vec![];
+            Encoded::new(bytes, frame)
+                .unwrap()
+                .write(&mut Writer::new(&mut out))
+                .unwrap();
+            (bytes.len() as u64, out)
+        });
+        // Each `_len` mark is a descriptor's decoded length; its encoded
+        // length follows it.
+        for (key, (decoded, frame)) in [
             "kernel_len",
             "initrd_len",
             "firmware_len",
@@ -292,10 +306,12 @@ impl Fixture {
             "base_len",
         ]
         .into_iter()
-        .zip(bodies)
+        .zip(&bodies)
         {
+            b.push(u8::from(*decoded != 0));
             mark!(key);
-            word(&mut b, body.len() as u64);
+            word(&mut b, *decoded);
+            word(&mut b, frame.len() as u64);
         }
         mark!("raw");
         for (key, body) in [
@@ -307,12 +323,12 @@ impl Fixture {
             "base_body",
         ]
         .into_iter()
-        .zip(bodies)
+        .zip(&bodies)
         {
             mark!(key);
-            b.extend_from_slice(body);
+            b.extend_from_slice(&body.1);
         }
-        b[..8].copy_from_slice(b"SBXTCG01");
+        b[..8].copy_from_slice(b"SBXTCG02");
         b[8..12].copy_from_slice(&1u32.to_le_bytes());
         b[12] = 1;
         b[13] = u8::from(self.image.is_some());
@@ -373,9 +389,9 @@ fn original_both_layers_and_image_base_are_not_promoted_or_flattened() {
     let s = decode(&wire);
     let encoded = encode(&s);
     assert_eq!(encoded, wire);
-    let raw = &encoded[m["overlay_body"]..m["base_body"]];
+    let raw = zstd::decode_all(&encoded[m["overlay_body"]..m["base_body"]]).unwrap();
     let mut store = Store::from_image(f.base).unwrap();
-    store.replace_overlays(raw).unwrap();
+    store.replace_overlays(&raw).unwrap();
     assert_eq!(store.encode_overlays(), f.overlay);
     // Restoring and recapturing a non-live disk never spawns the supplied path.
     let mut machine = TcgMachine::from_snapshot(Path::new("/does/not/exist/qemu"), &s).unwrap();
@@ -673,10 +689,10 @@ fn every_truncated_prefix_and_trailing_byte_is_rejected() {
     reject(&bad, "trailing bytes");
     let mut bad = wire.clone();
     patch64(&mut bad, 16, wire.len() as u64 - 25);
-    reject(&bad, "raw body framing");
+    reject(&bad, "body framing");
     let mut bad = wire.clone();
     patch64(&mut bad, 16, wire.len() as u64 - 23);
-    reject(&bad, "raw body framing");
+    reject(&bad, "body framing");
 }
 
 #[test]
@@ -774,11 +790,12 @@ fn quotas_and_forbidden_counts_fail_before_corresponding_body_reads() {
     l = limits();
     l.allocation_bytes = 1;
     prefix_error(&wire, m["command"] + 8, &l, "allocation bytes");
-    // All six raw bodies and ownership copies are charged before the first byte.
-    // The initramfs keeps the allocation it is read into, so it has no copy.
+    // All six bodies, their decoders' windows and ownership copies are charged
+    // before the first byte. The initramfs keeps the allocation it is read
+    // into, so it has no copy.
     let charged = Fixture::default().command.len() as u64
-        + Fixture::default().initrd.len() as u64
-        + 2 * (Fixture::default().kernel.len() + 65536) as u64;
+        + 2 * Fixture::default().initrd.len() as u64
+        + 3 * (Fixture::default().kernel.len() + 65536) as u64;
     l = limits();
     l.allocation_bytes = charged - 1;
     prefix_error(&wire, m["raw"], &l, "allocation bytes");
@@ -850,11 +867,13 @@ fn blob_ownership_copies_and_single_migration_have_exact_logical_charges() {
         Fixture::default().disk(false),
     ] {
         let (wire, m) = f.wire();
+        // Each body and its decoder's window, plus the boot inputs' and
+        // base's ownership copies.
         let exact = f.command.len() as u64
-            + 2 * (f.kernel.len() + f.firmware.len() + f.base.len()) as u64
-            + f.initrd.len() as u64
-            + f.image.as_ref().map_or(0, Vec::len) as u64
-            + f.overlay.len() as u64;
+            + 3 * (f.kernel.len() + f.firmware.len() + f.base.len()) as u64
+            + 2 * f.initrd.len() as u64
+            + 2 * f.image.as_ref().map_or(0, Vec::len) as u64
+            + 2 * f.overlay.len() as u64;
         let mut l = limits();
         l.allocation_bytes = exact - 1;
         prefix_error(&wire, m["raw"], &l, "allocation bytes");
@@ -959,103 +978,63 @@ fn writer_bounded_borrowing_partial_short_zero_and_io_errors_leave_snapshot_reus
 }
 
 #[test]
-fn migration_reads_target_the_retained_allocation_and_writes_borrow_it() {
+fn migration_is_compressed_and_round_trips_in_bounded_writes() {
     let f = Fixture {
         image: Some(vec![0x67; 200_003]),
         ..Fixture::live()
     };
     let (wire, m) = f.wire();
-    let range = m["image_body"]..m["overlay_body"];
-    struct WitnessRead<'a> {
-        bytes: &'a [u8],
-        offset: usize,
-        range: std::ops::Range<usize>,
-        pointers: Vec<(usize, usize)>,
-    }
-    impl Read for WitnessRead<'_> {
-        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-            let n = b.len().min(self.bytes.len());
-            if self.range.contains(&self.offset) {
-                assert!(self.offset + n <= self.range.end);
-                assert!(n <= 65536);
-                self.pointers.push((b.as_ptr() as usize, n));
-            }
-            b[..n].copy_from_slice(&self.bytes[..n]);
-            self.bytes = &self.bytes[n..];
-            self.offset += n;
-            Ok(n)
-        }
-    }
-    let mut reader = WitnessRead {
-        bytes: &wire,
-        offset: 0,
-        range: range.clone(),
-        pointers: Vec::new(),
-    };
-    let s = Snapshot::read_from(&mut reader, &limits()).unwrap();
-    assert_eq!(
-        reader.pointers.iter().map(|(_, n)| n).sum::<usize>(),
-        range.len()
-    );
-    for adjacent in reader.pointers.windows(2) {
-        assert_eq!(adjacent[0].0 + adjacent[0].1, adjacent[1].0);
-    }
-    struct WitnessWrite {
-        bytes: Vec<u8>,
-        range: std::ops::Range<usize>,
-        pointers: std::collections::VecDeque<(usize, usize)>,
-    }
-    impl Write for WitnessWrite {
-        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-            assert!(b.len() <= 65536);
-            if self.range.contains(&self.bytes.len()) {
-                assert_eq!(
-                    self.pointers.pop_front().unwrap(),
-                    (b.as_ptr() as usize, b.len()),
-                    "migration copied or staged"
-                );
-            }
-            self.bytes.extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            panic!("no caller flush")
-        }
-    }
-    let mut writer = WitnessWrite {
+    assert!(m["overlay_body"] - m["image_body"] < 1000);
+    let s = decode(&wire);
+    // `Output` refuses any write over 64 KiB.
+    let mut writer = Output {
         bytes: Vec::new(),
-        range,
-        pointers: reader.pointers.into(),
+        max: 65536,
+        left: usize::MAX,
+        zero: false,
+        interrupt: false,
     };
     s.write_to(&mut writer).unwrap();
-    assert!(writer.pointers.is_empty());
     assert_eq!(writer.bytes, wire);
+}
+
+/// Every body, decoded and concatenated: the snapshot's zstd frames run from
+/// the first frame magic to the end.
+pub(crate) fn bodies(wire: &[u8]) -> Vec<u8> {
+    let at = wire[24..]
+        .windows(4)
+        .position(|v| v == [0x28, 0xb5, 0x2f, 0xfd])
+        .unwrap();
+    zstd::decode_all(&wire[24 + at..]).unwrap()
 }
 
 #[test]
 fn body_lengths_overflows_and_native_ownership_reject_before_raw_bytes() {
     let (wire, m) = Fixture::default().wire();
-    for field in [
-        "kernel_len",
-        "initrd_len",
-        "firmware_len",
-        "image_len",
-        "overlay_len",
-        "base_len",
+    for (field, decoded, encoded) in [
+        ("kernel_len", "blob bytes", "body exceeds snapshot"),
+        ("initrd_len", "blob bytes", "body exceeds snapshot"),
+        ("firmware_len", "blob bytes", "body exceeds snapshot"),
+        ("image_len", "empty body length", "empty body length"),
+        ("overlay_len", "empty body length", "empty body length"),
+        ("base_len", "empty body length", "empty body length"),
     ] {
         let mut bad = wire.clone();
         patch64(&mut bad, m[field], u64::MAX);
-        prefix_error(&bad, m[field] + 8, &limits(), "blob exceeds body");
+        prefix_error(&bad, m[field] + 8, &limits(), decoded);
+        let mut bad = wire.clone();
+        patch64(&mut bad, m[field] + 8, u64::MAX);
+        prefix_error(&bad, m[field] + 16, &limits(), encoded);
     }
     let mut bad = wire.clone();
     bad[13] = 1;
-    prefix_error(&bad, m["raw"], &limits(), "raw body ownership or capacity");
+    prefix_error(&bad, m["raw"], &limits(), "body ownership or capacity");
     let (mut bad, m) = Fixture::live().wire();
     bad[13] = 0;
-    prefix_error(&bad, m["raw"], &limits(), "raw body ownership or capacity");
+    prefix_error(&bad, m["raw"], &limits(), "body ownership or capacity");
     let f = Fixture {
         memory: 2048,
-        ..Fixture::default()
+        ..Fixture::live()
     };
     let (mut bad, m) = f.wire();
     patch64(&mut bad, m["image_len"], 2 * 1024 * 1024 * 1024);
