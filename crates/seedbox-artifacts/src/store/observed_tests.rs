@@ -1,13 +1,21 @@
 use super::*;
 
 #[test]
-fn cancellation_covers_hash_copy_and_verify_and_cleans_unpublished_files() {
+fn cancellation_covers_hash_and_copy_and_cleans_unpublished_files() {
     const SIZE: u64 = 256 * 1024;
-    for (stop, published) in [
-        (64 * 1024, false),
-        (SIZE + 64 * 1024, false),
-        (2 * SIZE + 64 * 1024, true),
-    ] {
+    // A new file is hashed, then copied while hashed; nothing reads it back.
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::write(&source, vec![31; SIZE as usize]).unwrap();
+    let mut bytes = 0;
+    ContentStore::new(root.path().join("store"))
+        .put_file_observed(&source, &mut |count| {
+            bytes += count;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(bytes, 2 * SIZE);
+    for (stop, published) in [(64 * 1024, false), (SIZE + 64 * 1024, false)] {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source");
         fs::write(&source, vec![31; SIZE as usize]).unwrap();
@@ -62,4 +70,52 @@ fn cache_hits_still_observe_cancellation_and_existing_corruption_is_rejected() {
         Err(Error::Integrity(_))
     ));
     assert!(processed > 0, "existing object must be reverified");
+}
+
+#[test]
+fn trusted_copies_are_not_hashed_again_and_a_changed_object_is() {
+    let hashed = || HASHED.with(|hashed| hashed.get());
+    let root = tempfile::tempdir().unwrap();
+    let store = ContentStore::new(root.path());
+    let bytes = vec![7; 256 * 1024];
+    let digest = store.put(&bytes).unwrap();
+    let before = hashed();
+    let mut copy = Vec::new();
+    store.copy_to(&digest, &mut copy).unwrap();
+    assert_eq!(hashed(), before, "this process hashed the object at put");
+    assert_eq!(copy, bytes);
+    // A store in another process has hashed nothing, so it hashes as it copies.
+    let other = ContentStore::new(root.path());
+    other.copy_to(&digest, &mut Vec::new()).unwrap();
+    assert_eq!(hashed(), before + bytes.len() as u64);
+    // A changed object is no longer trusted, so its copy is hashed and fails.
+    let mut corrupt = bytes.clone();
+    corrupt[0] ^= 1;
+    fs::write(store.path(&digest), &corrupt).unwrap();
+    assert!(matches!(
+        store.copy_to(&digest, &mut Vec::new()),
+        Err(Error::Integrity(_))
+    ));
+}
+
+#[test]
+fn a_fresh_put_reads_its_bytes_once_and_an_existing_corrupt_object_still_fails() {
+    let hashed = || HASHED.with(|hashed| hashed.get());
+    let root = tempfile::tempdir().unwrap();
+    let store = ContentStore::new(root.path());
+    let bytes = vec![9; 256 * 1024];
+    let before = hashed();
+    let digest = store.put(&bytes).unwrap();
+    assert_eq!(hashed(), before + bytes.len() as u64, "no read-back");
+    // Trusted from the write: neither a verify nor a copy reads it again.
+    store.verify(&digest).unwrap();
+    store.copy_to(&digest, &mut Vec::new()).unwrap();
+    assert_eq!(hashed(), before + bytes.len() as u64);
+    // A changed object is no longer trusted: putting its bytes again reads
+    // it, and refuses it rather than repairing it.
+    let mut corrupt = bytes.clone();
+    corrupt[0] ^= 1;
+    fs::write(store.path(&digest), &corrupt).unwrap();
+    assert!(matches!(store.put(&bytes), Err(Error::Integrity(_))));
+    assert_eq!(fs::read(store.path(&digest)).unwrap(), corrupt);
 }

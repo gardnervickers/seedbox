@@ -947,6 +947,13 @@ impl<B: Backend> Machine<B> {
             .and_then(|mut file| file.write_all(&block.store().encode_overlays()))
             .map_err(|e| format!("PV disk export: {e}"))
     }
+    fn disk_digest(&self, torn: bool) -> Result<String> {
+        let block = self.block.as_ref().ok_or("PV disk digest without a disk")?;
+        block
+            .store()
+            .state_digest(torn)
+            .map_err(|e| format!("PV disk evidence: {e:?}"))
+    }
 }
 /// Write a new snapshot file: the header, the PV page, each RAM segment in
 /// layout order as `ram` writes it from its offset in the mapping, then the
@@ -1326,6 +1333,12 @@ pub(crate) fn serve() -> Result<()> {
                     .export_disk(&path)?;
                 Ok(Response::Exported)
             }
+            Request::DiskDigest { torn } => Ok(Response::DiskDigest(
+                machine
+                    .as_ref()
+                    .ok_or("PV disk digest before boot")?
+                    .disk_digest(torn)?,
+            )),
             Request::Fault(change) => Ok(Response::Faults(
                 machine
                     .as_mut()
