@@ -104,6 +104,8 @@ impl Stamp {
 pub(crate) struct Staged {
     path: tempfile::TempPath,
     digest: ContentDigest,
+    /// The file as it was when hashed.
+    stamp: Stamp,
     durable: bool,
     owned: bool,
 }
@@ -290,10 +292,12 @@ impl ContentStore {
         if durable {
             temp.as_file().sync_all()?;
         }
+        let stamp = Stamp::of(temp.as_file())?;
         // Closed, so a caller can hold many staged objects at once.
         Ok(Staged {
             path: temp.into_temp_path(),
             digest,
+            stamp,
             durable,
             owned,
         })
@@ -314,6 +318,7 @@ impl ContentStore {
         let Staged {
             path: temp,
             digest,
+            stamp,
             durable,
             owned,
         } = staged;
@@ -345,7 +350,17 @@ impl ContentStore {
             objects.insert(digest.clone());
         }
         drop(objects);
-        // Verify an existing entry too; never repair corruption implicitly.
+        // A new object is the file this call just hashed while writing it:
+        // trust it, as long as only the rename changed it (its ctime), rather
+        // than reading it back. Verify an existing entry; never repair
+        // corruption implicitly.
+        if published {
+            let named = Stamp::of_metadata(&fs::metadata(&path)?);
+            if named.same_unmodified_file(&stamp) {
+                self.lock().insert(digest.clone(), named);
+                return Ok(digest);
+            }
+        }
         self.verify_observed(&digest, progress)?;
         Ok(digest)
     }
@@ -504,8 +519,22 @@ impl ContentStore {
 
     /// Streams into a caller-owned destination. Publish that destination only
     /// after this returns Ok: corruption is detected after the final byte.
+    ///
+    /// An object this process already hashed, unchanged since, is copied
+    /// without hashing again; one that changes while it is copied is an error.
     pub fn copy_to(&self, digest: &ContentDigest, output: &mut impl Write) -> Result<()> {
         let mut file = self.open(digest)?;
+        if let Some(stamp) = self.trusted(digest, &file)? {
+            let copied = copy(&mut file, output)?;
+            if copied == stamp.len && Stamp::of(&file)? == stamp {
+                return Ok(());
+            }
+            self.forget(digest);
+            return Err(Error::Integrity(format!(
+                "{}: object changed while it was copied",
+                digest.hex()
+            )));
+        }
         let before = Stamp::of(&file)?;
         let actual = transfer(&mut file, output)?;
         if actual != *digest {
@@ -691,6 +720,29 @@ fn clone_file(_: &fs::File, _: &mut tempfile::NamedTempFile) -> io::Result<bool>
     Ok(false)
 }
 
+/// `transfer` without the hash, for bytes this process already hashed.
+fn copy(input: &mut impl Read, output: &mut impl Write) -> io::Result<u64> {
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0;
+    loop {
+        let count = match input.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Ok(total);
+        }
+        output.write_all(&buffer[..count])?;
+        total += count as u64;
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes this thread has hashed, so tests can see which calls hash.
+    static HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn transfer(input: &mut impl Read, output: &mut impl Write) -> Result<ContentDigest> {
     transfer_observed(input, output, &mut |_| Ok(()))
 }
@@ -712,6 +764,8 @@ fn transfer_observed(
             break;
         }
         hash.update(&buffer[..count]);
+        #[cfg(test)]
+        HASHED.with(|hashed| hashed.set(hashed.get() + count as u64));
         output.write_all(&buffer[..count])?;
         progress(count as u64)?;
     }
