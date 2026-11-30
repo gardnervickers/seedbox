@@ -21,7 +21,6 @@ impl Binding {
         self._inputs.clone()
     }
     pub(crate) fn new(inputs: Inputs) -> Result<Self> {
-        let archive = artifact(&inputs.archive())?;
         let mut paths = vec![inputs.archive()];
         for name in ["kernel", "init", "command-line", "mke2fs"] {
             paths.push(inputs.guest_assets.join(name));
@@ -32,10 +31,18 @@ impl Binding {
         } else {
             paths.push(inputs.guest_assets.join("progress.tar"));
         }
+        // Each file is hashed at most once here, and not at all while this
+        // process has already hashed it unchanged (see `settled`).
         let mut files = BTreeMap::new();
+        let mut archive = None;
         for path in paths {
-            files.insert(crate::admission::file_digest(&path)?, path);
+            let digest = crate::settled::file_digest(&path, crate::admission::RUNTIME_INPUT_LIMIT)?;
+            if archive.is_none() {
+                archive = Some(artifact(&path, &digest)?);
+            }
+            files.insert(digest, path);
         }
+        let archive = archive.expect("the runtime archive is the first path");
         Ok(Self {
             wire: RuntimeBinding {
                 archive,
@@ -47,9 +54,9 @@ impl Binding {
         })
     }
 }
-fn artifact(path: &Path) -> Result<Artifact> {
+fn artifact(path: &Path, digest: &ContentDigest) -> Result<Artifact> {
     Ok(Artifact {
-        sha256: crate::admission::file_digest(path)?.hex().into(),
+        sha256: digest.hex().into(),
         length: fs::metadata(path)?.len(),
         artifact: path
             .to_str()
