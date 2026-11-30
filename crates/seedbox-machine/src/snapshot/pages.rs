@@ -159,10 +159,10 @@ impl Scanner {
             return Err(io::Error::other("page runs need whole units"));
         }
         let mut span: Option<usize> = None;
-        for (index, unit) in bytes.chunks_exact(UNIT).enumerate() {
+        for (index, unit) in bytes.as_chunks::<UNIT>().0.iter().enumerate() {
             let kind = if unit.iter().all(|&b| b == 0) {
                 Kind::Zero
-            } else if self.last.as_deref().is_some_and(|last| &last[..] == unit) {
+            } else if self.last.as_deref() == Some(unit) {
                 Kind::Repeat
             } else {
                 Kind::Stored
