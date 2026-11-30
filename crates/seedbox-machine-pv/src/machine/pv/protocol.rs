@@ -89,6 +89,12 @@ pub(super) enum Request {
     /// new file. Allowed after the guest ended its boot; it never flushes or
     /// discards, and leaves the boot-end policy to the client.
     ExportDisk(PathBuf),
+    /// Digest the stopped disk as [`seedbox_machine::machine::disk::Store::state_digest`]
+    /// does with this torn-write setting; answered with [`Response::DiskDigest`].
+    /// Like `ExportDisk` it never flushes or discards.
+    DiskDigest {
+        torn: bool,
+    },
     /// Change the stopped boot's device faults; answered with [`Response::Faults`].
     Fault(FaultChange),
     /// Keep the stopped machine in the worker's memory as a retained
@@ -192,6 +198,7 @@ pub(super) enum Response {
     ExecutionEvidence(NativeExecution),
     Captured,
     Exported,
+    DiskDigest(String),
     Evidence(NativeEvidence),
     Faults(FaultReport),
     /// Retained snapshot `id` copied `pages` RAM pages; the worker's
