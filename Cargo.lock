@@ -1930,6 +1930,10 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
  "reqwest",
  "seedbox-api",
  "seedbox-spec",
@@ -2040,6 +2044,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]
@@ -2062,6 +2067,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]
@@ -2080,6 +2086,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]

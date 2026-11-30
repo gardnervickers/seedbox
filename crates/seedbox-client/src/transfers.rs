@@ -123,21 +123,74 @@ impl Client {
                 bytes.truncate(count);
                 Ok(Some((bytes, file)))
             });
-            let response = self
-                .request(Method::POST, endpoint)
-                .query(&BundleTransferQuery { max_bytes })
-                .header(header::CONTENT_TYPE, content_type)
-                .header(header::CONTENT_LENGTH, total)
-                .body(reqwest::Body::wrap_stream(stream))
-                .send()
+            let path = format!("{endpoint}?maxBytes={max_bytes}");
+            self.post_stream(&path, content_type, total, stream)
                 .await
-                .map_err(|error| Error::ImportUncertain(error.to_string()))?;
-            self.decode(response).await.map_err(|error| match error {
-                Error::Rejected { .. } => error,
-                other => Error::ImportUncertain(other.to_string()),
-            })
+                .map_err(|error| match error {
+                    Error::Rejected { .. } => error,
+                    other => Error::ImportUncertain(other.to_string()),
+                })
         })
         .await
+    }
+
+    /// POST a streamed body over a connection whose socket this client makes,
+    /// so that its send buffer can be raised (`widen_send_buffer`); reqwest
+    /// offers no hook for the socket it connects.
+    async fn post_stream<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        content_type: &str,
+        length: u64,
+        body: impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send + Sync + 'static,
+    ) -> Result<T, Error> {
+        use futures_util::TryStreamExt;
+        use http_body_util::BodyExt;
+        let socket = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::UnixStream::connect(&self.socket),
+        )
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        widen_send_buffer(&socket);
+        let failed = |e: hyper::Error| Error::Binary(e.to_string());
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket))
+                .await
+                .map_err(failed)?;
+        let body = http_body_util::StreamBody::new(
+            body.map_ok(|bytes| hyper::body::Frame::data(hyper::body::Bytes::from(bytes))),
+        );
+        let request = hyper::Request::post(path)
+            .header(header::HOST, "seedbox.local")
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, length)
+            .body(body)
+            .map_err(|e| Error::Binary(e.to_string()))?;
+        let exchange = async {
+            let response = sender.send_request(request).await.map_err(failed)?;
+            let success = response.status().is_success();
+            let mut body = response.into_body();
+            let mut bytes = Vec::new();
+            while let Some(frame) = body.frame().await {
+                if let Ok(chunk) = frame.map_err(failed)?.into_data() {
+                    if chunk.len() > super::RESPONSE_LIMIT - bytes.len() {
+                        return Err(Error::ResponseTooLarge);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+            }
+            super::document(success, &bytes)
+        };
+        // The connection is driven here, so dropping this future (a
+        // cancelled transfer) closes it.
+        tokio::select! {
+            result = exchange => result,
+            closed = connection => Err(Error::Binary(match closed {
+                Ok(()) => "connection closed before the response".into(),
+                Err(error) => error.to_string(),
+            })),
+        }
     }
 
     pub async fn diagnostics(
@@ -245,26 +298,113 @@ impl Client {
         }
         let mut hash = Sha256::new();
         let mut total = 0;
-        while let Some(bytes) = response.chunk().await? {
-            total += bytes.len() as u64;
-            if total > max_bytes || total > length {
-                return Err(Error::Binary(
-                    "binary response exceeds declared limit".into(),
-                ));
+        let mut blocks = Blocks::new(output).await?;
+        let received = async {
+            while let Some(bytes) = response.chunk().await? {
+                total += bytes.len() as u64;
+                if total > max_bytes || total > length {
+                    return Err(Error::Binary(
+                        "binary response exceeds declared limit".into(),
+                    ));
+                }
+                if expected.is_some() {
+                    hash.update(&bytes);
+                }
+                blocks.write(&bytes).await?;
             }
-            if expected.is_some() {
-                hash.update(&bytes);
-            }
-            output.write_all(&bytes).await?;
+            Ok(())
         }
+        .await;
+        if let Err(error) = received {
+            let _ = blocks.written().await;
+            return Err(error);
+        }
+        blocks.finish().await?;
         if total != length {
             return Err(Error::Binary("truncated binary response".into()));
         }
         if expected.is_some_and(|expected| expected != hex::encode(hash.finalize())) {
             return Err(Error::Binary("diagnostic checksum mismatch".into()));
         }
-        output.flush().await?;
         Ok(total)
+    }
+}
+
+/// macOS gives a Unix stream socket 8 KiB buffers, and a sender has at most
+/// its send buffer in flight: an upload would cross in 8 KiB pieces. Raise it;
+/// a host limit below this size keeps that limit.
+fn widen_send_buffer(socket: &tokio::net::UnixStream) {
+    use std::os::fd::AsRawFd;
+    const SIZE: libc::c_int = 4 * 1024 * 1024;
+    // SAFETY: an open socket, and an option value of the size given. A refusal
+    // leaves the default buffer, which only costs speed.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            std::ptr::from_ref(&SIZE).cast(),
+            std::mem::size_of_val(&SIZE) as libc::socklen_t,
+        );
+    }
+}
+
+/// Received bytes reach the file in blocks of `BLOCK`, each written by one
+/// blocking task while the next is received: one task round trip per block
+/// rather than one per socket read.
+struct Blocks {
+    file: std::sync::Arc<std::fs::File>,
+    block: Vec<u8>,
+    writing: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
+}
+
+const BLOCK: usize = 4 * 1024 * 1024;
+
+impl Blocks {
+    /// Writes go through a duplicate descriptor, which shares `output`'s offset.
+    async fn new(output: &tokio::fs::File) -> Result<Self, Error> {
+        Ok(Self {
+            file: std::sync::Arc::new(output.try_clone().await?.into_std().await),
+            block: Vec::with_capacity(BLOCK),
+            writing: None,
+        })
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.block.extend_from_slice(bytes);
+        if self.block.len() >= BLOCK {
+            self.submit().await?;
+        }
+        Ok(())
+    }
+
+    /// Wait for the block in flight; its buffer comes back for reuse.
+    async fn written(&mut self) -> Result<Vec<u8>, Error> {
+        match self.writing.take() {
+            Some(writing) => Ok(writing.await.map_err(std::io::Error::other)??),
+            None => Ok(Vec::with_capacity(BLOCK)),
+        }
+    }
+
+    async fn submit(&mut self) -> Result<(), Error> {
+        let spare = self.written().await?;
+        let mut block = std::mem::replace(&mut self.block, spare);
+        let file = self.file.clone();
+        self.writing = Some(tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            (&*file).write_all(&block)?;
+            block.clear();
+            Ok(block)
+        }));
+        Ok(())
+    }
+
+    async fn finish(mut self) -> Result<(), Error> {
+        if !self.block.is_empty() {
+            self.submit().await?;
+        }
+        self.written().await?;
+        Ok(())
     }
 }
 
@@ -353,6 +493,75 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("checksum mismatch"));
         thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn downloads_larger_than_a_block_arrive_whole_and_short_ones_are_refused() {
+        let body: Vec<u8> = (0..2 * BLOCK + 3).map(|i| (i % 251) as u8).collect();
+        for sent in [body.len(), BLOCK + 1] {
+            let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+            let socket = root.path().join("api.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let bytes = body.clone();
+            let thread = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                headers(&mut stream);
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {CHECKPOINT_CONTENT_TYPE}\r\nContent-Length: {}\r\n\r\n", bytes.len()).unwrap();
+                stream.write_all(&bytes[..sent]).unwrap();
+            });
+            let mut output = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+            let result = Client::connect_to(&socket)
+                .unwrap()
+                .export_checkpoint_bundle(
+                    &"k7m2p9qx".parse().unwrap(),
+                    "ckpt",
+                    &mut output,
+                    BUNDLE_MAX_BYTES,
+                    || false,
+                )
+                .await;
+            thread.join().unwrap();
+            if sent < body.len() {
+                assert!(result.is_err(), "a short body was accepted");
+                continue;
+            }
+            assert_eq!(result.unwrap(), body.len() as u64);
+            output.rewind().await.unwrap();
+            let mut written = Vec::new();
+            output.read_to_end(&mut written).await.unwrap();
+            assert!(written == body, "the file differs from the body");
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_raise_their_socket_send_buffer() {
+        use std::os::fd::AsRawFd;
+        let send_buffer = |socket: &tokio::net::UnixStream| {
+            let mut size: libc::c_int = 0;
+            let mut length = std::mem::size_of_val(&size) as libc::socklen_t;
+            // SAFETY: an open socket and an option buffer of the size given.
+            let result = unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    std::ptr::from_mut(&mut size).cast(),
+                    &mut length,
+                )
+            };
+            assert_eq!(result, 0);
+            size
+        };
+        let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let before = send_buffer(&socket);
+        widen_send_buffer(&socket);
+        let after = send_buffer(&socket);
+        // macOS honours the size; Linux doubles it and caps it at wmem_max.
+        if cfg!(target_os = "macos") {
+            assert_eq!(after, 4 * 1024 * 1024);
+        } else {
+            assert!(after >= before, "{before} -> {after}");
+        }
     }
 
     #[tokio::test]

@@ -232,8 +232,11 @@ fn nonzero_status_clearing_driver_ok_keeps_reachable_backlog_and_private_reader_
         .unwrap();
     let mut file = tempfile::NamedTempFile::new().unwrap();
     protocol::send(&mut file, &h.0).unwrap();
-    let start = file.stream_position().unwrap();
-    file.as_file().set_len(start + 16384 + memory).unwrap();
+    // All-zero RAM in run form: one zero run.
+    file.write_all(&1u64.to_le_bytes()).unwrap();
+    file.write_all(&[0]).unwrap();
+    file.write_all(&((16384 + memory as u32) / 4096).to_le_bytes())
+        .unwrap();
     let inputs = BootInputs {
         witness: protocol::BootWitness {
             mark: None,

@@ -1,14 +1,20 @@
 //! PV snapshot v1 retains native interaction chain plus named policy, boot ownership, ended evidence/page
 //! records, pending reports and device faults outside the bounded private JSON header.
-//! Layout: fixed host/format header, closed metadata, six raw lengths,
-//! then kernel, initrd, page+mapped RAM, native overlays, client overlays, base.
-//! All lengths precede raw bodies, allowing one exact retained-body reservation.
+//! Layout: fixed host/format header, closed metadata, six body descriptors
+//! ([`seedbox_machine::snapshot::body`]), then kernel, initrd, page+mapped RAM,
+//! native overlays, client overlays, base, each empty or one zstd frame; the
+//! PV page and RAM are page runs. A snapshot holds them in run form, as the
+//! worker writes them, so no full-size RAM image is ever made.
+//! All decoded lengths precede the bodies; the retained body is reserved
+//! exactly, RAM's run form once its run list is read.
 use super::*;
 use seedbox_machine::snapshot::{
+    body::{Descriptor, Encoded, Frame},
+    pages::{Runs, UNIT},
     reserve, CodecError, DecodeLimits, Reader, Record, Result, Writer,
 };
 use std::io::{Read, Write};
-const MAGIC: &[u8; 8] = b"SBXPVS01";
+const MAGIC: &[u8; 8] = b"SBXPVS02";
 const HEADER_BYTES: u64 = 24;
 const VERSION: u32 = 1;
 #[cfg(target_arch = "x86_64")]
@@ -181,7 +187,10 @@ impl<'a> Parts<'a> {
                     .map(|p| p.setup(snapshot.aux.active.expect("validated image owner")))
                     .as_ref(),
             )?;
-            let count = host(sum(&[PAGE, capture.memory_bytes])?)?;
+            // RAM is in run form: its run list, then its stored units.
+            let units = sum(&[PAGE, capture.memory_bytes])? / UNIT as u64;
+            let runs = Runs::read(&mut &image[..], image.len() as u64, units)?;
+            let count = host(sum(&[runs.encoded_len(), runs.stored() * UNIT as u64])?)?;
             if image.len() < count {
                 return Err(invalid("native RAM length"));
             }
@@ -210,7 +219,22 @@ impl<'a> Parts<'a> {
             disk: snapshot.disk.as_ref(),
         })
     }
-    fn write<W: Write>(&self, w: &mut Writer<'_, W>) -> Result<()> {
+    /// The six bodies in layout order, each with the frame it is written in.
+    fn bodies(&self) -> [(&'a [u8], Frame); 6] {
+        let base = self
+            .disk
+            .and_then(DiskImage::image)
+            .map_or(&[][..], |v| &v[..]);
+        [
+            (self.kernel, Frame::Long),
+            (self.initrd, Frame::Long),
+            (self.ram, Frame::Pages),
+            (self.native_overlays, Frame::Plain),
+            (self.client, Frame::Plain),
+            (base, Frame::Plain),
+        ]
+    }
+    fn write<W: Write>(&self, w: &mut Writer<'_, W>, bodies: &[Encoded; 6]) -> Result<()> {
         self.capture.encode(w)?;
         self.aux.encode(w)?;
         if let Some(header) = &self.native {
@@ -223,29 +247,11 @@ impl<'a> Parts<'a> {
                 w.u64(disk.capacity_bytes())?;
             }
         }
-        let base = self
-            .disk
-            .and_then(DiskImage::image)
-            .map_or(&[][..], |v| &v[..]);
-        for b in [
-            self.kernel,
-            self.initrd,
-            self.ram,
-            self.native_overlays,
-            self.client,
-            base,
-        ] {
-            w.u64(b.len() as u64)?;
+        for body in bodies {
+            body.describe(w)?;
         }
-        for b in [
-            self.kernel,
-            self.initrd,
-            self.ram,
-            self.native_overlays,
-            self.client,
-            base,
-        ] {
-            w.raw(b)?;
+        for body in bodies {
+            body.write(w)?;
         }
         Ok(())
     }
@@ -253,9 +259,10 @@ impl<'a> Parts<'a> {
 impl Snapshot {
     /// Stream a complete, versioned, source-independent PV capture, including
     /// exact boot inputs, native state, immutable disk base and both disk layers.
-    /// Borrows this capture without execution, RNG draws or publication. Raw
-    /// bodies are written in bounded chunks without staging another RAM image;
-    /// a snapshot retained in a worker is first copied out of it, whole.
+    /// Borrows this capture without execution, RNG draws or publication. Each
+    /// body is compressed on its own thread before anything is written, then
+    /// written in bounded chunks; a snapshot retained in a worker is first
+    /// copied out of it, whole.
     /// Ordinary I/O failure leaves caller-owned partial output; retrying from
     /// this unchanged capture is supported. No file/CAS transaction is implied.
     // Each concrete snapshot owns its encoding; a generic machine serializer
@@ -265,9 +272,10 @@ impl Snapshot {
             .image()
             .map_err(|e| CodecError::Io(std::io::Error::other(e)))?;
         let parts = Parts::new(self, &whole)?;
+        let bodies = Encoded::all(parts.bodies())?;
         let mut sink = std::io::sink();
         let mut count = Writer::new(&mut sink);
-        parts.write(&mut count)?;
+        parts.write(&mut count, &bodies)?;
         let mut w = Writer::new(output);
         w.raw(MAGIC)?;
         w.u32(VERSION)?;
@@ -275,7 +283,7 @@ impl Snapshot {
         w.u8(if parts.capture.live { NATIVE } else { 0 })?;
         w.u16(0)?;
         w.u64(count.count())?;
-        parts.write(&mut w)
+        parts.write(&mut w, &bodies)
     }
     /// Decode one complete PV snapshot under explicit wire, logical allocation
     /// and item quotas, requiring exact EOF. Pure: no filesystem, worker, mmap,
@@ -371,14 +379,9 @@ impl Snapshot {
                 capture.reached,
             )?;
         }
-        let mut lengths = [0usize; 6];
-        for n in &mut lengths {
-            *n = r.blob_length()?;
-        }
-        let [kernel_len, initrd_len, ram_len, native_overlay_len, client_len, base_len] = lengths;
-        if sum(&lengths.map(|n| n as u64))? != r.remaining() {
-            return Err(invalid("raw body framing"));
-        }
+        let bodies = r.descriptors::<6>()?;
+        let [kernel_len, initrd_len, ram_len, native_overlay_len, client_len, base_len] =
+            bodies.map(|body| body.decoded());
         let expected_ram = if capture.live {
             sum(&[PAGE, capture.memory_bytes])?
         } else {
@@ -391,7 +394,7 @@ impl Snapshot {
             || (disk_tag == 2 && Some(base_len as u64) != capacity)
             || (disk_tag != 2 && base_len != 0)
         {
-            return Err(invalid("raw body ownership or capacity"));
+            return Err(invalid("body ownership or capacity"));
         }
         if let Some(sectors) = capture.disk {
             let overlays = if capture.live {
@@ -405,24 +408,14 @@ impl Snapshot {
                 return Err(invalid("overlay length exceeds disk geometry"));
             }
         }
-        // Exact sizing before the only retained-body allocation. No later
-        // Vec growth or staging buffer can copy the full mapped RAM image.
+        // Exact sizing of the retained body but RAM, whose run form is sized
+        // once its run list is read. No staging buffer holds a RAM image.
         let outer_json = json_len(&capture)?;
         let native_json = header
             .as_ref()
             .map(|h| h.json_len())
             .transpose()?
             .unwrap_or(0);
-        let image_len = if header.is_some() {
-            sum(&[
-                4,
-                native_json as u64,
-                ram_len as u64,
-                native_overlay_len as u64,
-            ])?
-        } else {
-            0
-        };
         let structure = sum(&[
             4,
             outer_json as u64,
@@ -445,26 +438,46 @@ impl Snapshot {
             structure,
             kernel_len as u64,
             initrd_len as u64,
-            ram_len as u64,
             native_overlay_len as u64,
             client_len as u64,
         ])?;
         let mut bytes = Vec::new();
         reserve(&mut bytes, host(retained)?)?;
         json_write(&capture, &mut bytes)?;
-        let kernel_range = append(&mut r, &mut bytes, kernel_len, true)?;
-        let initrd_range = append(&mut r, &mut bytes, initrd_len, true)?;
+        let kernel_range = append(&mut r, &mut bytes, &bodies[0], true)?;
+        let initrd_range = append(&mut r, &mut bytes, &bodies[1], true)?;
         // Kernel/initrd precede RAM on the wire; fail before a large RAM read.
         // Reuse the already charged layout scratch and the final-body slices.
         boot_validate(&capture, &bytes[kernel_range], &bytes[initrd_range])?;
-        bytes.extend_from_slice(&image_len.to_le_bytes());
+        // The image's length follows it.
+        let image_at = bytes.len();
+        bytes.extend_from_slice(&0u64.to_le_bytes());
         if let Some(header) = &header {
             header.json_write(&mut bytes)?;
         }
-        append(&mut r, &mut bytes, ram_len, false)?;
-        let native_overlay = append(&mut r, &mut bytes, native_overlay_len, false)?;
-        let client_overlay = append(&mut r, &mut bytes, client_len, capacity.is_some())?;
-        if bytes.len() != host(retained)? {
+        let mut form = 0;
+        if capture.live {
+            let image = &mut bytes;
+            r.page_body(&bodies[2], |runs| {
+                form = host(sum(&[runs.encoded_len(), runs.stored() * UNIT as u64])?)?;
+                // Charged with the RAM's decoded length, which a run form
+                // never exceeds by more than its run list.
+                let total = host(sum(&[retained, form as u64])?)?;
+                image
+                    .try_reserve_exact(total - image.len())
+                    .map_err(|_| CodecError::Limit("allocation failed"))?;
+                let start = image.len();
+                image.resize(start + form, 0);
+                Ok(&mut image[start..])
+            })?;
+        }
+        let native_overlay = append(&mut r, &mut bytes, &bodies[3], false)?;
+        if header.is_some() {
+            let length = (bytes.len() - image_at - 8) as u64;
+            bytes[image_at..image_at + 8].copy_from_slice(&length.to_le_bytes());
+        }
+        let client_overlay = append(&mut r, &mut bytes, &bodies[4], capacity.is_some())?;
+        if bytes.len() as u64 != sum(&[retained, form as u64])? {
             return Err(invalid("retained body size"));
         }
         if capture.live {
@@ -477,9 +490,7 @@ impl Snapshot {
             let mut base = Vec::new();
             reserve(&mut base, base_len)?;
             base.resize(base_len, 0);
-            for chunk in base.chunks_mut(65536) {
-                r.exact(chunk)?;
-            }
+            r.body(&bodies[5], &mut base)?;
             Some(DiskImage::from_bytes(base).map_err(|_| invalid("disk base"))?)
         } else {
             zero
@@ -492,12 +503,14 @@ impl Snapshot {
         })
     }
 }
+/// Decode one body onto the end of the retained image, in place.
 fn append<R: Read>(
     r: &mut Reader<'_, R>,
     out: &mut Vec<u8>,
-    length: usize,
+    body: &Descriptor,
     prefix: bool,
 ) -> Result<std::ops::Range<usize>> {
+    let length = body.decoded();
     if prefix {
         out.extend_from_slice(&(length as u64).to_le_bytes());
     }
@@ -506,9 +519,7 @@ fn append<R: Read>(
         .checked_add(length)
         .ok_or(invalid("retained length overflow"))?;
     out.resize(end, 0);
-    for chunk in out[start..end].chunks_mut(65536) {
-        r.exact(chunk)?;
-    }
+    r.body(body, &mut out[start..end])?;
     Ok(start..end)
 }
 impl Record for State {

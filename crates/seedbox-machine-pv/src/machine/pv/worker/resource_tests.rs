@@ -41,10 +41,15 @@ fn inputs(memory: u64) -> BootInputs {
         network: None,
     }
 }
+/// A snapshot file of all-zero RAM: one zero run, no stored units.
 fn file(header: &Capture, delta: i64) -> tempfile::NamedTempFile {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     protocol::send(&mut file, header).unwrap();
-    let length = file.stream_position().unwrap() + header.page_bytes + header.memory_bytes;
+    let units = (header.page_bytes + header.memory_bytes) / 4096;
+    file.write_all(&1u64.to_le_bytes()).unwrap();
+    file.write_all(&[0]).unwrap();
+    file.write_all(&(units as u32).to_le_bytes()).unwrap();
+    let length = file.stream_position().unwrap();
     file.as_file()
         .set_len(length.checked_add_signed(delta).unwrap())
         .unwrap();
@@ -58,10 +63,9 @@ fn large_native_header_is_checked_without_allocating_or_reading_guest_ram() {
     let saved = read_snapshot(file.path(), &inputs(memory)).unwrap();
     assert_eq!(saved.capture.memory_bytes, memory);
     assert!(saved.overlays.is_empty());
-    assert_eq!(
-        saved.file.metadata().unwrap().len(),
-        saved.data_start + 16384 + memory
-    );
+    assert_eq!(saved.runs.units(), (16384 + memory) / 4096);
+    assert_eq!(saved.runs.stored(), 0);
+    assert_eq!(saved.file.metadata().unwrap().len(), saved.stored_start);
     assert!(read_snapshot(file.path(), &inputs(128 << 20)).is_err());
 }
 #[test]

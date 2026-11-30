@@ -99,6 +99,23 @@ impl Stamp {
     }
 }
 
+/// An object written into the store's directory and hashed, not yet named.
+/// Dropping it removes the file.
+pub(crate) struct Staged {
+    path: tempfile::TempPath,
+    digest: ContentDigest,
+    /// The file as it was when hashed.
+    stamp: Stamp,
+    durable: bool,
+    owned: bool,
+}
+
+impl Staged {
+    pub(crate) fn digest(&self) -> &ContentDigest {
+        &self.digest
+    }
+}
+
 impl ContentStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
@@ -234,23 +251,80 @@ impl ContentStore {
         owned: bool,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
-        progress(0)?;
+        let staged = self.stage_observed(reader, durable, owned, progress)?;
+        self.publish_observed(staged, progress)
+    }
+
+    /// Where an object of this durability is written.
+    fn directory(&self, durable: bool) -> PathBuf {
         let root = if durable {
             &self.root
         } else {
             self.evidence_root.as_ref().unwrap_or(&self.root)
         };
-        let directory = root.join("sha256");
+        root.join("sha256")
+    }
+
+    /// Write and hash `reader` into the directory its object will live in,
+    /// without naming it: `publish` does that with a rename. A durable object
+    /// is synced here. Dropping the result removes the file.
+    pub(crate) fn stage(
+        &self,
+        reader: &mut impl Read,
+        durable: bool,
+        owned: bool,
+    ) -> Result<Staged> {
+        self.stage_observed(reader, durable, owned, &mut |_| Ok(()))
+    }
+
+    fn stage_observed(
+        &self,
+        reader: &mut impl Read,
+        durable: bool,
+        owned: bool,
+        progress: &mut impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<Staged> {
+        progress(0)?;
+        let directory = self.directory(durable);
         fs::create_dir_all(&directory)?;
         let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
         let digest = transfer_observed(reader, &mut temp, progress)?;
-        let path = directory.join(digest.hex());
         if durable {
             temp.as_file().sync_all()?;
         }
+        let stamp = Stamp::of(temp.as_file())?;
+        // Closed, so a caller can hold many staged objects at once.
+        Ok(Staged {
+            path: temp.into_temp_path(),
+            digest,
+            stamp,
+            durable,
+            owned,
+        })
+    }
+
+    /// Name a staged object. An object already present is verified instead;
+    /// never repair corruption implicitly.
+    pub(crate) fn publish(&self, staged: Staged) -> Result<ContentDigest> {
+        self.publish_observed(staged, &mut |_| Ok(()))
+    }
+
+    fn publish_observed(
+        &self,
+        staged: Staged,
+        progress: &mut impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<ContentDigest> {
         progress(0)?;
+        let Staged {
+            path: temp,
+            digest,
+            stamp,
+            durable,
+            owned,
+        } = staged;
+        let path = self.directory(durable).join(digest.hex());
         // Naming a cache object and reclaiming one are ordered by this lock.
-        let mut objects = if *root == self.root {
+        let mut objects = if durable || self.evidence_root.is_none() {
             self.owned_lock()
         } else {
             None
@@ -261,12 +335,12 @@ impl ContentStore {
             Self::adopt(objects.as_mut(), &digest);
         }
         let published = match temp.persist_noclobber(&path) {
-            Ok(_) => true,
+            Ok(()) => true,
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 // A host crash can leave an unsynced object named but short.
                 // These bytes hash to the digest, so put them in its place.
                 if !durable && self.verify(&digest).is_err() {
-                    e.file.persist(&path).map_err(|e| e.error)?;
+                    e.path.persist(&path).map_err(|e| e.error)?;
                 }
                 false
             }
@@ -276,7 +350,17 @@ impl ContentStore {
             objects.insert(digest.clone());
         }
         drop(objects);
-        // Verify an existing entry too; never repair corruption implicitly.
+        // A new object is the file this call just hashed while writing it:
+        // trust it, as long as only the rename changed it (its ctime), rather
+        // than reading it back. Verify an existing entry; never repair
+        // corruption implicitly.
+        if published {
+            let named = Stamp::of_metadata(&fs::metadata(&path)?);
+            if named.same_unmodified_file(&stamp) {
+                self.lock().insert(digest.clone(), named);
+                return Ok(digest);
+            }
+        }
         self.verify_observed(&digest, progress)?;
         Ok(digest)
     }
@@ -310,6 +394,39 @@ impl ContentStore {
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
         self.put_file_with(path, true, progress)
+    }
+
+    /// `put_file_owned_observed` for a file another process named: it must
+    /// have `length` bytes, when given, and hash to `expected`, both checked
+    /// before anything is published. Its bytes are read once, hashed as they
+    /// are copied into the store; an object already there is verified instead.
+    pub fn put_file_owned_named(
+        &self,
+        path: &Path,
+        expected: &ContentDigest,
+        length: Option<u64>,
+        progress: &mut impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<()> {
+        progress(0)?;
+        let mut file = fs::File::open(path)?;
+        let before = Stamp::of(&file)?;
+        if length.is_some_and(|length| before.len != length) {
+            return Err(Error::Integrity(format!(
+                "{}: length differs from its recorded length",
+                path.display()
+            )));
+        }
+        let staged = self.stage_observed(&mut file, true, true, progress)?;
+        // Checked on the bytes copied, so a file that changes meanwhile is
+        // refused rather than named.
+        if staged.digest != *expected || Stamp::of(&file)? != before {
+            return Err(Error::Integrity(format!(
+                "{}: content differs from its recorded digest",
+                path.display()
+            )));
+        }
+        self.publish_observed(staged, progress)?;
+        Ok(())
     }
 
     fn put_file_with(
@@ -405,13 +522,28 @@ impl ContentStore {
         fs::File::open(self.object_path(digest)).context(Error::Integrity, digest.hex())
     }
 
+    /// Whether the store holds an object with this digest. Only its absence
+    /// is `false`; any other failure to look is an error.
+    pub fn holds(&self, digest: &ContentDigest) -> Result<bool> {
+        match fs::symlink_metadata(self.object_path(digest)) {
+            Ok(metadata) if metadata.is_file() => Ok(true),
+            Ok(_) => Err(Error::Integrity(format!(
+                "{}: object is not a regular file",
+                digest.hex()
+            ))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Reuse a verification only while the retained file's identity and metadata
     /// match the bytes this process hashed. A changed stamp forces a fresh hash.
     pub fn verify(&self, digest: &ContentDigest) -> Result<()> {
         self.verify_observed(digest, &mut |_| Ok(()))
     }
 
-    fn verify_observed(
+    /// `verify`, observing the bytes it hashes as `put_file_observed` does.
+    pub fn verify_observed(
         &self,
         digest: &ContentDigest,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
@@ -435,8 +567,22 @@ impl ContentStore {
 
     /// Streams into a caller-owned destination. Publish that destination only
     /// after this returns Ok: corruption is detected after the final byte.
+    ///
+    /// An object this process already hashed, unchanged since, is copied
+    /// without hashing again; one that changes while it is copied is an error.
     pub fn copy_to(&self, digest: &ContentDigest, output: &mut impl Write) -> Result<()> {
         let mut file = self.open(digest)?;
+        if let Some(stamp) = self.trusted(digest, &file)? {
+            let copied = copy(&mut file, output)?;
+            if copied == stamp.len && Stamp::of(&file)? == stamp {
+                return Ok(());
+            }
+            self.forget(digest);
+            return Err(Error::Integrity(format!(
+                "{}: object changed while it was copied",
+                digest.hex()
+            )));
+        }
         let before = Stamp::of(&file)?;
         let actual = transfer(&mut file, output)?;
         if actual != *digest {
@@ -656,6 +802,29 @@ fn clone_file(_: &fs::File, _: &mut tempfile::NamedTempFile) -> io::Result<bool>
     Ok(false)
 }
 
+/// `transfer` without the hash, for bytes this process already hashed.
+fn copy(input: &mut impl Read, output: &mut impl Write) -> io::Result<u64> {
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0;
+    loop {
+        let count = match input.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Ok(total);
+        }
+        output.write_all(&buffer[..count])?;
+        total += count as u64;
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes this thread has hashed, so tests can see which calls hash.
+    static HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn transfer(input: &mut impl Read, output: &mut impl Write) -> Result<ContentDigest> {
     transfer_observed(input, output, &mut |_| Ok(()))
 }
@@ -677,6 +846,8 @@ fn transfer_observed(
             break;
         }
         hash.update(&buffer[..count]);
+        #[cfg(test)]
+        HASHED.with(|hashed| hashed.set(hashed.get() + count as u64));
         output.write_all(&buffer[..count])?;
         progress(count as u64)?;
     }

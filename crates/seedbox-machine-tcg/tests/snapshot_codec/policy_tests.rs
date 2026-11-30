@@ -449,7 +449,7 @@ mod process {
                         / (u64::MAX as f64 + 1.0))
                         < 0.5
                 });
-                let bytes = encode(&m.snapshot().unwrap());
+                let bytes = super::bodies(&encode(&m.snapshot().unwrap()));
                 let at = bytes.windows(8).position(|v| v == b"SBXSTOR1").unwrap();
                 expected.replace_overlays(&bytes[at..]).unwrap();
                 for sector in 0..4 {
