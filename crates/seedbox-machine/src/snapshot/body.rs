@@ -49,7 +49,12 @@ impl Encoded {
                 frame: None,
             });
         }
-        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+        // Room for the worst case up front: an incompressible body would
+        // otherwise double the frame's buffer as it grows, holding up to three
+        // times its size at once. Capacity never written costs no memory, and
+        // the frame lives only until it is written.
+        let output = Vec::with_capacity(zstd::zstd_safe::compress_bound(bytes.len()));
+        let mut encoder = zstd::stream::write::Encoder::new(output, 1)?;
         encoder.include_checksum(true)?;
         encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
         if frame == Frame::Long {

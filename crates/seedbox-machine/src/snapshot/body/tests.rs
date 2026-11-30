@@ -75,7 +75,7 @@ fn bodies_round_trip_exactly() {
     let long = Encoded::new(&bytes, Frame::Long).unwrap();
     let plain = Encoded::new(&bytes, Frame::Plain).unwrap();
     let empty = Encoded::new(&[], Frame::Long).unwrap();
-    assert!(empty.is_empty() && empty.len() == 0);
+    assert!(empty.is_empty());
     assert!(
         long.len() < plain.len(),
         "long matching finds the far repeat"
