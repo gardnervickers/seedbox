@@ -299,7 +299,7 @@ impl ContentStore {
         path: &Path,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
-        self.put_file_with(path, false, progress)
+        self.put_file_with(path, false, None, progress)
     }
 
     /// `put_file_observed` for an object that belongs to a resource
@@ -309,21 +309,57 @@ impl ContentStore {
         path: &Path,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
-        self.put_file_with(path, true, progress)
+        self.put_file_with(path, true, None, progress)
+    }
+
+    /// `put_file_owned_observed` for a file another process named: it must
+    /// have `length` bytes, when given, and hash to `expected`, both checked
+    /// before anything is published.
+    pub fn put_file_owned_named(
+        &self,
+        path: &Path,
+        expected: &ContentDigest,
+        length: Option<u64>,
+        progress: &mut impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<()> {
+        let digest = self.put_file_with(path, true, Some((expected, length)), progress)?;
+        // The file can still change between its hash and its copy.
+        if digest != *expected {
+            return Err(Error::Integrity(format!(
+                "{}: content differs from its recorded digest",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 
     fn put_file_with(
         &self,
         path: &Path,
         owned: bool,
+        expected: Option<(&ContentDigest, Option<u64>)>,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
         progress(0)?;
         let mut file = fs::File::open(path)?;
+        if let Some((_, Some(length))) = expected {
+            if file.metadata()?.len() != length {
+                return Err(Error::Integrity(format!(
+                    "{}: length differs from its recorded length",
+                    path.display()
+                )));
+            }
+        }
         // External files can be rewritten or have their inode reused without
         // changing a coarse filesystem timestamp. Read their bytes each time.
         let digest = transfer_observed(&mut file, &mut io::sink(), progress)?;
         progress(0)?;
+        if expected.is_some_and(|(expected, _)| *expected != digest) {
+            return Err(Error::Integrity(format!(
+                "{}: content differs from its recorded digest",
+                path.display()
+            )));
+        }
         let existing = {
             let mut objects = self.owned_lock();
             if !owned {
@@ -405,13 +441,28 @@ impl ContentStore {
         fs::File::open(self.object_path(digest)).context(Error::Integrity, digest.hex())
     }
 
+    /// Whether the store holds an object with this digest. Only its absence
+    /// is `false`; any other failure to look is an error.
+    pub fn holds(&self, digest: &ContentDigest) -> Result<bool> {
+        match fs::symlink_metadata(self.object_path(digest)) {
+            Ok(metadata) if metadata.is_file() => Ok(true),
+            Ok(_) => Err(Error::Integrity(format!(
+                "{}: object is not a regular file",
+                digest.hex()
+            ))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Reuse a verification only while the retained file's identity and metadata
     /// match the bytes this process hashed. A changed stamp forces a fresh hash.
     pub fn verify(&self, digest: &ContentDigest) -> Result<()> {
         self.verify_observed(digest, &mut |_| Ok(()))
     }
 
-    fn verify_observed(
+    /// `verify`, observing the bytes it hashes as `put_file_observed` does.
+    pub fn verify_observed(
         &self,
         digest: &ContentDigest,
         progress: &mut impl FnMut(u64) -> io::Result<()>,

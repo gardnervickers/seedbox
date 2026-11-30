@@ -604,6 +604,8 @@ fn durable_capture_exports_without_source_paths() {
         written,
         ["checkpoint-saved.json", "driver.bin", "machine-0.bin"]
     );
+    // The store's objects are enough: the run's input files are not read.
+    fs::remove_dir_all(authority).unwrap();
     let start = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap();
     let seedbox_spec::definition::Start::Checkpoint { manifest, assets } = start else {
         panic!("expected checkpoint")
@@ -618,7 +620,6 @@ fn durable_capture_exports_without_source_paths() {
         0
     );
     fs::remove_dir_all(output).unwrap();
-    fs::remove_dir_all(authority).unwrap();
     // Each binary is in the store, factory inputs by their existing objects:
     // no source-run path or input file is needed to retain the definition.
     // Full definition materialization is owned by existing definition tests,
@@ -673,6 +674,64 @@ fn capture_refuses_an_unheld_binary_outside_its_run() {
     assert!(error
         .to_string()
         .contains("outside its owned execution directory"));
+}
+
+#[test]
+fn captured_bodies_must_match_their_recorded_digest_and_length() {
+    let root = tempfile::tempdir().unwrap();
+    let inventory = fixture_inventory(&root.path().join("authority"));
+    let output = root.path().join("source-run");
+    fs::create_dir(&output).unwrap();
+    let mut driver = driver(1, Arc::default(), Arc::default(), None);
+    let mut state = state(1);
+    let path = capture(
+        &mut driver,
+        Capture {
+            inventory: &inventory,
+            state: &mut state,
+            prepared: false,
+        },
+        &output,
+        "saved",
+        publish,
+        encode,
+    )
+    .unwrap();
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let other = crate::store::ContentDigest::of(b"other bytes");
+    for (index, (field, value, expected)) in [
+        (
+            "sha256",
+            "not a digest".into(),
+            "expected a lowercase SHA-256 digest",
+        ),
+        (
+            "sha256",
+            other.hex().into(),
+            "content differs from its recorded digest",
+        ),
+        (
+            "length",
+            1.into(),
+            "length differs from its recorded length",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store = crate::store::ContentStore::new(root.path().join(format!("store-{index}")));
+        retain_inventory(&store, &inventory);
+        let mut changed: serde_json::Value = original.clone();
+        changed["driver"][field] = value;
+        fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let error =
+            seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        // Nothing was published under the body's actual digest either.
+        let actual = changed["driver"]["artifact"].as_str().unwrap();
+        let digest = crate::store::ContentDigest::of(&fs::read(actual).unwrap());
+        assert!(!store.holds(&digest).unwrap());
+    }
 }
 
 #[test]
