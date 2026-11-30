@@ -553,9 +553,9 @@ pub fn import_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Seek;
     use crate::execution::{ExecutionProfile, SemanticParameters, WitnessMode};
     use seedbox_spec::definition::*;
+    use std::io::Seek;
 
     fn fixture(store: &ContentStore) -> Definition {
         let binary = store.put(b"guest-binary").unwrap();
