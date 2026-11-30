@@ -19,7 +19,7 @@ fn round_trip(bytes: &[u8], split: usize) -> Runs {
     for part in [first, second] {
         scanner
             .push(part, |span| {
-                stored.extend_from_slice(span);
+                stored.extend_from_slice(&part[span]);
                 Ok(())
             })
             .unwrap();

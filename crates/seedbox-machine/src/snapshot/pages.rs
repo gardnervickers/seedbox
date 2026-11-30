@@ -148,12 +148,12 @@ impl Scanner {
         Self::default()
     }
     /// Classify `bytes`, a whole number of units that follow everything
-    /// pushed before, calling `stored` with each span of stored units in
-    /// order.
+    /// pushed before, calling `stored` with the range of each span of stored
+    /// units within `bytes`, in order.
     pub fn push(
         &mut self,
         bytes: &[u8],
-        mut stored: impl FnMut(&[u8]) -> io::Result<()>,
+        mut stored: impl FnMut(std::ops::Range<usize>) -> io::Result<()>,
     ) -> io::Result<()> {
         if !bytes.len().is_multiple_of(UNIT) {
             return Err(io::Error::other("page runs need whole units"));
@@ -171,7 +171,7 @@ impl Scanner {
                 (Kind::Stored, None) => span = Some(index * UNIT),
                 (Kind::Stored, Some(_)) => {}
                 (_, Some(start)) => {
-                    stored(&bytes[start..index * UNIT])?;
+                    stored(start..index * UNIT)?;
                     span = None;
                 }
                 (_, None) => {}
@@ -184,7 +184,7 @@ impl Scanner {
             self.add(kind)?;
         }
         if let Some(start) = span {
-            stored(&bytes[start..])?;
+            stored(start..bytes.len())?;
         }
         Ok(())
     }

@@ -101,7 +101,7 @@ impl Encoded {
         let runs = 8 + RUN_BYTES as usize * (bytes.len() / UNIT);
         let mut frame = encoder(Frame::Pages, None, bytes.len(), runs)?;
         let mut scanner = Scanner::new();
-        scanner.push(bytes, |stored| frame.write_all(stored))?;
+        scanner.push(bytes, |stored| frame.write_all(&bytes[stored]))?;
         let runs = scanner.finish();
         let mut list = Vec::with_capacity(runs.encoded_len() as usize);
         runs.write(&mut list)?;
