@@ -508,7 +508,13 @@ async fn playback(
 ) -> Result<Json<seedbox_api::PlaybackObservation>, HttpError> {
     let Path(id) = id.map_err(|e| HttpError::invalid(e.body_text()))?;
     tokio::task::spawn_blocking(move || {
-        let resource = state.manager.describe(&id)?;
+        let mut resource = state.manager.describe(&id)?;
+        if resource.status.playback.is_none()
+            && resource.status.phase == seedbox_api::Phase::Running
+        {
+            crate::controls::inspect_now(&state.manager, &id)?;
+            resource = state.manager.describe(&id)?;
+        }
         resource.status.playback.map(Json).ok_or_else(|| {
             HttpError::new(
                 StatusCode::SERVICE_UNAVAILABLE,

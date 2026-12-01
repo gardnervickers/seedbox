@@ -67,10 +67,31 @@ fn drive(
         Err(TryLockError::WouldBlock) => return Ok(()),
         Err(TryLockError::Poisoned(_)) => return Err(Error::StorageFailed),
     };
+    drive_locked(manager, id, request, &mut worker)
+}
+
+/// Sample a running simulation's worker now, waiting for its gate. The
+/// periodic driver samples each worker at most every 250 ms, so a run that
+/// has just started executing can have no playback observation yet; a
+/// playback request reads the worker instead of refusing.
+pub(crate) fn inspect_now(manager: &Manager, id: &SimulationId) -> Result<(), Error> {
+    let Some(worker) = manager.worker(id)? else {
+        return Ok(());
+    };
+    let mut worker = worker.lock().map_err(|_| Error::StorageFailed)?;
+    drive_locked(manager, id, None, &mut worker)
+}
+
+fn drive_locked(
+    manager: &Manager,
+    id: &SimulationId,
+    request: Option<ControlRequest>,
+    worker: &mut crate::worker::Worker,
+) -> Result<(), Error> {
     if worker.is_retired() {
         return Ok(());
     }
-    match drive_worker(manager, id, request, &mut worker) {
+    match drive_worker(manager, id, request, worker) {
         Err(Error::WorkerControl(message)) => {
             #[cfg(test)]
             worker.await_failure_publication();
@@ -953,5 +974,84 @@ mod tests {
         driver.join().unwrap().unwrap();
         stop.store(true, Ordering::Release);
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn playback_reads_a_worker_the_periodic_driver_has_not_sampled() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = Manager::new(crate::catalogue::Catalogue::in_memory());
+        let configuration = seedbox_application::config::parse(
+            "name: test\nmachines: {}\noracle:\n  image: example/oracle\n",
+            std::path::Path::new("/project/seedbox.yaml"),
+            &Default::default(),
+        )
+        .unwrap();
+        let id = manager
+            .submit(SubmitRequest {
+                metadata: Default::default(),
+                options: Default::default(),
+                request_id: "fresh".into(),
+                spec: SimulationSpec {
+                    program: Vec::new(),
+                    seed: Some(1),
+                    inputs: InputSource::Project,
+                    configuration,
+                },
+            })
+            .unwrap()
+            .0
+            .metadata
+            .id;
+        let _execution = manager.begin(&id).unwrap().unwrap();
+        manager
+            .update(&id, |resource| resource.status.phase = Phase::Running)
+            .unwrap();
+        let run_dir = directory.path().join("run");
+        fs::create_dir_all(run_dir.join("output")).unwrap();
+        let endpoint = directory.path().join("worker.sock");
+        let socket = UnixDatagram::bind(&endpoint).unwrap();
+        // Containment only: the inspection below sends the request this waits for.
+        socket
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        fs::write(
+            run_dir.join("output/host-control"),
+            endpoint.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        manager.attach_worker(&id, &run_dir).unwrap();
+        let position = BoundaryPosition {
+            boundary_index: 3,
+            completed_rounds: 2,
+            simulated_time_ns: 46_163_409_078,
+        };
+        let peer = std::thread::spawn(move || {
+            let mut buffer = [0; MAX_DATAGRAM + 1];
+            let (count, from) = socket.recv_from(&mut buffer).unwrap();
+            let request: Request = serde_json::from_slice(&buffer[..count]).unwrap();
+            let reply = Reply {
+                id: request.id,
+                position,
+                terminal: false,
+                application_ready: true,
+                rate: PlaybackRate::Unlimited,
+                achieved_rate: None,
+                stepping: false,
+                before_next_fault: false,
+                checkpoint: None,
+                error: None,
+                detail: None,
+                intervention: None,
+            };
+            let bytes = serde_json::to_vec(&reply).unwrap();
+            socket.send_to(&bytes, from.as_pathname().unwrap()).unwrap();
+        });
+
+        assert!(manager.describe(&id).unwrap().status.playback.is_none());
+        inspect_now(&manager, &id).unwrap();
+        peer.join().unwrap();
+        let playback = manager.describe(&id).unwrap().status.playback.unwrap();
+        assert_eq!(playback.state.position, position);
+        assert!(playback.state.application_ready);
     }
 }
