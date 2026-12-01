@@ -771,13 +771,15 @@ mod tests {
             .collect();
         objects.sort();
         let destination = tempfile::tempdir().unwrap();
-        let target = ContentStore::new(destination.path()).with_owned_objects();
+        let owned = destination.path().join("owned");
+        let target = ContentStore::new(destination.path()).with_owned_objects(&owned);
         import_checkpoint(bytes.as_slice(), &target, &Options::default()).unwrap();
         // Exactly the objects, with no staged file left beside them, owned
         // because the store did not hold them before.
-        assert_eq!(files(destination.path()), objects);
+        assert_eq!(files(&owned), objects);
+        assert_eq!(files(destination.path()), Vec::<String>::new());
         assert_eq!(
-            target.owned_objects(),
+            target.owned_objects().unwrap(),
             checkpoint_assets(&definition).unwrap()
         );
 

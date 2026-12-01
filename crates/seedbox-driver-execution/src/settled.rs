@@ -164,7 +164,7 @@ fn store_file_at(store: &ContentStore, path: &Path, started: SystemTime) -> Resu
     let file = fs::File::open(path)?;
     let before = Identity::of(&file.metadata()?);
     if let Some(digest) = lookup(path, before) {
-        if !store.owned_objects().contains(&digest) && store.verify(&digest).is_ok() {
+        if store.owns(&digest).is_ok_and(|owned| !owned) && store.verify(&digest).is_ok() {
             return Ok(digest);
         }
     }

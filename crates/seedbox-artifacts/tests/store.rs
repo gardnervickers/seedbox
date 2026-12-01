@@ -217,11 +217,24 @@ fn put_file_owned(store: &ContentStore, path: &std::path::Path) -> ContentDigest
         .unwrap()
 }
 
+/// The digest-named files in `directory/sha256`.
+fn objects(directory: &std::path::Path) -> std::collections::BTreeSet<String> {
+    fs::read_dir(directory.join("sha256")).map_or_else(
+        |_| Default::default(),
+        |entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect()
+        },
+    )
+}
+
 #[test]
 fn owned_objects_are_reclaimable_until_reused_as_cache_inputs() {
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");
-    let store = ContentStore::new(&cache).with_owned_objects();
+    let session = directory.path().join("owned");
+    let store = ContentStore::new(&cache).with_owned_objects(&session);
     let input = store.put(b"cache input").unwrap();
     // Owned puts of bytes the cache already holds leave them cache inputs.
     assert_eq!(store.put_reader_owned(&b"cache input"[..]).unwrap(), input);
@@ -229,6 +242,7 @@ fn owned_objects_are_reclaimable_until_reused_as_cache_inputs() {
     fs::write(&file, b"captured state").unwrap();
     let state = put_file_owned(&store, &file);
     let imported = store.put_reader_owned(&b"imported binary"[..]).unwrap();
+    // An ordinary put of an owned object promotes it into the cache.
     let adopted = store.put_reader_owned(&b"later an input"[..]).unwrap();
     assert_eq!(store.put(b"later an input").unwrap(), adopted);
     let reused = store.put_reader_owned(&b"later a file input"[..]).unwrap();
@@ -236,8 +250,19 @@ fn owned_objects_are_reclaimable_until_reused_as_cache_inputs() {
     fs::write(&source, b"later a file input").unwrap();
     assert_eq!(store.put_file(&source).unwrap(), reused);
     assert_eq!(
-        store.owned_objects(),
+        store.owned_objects().unwrap(),
         [state.clone(), imported.clone()].into()
+    );
+    // Owned objects live in the owned directory only; promoted ones moved.
+    assert_eq!(
+        objects(&session),
+        [state.hex().to_owned(), imported.hex().to_owned()].into()
+    );
+    assert_eq!(
+        objects(&cache),
+        [&input, &adopted, &reused]
+            .map(|digest| digest.hex().to_owned())
+            .into()
     );
     assert_eq!(
         store.reclaim_owned(&[imported.clone()].into()).unwrap(),
@@ -250,32 +275,78 @@ fn owned_objects_are_reclaimable_until_reused_as_cache_inputs() {
     // Putting reclaimed bytes again recreates an owned object.
     assert_eq!(put_file_owned(&store, &file), state);
     store.verify(&state).unwrap();
-    assert!(store.owned_objects().contains(&state));
+    assert!(store.owned_objects().unwrap().contains(&state));
 }
 
-/// Ownership lives only in the process that created the objects: another
-/// store on the same cache, such as the next server after a crash, sees
-/// ordinary cache content and never reclaims it.
+/// Owned objects live in their owner's directory: once it is removed, as a
+/// crashed server's session is by the next start, they are gone, and the
+/// next store on the same cache never saw them.
 #[test]
-fn owned_objects_outlive_their_owner_as_cache_content() {
+fn owned_objects_go_with_their_owners_directory() {
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");
-    let store = ContentStore::new(&cache).with_owned_objects();
+    let first = directory.path().join("session-1");
+    let store = ContentStore::new(&cache).with_owned_objects(&first);
+    let input = store.put(b"cache input").unwrap();
     let owned = store.put_reader_owned(&b"owned state"[..]).unwrap();
     drop(store);
-    let restarted = ContentStore::new(&cache).with_owned_objects();
-    assert!(restarted.owned_objects().is_empty());
-    assert!(restarted
-        .reclaim_owned(&Default::default())
-        .unwrap()
-        .is_empty());
-    restarted.verify(&owned).unwrap();
-    // Putting it again does not make it owned: it already exists.
-    assert_eq!(
-        restarted.put_reader_owned(&b"owned state"[..]).unwrap(),
-        owned
+    fs::remove_dir_all(&first).unwrap();
+    let restarted =
+        ContentStore::new(&cache).with_owned_objects(directory.path().join("session-2"));
+    assert!(restarted.owned_objects().unwrap().is_empty());
+    assert!(restarted.verify(&owned).is_err());
+    restarted.verify(&input).unwrap();
+    assert_eq!(objects(&cache), [input.hex().to_owned()].into());
+}
+
+/// A graceful stop promotes what is still owned into the cache, where the
+/// next store finds it as ordinary content. An object the cache already
+/// holds keeps the cache's copy; a promotion that fails says which object
+/// and leaves it owned.
+#[test]
+fn promotion_makes_owned_objects_cache_content() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let session = directory.path().join("session");
+    let store = ContentStore::new(&cache).with_owned_objects(&session);
+    let kept = store.put_reader_owned(&b"named state"[..]).unwrap();
+    let both = store.put_reader_owned(&b"also an input"[..]).unwrap();
+    // Another writer of the cache (a store without ownership) holds it too.
+    let plain = ContentStore::new(&cache);
+    assert_eq!(plain.put(b"also an input").unwrap(), both);
+    // Trusted before, trusted after: a promotion is a link, not a copy.
+    store.verify(&kept).unwrap();
+    let mut promoted = store.promote_owned().unwrap();
+    promoted.sort();
+    let mut expected = vec![kept.clone(), both.clone()];
+    expected.sort();
+    assert_eq!(promoted, expected);
+    assert!(store.owned_objects().unwrap().is_empty());
+    assert!(objects(&session).is_empty());
+    store.verify(&kept).unwrap();
+    fs::remove_dir_all(&session).unwrap();
+    let next = ContentStore::new(&cache).with_owned_objects(directory.path().join("next"));
+    assert_eq!(next.read(&kept).unwrap(), b"named state");
+    assert_eq!(next.read(&both).unwrap(), b"also an input");
+    assert!(next.reclaim_owned(&Default::default()).unwrap().is_empty());
+
+    let stuck = next.put_reader_owned(&b"cannot move"[..]).unwrap();
+    let objects_directory = cache.join("sha256");
+    fs::set_permissions(&objects_directory, fs::Permissions::from_mode(0o500)).unwrap();
+    let error = next.promote_owned().unwrap_err().to_string();
+    fs::set_permissions(&objects_directory, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        error.contains(&format!("promoting owned object {}", stuck.hex())),
+        "{error}"
     );
-    assert!(restarted.owned_objects().is_empty());
+    assert_eq!(next.owned_objects().unwrap(), [stuck.clone()].into());
+    assert_eq!(next.read(&stuck).unwrap(), b"cannot move");
+    assert_eq!(next.promote_owned().unwrap(), vec![stuck.clone()]);
+    assert_eq!(
+        ContentStore::new(&cache).read(&stuck).unwrap(),
+        b"cannot move"
+    );
 }
 
 #[test]
@@ -283,15 +354,17 @@ fn stores_without_ownership_keep_owned_puts_as_cache_inputs() {
     let directory = tempfile::tempdir().unwrap();
     let store = ContentStore::new(directory.path());
     let digest = store.put_reader_owned(&b"state"[..]).unwrap();
-    assert!(store.owned_objects().is_empty());
+    assert!(store.owned_objects().unwrap().is_empty());
     assert!(store.reclaim_owned(&Default::default()).unwrap().is_empty());
+    assert!(store.promote_owned().unwrap().is_empty());
     store.verify(&digest).unwrap();
 }
 
 #[test]
 fn reclamation_never_removes_an_object_an_ordinary_put_returned() {
     let directory = tempfile::tempdir().unwrap();
-    let store = ContentStore::new(directory.path().join("cache")).with_owned_objects();
+    let store = ContentStore::new(directory.path().join("cache"))
+        .with_owned_objects(directory.path().join("owned"));
     for round in 0..200u32 {
         let bytes = format!("racing object {round}").into_bytes();
         let digest = std::thread::scope(|scope| {
@@ -304,7 +377,7 @@ fn reclamation_never_removes_an_object_an_ordinary_put_returned() {
         store.reclaim_owned(&Default::default()).unwrap();
         store.verify(&digest).unwrap();
     }
-    assert!(store.owned_objects().is_empty());
+    assert!(store.owned_objects().unwrap().is_empty());
 }
 
 #[test]

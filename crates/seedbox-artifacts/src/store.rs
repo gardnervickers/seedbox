@@ -60,14 +60,53 @@ pub struct ContentStore {
     /// Executables this process materialized, by path, with the file
     /// identity each had then. Clones share it.
     executables: Arc<Mutex<HashMap<PathBuf, Stamp>>>,
-    /// Cache objects this process created for its resources, if it reclaims
-    /// them. Ownership lives only in this process: after a crash or any other
-    /// exit, the objects stay as ordinary cache content. Clones share it, and
-    /// its lock orders every publication into the cache against reclamation.
-    owned: Option<Arc<Mutex<BTreeSet<ContentDigest>>>>,
+    /// Where objects this process creates for its resources live, if it
+    /// reclaims them: `<owned>/sha256/<digest>`, inside the server's session,
+    /// so whatever a crashed or killed server owned goes with its session.
+    /// Clones share it.
+    owned: Option<Arc<Owned>>,
 }
 
-type OwnedGuard<'a> = std::sync::MutexGuard<'a, BTreeSet<ContentDigest>>;
+#[derive(Debug)]
+struct Owned {
+    root: PathBuf,
+    /// Orders every publication into the cache or the owned store against
+    /// reclamation and promotion.
+    lock: Mutex<()>,
+}
+
+impl Owned {
+    fn path(&self, digest: &ContentDigest) -> PathBuf {
+        self.root.join("sha256").join(digest.hex())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The digest-named files in the owned store; unfinished writes are not
+    /// objects.
+    fn objects(&self) -> Result<BTreeSet<ContentDigest>> {
+        let entries = match fs::read_dir(self.root.join("sha256")) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut objects = BTreeSet::new();
+        for entry in entries {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if let (Ok(digest), true) =
+                (ContentDigest::try_from(name), entry.file_type()?.is_file())
+            {
+                objects.insert(digest);
+            }
+        }
+        Ok(objects)
+    }
+}
 
 /// File identity and metadata used to invalidate cached verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,50 +166,116 @@ impl ContentStore {
         }
     }
 
-    /// Let `*_owned` calls create objects this process may reclaim. Without
-    /// it they are ordinary cache objects.
-    pub fn with_owned_objects(self) -> Self {
+    /// Let `*_owned` calls create objects this process may reclaim, in
+    /// `<root>/sha256`. Without it they are ordinary cache objects.
+    pub fn with_owned_objects(self, root: impl Into<PathBuf>) -> Self {
         Self {
-            owned: Some(Arc::default()),
+            owned: Some(Arc::new(Owned {
+                root: root.into(),
+                lock: Mutex::new(()),
+            })),
             ..self
         }
     }
 
-    /// Owned objects that have been neither reclaimed nor reused as cache inputs.
-    pub fn owned_objects(&self) -> BTreeSet<ContentDigest> {
-        self.owned_lock()
-            .map(|objects| objects.clone())
-            .unwrap_or_default()
+    /// Owned objects that have been neither reclaimed nor promoted into the
+    /// cache.
+    pub fn owned_objects(&self) -> Result<BTreeSet<ContentDigest>> {
+        match &self.owned {
+            Some(owned) => owned.objects(),
+            None => Ok(BTreeSet::new()),
+        }
+    }
+
+    /// Whether `digest` is an owned object, as opposed to a cache object or
+    /// none. Only its absence is `false`.
+    pub fn owns(&self, digest: &ContentDigest) -> Result<bool> {
+        match &self.owned {
+            Some(owned) => self.holds_in(&owned.path(digest)),
+            None => Ok(false),
+        }
     }
 
     /// Remove every owned object not in `keep`. Callers must exclude
     /// concurrent work that has created an owned object it has not yet
     /// recorded a reference to. Returns the removed digests.
     pub fn reclaim_owned(&self, keep: &BTreeSet<ContentDigest>) -> Result<Vec<ContentDigest>> {
-        let Some(mut objects) = self.owned_lock() else {
+        let Some(owned) = &self.owned else {
             return Ok(Vec::new());
         };
-        let unreferenced: Vec<_> = objects.difference(keep).cloned().collect();
+        let _lock = owned.lock();
+        let unreferenced: Vec<_> = owned.objects()?.difference(keep).cloned().collect();
         for digest in &unreferenced {
-            remove_if_present(&self.path(digest))?;
+            remove_if_present(&owned.path(digest))?;
             self.forget(digest);
-            objects.remove(digest);
         }
         Ok(unreferenced)
     }
 
-    fn owned_lock(&self) -> Option<OwnedGuard<'_>> {
-        self.owned
-            .as_ref()
-            .map(|owned| owned.lock().unwrap_or_else(|e| e.into_inner()))
+    /// Make every owned object a cache object, which outlives this process
+    /// as ordinary content until eviction removes it. Returns the promoted
+    /// digests. A server stopping gracefully calls this after reclamation,
+    /// so a saved definition that a remaining resource named still resubmits
+    /// in the next session; a crashed server promotes nothing.
+    pub fn promote_owned(&self) -> Result<Vec<ContentDigest>> {
+        let Some(owned) = &self.owned else {
+            return Ok(Vec::new());
+        };
+        let _lock = owned.lock();
+        let objects = owned.objects()?;
+        for digest in &objects {
+            self.promote(owned, digest)?;
+        }
+        Ok(objects.into_iter().collect())
     }
 
-    /// An ordinary put reuses this object as a cache input: it is no longer
-    /// owned.
-    fn adopt(objects: Option<&mut OwnedGuard<'_>>, digest: &ContentDigest) {
-        if let Some(objects) = objects {
-            objects.remove(digest);
+    /// Make the owned object `digest`, if there is one, a cache object: link
+    /// it into the cache, then unlink it from the owned store, so a reader
+    /// always finds one of the two (`locate`). One the cache already holds
+    /// stays as it is, and the owned copy goes. Callers hold the owned lock.
+    fn promote(&self, owned: &Owned, digest: &ContentDigest) -> Result<()> {
+        let from = owned.path(digest);
+        let to = self.path(digest);
+        let failed = |error: io::Error| {
+            Error::Io(io::Error::new(
+                error.kind(),
+                format!("promoting owned object {}: {error}", digest.hex()),
+            ))
+        };
+        match fs::symlink_metadata(&from) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(failed(e)),
         }
+        fs::create_dir_all(self.root.join("sha256")).map_err(failed)?;
+        match fs::hard_link(&from, &to) {
+            Ok(()) => {}
+            // The cache holds it already: keep that one.
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(&to).is_ok_and(|m| m.is_file()) => {}
+            Err(e) => return Err(failed(e)),
+        }
+        remove_if_present(&from).map_err(failed)?;
+        // Still the file this process hashed, if it did: a link changes only
+        // its ctime.
+        let mut verified = self.lock();
+        if let Some(stamp) = verified.get(digest).copied() {
+            match fs::metadata(&to) {
+                Ok(m) if Stamp::of_metadata(&m).same_unmodified_file(&stamp) => {
+                    verified.insert(digest.clone(), Stamp::of_metadata(&m));
+                }
+                _ => {
+                    verified.remove(digest);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The owned lock, if this store owns objects.
+    fn owned_lock(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.owned.as_ref().map(|owned| owned.lock())
     }
 
     /// Keep immutable inputs in a reusable cache while run identities and logs
@@ -189,18 +294,32 @@ impl ContentStore {
         self.root.join("sha256").join(digest.hex())
     }
 
-    fn object_path(&self, digest: &ContentDigest) -> PathBuf {
+    /// Apply `look` to where `digest` may be: the cache, the owned store and
+    /// the session's evidence, in that order, moving on only from `NotFound`.
+    /// The cache comes first, so no other copy hides a corrupt cache object,
+    /// and is looked at again after the owned store, since a promotion links
+    /// an object into the cache before it unlinks the owned one.
+    fn locate<T>(
+        &self,
+        digest: &ContentDigest,
+        mut look: impl FnMut(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
         let cached = self.path(digest);
-        if cached.exists() {
-            return cached;
+        let mut places = vec![cached.clone()];
+        if let Some(owned) = &self.owned {
+            places.extend([owned.path(digest), cached]);
         }
         if let Some(root) = &self.evidence_root {
-            let path = root.join("sha256").join(digest.hex());
-            if path.exists() {
-                return path;
+            places.push(root.join("sha256").join(digest.hex()));
+        }
+        let mut missing = None;
+        for place in places {
+            match look(&place) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => missing = missing.or(Some(e)),
+                result => return result,
             }
         }
-        cached
+        Err(missing.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
     }
 
     pub fn put(&self, bytes: &[u8]) -> Result<ContentDigest> {
@@ -255,8 +374,11 @@ impl ContentStore {
         self.publish_observed(staged, progress)
     }
 
-    /// Where an object of this durability is written.
-    fn directory(&self, durable: bool) -> PathBuf {
+    /// Where an object of this durability and ownership is written.
+    fn directory(&self, durable: bool, owned: bool) -> PathBuf {
+        if let (true, Some(store)) = (owned, &self.owned) {
+            return store.root.join("sha256");
+        }
         let root = if durable {
             &self.root
         } else {
@@ -285,7 +407,8 @@ impl ContentStore {
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<Staged> {
         progress(0)?;
-        let directory = self.directory(durable);
+        let owned = owned && self.owned.is_some();
+        let directory = self.directory(durable, owned);
         fs::create_dir_all(&directory)?;
         let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
         let digest = transfer_observed(reader, &mut temp, progress)?;
@@ -322,34 +445,34 @@ impl ContentStore {
             durable,
             owned,
         } = staged;
-        let path = self.directory(durable).join(digest.hex());
-        // Naming a cache object and reclaiming one are ordered by this lock.
-        let mut objects = if durable || self.evidence_root.is_none() {
+        let path = self.directory(durable, owned).join(digest.hex());
+        // Naming a cache or owned object, promoting and reclaiming one are
+        // ordered by this lock.
+        let lock = if durable || self.evidence_root.is_none() {
             self.owned_lock()
         } else {
             None
         };
-        // Only a new object becomes owned; an existing one keeps its role.
-        let claim = owned && objects.is_some() && !path.exists();
-        if !owned {
-            Self::adopt(objects.as_mut(), &digest);
+        // Only a new object becomes owned: one the cache holds stays a cache
+        // object, and an ordinary put of an owned one promotes it.
+        let cached = owned && self.holds_in(&self.path(&digest))?;
+        if let (true, false, Some(store)) = (durable, owned, &self.owned) {
+            self.promote(store, &digest)?;
         }
-        let published = match temp.persist_noclobber(&path) {
-            Ok(()) => true,
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                // A host crash can leave an unsynced object named but short.
-                // These bytes hash to the digest, so put them in its place.
-                if !durable && self.verify(&digest).is_err() {
-                    e.path.persist(&path).map_err(|e| e.error)?;
+        let published = !cached
+            && match temp.persist_noclobber(&path) {
+                Ok(()) => true,
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // A host crash can leave an unsynced object named but short.
+                    // These bytes hash to the digest, so put them in its place.
+                    if !durable && self.verify(&digest).is_err() {
+                        e.path.persist(&path).map_err(|e| e.error)?;
+                    }
+                    false
                 }
-                false
-            }
-            Err(e) => return Err(e.error.into()),
-        };
-        if let (true, true, Some(objects)) = (claim, published, objects.as_mut()) {
-            objects.insert(digest.clone());
-        }
-        drop(objects);
+                Err(e) => return Err(e.error.into()),
+            };
+        drop(lock);
         // A new object is the file this call just hashed while writing it:
         // trust it, as long as only the rename changed it (its ctime), rather
         // than reading it back. Verify an existing entry; never repair
@@ -442,11 +565,18 @@ impl ContentStore {
         let digest = transfer_observed(&mut file, &mut io::sink(), progress)?;
         progress(0)?;
         let existing = {
-            let mut objects = self.owned_lock();
-            if !owned {
-                Self::adopt(objects.as_mut(), &digest);
+            let _lock = self.owned_lock();
+            match (owned, &self.owned) {
+                // An object already owned, or in the cache, is not copied again.
+                (true, Some(store)) => fs::File::open(self.path(&digest))
+                    .or_else(|_| fs::File::open(store.path(&digest))),
+                // An ordinary put of an owned object promotes it.
+                (false, Some(store)) => {
+                    self.promote(store, &digest)?;
+                    fs::File::open(self.path(&digest))
+                }
+                (_, None) => fs::File::open(self.path(&digest)),
             }
-            fs::File::open(self.path(&digest))
         };
         if let Ok(existing) = existing {
             // Verify the existing entry; never repair corruption implicitly.
@@ -498,7 +628,8 @@ impl ContentStore {
 
     /// Size of a regular retained object, for bounded streaming containers.
     pub fn size(&self, digest: &ContentDigest) -> Result<u64> {
-        let metadata = fs::symlink_metadata(self.object_path(digest))
+        let metadata = self
+            .locate(digest, |path| fs::symlink_metadata(path))
             .context(Error::Integrity, digest.hex())?;
         if !metadata.is_file() {
             return Err(Error::Integrity(format!(
@@ -519,18 +650,28 @@ impl ContentStore {
     }
 
     fn open(&self, digest: &ContentDigest) -> Result<fs::File> {
-        fs::File::open(self.object_path(digest)).context(Error::Integrity, digest.hex())
+        self.locate(digest, |path| fs::File::open(path))
+            .context(Error::Integrity, digest.hex())
     }
 
     /// Whether the store holds an object with this digest. Only its absence
     /// is `false`; any other failure to look is an error.
     pub fn holds(&self, digest: &ContentDigest) -> Result<bool> {
-        match fs::symlink_metadata(self.object_path(digest)) {
+        match self.locate(digest, |path| fs::symlink_metadata(path)) {
             Ok(metadata) if metadata.is_file() => Ok(true),
             Ok(_) => Err(Error::Integrity(format!(
                 "{}: object is not a regular file",
                 digest.hex()
             ))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Whether a regular file is at `path`; only its absence is `false`.
+    fn holds_in(&self, path: &Path) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(metadata.is_file()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
         }

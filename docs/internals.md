@@ -415,15 +415,15 @@ The [service envelope](../crates/seedbox-driver-execution/src/driver_world/check
 Each native snapshot body is one zstd frame ([framing](../crates/seedbox-machine/src/snapshot/body.rs)), made on one thread with fixed parameters by the zstd that `Cargo.lock` pins, so equal state encodes to equal bytes on either architecture.
 A zstd upgrade changes the digests of new captures; a test checks a fixed input's encoded digest so that the change shows in review.
 
-## Owned cache objects
+## Owned objects
 
-Checkpoint capture and imports create *owned* cache objects; the running server remembers each new one in memory.
-An ordinary put of the same bytes makes an owned object a reusable input.
+Checkpoint capture and imports create *owned* objects, kept in the server's session (`sessions/session-*/owned/sha256`) rather than the cache.
+An ordinary put of the same bytes promotes an owned object into the cache as a reusable input: a link into the cache, then an unlink, so a reader always finds one of the two.
 Deletion removes owned objects that no resource, retained input, export of a remaining source or unreleased checkpoint upload names; creators hold a reference lock until one does, and admission holds it too.
 Any resource created after an upload that names all its content releases it, even the one being deleted, so an upload of the same file that was not yet submitted may be reclaimed with it.
 Deletion holds the lock for writing from removing the catalogue entry until it records what it reclaimed, so concurrent imports and submissions see the catalogue either before or after.
-Ownership ends with the server: after graceful shutdown, a crash or a failed reclamation, remaining objects stay as ordinary cache content, so an uncertain path leaks rather than deletes.
-The exclusive server lock means only one process reclaims, and only objects it created.
+A graceful stop reclaims, then promotes what a remaining resource still names, so a saved definition resubmits in a later session; anything still owned after that, or after a crash or kill, goes with the session, which the next start removes behind its lease barriers.
+The exclusive server lock means only one process writes the cache, and each reclaims only its own session's objects.
 The catalogue remembers which deletion reclaimed each object, so submitting a definition that names one fails before admission with that checkpoint and deletion; an upload or export that puts the object back clears the record, which also ends with the server.
 The [reclamation](../crates/seedbox-server/src/execution/content.rs) over-approximates roots: any digest-shaped string counts.
 

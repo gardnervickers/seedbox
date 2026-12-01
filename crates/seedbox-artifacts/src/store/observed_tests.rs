@@ -124,7 +124,8 @@ fn a_fresh_put_reads_its_bytes_once_and_an_existing_corrupt_object_still_fails()
 fn a_named_file_is_read_once_and_refused_before_it_is_named() {
     let hashed = || HASHED.with(|hashed| hashed.get());
     let root = tempfile::tempdir().unwrap();
-    let store = ContentStore::new(root.path().join("store")).with_owned_objects();
+    let owned = root.path().join("owned");
+    let store = ContentStore::new(root.path().join("store")).with_owned_objects(&owned);
     let bytes = vec![3; 256 * 1024];
     let digest = ContentDigest::of(&bytes);
     let source = root.path().join("body.bin");
@@ -140,17 +141,22 @@ fn a_named_file_is_read_once_and_refused_before_it_is_named() {
         Err(Error::Integrity(_))
     ));
     // Neither refusal left an object or a staged file.
-    let directory = store.root.join("sha256");
-    assert_eq!(
-        fs::read_dir(&directory).map_or(0, |entries| entries.count()),
-        0
-    );
+    for directory in [store.root.join("sha256"), owned.join("sha256")] {
+        assert_eq!(
+            fs::read_dir(&directory).map_or(0, |entries| entries.count()),
+            0
+        );
+    }
     let before = hashed();
     store
         .put_file_owned_named(&source, &digest, length, &mut |_| Ok(()))
         .unwrap();
     assert_eq!(hashed(), before + bytes.len() as u64, "one pass");
-    assert_eq!(fs::read(store.path(&digest)).unwrap(), bytes);
-    assert_eq!(store.owned_objects(), BTreeSet::from([digest]));
+    assert_eq!(
+        fs::read(owned.join("sha256").join(digest.hex())).unwrap(),
+        bytes
+    );
+    assert!(!store.path(&digest).exists());
+    assert_eq!(store.owned_objects().unwrap(), BTreeSet::from([digest]));
     assert!(source.exists(), "the caller removes its file");
 }
