@@ -148,7 +148,16 @@ recipe, setup and clock; the engine's init, formatter and protected runtime; and
 image's `rootfs`. Linux unpacks each in turn; a trailer ends its hard-link table, so
 no link crosses segments. The runtime segment names `/seedbox` again, which Linux
 keeps, applying the same owner and mode. Machines of one image and engine share the
-last two segments byte for byte.
+last two segments byte for byte, and the store keeps each once.
+
+A prepared machine's `bootArchive` names a small manifest: the segment digests and
+lengths in order, and the digest and length of their concatenation
+([`boot.rs`](../crates/seedbox-driver-execution/src/driver_world/boot.rs)). The
+retained inventory lists the segments as artifacts, so the closure, export and
+reclamation carry them like any other input. A `bootArchive` that is a newc archive
+is booted whole, as its own only segment. PV reads the segments into the one buffer it
+boots; TCG writes each composed archive once into the run's scratch for QEMU. The
+memory floor sizes the composed length.
 
 ## PV round execution
 

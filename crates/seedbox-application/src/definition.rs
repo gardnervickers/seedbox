@@ -1075,8 +1075,8 @@ mod tests {
             panic!("expected PV fixture")
         };
         let complete = &boot_archives["oracle"];
-        assert_eq!(complete.sha256, replacement.hex());
-        assert_eq!(std::fs::read(&complete.artifact).unwrap(), boot);
+        assert_eq!(complete.manifest.sha256, replacement.hex());
+        assert_eq!(std::fs::read(&complete.segments[0].artifact).unwrap(), boot);
         assert_ne!(worker.prepared.oracle.filesystem.sha256, rootfs.hex());
         let mut archive = tar::Archive::new(
             std::fs::File::open(&worker.prepared.oracle.filesystem.artifact).unwrap(),
@@ -1117,7 +1117,10 @@ mod tests {
                 environments: BTreeMap::from([("oracle".into(), oracle_environment(true))]),
                 boot_archives: BTreeMap::from([(
                     "oracle".into(),
-                    artifact(&format!("tcg-paired-boot-{process_changed}"), &boot),
+                    wire::BootArchive::whole(artifact(
+                        &format!("tcg-paired-boot-{process_changed}"),
+                        &boot,
+                    )),
                 )]),
                 epoch_seconds: 86400,
             };
@@ -1213,8 +1216,8 @@ mod tests {
                 assert!(!boot_archives.contains_key("oracle"), "same paired boot plus inline process edit rebuilds from the retained application, not stale complete bytes");
             } else {
                 let complete = &boot_archives["oracle"];
-                assert_eq!(complete.sha256, replacement.hex());
-                assert_eq!(std::fs::read(&complete.artifact).unwrap(), boot);
+                assert_eq!(complete.manifest.sha256, replacement.hex());
+                assert_eq!(std::fs::read(&complete.segments[0].artifact).unwrap(), boot);
             }
             assert!(!output.join("world.json").exists());
         }

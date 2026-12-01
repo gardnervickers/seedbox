@@ -253,3 +253,49 @@ fn changed_config_is_rejected_at_artifact_conversion_before_native_creation() {
         .unwrap_err()
         .contains("Driver artifact"));
 }
+
+#[test]
+fn tcg_writes_one_file_per_segmented_archive_and_reuses_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mut segments = Vec::new();
+    let mut whole = Vec::new();
+    for (index, bytes) in [&b"machine-"[..], b"runtime-", b"image---"]
+        .iter()
+        .enumerate()
+    {
+        let path = root.path().join(format!("segment-{index}"));
+        std::fs::write(&path, bytes).unwrap();
+        segments.push(wire::Artifact {
+            sha256: crate::store::ContentDigest::of(bytes).hex().into(),
+            length: bytes.len() as u64,
+            artifact: path.to_str().unwrap().into(),
+        });
+        whole.extend_from_slice(bytes);
+    }
+    let boot = wire::BootArchive {
+        manifest: segments[0].clone(),
+        segments,
+        composed: wire::Composed {
+            sha256: crate::store::ContentDigest::of(&whole).hex().into(),
+            length: whole.len() as u64,
+        },
+    };
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    let mut composed = BTreeMap::new();
+    let first = compose_file(&mut composed, &scratch, &boot).unwrap();
+    assert_eq!(std::fs::read(&first).unwrap(), whole);
+    // A second machine booting the same bytes reads the same file.
+    let second = compose_file(&mut composed, &scratch, &boot).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
+    // A segment of another length is refused, and leaves no file behind.
+    let mut short = boot.clone();
+    short.composed.sha256 = "ab".repeat(32);
+    short.segments[2].length += 1;
+    short.composed.length += 1;
+    assert!(compose_file(&mut composed, &scratch, &short).is_err());
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
+    drop(composed);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+}

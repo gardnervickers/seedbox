@@ -115,3 +115,107 @@ fn boot_ram_floor_uses_actual_complete_bytes_and_checked_arithmetic() {
     assert_eq!(minimum_memory(7).unwrap(), 128 * 1024 * 1024 + 21);
     assert!(minimum_memory(u64::MAX).is_err());
 }
+
+fn archive_of(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![];
+    entry(&mut out, name, 0o100644, 1, 1, data);
+    trailer(&mut out);
+    out
+}
+#[test]
+fn a_segment_manifest_names_its_segments_in_order_with_their_composed_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ContentStore::new(root.path().join("store"));
+    let parts = [
+        archive_of("machine", b"m"),
+        archive_of("init", b"runtime"),
+        archive_of("rootfs/app", b"image"),
+    ];
+    let slices: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    let digest = put_segments(&store, &slices).unwrap();
+    assert!(segmented(&store.read_prefix(&digest, 8).unwrap()));
+    let boot = stored(&store, &digest).unwrap();
+    assert_eq!(boot.manifest.sha256, digest.hex());
+    assert_eq!(boot.segments.len(), 3);
+    for (segment, part) in boot.segments.iter().zip(&parts) {
+        assert_eq!(segment.sha256, ContentDigest::of(part).hex());
+        assert_eq!(segment.length, part.len() as u64);
+        assert_eq!(segment.artifact, format!("asset:{}", segment.sha256));
+    }
+    let whole = parts.concat();
+    assert_eq!(boot.composed.sha256, ContentDigest::of(&whole).hex());
+    assert_eq!(boot.composed.length, whole.len() as u64);
+    // One link namespace per segment; the composed tree has every file.
+    let view = filesystem(&whole).unwrap();
+    let mut names = Vec::new();
+    for entry in tar::Archive::new(view.as_slice()).entries().unwrap() {
+        names.push(entry.unwrap().path().unwrap().into_owned());
+    }
+    assert_eq!(names.len(), 3);
+    // A second machine's manifest shares the segments it has in common.
+    let other = archive_of("machine", b"n");
+    put_segments(&store, &[&other, &parts[1], &parts[2]]).unwrap();
+    let objects = std::fs::read_dir(root.path().join("store/sha256"))
+        .unwrap()
+        .filter(|entry| {
+            !entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with('.')
+        })
+        .count();
+    assert_eq!(objects, 6, "four segments and two manifests");
+}
+#[test]
+fn a_complete_archive_is_its_own_segment_and_anything_else_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ContentStore::new(root.path().join("store"));
+    let complete = archive_of("app", b"whole");
+    let digest = store.put(&complete).unwrap();
+    let boot = stored(&store, &digest).unwrap();
+    assert_eq!(boot.segments, vec![boot.manifest.clone()]);
+    assert_eq!(boot.composed.sha256, digest.hex());
+    let tar = store.put(b"not a boot archive").unwrap();
+    assert!(stored(&store, &tar).is_err());
+    // A manifest whose composed length is not its segments' sum.
+    let manifest = put_segments(&store, &[&complete]).unwrap();
+    let bytes = String::from_utf8(store.read(&manifest).unwrap()).unwrap();
+    let wrong = bytes.replacen(
+        &format!("\"length\":{}", complete.len()),
+        &format!("\"length\":{}", complete.len() + 1),
+        1,
+    );
+    let wrong = store.put(wrong.as_bytes()).unwrap();
+    assert!(stored(&store, &wrong).is_err());
+    let mut huge = SEGMENTS.to_vec();
+    huge.resize(MANIFEST_LIMIT as usize + 1, b' ');
+    let huge = store.put(&huge).unwrap();
+    assert!(stored(&store, &huge).is_err());
+}
+#[test]
+fn composing_reads_each_segment_and_checks_the_composed_length() {
+    let root = tempfile::tempdir().unwrap();
+    let mut segments = Vec::new();
+    for (index, bytes) in [&b"first"[..], b"second"].iter().enumerate() {
+        let path = root.path().join(format!("{index}"));
+        fs::write(&path, bytes).unwrap();
+        segments.push(Artifact {
+            sha256: ContentDigest::of(bytes).hex().into(),
+            length: bytes.len() as u64,
+            artifact: path.to_str().unwrap().into(),
+        });
+    }
+    let mut boot = wire::BootArchive {
+        manifest: segments[0].clone(),
+        segments,
+        composed: wire::Composed {
+            sha256: ContentDigest::of(b"firstsecond").hex().into(),
+            length: 11,
+        },
+    };
+    assert_eq!(compose(&boot).unwrap(), b"firstsecond");
+    boot.composed.length = 12;
+    assert!(compose(&boot).is_err());
+}

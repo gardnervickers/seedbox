@@ -471,7 +471,11 @@ fn prepared_boot_cache_matches_production_pv_and_tcg_archives() {
         let hit = cache.prepare(request(), &reopened, render).unwrap();
         assert_eq!(renders.get(), 1);
         assert_eq!(first, hit);
-        assert_eq!(store.read(&hit.0).unwrap(), expected.bytes);
+        assert_eq!(
+            seedbox_driver_execution::driver_world::preparation::boot_bytes(&store, &hit.0)
+                .unwrap(),
+            expected.segments.concat()
+        );
         assert_eq!(hit.1, expected.filesystem);
         if backend == CpuBackend::Tcg {
             // TCG has different selected guest/host inputs from PV.

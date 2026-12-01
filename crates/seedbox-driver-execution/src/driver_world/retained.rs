@@ -361,21 +361,34 @@ pub(crate) fn request(
             artifact: format!("asset:{}", digest.hex()),
         };
         let mut signature = Vec::new();
-        fs::File::open(path)?.take(6).read_to_end(&mut signature)?;
-        if super::boot::complete(&signature) {
-            let paired = boots
-                .get(&machine.name)
-                .is_some_and(|boot| boot.sha256 == current.sha256 && boot.length == current.length);
+        fs::File::open(path)?.take(8).read_to_end(&mut signature)?;
+        // A segment manifest is what preparation names; a newc archive is a
+        // complete boot supplied whole. Both boot the composed bytes.
+        let boot = if super::boot::complete(&signature) {
+            Some(wire::BootArchive::whole(current.clone()))
+        } else if super::boot::segmented(&signature) {
+            Some(super::boot::archive(
+                current.clone(),
+                &super::boot::read_manifest(path)?,
+            )?)
+        } else {
+            None
+        };
+        if let Some(boot) = boot {
+            let paired = boots.get(&machine.name).is_some_and(|retained| {
+                retained.manifest.sha256 == current.sha256
+                    && retained.manifest.length == current.length
+            });
             if paired && process_changed {
                 // A matching retained boot proves the original application pair.
                 // Rebuild only for an actual inline launch edit, never for an
                 // independently replaced complete archive.
                 boots.remove(&machine.name);
             } else {
-                boots.insert(machine.name.clone(), current);
                 if !paired {
                     imported.insert(machine.name.clone());
                 }
+                boots.insert(machine.name.clone(), boot);
             }
         } else {
             // Older private Driver manifests used a tar filesystem as their
@@ -453,9 +466,10 @@ pub(crate) fn request(
             let boot = boots
                 .get(&machine.name)
                 .ok_or_else(|| bad("complete boot authority missing during import"))?;
-            let mut file = super::checkpoint::verified(boot)?;
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
+            for segment in &boot.segments {
+                super::checkpoint::verified(segment)?.read_to_end(&mut bytes)?;
+            }
             machine.filesystem = super::boot::retain_view(&bytes, request.output)?;
         }
     }

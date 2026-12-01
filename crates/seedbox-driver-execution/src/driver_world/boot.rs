@@ -2,15 +2,130 @@
 //! not extract guest paths on the host or alter the complete bytes being launched.
 #[cfg(test)]
 mod tests;
-use crate::{Error, Result};
-use seedbox_engine_protocol::driver_world::Artifact;
-use std::{collections::BTreeMap, fs, io::Write, os::unix::ffi::OsStrExt, path::Path};
+use crate::{
+    store::{ContentDigest, ContentStore},
+    Error, Result,
+};
+use seedbox_engine_protocol::driver_world::{self as wire, Artifact};
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    os::unix::ffi::OsStrExt,
+    path::Path,
+};
 
 fn bad(message: impl Into<String>) -> Error {
     Error::Integrity(message.into())
 }
 pub(super) fn complete(bytes: &[u8]) -> bool {
     bytes.starts_with(b"070701") || bytes.starts_with(b"070702")
+}
+/// The first bytes of a segment manifest, the object a prepared machine's
+/// `bootArchive` names. JSON follows.
+const SEGMENTS: &[u8; 8] = b"SBXBSEG1";
+const MANIFEST_LIMIT: u64 = 64 * 1024;
+/// Whether these leading bytes start a segment manifest.
+pub(super) fn segmented(prefix: &[u8]) -> bool {
+    prefix.starts_with(SEGMENTS)
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    composed: wire::Composed,
+    segments: Vec<wire::Composed>,
+}
+/// Store each segment of a boot archive and a manifest naming them in order,
+/// with the digest and length of their concatenation. Returns the manifest's
+/// digest. Segments shared by machines are one object.
+pub(crate) fn put_segments(store: &ContentStore, parts: &[&[u8]]) -> Result<ContentDigest> {
+    let mut composed = sha2::Sha256::new();
+    let mut segments = Vec::with_capacity(parts.len());
+    for part in parts {
+        composed.update(part);
+        segments.push(wire::Composed {
+            sha256: store.put(part)?.hex().into(),
+            length: part.len() as u64,
+        });
+    }
+    let manifest = Manifest {
+        composed: wire::Composed {
+            sha256: ContentDigest::finish(composed).hex().into(),
+            length: parts.iter().map(|part| part.len() as u64).sum(),
+        },
+        segments,
+    };
+    let mut bytes = SEGMENTS.to_vec();
+    serde_json::to_writer(&mut bytes, &manifest)?;
+    store.put(&bytes)
+}
+/// The boot archive `manifest` names: the segments it lists, each referring
+/// to its stored object (`asset:`), and their composed identity.
+pub(super) fn archive(manifest: Artifact, bytes: &[u8]) -> Result<wire::BootArchive> {
+    let body = bytes
+        .strip_prefix(SEGMENTS.as_slice())
+        .filter(|_| bytes.len() as u64 <= MANIFEST_LIMIT)
+        .ok_or_else(|| bad("invalid boot segment manifest"))?;
+    let Manifest { composed, segments } = serde_json::from_slice(body)?;
+    let archive = wire::BootArchive {
+        manifest,
+        segments: segments
+            .into_iter()
+            .map(|segment| Artifact {
+                artifact: format!("asset:{}", segment.sha256),
+                sha256: segment.sha256,
+                length: segment.length,
+            })
+            .collect(),
+        composed,
+    };
+    archive.validate().map_err(bad)?;
+    Ok(archive)
+}
+/// The boot archive a stored `bootArchive` object names: a segment manifest,
+/// or a complete archive supplied whole, which is its own only segment.
+pub(crate) fn stored(store: &ContentStore, digest: &ContentDigest) -> Result<wire::BootArchive> {
+    let length = store.size(digest)?;
+    let object = Artifact {
+        sha256: digest.hex().into(),
+        length,
+        artifact: format!("asset:{}", digest.hex()),
+    };
+    let prefix = store.read_prefix(digest, SEGMENTS.len() as u64)?;
+    if complete(&prefix) {
+        return Ok(wire::BootArchive::whole(object));
+    }
+    if !segmented(&prefix) || length > MANIFEST_LIMIT {
+        return Err(bad("boot archive is neither newc nor a segment manifest"));
+    }
+    archive(object, &store.read(digest)?)
+}
+/// Read a materialized manifest file, bounded.
+pub(super) fn read_manifest(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MANIFEST_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+/// The bytes a machine boots: its segments read in order, each checked for
+/// length as it is read. The composed length is checked; the digest is the
+/// segments' own, checked when they were stored or materialized.
+pub(super) fn compose(boot: &wire::BootArchive) -> Result<Vec<u8>> {
+    let length = usize::try_from(boot.composed.length)
+        .map_err(|_| bad("boot archive exceeds host memory range"))?;
+    let mut bytes = Vec::with_capacity(length);
+    for segment in &boot.segments {
+        bytes.extend(super::build::read_input(segment)?);
+    }
+    if bytes.len() != length {
+        return Err(bad(
+            "boot archive segments differ from their composed length",
+        ));
+    }
+    Ok(bytes)
 }
 pub(super) fn minimum_memory(archive_len: u64) -> Result<u64> {
     archive_len

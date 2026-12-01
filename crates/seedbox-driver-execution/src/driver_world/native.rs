@@ -353,7 +353,11 @@ pub(super) struct Factory {
     // the Driver's construction callback.
     environments: Environments,
     boot_archives:
-        std::collections::BTreeMap<String, seedbox_engine_protocol::driver_world::Artifact>,
+        std::collections::BTreeMap<String, seedbox_engine_protocol::driver_world::BootArchive>,
+    /// QEMU takes one initramfs file, so TCG writes each segmented boot
+    /// archive once, here, by composed digest; machines read it in place.
+    scratch: std::path::PathBuf,
+    composed: std::collections::BTreeMap<String, tempfile::NamedTempFile>,
 }
 fn check_boot_memory(
     definition: &seedbox_machine::definition::MachineDefinition,
@@ -364,6 +368,35 @@ fn check_boot_memory(
         return Err(format!("machine {}: {} bytes RAM is below {} bytes required by its actual {}-byte complete boot (archive * 3 + 128 MiB); increase machine memory", definition.name, definition.resources.memory_bytes, floor, length));
     }
     Ok(())
+}
+
+/// The file QEMU boots for a segmented archive: its segments written once
+/// into `scratch`, then reused for every machine with that composed digest.
+fn compose_file(
+    composed: &mut std::collections::BTreeMap<String, tempfile::NamedTempFile>,
+    scratch: &Path,
+    boot: &seedbox_engine_protocol::driver_world::BootArchive,
+) -> crate::Result<std::path::PathBuf> {
+    use std::io::Write;
+    if let Some(file) = composed.get(&boot.composed.sha256) {
+        return Ok(file.path().to_owned());
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix("boot-")
+        .tempfile_in(scratch)?;
+    let mut written = 0u64;
+    for segment in &boot.segments {
+        written += std::io::copy(&mut super::build::open_input(segment)?, file.as_file_mut())?;
+    }
+    file.as_file_mut().flush()?;
+    if written != boot.composed.length {
+        return Err(crate::Error::Integrity(
+            "boot archive segments differ from their composed length".into(),
+        ));
+    }
+    let path = file.path().to_owned();
+    composed.insert(boot.composed.sha256.clone(), file);
+    Ok(path)
 }
 
 enum FactoryKind {
@@ -436,6 +469,8 @@ impl Factory {
         Ok(Self {
             inner,
             _runtime: runtime,
+            scratch: scratch_root.to_owned(),
+            composed: Default::default(),
             boot_archives: match inventory {
                 Inventory::Pv { boot_archives, .. } | Inventory::Tcg { boot_archives, .. } => {
                     boot_archives.clone()
@@ -463,7 +498,7 @@ impl Factory {
             .get(&name)
             .map(environment)
             .transpose()?;
-        let retained = self.boot_archives.get(&name);
+        let retained = self.boot_archives.get(&name).cloned();
         let missing = || format!("retained factory environment missing for {name}");
         match &mut self.inner {
             #[cfg(any(
@@ -471,10 +506,8 @@ impl Factory {
                 all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
             ))]
             FactoryKind::Pv(factory) => {
-                let bytes = match retained {
-                    Some(artifact) => {
-                        super::build::read_input(artifact).map_err(|error| error.to_string())?
-                    }
+                let bytes = match &retained {
+                    Some(boot) => super::boot::compose(boot).map_err(|error| error.to_string())?,
                     None => factory
                         .boot_archive_configured(
                             definition,
@@ -494,16 +527,19 @@ impl Factory {
             }
             // QEMU reads a retained boot archive in place, so the engine
             // never holds or rewrites its hundreds of MB.
-            FactoryKind::Tcg(factory) => match retained {
-                Some(artifact) => {
-                    // Checked as every input read is, but only QEMU reads it.
-                    super::build::open_input(artifact).map_err(|error| error.to_string())?;
-                    check_boot_memory(definition, artifact.length)?;
-                    factory.create_boot_archive_file(
-                        definition,
-                        Path::new(&artifact.artifact),
-                        artifact.length,
-                    )
+            FactoryKind::Tcg(factory) => match &retained {
+                Some(boot) => {
+                    check_boot_memory(definition, boot.composed.length)?;
+                    let path = match boot.segments.as_slice() {
+                        // Checked as every input read is, but only QEMU reads it.
+                        [whole] => {
+                            super::build::open_input(whole).map_err(|error| error.to_string())?;
+                            Path::new(&whole.artifact).to_owned()
+                        }
+                        _ => compose_file(&mut self.composed, &self.scratch, boot)
+                            .map_err(|error| error.to_string())?,
+                    };
+                    factory.create_boot_archive_file(definition, &path, boot.composed.length)
                 }
                 None => {
                     let bytes = factory

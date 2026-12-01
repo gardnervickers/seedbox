@@ -53,7 +53,7 @@ impl PreparedBootCache {
             .collect();
         Ok(ContentDigest::of(&serde_json::to_vec(
             &serde_json::json!({
-                "kind": "prepared-oci-boot-v1",
+                "kind": "prepared-oci-boot-v2",
                 "runtime": self.runtime,
                 "tcg": self.tcg,
                 "filesystem": request.filesystem,
@@ -70,8 +70,9 @@ impl PreparedBootCache {
         )?))
     }
 
-    /// Return complete boot/view digests, rendering only on a miss. Callers must
-    /// still validate the runtime and size the boot against machine RAM on hits.
+    /// Return the boot segment manifest and view digests, rendering only on a
+    /// miss. Callers must still validate the runtime and size the boot against
+    /// machine RAM on hits.
     pub fn prepare<'a>(
         &self,
         request: OciBoot<'a>,
@@ -82,6 +83,14 @@ impl PreparedBootCache {
         if let Some(boot) = store.record(&key).and_then(|record| {
             let boot: RetainedBoot = serde_json::from_slice(&store.read(&record).ok()?).ok()?;
             store.verify(&boot.archive).ok()?;
+            for segment in super::super::boot::stored(store, &boot.archive)
+                .ok()?
+                .segments
+            {
+                store
+                    .verify(&ContentDigest::try_from(segment.sha256).ok()?)
+                    .ok()?;
+            }
             store.verify(&boot.filesystem).ok()?;
             Some(boot)
         }) {
@@ -93,7 +102,7 @@ impl PreparedBootCache {
         let boot = render(request, store)?;
         store.verify(&boot.filesystem)?;
         let boot = RetainedBoot {
-            archive: store.put(&boot.bytes)?,
+            archive: super::super::boot::put_segments(store, &boot.segments.parts())?,
             filesystem: boot.filesystem,
         };
         let record = store.put(&serde_json::to_vec(&boot)?)?;

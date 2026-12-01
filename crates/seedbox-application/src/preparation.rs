@@ -156,7 +156,11 @@ impl OciPreparer {
                 filesystem,
             );
             let memory_mb = service.memory_mb.unwrap_or(simulation.machine.memory_mb);
-            validate_archive_memory(name, memory_mb, store.size(&archive)?)?;
+            validate_archive_memory(
+                name,
+                memory_mb,
+                seedbox_driver_execution::driver_world::preparation::boot_length(store, &archive)?,
+            )?;
 
             context.check()?;
 

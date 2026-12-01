@@ -56,6 +56,67 @@ impl Artifact {
     }
 }
 
+/// A machine's complete Linux boot archive: segments whose concatenation it
+/// boots, one after another, and the identity of that concatenation.
+// The composed bytes are not a stored object: an object field would make
+// capture and export look for one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootArchive {
+    /// What the definition's `bootArchive` names: a segment manifest, or a
+    /// complete archive supplied whole, which is then its only segment.
+    pub manifest: Artifact,
+    /// In boot order.
+    pub segments: Vec<Artifact>,
+    pub composed: Composed,
+}
+/// SHA-256 and length of bytes composed from other artifacts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Composed {
+    pub sha256: String,
+    pub length: u64,
+}
+/// Most segments one boot archive may have.
+pub const MAX_BOOT_SEGMENTS: usize = 16;
+impl BootArchive {
+    /// A complete archive supplied whole: its own manifest and only segment.
+    pub fn whole(archive: Artifact) -> Self {
+        Self {
+            composed: Composed {
+                sha256: archive.sha256.clone(),
+                length: archive.length,
+            },
+            segments: vec![archive.clone()],
+            manifest: archive,
+        }
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        self.manifest.validate()?;
+        if self.segments.is_empty() || self.segments.len() > MAX_BOOT_SEGMENTS {
+            return Err("boot archive segment count out of range".into());
+        }
+        let mut length = 0u64;
+        for segment in &self.segments {
+            segment.validate()?;
+            length = length
+                .checked_add(segment.length)
+                .ok_or("boot archive length overflow")?;
+        }
+        if length != self.composed.length
+            || self.composed.sha256.len() != 64
+            || !self
+                .composed
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("boot archive composed identity differs from its segments".into());
+        }
+        Ok(())
+    }
+}
+
 /// Exact bootstrap authority for stateless future machine factories. A worker
 /// executable/runtime closure is retained independently of native state bodies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +138,7 @@ pub enum Inventory {
         /// Complete Linux boot bytes override paired application packaging.
         /// Missing in older retained worlds; those import the current boot.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        boot_archives: BTreeMap<String, Artifact>,
+        boot_archives: BTreeMap<String, BootArchive>,
         #[serde(rename = "blocks_per_progress_call")]
         progress_budget: seedbox_spec::progress::ProgressBudget,
         epoch_seconds: u32,
@@ -98,7 +159,7 @@ pub enum Inventory {
         environments: BTreeMap<String, Environment>,
         /// Complete boot authority, retained for initial and future machines.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        boot_archives: BTreeMap<String, Artifact>,
+        boot_archives: BTreeMap<String, BootArchive>,
         epoch_seconds: u32,
     },
 }
@@ -139,7 +200,10 @@ impl Inventory {
         let boots = match self {
             Self::Pv { boot_archives, .. } | Self::Tcg { boot_archives, .. } => boot_archives,
         };
-        artifacts.extend(boots.values());
+        for boot in boots.values() {
+            artifacts.push(&boot.manifest);
+            artifacts.extend(&boot.segments);
+        }
         artifacts.extend(formatter.iter());
         for environment in environments.values() {
             artifacts.extend(environment.configs.values());
@@ -158,6 +222,10 @@ impl Inventory {
     pub fn validate(&self) -> Result<(), String> {
         for artifact in self.artifacts() {
             artifact.validate()?;
+        }
+        let (Self::Pv { boot_archives, .. } | Self::Tcg { boot_archives, .. }) = self;
+        for boot in boot_archives.values() {
+            boot.validate()?;
         }
         Ok(())
     }
