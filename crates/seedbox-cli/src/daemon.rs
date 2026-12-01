@@ -294,6 +294,14 @@ fn serve_inner(
     let scratch = session_directory(&root)?;
     let session = scratch.path().to_path_buf();
     let store = session_store(&root, &session)?;
+    // Only a server writes the cache, and this one holds the lock: any
+    // unfinished write there is a dead server's.
+    if let Err(error) = store.remove_unfinished_writes() {
+        eprintln!(
+            "cache cleanup {}: {error}; unfinished writes kept",
+            root.join("cache").display()
+        );
+    }
     let manager = Arc::new(Manager::new(catalogue));
     let execution = Arc::new(
         ExecutionService::new(

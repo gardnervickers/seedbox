@@ -589,6 +589,35 @@ impl ContentStore {
         self.put_reader_observed(&mut file, true, owned, progress)
     }
 
+    /// Remove the files a dead writer left in the store's object and record
+    /// directories: a put or record write that never reached its rename
+    /// leaves a `.tmp*` file. Only digest-named objects, records and those
+    /// temporary files are written there, and nothing else is touched.
+    /// Callers own the store exclusively, as a server does under its lock, so
+    /// no live write can be removed. Returns the removed files' bytes.
+    pub fn remove_unfinished_writes(&self) -> Result<u64> {
+        let mut removed = 0;
+        for directory in [self.root.join("sha256"), self.root.join("records")] {
+            let entries = match fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let metadata = entry.metadata()?;
+                if !metadata.is_file() || !entry.file_name().as_encoded_bytes().starts_with(b".tmp")
+                {
+                    continue;
+                }
+                if remove_if_present(&entry.path())? {
+                    removed += metadata.len();
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     /// The object a named record points at, if the record exists and is
     /// well formed. Records name slow derivations, such as an exported image
     /// filesystem; the object they point at is verified when it is read.

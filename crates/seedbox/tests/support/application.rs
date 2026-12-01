@@ -316,6 +316,10 @@ pub fn with_server(
     let result = check(&cli, &directory, state);
     drop(server);
     if let Err(error) = result {
+        // The server has stopped and removed its session, so what is left is
+        // mostly the binary cache (about 0.4 GB), which says nothing about
+        // the failure.
+        let _ = fs::remove_dir_all(state.join("cache"));
         let retained = state_directory.keep();
         panic!(
             "{name}: {error}\nretained server state: {}",

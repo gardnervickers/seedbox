@@ -437,3 +437,47 @@ fn an_executable_is_copied_once_into_a_directory_while_unchanged() {
         (bytes.to_vec(), 0o500)
     );
 }
+
+/// A put or record write that died before its rename leaves a `.tmp*` file;
+/// the store's next exclusive owner removes those and nothing else.
+#[test]
+fn unfinished_writes_are_removed_and_everything_else_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("cache");
+    let store = ContentStore::new(&root);
+    let object = store.put(b"an object").unwrap();
+    let name = ContentDigest::of(b"a record");
+    store.set_record(&name, &object).unwrap();
+    let mut dead = Vec::new();
+    for sub in ["sha256", "records"] {
+        // As a writer killed between writing and renaming leaves it.
+        let mut temp = tempfile::NamedTempFile::new_in(root.join(sub)).unwrap();
+        std::io::Write::write_all(&mut temp, b"half written").unwrap();
+        let (_, path) = temp.keep().unwrap();
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".tmp"));
+        dead.push(path);
+    }
+    let foreign = root.join("sha256/notes.txt");
+    fs::write(&foreign, b"not the store's").unwrap();
+    let directory_named_like_a_temp = root.join("records/.tmp-directory");
+    fs::create_dir(&directory_named_like_a_temp).unwrap();
+    let elsewhere = root.join(".tmp-at-the-root");
+    fs::write(&elsewhere, b"outside the object directories").unwrap();
+    assert_eq!(store.remove_unfinished_writes().unwrap(), 2 * 12);
+    for path in &dead {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    for kept in [&foreign, &directory_named_like_a_temp, &elsewhere] {
+        assert!(kept.exists(), "{}", kept.display());
+    }
+    assert_eq!(store.read(&object).unwrap(), b"an object");
+    assert_eq!(store.record(&name), Some(object));
+    assert_eq!(store.remove_unfinished_writes().unwrap(), 0);
+    // A store that never wrote anything has nothing to remove.
+    let empty = ContentStore::new(directory.path().join("empty"));
+    assert_eq!(empty.remove_unfinished_writes().unwrap(), 0);
+}

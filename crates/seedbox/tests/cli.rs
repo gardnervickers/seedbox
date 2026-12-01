@@ -1517,3 +1517,59 @@ fn a_definition_whose_checkpoint_state_was_reclaimed_fails_at_submission() {
         serde_json::json!([])
     );
 }
+
+/// Starting a server removes the unfinished cache writes a dead server left,
+/// and nothing else in its state directory.
+#[test]
+fn server_start_removes_a_dead_servers_unfinished_cache_writes() {
+    // A short state path keeps the server socket within the platform limit.
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    let state = root.join("state");
+    let cache = state.join("cache");
+    use seedbox_application::store::ContentDigest;
+    use std::os::unix::fs::DirBuilderExt;
+    let object = ContentDigest::of(b"an object");
+    for directory in ["sha256", "records"] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(cache.join(directory))
+            .unwrap();
+    }
+    fs::write(cache.join("sha256").join(object.hex()), b"an object").unwrap();
+    let dead = [
+        cache.join("sha256/.tmpA1b2C3"),
+        cache.join("records/.tmpD4e5F6"),
+    ];
+    for path in &dead {
+        fs::write(path, b"half written").unwrap();
+    }
+    let kept = [
+        cache.join("sha256").join(object.hex()),
+        cache.join("sha256/notes"),
+        state.join("findings.seedbox"),
+    ];
+    for path in &kept[1..] {
+        fs::write(path, b"not the cache's").unwrap();
+    }
+    let started = Command::new(env!("CARGO_BIN_EXE_seedbox"))
+        .args(["server", "start"])
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .env("SEEDBOX_STATE", &state)
+        .env("SEEDBOX_ASSET_DIR", root.join("assets"))
+        .env("PATH", "")
+        .guarded_output()
+        .unwrap();
+    assert!(started.status.success(), "{}", stderr(&started));
+    let _server = ServerCleanup(state.join("server.sock"));
+    for path in &dead {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    for path in &kept {
+        assert!(path.exists(), "{}", path.display());
+    }
+}
