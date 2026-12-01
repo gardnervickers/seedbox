@@ -1427,7 +1427,7 @@ lost: property sequence 5 where 3 was next (n1 session 2 seq 5)
 
 #[test]
 fn a_definition_whose_checkpoint_state_was_reclaimed_fails_at_submission() {
-    use seedbox_api::{InputSource, Simulation};
+    use seedbox_api::Simulation;
     // A short state path keeps the server socket within the platform limit.
     let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let root = root.path();
@@ -1445,33 +1445,7 @@ fn a_definition_whose_checkpoint_state_was_reclaimed_fails_at_submission() {
             .guarded_output()
             .unwrap()
     };
-    // A checkpoint file, written without hardware.
-    let source = seedbox_application::store::ContentStore::new(root.join("source-cache"));
-    source.put(b"catalogue-only-binary").unwrap();
-    let InputSource::Resolved { definition } =
-        seedbox_server::test_support::resolved_request("file")
-            .spec
-            .inputs
-    else {
-        unreachable!()
-    };
-    let mut definition = *definition;
-    let ram = source.put(b"captured checkpoint RAM").unwrap();
-    definition.start = seedbox_spec::definition::Start::Checkpoint {
-        manifest: serde_json::json!({"state":{"world":{"input_program":{"inputs":[],"next":0,"admissions":[],"rejections":[]}}}, "ram":{"path":"asset:ram", "sha256":ram.hex()}}),
-        assets: std::collections::BTreeMap::from([(
-            "ram".into(),
-            seedbox_spec::definition::Asset(format!("sha256:{}", ram.hex())),
-        )]),
-    };
-    let file = root.join("capture.seedbox");
-    seedbox_artifacts::archive::export_checkpoint(
-        &definition,
-        &source,
-        &mut fs::File::create(&file).unwrap(),
-        &Default::default(),
-    )
-    .unwrap();
+    let file = checkpoint_file(root);
 
     let started = cli(&["server", "start"]);
     assert!(started.status.success(), "{}", stderr(&started));
@@ -1572,4 +1546,108 @@ fn server_start_removes_a_dead_servers_unfinished_cache_writes() {
     for path in &kept {
         assert!(path.exists(), "{}", path.display());
     }
+}
+
+/// A checkpoint file of a resolved definition, written without hardware.
+fn checkpoint_file(root: &Path) -> std::path::PathBuf {
+    use seedbox_api::InputSource;
+    let source = seedbox_application::store::ContentStore::new(root.join("source-cache"));
+    source.put(b"catalogue-only-binary").unwrap();
+    let InputSource::Resolved { definition } =
+        seedbox_server::test_support::resolved_request("file")
+            .spec
+            .inputs
+    else {
+        unreachable!()
+    };
+    let mut definition = *definition;
+    let ram = source.put(b"captured checkpoint RAM").unwrap();
+    definition.start = seedbox_spec::definition::Start::Checkpoint {
+        manifest: serde_json::json!({"state":{"world":{"input_program":{"inputs":[],"next":0,"admissions":[],"rejections":[]}}}, "ram":{"path":"asset:ram", "sha256":ram.hex()}}),
+        assets: std::collections::BTreeMap::from([(
+            "ram".into(),
+            seedbox_spec::definition::Asset(format!("sha256:{}", ram.hex())),
+        )]),
+    };
+    let file = root.join("capture.seedbox");
+    seedbox_artifacts::archive::export_checkpoint(
+        &definition,
+        &source,
+        &mut fs::File::create(&file).unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    file
+}
+
+/// Checkpoint state a run imported is owned by the server's session: a
+/// killed server leaves it there, and the next start removes it with the
+/// session, so nothing it owned reaches the cache.
+#[test]
+fn a_killed_servers_imported_state_goes_with_its_session() {
+    use seedbox_api::Simulation;
+    use seedbox_application::store::ContentDigest;
+    use std::os::fd::AsRawFd;
+    // A short state path keeps the server socket within the platform limit.
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    let state = root.join("state");
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_seedbox"))
+            .args(args)
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .env("SEEDBOX_STATE", &state)
+            .env("SEEDBOX_ASSET_DIR", root.join("assets"))
+            .env("PATH", "")
+            .guarded_output()
+            .unwrap()
+    };
+    let owned = |ram: &ContentDigest| -> Vec<std::path::PathBuf> {
+        fs::read_dir(state.join("sessions"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("owned/sha256").join(ram.hex()))
+            .filter(|path| path.exists())
+            .collect()
+    };
+    let file = checkpoint_file(root);
+    let ram = ContentDigest::of(b"captured checkpoint RAM");
+    let cached = state.join("cache/sha256").join(ram.hex());
+    let started = cli(&["server", "start"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    let socket = state.join("server.sock");
+    let _server = ServerCleanup(socket.clone());
+    let run = cli(&["run", file.to_str().unwrap(), "--json"]);
+    let _: Simulation =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|e| panic!("{e}: {}", stderr(&run)));
+    assert_eq!(owned(&ram).len(), 1);
+    assert!(!cached.exists());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = seedbox_client::Client::connect_to(&socket).unwrap();
+    let pid = runtime.block_on(client.info()).unwrap().process_id as i32;
+    // SAFETY: this server answered on the socket inside this test's private HOME.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let lock = fs::File::open(state.join("server.lock")).unwrap();
+    seedbox_test_time::HangGuard::new(
+        "a killed server releases its state lock",
+        std::time::Duration::from_secs(30),
+    )
+    .wait_for(|| {
+        // SAFETY: the descriptor is open for the call.
+        (unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(())
+    })
+    .unwrap();
+    drop(lock);
+    assert_eq!(owned(&ram).len(), 1, "killed, the server removed nothing");
+
+    let started = cli(&["server", "start"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert!(owned(&ram).is_empty());
+    assert!(!cached.exists());
 }
