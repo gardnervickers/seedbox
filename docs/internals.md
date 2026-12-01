@@ -140,6 +140,16 @@ length, times) has changed since it last did, and remembers a file only once its
 last change is two seconds older than the hash: every change sets ctime to the current
 time, which no call can set back ([settled files](../crates/seedbox-driver-execution/src/settled.rs)).
 
+## Boot segments
+
+A machine's initramfs is three newc archives one after another
+([`BootSegments`](../crates/seedbox-machine/src/application.rs)): the machine's
+recipe, setup and clock; the engine's init, formatter and protected runtime; and the
+image's `rootfs`. Linux unpacks each in turn; a trailer ends its hard-link table, so
+no link crosses segments. The runtime segment names `/seedbox` again, which Linux
+keeps, applying the same owner and mode. Machines of one image and engine share the
+last two segments byte for byte.
+
 ## PV round execution
 
 Every machine runs on the thread that steps the Driver. A TCG world runs its

@@ -523,7 +523,8 @@ impl BootFactory for TestBoot {
         environment.configs = request.configs.clone();
         let bytes =
             application::boot_derived_configured(&application, &self.bootstrap, &environment, None)
-                .map_err(|error| Error::Integrity(error.to_string()))?;
+                .map_err(|error| Error::Integrity(error.to_string()))?
+                .concat();
         Ok(BootArchive {
             bytes,
             filesystem: request.filesystem,

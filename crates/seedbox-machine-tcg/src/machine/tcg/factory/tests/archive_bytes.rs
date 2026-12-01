@@ -35,7 +35,8 @@ fn pure_configured_assembly_is_exact_creation_input_and_does_not_gate_ram_sizing
     definition.resources.memory_bytes = 1;
     let expected = factory
         .boot_archive_configured(&definition, &environment)
-        .unwrap();
+        .unwrap()
+        .concat();
     assert!(
         expected.len() > 16 << 20,
         "referenced config data is not a metadata-envelope quota"
@@ -47,7 +48,8 @@ fn pure_configured_assembly_is_exact_creation_input_and_does_not_gate_ram_sizing
     assert_eq!(
         factory
             .boot_archive_configured(&definition, &environment)
-            .unwrap(),
+            .unwrap()
+            .concat(),
         expected
     );
     let machine = factory
