@@ -292,8 +292,13 @@ fn cold_driver_factory(backend: seedbox_spec::backend::CpuBackend) {
         ContentDigest::of(&fs::read(selected.guest_assets.join("kernel")).unwrap()).hex()
     );
     assert_eq!(
-        boot_archives["oracle"].sha256,
+        boot_archives["oracle"].manifest.sha256,
         inputs.guests["oracle"].hex()
+    );
+    // Both machines run one image: they share its runtime and image segments.
+    assert_eq!(
+        boot_archives["oracle"].segments[1..],
+        boot_archives["side"].segments[1..]
     );
     assert_eq!(environments["oracle"].named_volumes[0].name, "data");
     assert_eq!(environments["oracle"].anonymous_volumes, vec!["/scratch"]);
