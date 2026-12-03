@@ -144,11 +144,12 @@ time, which no call can set back ([settled files](../crates/seedbox-driver-execu
 
 A machine's initramfs is three newc archives one after another
 ([`BootSegments`](../crates/seedbox-machine/src/application.rs)): the machine's
-recipe, setup and clock; the engine's init, formatter and protected runtime; and the
-image's `rootfs`. Linux unpacks each in turn; a trailer ends its hard-link table, so
-no link crosses segments. The runtime segment names `/seedbox` again, which Linux
-keeps, applying the same owner and mode. Machines of one image and engine share the
-last two segments byte for byte, and the store keeps each once.
+recipe, setup and clock; the engine's init, protected runtime and, for a machine with
+named volumes, formatter; and the image's `rootfs`. Linux unpacks each in turn; a
+trailer ends its hard-link table, so no link crosses segments. The runtime segment
+names `/seedbox` again, which Linux keeps, applying the same owner and mode. Machines
+of one image share the image segment byte for byte, machines of one engine with the
+same need for a formatter share the runtime segment, and the store keeps each once.
 
 A prepared machine's `bootArchive` names a small manifest: the segment digests and
 lengths in order, and the digest and length of their concatenation
