@@ -1,11 +1,10 @@
 # Breakpoints
 
 Breakpoints let a program hand control to the oracle at a point it chooses. A
-breakpoint only suspends a machine; the oracle decides what to do. They will
-replace the oracle's triggers (`arm_trigger`, `cancel_trigger`), which weld a
-watch to one fault and report nothing back. Write-to-file breakpoints and
-`break_on_block_request` work on PV today; removing triggers is still to come
-(see [Order of work](#order-of-work)).
+breakpoint only suspends a machine; the oracle decides what to do. To act when
+a program reaches a point, the program writes a breakpoint there and the oracle
+applies the fault in its handler. Write-to-file breakpoints and
+`break_on_block_request` work on PV.
 
 ## The model
 
@@ -41,12 +40,14 @@ device is absent, so instrumented code checks for it once and skips the write.
 
 ## Hits
 
-Each hit has a `break_id`, a `source` (`program` or `block_request`), its
+Each hit has a `break_id`, a `source` (`program`, `block_request` or
+[`host`](#hits-from-the-host)), its
 `name`, the `machine` and its `boot`, and `at_ns`, the projected simulation
-time of the hit. A hit becomes visible to the oracle after the round that
-contains it commits. Hits are numbered in committed order, not in the order
-workers reply, and `wait_break` returns the oldest one not yet returned. Hits
-appear as `break_hit` and `break_ended` events.
+time of the hit. Hits are numbered by time, and hits of one instant by
+machine, never in the order workers reply or rounds end. The oracle learns of
+a hit one network latency after it: `wait_break` returns the oldest one not
+yet returned, and a parked `wait_break` returns it then. Hits appear as
+`break_hit` and `break_ended` events.
 
 A hit ends in one of these ways, recorded on its `break_ended` event:
 
@@ -58,9 +59,9 @@ A hit is bound to its machine's boot and suspension. `resume_break` for a hit
 that has already ended is refused with `invalid_state`, so it can never resume
 a later boot.
 
-When the oracle exits, the run finishes as it does today. Suspended machines
-are not resumed and run no further guest work; their hits end with
-`run_ended`.
+When the oracle exits, the run finishes one network latency later. Suspended
+machines are not resumed and run no further guest work; their hits end with
+`run_ended` then.
 
 ## Oracle calls
 
@@ -72,7 +73,8 @@ are not resumed and run no further guest work; their hits end with
 | `break_on_block_request` | `target`, `request`, `nth` | One-shot: holds the target's `nth` disk request of kind `request` (`read`, `write`, `flush`, `any`) unwritten and suspends the machine there. Its hit is named `block_request` and also carries `request` and `nth`; see [faults](faults.md#breakpoint-on-a-block-request). |
 
 `wait_break` parks in Driver state the way `sleep` does. It never blocks the
-Driver thread, and its timeout counts from the commit that admitted it.
+Driver thread, and its timeout counts from its admission, one network latency
+after the call (or one control latency with a controller).
 `inspect` lists each live hit under `breaks`.
 
 The libraries wrap this in `on_break(name, handler)`, in Python's `World` and
@@ -92,12 +94,31 @@ def crash_new_leader(world, hit):
 world.on_break("leader-elected", crash_new_leader)
 ```
 
+### Hits from the host
+
+A host that drives the Driver itself can hit a declared name with
+`Barrier::host_break(name)`. The oracle receives the hit from `wait_break`
+like any other, in break ID order with machine hits, with `source` `host` and
+no `machine` or `boot`. It suspends nothing and ends when `wait_break` returns
+it, so `resume_break` refuses its ID with `invalid_state` and the libraries'
+`on_break` loop resumes nothing after its handler. It publishes no
+`break_hit` or `break_ended` event.
+
+An undeclared name queues nothing, and the call says so. A host hit waiting
+for a `wait_break` is checkpoint state and does not prevent a checkpoint; one
+nobody waited for ends silently with the run.
+
+Its use is a run whose faults the host applies: the oracle cannot know when
+they are over, and a deadline fixed at its launch is restored with every
+checkpoint. `seedbox-oracle`'s `patterns::HostFinish` is a nemesis that
+applies nothing and returns when the host hits `finish`.
+
 ### Several oracle connections
 
 The guest oracle relay accepts up to 8 connections. Each connection is a
 session, with at most one request in flight, so a connection's calls stay
 sequential. Replies are correlated by session and request ID. The Driver admits
-calls from different sessions in committed order, as it does for calls from
+calls from different sessions in output order, as it does for calls from
 different machines.
 
 Two schedules deadlock, and both are oracle bugs: a handler that waits for
@@ -149,29 +170,3 @@ Symbol breakpoints (`module!symbol`) are a later addition. They would go
 through the DynamoRIO client, which already sees every block before it runs,
 so they need no hypervisor debug registers. Their hits would have the same
 shape.
-
-## What is removed
-
-Triggers are removed entirely, with no compatibility path:
-
-- `arm_trigger`, `cancel_trigger` and `inspect().triggers`
-- `oracle/triggers.rs`, `oracle/service/trigger.rs`, and the console marker
-  feed in `driver/control.rs`
-- `TriggerArmed`, `TriggerResolved`, `TriggerResult`, `FaultOrigin::Trigger`
-  and `AdmissionMode::Trigger`
-- `trigger_marker` and the `TriggerBoundary`/`TriggerFinalize` control events
-- in Python: `arm_console_stop`, `arm_console_partition`, `trigger_partition`,
-  `cancel_trigger` and `Trigger`
-- the console-trigger acceptance workload
-  (`harness/acceptance/workloads/triggers.yaml`) and its driver tests
-
-A console marker becomes an explicit breakpoint written by the program. A
-fault the oracle used to arm ahead of time, it now applies in its handler.
-
-## Order of work
-
-1. Done: several oracle connections.
-2. Done: write-to-file breakpoints, end to end on PV.
-3. Done: `break_on_block_request`, with the held request's in-order
-   continuation on resume.
-4. Remove triggers.

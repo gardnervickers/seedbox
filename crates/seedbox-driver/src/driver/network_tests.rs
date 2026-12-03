@@ -2,7 +2,12 @@
 use super::fixture::{auto_key, definition};
 use super::*;
 use crate::definition::{MacAddress, NetworkInterface};
-use std::sync::Mutex;
+use seedbox_machine::host::doorbell::{Coordinator, Doorbell, Ringer};
+use seedbox_machine::host::idle::{Idle, SpinThenSleep};
+use seedbox_machine::machine::SplitRun;
+use std::os::fd::AsRawFd;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{atomic::AtomicBool, Mutex};
 
 fn at(n: u64) -> Timestamp {
     Timestamp::from_nanos(n)
@@ -22,6 +27,10 @@ fn frame(to: [u8; 6], tag: u8) -> Vec<u8> {
 struct Log {
     /// (machine, start, upto) of every run, in machine time.
     runs: Vec<(usize, u64, u64)>,
+    /// Machine identities as the coordinator collects completed split runs.
+    finishes: Vec<usize>,
+    /// How the Driver waited for each held run, in order.
+    waits: Vec<Waited>,
     /// (machine, offered machine time, tag) of every accepted frame.
     received: Vec<(usize, u64, u8)>,
     /// (machine, offered machine time, bytes) of every accepted frame.
@@ -29,6 +38,20 @@ struct Log {
     /// (machine, offered machine time, payload) of every control reply.
     replies: Vec<(usize, u64, Vec<u8>)>,
 }
+
+/// One step of the Driver's wait for a [`Spec::held`] run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waited {
+    /// Asked whether the run had stopped.
+    Scanned(usize),
+    /// Named the run to a park on the doorbell.
+    Watched(usize),
+    /// Entered its finish.
+    Finished(usize),
+}
+
+/// The doorbell as another Driver holds it, until a held run lets it go.
+type Release = Arc<Mutex<Option<Coordinator<'static>>>>;
 
 /// Emits scripted outputs at machine times, optionally replying to every
 /// frame one nanosecond later (`echo`) or in the accepting run (`answer`).
@@ -41,6 +64,43 @@ struct Net {
     exited: bool,
     reached: u64,
     log: Arc<Mutex<Log>>,
+    /// Report [`Machine::split_run`]: the run executes in `start` and is held
+    /// as in flight until `finish`, ready only on every third poll.
+    split: bool,
+    flight: Option<Result<StopReason, std::io::Error>>,
+    polls: u32,
+    bell: Option<Bell>,
+    /// Never report ready, so that only a `finish` the Driver sleeps in ends
+    /// the run; record how the Driver waits; and once it has looked at two
+    /// such runs, release the doorbell.
+    held: Option<Release>,
+}
+
+struct Bell {
+    ringer: Arc<Ringer>,
+    back: Arc<AtomicBool>,
+    ticket: Arc<std::sync::atomic::AtomicU64>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// The executor's exit descriptor; its write end stays open.
+    exit: (std::io::PipeReader, std::io::PipeWriter),
+    /// Come back only once the Driver sleeps in a park that names the run.
+    parked: bool,
+    doorbell: &'static Doorbell,
+}
+impl Bell {
+    /// On `doorbell`, or else the process's.
+    fn new(doorbell: Option<&'static Doorbell>, parked: bool) -> Self {
+        let doorbell = doorbell.unwrap_or_else(|| Doorbell::process().expect("process doorbell"));
+        Self {
+            ringer: Arc::new(doorbell.ringer().unwrap()),
+            back: Arc::new(AtomicBool::new(false)),
+            ticket: Default::default(),
+            thread: None,
+            exit: std::io::pipe().unwrap(),
+            parked,
+            doorbell,
+        }
+    }
 }
 
 impl Machine for Net {
@@ -125,8 +185,92 @@ impl Machine for Net {
         })
     }
 
+    fn split_run(&mut self) -> Option<&mut dyn SplitRun<(), Self::Error>> {
+        self.split.then_some(self)
+    }
+
     fn snapshot(&mut self) -> Result<(), Self::Error> {
         Ok(())
+    }
+}
+
+impl SplitRun<(), std::io::Error> for Net {
+    fn start(
+        &mut self,
+        context: &mut RunContext<'_, ()>,
+        upto: Timestamp,
+    ) -> Result<Option<StopReason>, std::io::Error> {
+        assert!(self.flight.is_none(), "one run in flight");
+        let result = self.run(context, upto);
+        self.flight = Some(result);
+        if let Some(bell) = &mut self.bell {
+            bell.back.store(false, SeqCst);
+            let (back, ringer) = (bell.back.clone(), bell.ringer.clone());
+            let ticket = bell.ticket.clone();
+            // The last park's ticket: this run's park names a later one.
+            let earlier = bell.parked.then(|| ticket.load(SeqCst));
+            let doorbell = bell.doorbell;
+            bell.thread = Some(std::thread::spawn(move || {
+                if let Some(earlier) = earlier {
+                    // Past its last look at the rings' word, the park can end
+                    // only by reading the ticket this ring pays.
+                    seedbox_test_time::HangGuard::new(
+                        "the Driver sleeps in a park that names its run in flight",
+                        Duration::from_secs(60),
+                    )
+                    .wait_for(|| {
+                        let named = ticket.load(SeqCst);
+                        (named != earlier && doorbell.sleeping() == named).then_some(())
+                    })
+                    .unwrap();
+                }
+                back.store(true, SeqCst);
+                ringer.ring(&ticket).unwrap();
+            }));
+        }
+        Ok(None)
+    }
+
+    fn ready(&mut self) -> bool {
+        if let Some(release) = &self.held {
+            let mut log = self.log.lock().unwrap();
+            log.waits.push(Waited::Scanned(self.id));
+            let other = |wait: &Waited| matches!(wait, Waited::Scanned(id) if *id != self.id);
+            if log.waits.iter().any(other) {
+                drop(release.lock().unwrap().take());
+            }
+            return false;
+        }
+        if let Some(bell) = &self.bell {
+            return bell.back.load(SeqCst);
+        }
+        self.polls += 1;
+        self.polls.is_multiple_of(3)
+    }
+
+    fn watch_reply(&mut self, ticket: u64) -> Option<std::os::fd::RawFd> {
+        if self.held.is_some() {
+            self.log
+                .lock()
+                .unwrap()
+                .waits
+                .push(Waited::Watched(self.id));
+        }
+        let bell = self.bell.as_ref()?;
+        bell.ticket.store(ticket, SeqCst);
+        self.flight.is_some().then(|| bell.exit.0.as_raw_fd())
+    }
+
+    fn finish(&mut self, _: &mut RunContext<'_, ()>) -> Result<StopReason, std::io::Error> {
+        if let Some(thread) = self.bell.as_mut().and_then(|bell| bell.thread.take()) {
+            thread.join().unwrap();
+        }
+        let mut log = self.log.lock().unwrap();
+        if self.held.is_some() {
+            log.waits.push(Waited::Finished(self.id));
+        }
+        log.finishes.push(self.id);
+        self.flight.take().expect("a run in flight")
     }
 }
 
@@ -138,6 +282,11 @@ struct Spec {
     busy: bool,
     echo: Option<[u8; 6]>,
     answer: Option<[u8; 6]>,
+    split: bool,
+    bell: bool,
+    parked: bool,
+    doorbell: Option<&'static Doorbell>,
+    held: Option<Release>,
 }
 fn spec(nic: Option<u8>) -> Spec {
     Spec {
@@ -146,9 +295,43 @@ fn spec(nic: Option<u8>) -> Spec {
         busy: false,
         echo: None,
         answer: None,
+        split: false,
+        bell: false,
+        parked: false,
+        doorbell: None,
+        held: None,
     }
 }
 impl Spec {
+    fn split(mut self) -> Self {
+        self.split = true;
+        self
+    }
+    /// Split, coming back on another thread that rings the doorbell.
+    fn bell(mut self) -> Self {
+        self.split = true;
+        self.bell = true;
+        self
+    }
+    /// As [`Spec::bell`], coming back only once the Driver sleeps in a park:
+    /// a Driver that waits any other way never sees the run stop. Every
+    /// machine of the world must split, so that the Driver has no inline run
+    /// left when it parks, and the Driver must hold the doorbell.
+    fn parked(mut self) -> Self {
+        self.parked = true;
+        self.bell()
+    }
+    /// Split, with a run that stops only when the Driver sleeps in its
+    /// finish, and that lets go of `release` once two such runs were scanned.
+    fn held(mut self, release: &Release) -> Self {
+        self.held = Some(release.clone());
+        self.split()
+    }
+    /// Ring `doorbell` in place of the process's.
+    fn on(mut self, doorbell: &'static Doorbell) -> Self {
+        self.doorbell = Some(doorbell);
+        self
+    }
     fn send(self, at: u64, bytes: Vec<u8>) -> Self {
         self.emit(at, Response::TransmitFrame { bytes })
     }
@@ -186,7 +369,6 @@ fn networked(index: usize, nic: Option<u8>) -> MachineDefinition {
 fn world(
     start: u64,
     quantum: u64,
-    workers: usize,
     config: NetworkConfig,
     specs: Vec<Spec>,
     spawnable: Vec<Spec>,
@@ -215,6 +397,11 @@ fn world(
                     exited: false,
                     reached: 0,
                     log: log.clone(),
+                    split: spec.split,
+                    flight: None,
+                    polls: 0,
+                    bell: spec.bell.then(|| Bell::new(spec.doorbell, spec.parked)),
+                    held: spec.held.clone(),
                 },
             )
         })
@@ -226,11 +413,10 @@ fn world(
     let spawnable: Vec<_> = definitions
         .map(crate::test_support::spawn_definition)
         .collect();
-    let driver = Driver::new(
+    let driver = Driver::new_seeded(
         at(start),
         Duration::from_nanos(quantum),
-        workers,
-        crate::rng::SeededRng::new(5),
+        5,
         || Ok(()),
         oracle,
         others,
@@ -246,7 +432,7 @@ fn world(
 }
 
 fn simple(quantum: u64, config: NetworkConfig, specs: Vec<Spec>) -> World {
-    world(0, quantum, 1, config, specs, Vec::new()).unwrap()
+    world(0, quantum, config, specs, Vec::new()).unwrap()
 }
 
 /// Step to `upto`, returning each barrier reached on the way.
@@ -305,43 +491,32 @@ fn blocked_networked_machines_jump_to_their_next_event() {
         .all(|&(_, start, _)| start == 0 || start >= 10_000 * MS));
 }
 
+/// Every runnable machine bounds a round by one floor after its start, with
+/// or without a network interface: whatever follows from its output, a frame
+/// or a control consequence, is due one floor after it (C1).
 #[test]
-fn runnable_attached_machines_bound_rounds_by_latency_but_unattached_do_not() {
-    let (mut driver, log) = simple(
-        10 * MS,
-        NetworkConfig::default(),
-        vec![spec(Some(1)).busy(), spec(Some(2))],
-    );
-    barriers(&mut driver, 5 * MS);
-    let runs: Vec<_> = log
-        .lock()
-        .unwrap()
-        .runs
-        .iter()
-        .filter(|run| run.0 == 0)
-        .map(|run| (run.1, run.2))
-        .collect();
-    assert_eq!(
-        runs,
-        (0..5).map(|n| (n * MS, (n + 1) * MS)).collect::<Vec<_>>()
-    );
-
-    let (mut driver, log) = simple(
-        10 * MS,
-        NetworkConfig::default(),
-        vec![spec(None).busy(), spec(Some(2))],
-    );
-    barriers(&mut driver, 5 * MS);
-    // Only the attached machine's initial runnable round is bounded.
-    let runs: Vec<_> = log
-        .lock()
-        .unwrap()
-        .runs
-        .iter()
-        .filter(|r| r.0 == 0)
-        .copied()
-        .collect();
-    assert_eq!(runs, [(0, 0, MS), (0, MS, 5 * MS)]);
+fn runnable_machines_bound_rounds_by_latency_attached_or_not() {
+    for attached in [Some(1), None] {
+        let (mut driver, log) = simple(
+            10 * MS,
+            NetworkConfig::default(),
+            vec![spec(attached).busy(), spec(Some(2))],
+        );
+        barriers(&mut driver, 5 * MS);
+        let runs: Vec<_> = log
+            .lock()
+            .unwrap()
+            .runs
+            .iter()
+            .filter(|run| run.0 == 0)
+            .map(|run| (run.1, run.2))
+            .collect();
+        assert_eq!(
+            runs,
+            (0..5).map(|n| (n * MS, (n + 1) * MS)).collect::<Vec<_>>(),
+            "attached {attached:?}"
+        );
+    }
 }
 
 #[test]
@@ -562,7 +737,6 @@ fn spawned_machines_join_the_network_and_host_additions_stay_unattached() {
     let (mut driver, log) = world(
         0,
         10 * MS,
-        1,
         NetworkConfig::default(),
         vec![spec(Some(1)).send(5 * MS, frame(mac(2), 9))],
         vec![spec(Some(2))],
@@ -598,6 +772,11 @@ fn spawned_machines_join_the_network_and_host_additions_stay_unattached() {
                     exited: false,
                     reached: 0,
                     log,
+                    split: false,
+                    flight: None,
+                    polls: 0,
+                    bell: None,
+                    held: None,
                 })
             })
         })
@@ -618,7 +797,6 @@ fn the_nameserver_answers_current_members_regardless_of_partitions() {
     let (mut driver, log) = world(
         0,
         10 * MS,
-        1,
         NetworkConfig::default(),
         vec![
             spec(Some(1))
@@ -704,7 +882,6 @@ fn duplicate_macs_are_rejected_before_the_factory_runs() {
     let result = Driver::<Net>::new(
         at(0),
         Duration::from_nanos(10),
-        1,
         crate::rng::SeededRng::new(0),
         || Ok(()),
         oracle,
@@ -725,7 +902,6 @@ fn duplicate_addresses_are_rejected_before_the_factory_runs() {
     let result = Driver::<Net>::new(
         at(0),
         Duration::from_nanos(10),
-        1,
         crate::rng::SeededRng::new(0),
         || Ok(()),
         networked(0, Some(1)),
@@ -754,7 +930,6 @@ fn definitions_cannot_claim_the_nameserver() {
         let result = Driver::<Net>::new(
             at(0),
             Duration::from_nanos(10),
-            1,
             crate::rng::SeededRng::new(0),
             || Ok(()),
             networked(0, Some(1)),
@@ -774,7 +949,6 @@ fn unrepresentable_arrivals_fail_with_time_overflow_and_bounds_may_overflow() {
     let (mut driver, _) = world(
         start,
         10,
-        1,
         NetworkConfig::default(),
         vec![spec(Some(1)).busy(), spec(Some(2))],
         Vec::new(),
@@ -787,7 +961,6 @@ fn unrepresentable_arrivals_fail_with_time_overflow_and_bounds_may_overflow() {
     let (mut driver, _) = world(
         start,
         10,
-        1,
         NetworkConfig::default(),
         vec![spec(Some(1)).send(start, frame(mac(2), 0)), spec(Some(2))],
         Vec::new(),
@@ -800,47 +973,35 @@ fn unrepresentable_arrivals_fail_with_time_overflow_and_bounds_may_overflow() {
 }
 
 #[test]
-fn worker_count_never_changes_network_results() {
-    let run = |workers| {
-        let config = NetworkConfig::new(
-            Duration::from_micros(100),
-            Duration::from_micros(50),
-            100_000,
-        )
-        .unwrap();
-        let (mut driver, log) = world(
-            0,
-            MS,
-            workers,
-            config,
-            vec![
-                spec(Some(1)).echo(mac(2)).send(0, frame(mac(2), 0)).busy(),
-                spec(Some(2)).echo([0xff; 6]),
-                spec(Some(3)).echo(mac(1)).send(10, frame([0xff; 6], 100)),
-            ],
-            Vec::new(),
-        )
-        .unwrap();
-        named(&mut driver, 2 * MS, "cut", partition(&[0], &[1]));
-        named(
-            &mut driver,
-            8 * MS,
-            "heal",
-            Action::Heal(HealTarget::Input(InputKey::new("cut").unwrap())),
-        );
-        barriers(&mut driver, 20 * MS);
-        let events = driver.drain_events();
-        let log = log.lock().unwrap();
-        // Workers append concurrently; each machine's own order is the evidence.
-        let mut received = log.received.clone();
-        received.sort_by_key(|r| r.0);
-        let mut runs = log.runs.clone();
-        runs.sort_by_key(|r| r.0);
-        (format!("{events:?}"), received, runs)
-    };
-    let one = run(1);
-    assert!(one.1.len() > 50, "traffic exercised: {}", one.1.len());
-    assert_eq!(one, run(4));
+fn partitioned_echo_traffic_flows_before_and_after_the_heal() {
+    let config = NetworkConfig::new(
+        Duration::from_micros(100),
+        Duration::from_micros(50),
+        100_000,
+    )
+    .unwrap();
+    let (mut driver, log) = world(
+        0,
+        MS,
+        config,
+        vec![
+            spec(Some(1)).echo(mac(2)).send(0, frame(mac(2), 0)).busy(),
+            spec(Some(2)).echo([0xff; 6]),
+            spec(Some(3)).echo(mac(1)).send(10, frame([0xff; 6], 100)),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    named(&mut driver, 2 * MS, "cut", partition(&[0], &[1]));
+    named(
+        &mut driver,
+        8 * MS,
+        "heal",
+        Action::Heal(HealTarget::Input(InputKey::new("cut").unwrap())),
+    );
+    barriers(&mut driver, 20 * MS);
+    let received = log.lock().unwrap().received.len();
+    assert!(received > 50, "traffic exercised: {received}");
 }
 
 fn partition(left: &[usize], right: &[usize]) -> Action {
@@ -1029,7 +1190,6 @@ fn partition_membership_is_rejected_before_allocation() {
     let (mut driver, _) = world(
         0,
         10 * MS,
-        1,
         NetworkConfig::default(),
         vec![spec(Some(1)), spec(Some(2)), spec(None)],
         vec![spec(Some(4))],
@@ -1194,101 +1354,6 @@ fn guest_partition_calls_reply_with_handles_and_cut_links_through_the_driver() {
 }
 
 #[test]
-fn triggered_partitions_arm_without_a_target_and_cut_after_firing() {
-    let arm = |request, right: &[&str]| {
-        control(
-            request,
-            serde_json::json!({
-                "op": "arm_trigger",
-                "source": { "machine": "fixture-1" },
-                "marker": [7],
-                "match_timeout_ns": 10 * MS,
-                "fault": {
-                    "action": "partition",
-                    "left": members(&["fixture-1"]),
-                    "right": members(right),
-                },
-            }),
-        )
-    };
-    let (mut driver, log) = simple(
-        20 * MS,
-        NetworkConfig::default(),
-        vec![
-            spec(Some(1))
-                .emit(MS, arm(1, &["fixture-3"]))
-                .emit(MS, arm(2, &["fixture-2"]))
-                .emit(MS, control(3, serde_json::json!({"op":"inspect"})))
-                .emit(7 * MS, control(4, serde_json::json!({"op":"inspect"}))),
-            spec(Some(2))
-                .send(2 * MS, frame(mac(3), 1))
-                .emit(
-                    3 * MS,
-                    Response::ApplicationOutput {
-                        stream: crate::pv::Stream::Stdout,
-                        bytes: vec![7],
-                    },
-                )
-                .send(6 * MS, frame(mac(3), 2)),
-            spec(Some(3)),
-            spec(None),
-        ],
-    );
-    barriers(&mut driver, 20 * MS);
-    let replies = replies(&log);
-    // An unattached member is refused without consuming a trigger ID.
-    assert_eq!(replies[0]["error"]["code"], "invalid_request");
-    assert_eq!(replies[1]["result"], serde_json::json!({"trigger_id":1}));
-    // The frame before the match arrives; the one after the fired cut does not.
-    assert_eq!(received(&log), [(2, 3 * MS, 1)]);
-    let events = driver.drain_events();
-    assert!(events.iter().any(|e| matches!(
-        e.kind,
-        EventKind::TriggerArmed {
-            trigger: 1,
-            source: MachineId(1),
-            target: None,
-            ..
-        }
-    )));
-    let admitted = events
-        .iter()
-        .find_map(|e| match &e.kind {
-            EventKind::FaultAdmitted(r) if r.origin == FaultOrigin::Trigger { trigger: 1 } => {
-                Some(r.clone())
-            }
-            _ => None,
-        })
-        .expect("the fired trigger admits its partition");
-    assert_eq!(admitted.action, FaultAction::Partition);
-    assert_eq!(
-        admitted.target,
-        FaultTarget::Links {
-            left: vec![MachineId(1)],
-            right: vec![MachineId(2)]
-        }
-    );
-    let armed = &replies[2]["result"]["triggers"][0];
-    assert_eq!(armed["status"], "armed");
-    assert!(armed.get("handle").is_none());
-    assert!(replies[2]["result"]["active_handles"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    let fired = &replies[3]["result"]["triggers"][0];
-    assert_eq!(fired["status"], "fired");
-    assert_eq!(fired["fault_id"], admitted.fault.get());
-    assert_eq!(
-        fired["handle"],
-        admitted.handle.as_ref().unwrap().to_string()
-    );
-    assert_eq!(
-        replies[3]["result"]["active_handles"],
-        serde_json::json!([fired["handle"]])
-    );
-}
-
-#[test]
 fn round_end_transmissions_route_before_a_same_time_partition_but_admission_answers_after() {
     const T: u64 = 2 * MS;
     let run = |cut: bool| {
@@ -1385,49 +1450,43 @@ fn down_members_can_be_partitioned_and_stay_cut_after_reboot() {
 
 #[test]
 fn machines_run_whole_windows_and_take_frames_at_their_arrival() {
-    let mut seen = Vec::new();
-    for workers in [1, 3] {
-        let (mut driver, log) = world(
-            0,
-            MS,
-            workers,
-            NetworkConfig::default(),
-            vec![
-                spec(Some(1)).busy().send(MS / 10, frame(mac(2), 7)),
-                spec(Some(2)),
-                spec(Some(3)).busy(),
-            ],
-            Vec::new(),
-        )
-        .unwrap();
-        // The frame arrives inside the second window: the round does not end
-        // there, the receiver takes it at its arrival and the others run
-        // the whole window in one run.
-        assert_eq!(
-            barriers(&mut driver, 2 * MS),
-            [
-                StepOutcome::BarrierReached { at: at(MS) },
-                StepOutcome::BarrierReached { at: at(2 * MS) },
-            ]
-        );
-        let log = log.lock().unwrap();
-        assert_eq!(log.received, [(1, MS + MS / 10, 7)]);
-        let mut runs = log.runs.clone();
-        runs.sort();
-        assert_eq!(
-            runs,
-            [
-                (0, 0, MS),
-                (0, MS, 2 * MS),
-                (1, 0, MS),
-                (1, MS + MS / 10, 2 * MS),
-                (2, 0, MS),
-                (2, MS, 2 * MS),
-            ]
-        );
-        seen.push((log.received.clone(), runs));
-    }
-    assert_eq!(seen[0], seen[1]);
+    let (mut driver, log) = world(
+        0,
+        MS,
+        NetworkConfig::default(),
+        vec![
+            spec(Some(1)).busy().send(MS / 10, frame(mac(2), 7)),
+            spec(Some(2)),
+            spec(Some(3)).busy(),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    // The frame arrives inside the second window: the round does not end
+    // there, the receiver takes it at its arrival and the others run
+    // the whole window in one run.
+    assert_eq!(
+        barriers(&mut driver, 2 * MS),
+        [
+            StepOutcome::BarrierReached { at: at(MS) },
+            StepOutcome::BarrierReached { at: at(2 * MS) },
+        ]
+    );
+    let log = log.lock().unwrap();
+    assert_eq!(log.received, [(1, MS + MS / 10, 7)]);
+    let mut runs = log.runs.clone();
+    runs.sort();
+    assert_eq!(
+        runs,
+        [
+            (0, 0, MS),
+            (0, MS, 2 * MS),
+            (1, 0, MS),
+            (1, MS + MS / 10, 2 * MS),
+            (2, 0, MS),
+            (2, MS, 2 * MS),
+        ]
+    );
 }
 
 #[test]
@@ -1460,4 +1519,420 @@ fn a_frame_dropped_inside_a_lane_still_holds_the_quiescent_end() {
         .map(|fact| fact.due)
         .collect();
     assert_eq!(dropped, [Some(at(MS))]);
+}
+
+/// Barriers, sorted runs and sorted received frames.
+type Observed = (
+    Vec<StepOutcome>,
+    Vec<(usize, u64, u64)>,
+    Vec<(usize, u64, u8)>,
+    Vec<u8>,
+);
+
+/// Echo chains between busy and blocked machines at 1 ms latency, each
+/// machine split (its runs in flight beside the others) or run inline as
+/// `split` says; returns the barriers and the sorted log.
+fn echo_world(split: [bool; 3]) -> Observed {
+    echo_world_waiting(split, Idle::default(), SpinThenSleep::SPIN, false)
+}
+
+/// As [`echo_world`], each split machine coming back on another thread and
+/// ringing the doorbell if `bell`, and the Driver waiting as `idle` says for
+/// up to `spin` before each sleep.
+fn echo_world_waiting(split: [bool; 3], idle: Idle, spin: Duration, bell: bool) -> Observed {
+    let back = |spec: Spec, splits| match (splits, bell) {
+        (false, _) => spec,
+        (true, false) => spec.split(),
+        (true, true) => spec.bell(),
+    };
+    echo_world_as(back, split, idle, spin, None).0
+}
+
+/// The echo world with each machine's spec passed through `split` with its
+/// place in `split_machines`, the Driver's worker processes ringing `doorbell`
+/// if given; also returns the split runs the Driver finished.
+fn echo_world_as(
+    split: impl Fn(Spec, bool) -> Spec,
+    split_machines: [bool; 3],
+    idle: Idle,
+    spin: Duration,
+    doorbell: Option<&'static Doorbell>,
+) -> (Observed, usize) {
+    let config = NetworkConfig::new(Duration::from_millis(1), Duration::ZERO, 0).unwrap();
+    let specs = vec![
+        spec(Some(1))
+            .send(0, frame(mac(2), 1))
+            .send(2 * MS + 500, frame(mac(3), 30))
+            .echo(mac(3))
+            .busy(),
+        spec(Some(2)).echo(mac(3)),
+        spec(Some(3)).echo(mac(1)),
+    ];
+    let specs = specs
+        .into_iter()
+        .zip(split_machines)
+        .map(|(spec, splits)| split(spec, splits))
+        .collect();
+    let (mut driver, log) = world(0, MS, config, specs, Vec::new()).unwrap();
+    driver.host.set_idle(idle.with_budget(spin));
+    if let Some(doorbell) = doorbell {
+        driver.host.set_doorbell(doorbell);
+    }
+    let seen = barriers(&mut driver, 40 * MS);
+    let log = log.lock().unwrap();
+    let mut runs = log.runs.clone();
+    runs.sort();
+    let mut received = log.received.clone();
+    received.sort();
+    let mut evidence = Vec::new();
+    driver
+        .with_barrier(|barrier| {
+            barrier.write_policy_evidence(&mut evidence).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    ((seen, runs, received, evidence), log.finishes.len())
+}
+
+/// Each built-in strategy with the coordinator's budget and with none, which
+/// sleeps after one look.
+fn waits() -> impl Iterator<Item = (Idle, Duration)> {
+    Idle::ALL
+        .into_iter()
+        .flat_map(|idle| [SpinThenSleep::SPIN, Duration::ZERO].map(|spin| (idle, spin)))
+}
+
+#[test]
+fn the_coordinator_collects_a_later_machine_while_the_first_is_still_running() {
+    let config = NetworkConfig::new(Duration::from_millis(1), Duration::ZERO, 0).unwrap();
+    let (mut driver, log) = simple(
+        MS,
+        config,
+        vec![spec(None).busy().split(), spec(None).busy().split()],
+    );
+    // The second machine is ready on the first scan. The first needs three
+    // polls. Blocking on the first submitted job would reverse this order.
+    driver.execution.machines[1].machine.as_mut().unwrap().polls = 2;
+    driver.step(at(MS)).unwrap();
+    assert_eq!(log.lock().unwrap().finishes, [1, 0]);
+}
+
+#[test]
+fn split_machines_run_their_lanes_as_inline_machines_do() {
+    let inline = echo_world([false; 3]);
+    assert!(
+        inline.2.len() > 20,
+        "frames crossed every lane: {:?}",
+        inline.2
+    );
+    assert_eq!(echo_world([true; 3]), inline, "split");
+    assert_eq!(echo_world([true, false, true]), inline, "mixed");
+}
+
+#[test]
+fn split_lanes_reach_the_same_results_however_the_driver_waits() {
+    let inline = echo_world([false; 3]);
+    for (idle, spin) in waits() {
+        assert_eq!(
+            echo_world_waiting([true; 3], idle, spin, false),
+            inline,
+            "{idle:?} for {spin:?}"
+        );
+    }
+}
+
+#[test]
+fn doorbell_lanes_reach_the_same_results_however_the_driver_waits() {
+    let inline = echo_world([false; 3]);
+    for (idle, spin) in waits() {
+        for split in [[true; 3], [true, false, true]] {
+            assert_eq!(
+                echo_world_waiting(split, idle, spin, true),
+                inline,
+                "{idle:?} for {spin:?}, {split:?}"
+            );
+        }
+    }
+}
+
+/// Run a whole Driver scenario on its own thread, so that a Driver left
+/// asleep fails the test instead of hanging it.
+fn contained<T: Send + 'static>(reason: &str, scenario: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        sender.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            scenario,
+        )))
+    });
+    seedbox_test_time::HangGuard::new(reason, Duration::from_secs(300))
+        .recv(&receiver)
+        .unwrap()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[test]
+fn runs_that_stop_only_for_a_sleeping_driver_wake_it_with_their_tickets() {
+    let inline = echo_world([false; 3]);
+    for (idle, spin) in waits() {
+        let (observed, finishes, tickets) = contained("every parked run is woken", move || {
+            // Its own doorbell: Drivers of other tests cannot hold it.
+            let doorbell = Doorbell::detached().unwrap();
+            let back = |spec: Spec, _| spec.parked().on(doorbell);
+            let (observed, finishes) = echo_world_as(back, [true; 3], idle, spin, Some(doorbell));
+            (observed, finishes, doorbell.tickets_read())
+        });
+        assert_eq!(observed, inline, "{idle:?} for {spin:?}");
+        // No run stops before the Driver sleeps in a park that names it. Only
+        // that park's ticket ends it, and one park names at most every
+        // machine's run.
+        assert!(finishes > 20, "{finishes} split runs");
+        assert!(
+            tickets as usize * 3 >= finishes,
+            "{tickets} tickets ended {finishes} runs"
+        );
+    }
+}
+
+#[test]
+fn a_driver_without_the_doorbell_sleeps_in_its_oldest_run_to_the_same_results() {
+    let inline = echo_world([false; 3]);
+    for (idle, spin) in waits() {
+        for split in [[true; 3], [true, false, true]] {
+            let (observed, tickets) = contained("every run is finished", move || {
+                let doorbell = Doorbell::detached().unwrap();
+                // Another Driver in the process holds the doorbell throughout.
+                let _held = doorbell.claim().expect("an unclaimed doorbell");
+                let back = |spec: Spec, splits: bool| match splits {
+                    true => spec.bell().on(doorbell),
+                    false => spec,
+                };
+                let (observed, _) = echo_world_as(back, split, idle, spin, Some(doorbell));
+                (observed, doorbell.tickets_read())
+            });
+            assert_eq!(observed, inline, "{idle:?} for {spin:?}, {split:?}");
+            assert_eq!(tickets, 0, "the Driver never parked on the doorbell");
+        }
+    }
+}
+
+#[test]
+fn a_round_without_the_doorbell_scans_every_run_then_sleeps_in_its_oldest() {
+    for (idle, spin) in waits() {
+        let waits = contained("the Driver sleeps in each held run", move || {
+            let doorbell = Doorbell::detached().unwrap();
+            // Another Driver holds the doorbell when the round decides how to
+            // wait, and lets go of it during the round's first scan.
+            let claim = doorbell.claim().expect("an unclaimed doorbell");
+            let release: Release = Arc::new(Mutex::new(Some(claim)));
+            let config = NetworkConfig::new(Duration::from_millis(1), Duration::ZERO, 0).unwrap();
+            let held = || spec(None).busy().held(&release);
+            let (mut driver, log) = simple(MS, config, vec![held(), held()]);
+            driver.host.set_idle(idle.with_budget(spin));
+            driver.host.set_doorbell(doorbell);
+            driver.step(at(MS)).unwrap();
+            assert!(release.lock().unwrap().is_none(), "the doorbell was let go");
+            assert_eq!(doorbell.tickets_read(), 0);
+            let waits = log.lock().unwrap().waits.clone();
+            waits
+        });
+        // Neither run ever reports ready: only sleeping in a run ends it.
+        let finished: Vec<_> = (waits.iter().copied())
+            .filter(|wait| matches!(wait, Waited::Finished(_)))
+            .collect();
+        assert_eq!(
+            finished,
+            [Waited::Finished(0), Waited::Finished(1)],
+            "{spin:?}"
+        );
+        let first = waits.iter().position(|wait| *wait == finished[0]).unwrap();
+        for id in [0, 1] {
+            let scanned = waits[..first].contains(&Waited::Scanned(id));
+            assert!(
+                scanned,
+                "run {id} was scanned before the Driver slept, {spin:?}"
+            );
+        }
+        // The doorbell was free for the second run's wait, but the round had
+        // decided: it parks on no doorbell it did not hold at its first scan.
+        let watched = waits.iter().any(|wait| matches!(wait, Waited::Watched(_)));
+        assert!(
+            !watched,
+            "{idle:?} for {spin:?}: the round parked after its first scan"
+        );
+    }
+}
+
+#[test]
+fn a_machine_not_yet_switched_on_drops_frames_and_takes_them_once_booted() {
+    let config = NetworkConfig::new(Duration::from_millis(1), Duration::ZERO, 0).unwrap();
+    let spread = u64::try_from(BOOT_SPREAD.as_nanos()).unwrap();
+    let (mut driver, log) = simple(
+        10 * MS,
+        config,
+        vec![
+            spec(Some(1))
+                .send(0, frame(mac(2), 1))
+                .send(spread + MS, frame(mac(2), 2)),
+            spec(Some(2)),
+        ],
+    );
+    driver.set_frame_capacity(8);
+    driver.stagger_boots(BOOT_SPREAD).unwrap();
+    let boot = driver.execution.machines[1]
+        .rng
+        .as_ref()
+        .unwrap()
+        .boot_delay(spread);
+    assert!(boot > MS, "the first frame arrives before the boot: {boot}");
+    barriers(&mut driver, spread + 5 * MS);
+    // The frame arriving at 1 ms was dropped, by the lane and with no run;
+    // the receiver first ran at its boot and took the later frame.
+    assert_eq!(received(&log), [(1, spread + 2 * MS, 2)]);
+    let first = log
+        .lock()
+        .unwrap()
+        .runs
+        .iter()
+        .find(|run| run.0 == 1)
+        .copied()
+        .unwrap();
+    assert_eq!(first.1, boot);
+    let facts = driver.drain_observations().frames.facts;
+    let dropped: Vec<_> = facts
+        .iter()
+        .filter(|fact| matches!(fact.fate, FrameFate::ReceiverDropped))
+        .map(|fact| fact.due)
+        .collect();
+    assert_eq!(dropped, [Some(at(MS))]);
+}
+
+/// How the receiver of [`frames_after_a_staggered_boot_are_offered_wherever_steps_end`]
+/// spends its staggered boot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Receiver {
+    /// Boots at its seeded time.
+    Staggered,
+    /// Paused through its boot time: it admits frames at a boundary.
+    Paused,
+    /// Resumed before its boot time and both arrivals, which boots it then.
+    Early,
+    /// Its clock runs ten percent fast from the start, which brings its boot
+    /// forward with its timer.
+    Fast,
+}
+
+/// The two-machine world of the staggered-receiver test: machine 0 sends
+/// machine 1 frame 1 at `s1` and frame 2 at `s2`.
+fn staggered_receiver(receiver: Receiver, s1: u64, s2: u64) -> World {
+    let config = NetworkConfig::new(Duration::from_millis(1), Duration::ZERO, 0).unwrap();
+    let (mut driver, log) = simple(
+        100 * MS,
+        config,
+        vec![
+            spec(Some(1))
+                .send(s1, frame(mac(2), 1))
+                .send(s2, frame(mac(2), 2)),
+            spec(Some(2)),
+        ],
+    );
+    driver.set_frame_capacity(8);
+    driver.stagger_boots(BOOT_SPREAD).unwrap();
+    let spread = u64::try_from(BOOT_SPREAD.as_nanos()).unwrap();
+    let boot = driver.execution.machines[1]
+        .rng
+        .as_ref()
+        .unwrap()
+        .boot_delay(spread);
+    let resume = match receiver {
+        Receiver::Staggered | Receiver::Fast => None,
+        Receiver::Paused => Some(spread + MS),
+        Receiver::Early => Some(boot.saturating_sub(2 * MS)),
+    };
+    if let Some(resume) = resume {
+        schedule(&mut driver, 0, Action::Pause(Target::Machine(MachineId(1))));
+        schedule(
+            &mut driver,
+            resume,
+            Action::Resume(Target::Machine(MachineId(1))),
+        );
+    }
+    if receiver == Receiver::Fast {
+        let rate = seedbox_machine::clock::ClockRate::new(100_000_000).unwrap();
+        driver
+            .with_barrier(|barrier| barrier.schedule_clock_rate(at(0), MachineId(1), rate))
+            .unwrap();
+    }
+    (driver, log)
+}
+
+/// A frame arriving after a staggered machine is on is offered, even when an
+/// earlier one, arriving while it was off, shares its lane window and is
+/// dropped. Where the caller's steps end changes nothing, whether the machine
+/// boots at its seeded time, is paused through it and admits the frame at a
+/// boundary, or boots early, by a resume or a fast clock.
+#[test]
+fn frames_after_a_staggered_boot_are_offered_wherever_steps_end() {
+    for receiver in [
+        Receiver::Staggered,
+        Receiver::Paused,
+        Receiver::Early,
+        Receiver::Fast,
+    ] {
+        // The boot timer's time, once the rate change at zero has moved it;
+        // a paused machine has no next run.
+        let boot = |receiver| {
+            let (mut probe, _) = staggered_receiver(receiver, 99 * MS, 99 * MS);
+            probe.step(at(0)).unwrap();
+            let entry = &probe.execution.machines[1];
+            entry.next().or(entry.powered_on_at).unwrap().as_nanos()
+        };
+        let (boot, nominal) = (boot(receiver), boot(Receiver::Staggered));
+        if receiver == Receiver::Fast {
+            assert!(boot + MS < nominal, "{boot} {nominal}");
+        }
+        assert!(boot > 2 * MS, "{receiver:?}: {boot}");
+        // Frame 1 arrives 200 us before the boot and frame 2 200 us after
+        // it, both well inside one 100 ms round.
+        let (s1, s2) = (boot - MS - 200_000, boot - MS + 200_000);
+        let run = |splits: &[u64]| {
+            let (mut driver, log) = staggered_receiver(receiver, s1, s2);
+            for &split in splits {
+                barriers(&mut driver, split);
+            }
+            barriers(&mut driver, 100 * MS);
+            let fates: Vec<_> = (driver.drain_observations().frames.facts.into_iter())
+                .filter(|fact| fact.to == MachineId(1) && fact.due.is_some())
+                .map(|fact| (fact.due, fact.fate))
+                .collect();
+            (received(&log), fates)
+        };
+        let whole = run(&[]);
+        let delivered: Vec<_> = whole.0.iter().map(|&(id, _, tag)| (id, tag)).collect();
+        let dropped = |due| {
+            whole
+                .1
+                .contains(&(Some(at(due)), FrameFate::ReceiverDropped))
+        };
+        if receiver == Receiver::Early {
+            assert_eq!(delivered, [(1, 1), (1, 2)], "{receiver:?}: {whole:?}");
+            assert!(!dropped(s1 + MS), "{receiver:?}: {whole:?}");
+        } else {
+            assert_eq!(delivered, [(1, 2)], "{receiver:?}: {whole:?}");
+            assert!(dropped(s1 + MS), "{receiver:?}: {whole:?}");
+        }
+        assert!(!dropped(s2 + MS), "{receiver:?}: {whole:?}");
+        // A step ending after both sends leaves both frames to one lane.
+        for splits in [
+            &[s2 + 100_000][..],
+            &[boot + 100_000],
+            &[boot - 100_000],
+            &[s1 + MS + 100_000, boot, s2 + MS],
+        ] {
+            assert_eq!(
+                run(splits),
+                whole,
+                "{receiver:?}: steps ending at {splits:?}"
+            );
+        }
+    }
 }

@@ -1,4 +1,4 @@
-use super::{boot, PVMachine};
+use super::{boot, PVMachine, Retention};
 use seedbox_machine::application::{
     boot_derived, boot_derived_configured, with_runtime, GuestBootstrap, GuestEnvironment, Kernel,
 };
@@ -19,6 +19,7 @@ pub struct Factory {
     formatter: Option<Vec<u8>>,
     scratch_root: Option<PathBuf>,
     policy: Option<BackendPolicy>,
+    retention: Option<Retention>,
     progress_budget: seedbox_spec::progress::ProgressBudget,
 }
 impl Factory {
@@ -30,7 +31,8 @@ impl Factory {
     ///
     /// `epoch_seconds` is the realtime epoch of every machine this factory
     /// creates: on every boot, before Ready, the guest sets `CLOCK_REALTIME` to
-    /// the epoch plus the machine counter (its time base). Use one epoch for
+    /// the epoch plus the machine counter (its time base) plus the boot's
+    /// realtime offset, which derives from its boot seed. Use one epoch for
     /// all machines of a run, including spawned machines; it is part of each
     /// machine's boot inputs and snapshots, not a Driver setting.
     pub fn new(worker: &Path, guest_assets: &Path, epoch_seconds: u32) -> io::Result<Self> {
@@ -74,6 +76,7 @@ impl Factory {
             formatter,
             scratch_root: None,
             policy: None,
+            retention: None,
             progress_budget: seedbox_spec::progress::ProgressBudget::MACHINE_DEFAULT,
         })
     }
@@ -110,7 +113,7 @@ impl Factory {
     /// Place subsequently created machines' private host files under `root`.
     /// This applies to both create and create_configured. The path is owned,
     /// but the caller owns the existing directory and must keep it available
-    /// until its machines are dropped. No filesystem work occurs in this
+    /// until its machines, and the snapshots they retain, are dropped. No filesystem work occurs in this
     /// builder; creation reports an invalid or unavailable root as an error.
     /// The effective absolute root must be UTF-8 (including relative-path
     /// resolution); unsupported encoding is refused before private files exist.
@@ -119,6 +122,14 @@ impl Factory {
     /// must supply new authority with [`PVMachine::from_snapshot_in`].
     pub fn with_scratch_root(mut self, root: &Path) -> Self {
         self.scratch_root = Some(root.to_owned());
+        self
+    }
+    /// Have subsequently created machines keep the snapshots of their live
+    /// boots in their workers ([`Retention`]). Like the scratch root this is
+    /// host authority, not a snapshot field: a restored machine is told with
+    /// [`PVMachine::retain_snapshots`].
+    pub fn with_retained_snapshots(mut self, retention: Retention) -> Self {
+        self.retention = Some(retention);
         self
     }
     /// Construct with explicit per-guest setup, retaining it in the boot bytes.
@@ -237,6 +248,9 @@ impl Factory {
         if let Some(policy) = &self.policy {
             machine.configure_policy(&definition.name, policy)?;
         }
+        if let Some(retention) = self.retention {
+            machine.retain_snapshots(retention);
+        }
         Ok(machine)
     }
 }
@@ -249,9 +263,15 @@ mod guest {
     /// ARM exclusives become compare-and-swap with software reservations.
     /// The application's `IC IVAU` invalidates rewritten code, rather than
     /// code-page write protection and sandboxing; reads of `CTR_EL0` clear
-    /// DIC, so applications cannot legally omit that `IC IVAU`.
-    pub(super) const TRANSLATOR_OPTIONS: &[&str] =
-        &["-ldstex2cas", "-no_hw_cache_consistency", "-fake_ctr_dic"];
+    /// DIC, so applications cannot legally omit that `IC IVAU`. A block that
+    /// runs a syscall inside the code cache is shared like any other block,
+    /// so it links with its neighbours instead of leaving the cache twice.
+    pub(super) const TRANSLATOR_OPTIONS: &[&str] = &[
+        "-ldstex2cas",
+        "-no_hw_cache_consistency",
+        "-fake_ctr_dic",
+        "-shared_ignorable_syscall_bbs",
+    ];
     pub(super) fn kernel(bytes: &[u8]) -> std::io::Result<()> {
         seedbox_machine::machine::assets::kernel(bytes)
     }

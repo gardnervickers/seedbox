@@ -19,6 +19,7 @@ seedbox-machine-pv = { path = "crates/seedbox-machine-pv" }
 seedbox-machine-tcg = { path = "crates/seedbox-machine-tcg" }
 seedbox-driver-execution = { path = "crates/seedbox-driver-execution" }
 seedbox-driver = { path = "crates/seedbox-driver" }
+seedbox-branch = { path = "crates/seedbox-branch" }
 bollard = { version = "0.21", features = ["buildkit", "chrono"] }
 hex = "0.4"
 seedbox-artifacts = { path = "crates/seedbox-artifacts" }
@@ -45,7 +46,6 @@ seedbox-guest = { path = "crates/seedbox-guest" }
 serde = { version = "1", features = ["derive"] }
 libc = "0.2"
 serde_json = "1"
-rayon = "1"
 sha2 = "0.11"
 
 [profile.dev]

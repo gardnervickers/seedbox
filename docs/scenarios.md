@@ -20,8 +20,8 @@ unmet requirements, and lost evidence. There is no per-property tally.
 Each call sends one JSON record over `SOCK_SEQPACKET` to `/run/seedbox/guest.sock`.
 The supervisor relays each as `SBX_PROP1 <session> <seq> <hex>`, uninterpreted,
 and the engine answers `flush` on `SBX_GUEST1 <session> <json>`. Records are at
-most 4096 bytes, IDs 256 and kept details 1024. Times come from frame commit,
-never the guest. The [records](../crates/seedbox-engine-protocol/src/property.rs)
+most 4096 bytes, IDs 256 and kept details 1024. Times are the frame's output
+time on its machine, never a time the guest supplies. The [records](../crates/seedbox-engine-protocol/src/property.rs)
 are `require`, `assert` (kind `always` or `never`), `flush`, and `lost` for
 records the guest library or supervisor could not deliver.
 
@@ -36,11 +36,12 @@ over `/run`, say): then it connects to the supervisor's abstract socket
 `seedbox-guest`, and if that fails too, it reports its records lost on
 `/dev/kmsg`, which the supervisor relays, so the evidence reads incomplete.
 
-The engine reduces records at commit, in commit order, and answers a `flush`
-only after reducing every earlier record of that session, on the same boot.
-Every record committed before the run ends is reduced, including other
-machines' records in the oracle's last round, and the supervisor reports each
-session that ends. Records still inside a guest, in a program's socket or the
+The engine reduces records in output order (by time, then machine) and answers a `flush`
+only after reducing every earlier record of that session, on the same boot,
+one network latency after the `flush` record.
+Every record stamped up to the end of the run, one network latency after the
+oracle's exit, is reduced, including other machines' records after that exit,
+and the supervisor reports each session that ends. Records still inside a guest, in a program's socket or the
 supervisor, when its machine crashes or the run ends are physically lost with
 it: flush before relying on them.
 
@@ -128,25 +129,33 @@ faults:
 Each entry is named by the action it starts and carries that action's fields,
 with `{min, max}` ranges for drawn values. Each start draws an entry by weight,
 a target free for it (below), or skips the start when there is none, then the
-entry's values. It applies the fault through `World::apply` and
-ends it with the action's counterpart after its drawn duration, so faults may
-overlap. Every draw comes from the scenario's `Random`, so a seed fixes the
-applied sequence. `run` checks every entry with its action's own validator
-before applying anything, and refuses an invalid entry with that action's
-message. `heal` ends every fault still in force. A partition cuts its target off
-from `from`, and a shape delays traffic to `to`; each defaults to the other
-targets. Partition, shape, `disk_error` and `disk_latency` entries may narrow
-the targets with their own `targets`, such as the machines with a volume, or
-the targets that have a far side when `from` or `to` names one of them.
-Narrowing picks only the target: a narrowed partition with no `from` still cuts
-it off from every other target of the profile. The world checks
-what needs the world, such as the network's latency floor, when the action is
-applied, and a refusal fails `run`, which leaves the run incomplete unless a
-check is violated.
+entry's values. It applies the fault through `World::apply` and ends it with the
+action's counterpart after its drawn duration, so faults may overlap. Every draw
+comes from the scenario's `Random`, so a seed fixes the applied sequence. `run`
+checks every entry with its action's own validator before applying anything, and
+refuses an invalid entry with that action's message. `heal` ends every fault
+still in force. A partition cuts its target off from `from`, and a shape delays
+traffic to `to`; each defaults to the other targets. Partition, shape,
+`disk_error` and `disk_latency` entries may narrow the targets with their own
+`targets`, such as the machines with a volume, or the targets that have a far
+side when `from` or `to` names one of them. Narrowing picks only the target: a
+narrowed partition with no `from` still cuts it off from every other target of
+the profile. The world checks what needs the world, such as the network's
+latency floor, when the action is applied, and a refusal fails `run`, which
+leaves the run incomplete unless a check is violated.
 With `skip_unsupported: true`, the profile instead skips a kind the engine
 refuses as `unsupported` (`preempt` on x86_64 PV) and never draws it again;
 `run` fails if no kind is left, and `unsupported()` lists the kinds skipped. See
 [the acceptance oracle](../harness/acceptance/images/profile/src/main.rs).
+
+`Profile::plan` returns the faults a run would apply without a world: each
+with the action that starts it, the action that ends it and their times, from
+the same draws in the same order as `run`, every action taking no time. A host
+that applies the faults itself schedules each as two inputs. Its `label`
+prefixes the handles, so several plans of one run never share one, and a fault
+passed as in force keeps its domains on its target until it ends. The oracle
+of such a run uses `patterns::HostFinish` as its nemesis: its workload runs
+until the host hits the [`finish` breakpoint](breakpoints.md#hits-from-the-host).
 
 A target is free for an entry while no fault of the profile holds it in the
 same exclusion domain, so faults of different domains overlap on one machine:

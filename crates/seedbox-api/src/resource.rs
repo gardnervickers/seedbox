@@ -143,27 +143,36 @@ impl SimulationSpec {
         &mut self,
         architecture: seedbox_spec::definition::Architecture,
     ) -> Result<(), String> {
-        use seedbox_spec::definition::Architecture;
-        let (expected, maximum) = match architecture {
-            Architecture::X86_64 => ("linux/amd64", 65536),
-            Architecture::Aarch64 => ("linux/arm64", 3072),
-        };
-        for (name, service) in &mut self.configuration.services {
-            if !service.platform.is_empty() && service.platform != expected {
-                return Err(format!(
-                    "machine {name}: architecture {} does not match execution server {expected}",
-                    service.platform
-                ));
-            }
-            if let Some(memory) = service.memory_mb {
-                if !(64..=maximum).contains(&memory) {
-                    return Err(format!("machine {name}: memoryMiB must be 64..{maximum}"));
-                }
-            }
-            service.platform = expected.into();
-        }
-        Ok(())
+        resolve_architecture(&mut self.configuration, architecture)
     }
+}
+
+/// Resolve a project configuration's omitted platforms against the execution
+/// server's architecture, refusing a platform or memory size it cannot run.
+pub fn resolve_architecture(
+    configuration: &mut seedbox_spec::Simulation,
+    architecture: seedbox_spec::definition::Architecture,
+) -> Result<(), String> {
+    use seedbox_spec::definition::Architecture;
+    let (expected, maximum) = match architecture {
+        Architecture::X86_64 => ("linux/amd64", 65536),
+        Architecture::Aarch64 => ("linux/arm64", 3072),
+    };
+    for (name, service) in &mut configuration.services {
+        if !service.platform.is_empty() && service.platform != expected {
+            return Err(format!(
+                "machine {name}: architecture {} does not match execution server {expected}",
+                service.platform
+            ));
+        }
+        if let Some(memory) = service.memory_mb {
+            if !(64..=maximum).contains(&memory) {
+                return Err(format!("machine {name}: memoryMiB must be 64..{maximum}"));
+            }
+        }
+        service.platform = expected.into();
+    }
+    Ok(())
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -175,10 +184,18 @@ pub struct ExecutionOptions {
     pub start_paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_time_ns: Option<u64>,
-    /// Threads that run machines within a round. Performance only; never
-    /// part of the simulation identity and never changes results.
+    /// Test support only: the Driver ends its rounds at times drawn from
+    /// this seed instead of its own, which must change no result. Whole-run
+    /// tests set it to check that. A server built without test support
+    /// refuses a submission that names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine_workers: Option<u32>,
+    pub stop_policy: Option<u64>,
+    /// Test support only: give no machine a timed inbox, so that each runs
+    /// once per frame arrival instead of taking the frames that arrive
+    /// inside a run, which must change no result. Whole-run tests set it to
+    /// check that. A server built without test support refuses it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_timed_inbox: bool,
 }
 
 /// Request identity is scoped to this catalogue and retained for as long as its

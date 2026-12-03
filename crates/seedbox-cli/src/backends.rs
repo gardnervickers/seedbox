@@ -10,7 +10,6 @@ use seedbox_application::{
     Result,
 };
 use std::{
-    collections::BTreeMap,
     ops::{Deref, DerefMut},
     path::Path,
 };
@@ -25,14 +24,8 @@ impl ExecutionBackend for Executor {
     fn profile(&self) -> ExecutionProfile {
         self.backend().profile()
     }
-    fn performance_parameters(&self) -> BTreeMap<String, String> {
-        self.backend().performance_parameters()
-    }
     fn preflight(&self, out: Option<&Path>) -> Result<()> {
         self.backend().preflight(out)
-    }
-    fn preflight_workers(&self, n: u32) -> Result<()> {
-        self.backend().preflight_workers(n)
     }
     fn validate_retained(&self, inputs: &PreparedInputs) -> Result<()> {
         self.backend().validate_retained(inputs)

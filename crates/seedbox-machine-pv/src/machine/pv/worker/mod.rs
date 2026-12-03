@@ -18,6 +18,7 @@ mod evidence;
 mod memory;
 mod net;
 pub(super) mod snapshot;
+mod versions;
 mod virtio;
 mod witness;
 use super::{
@@ -36,6 +37,8 @@ use std::{
 };
 #[cfg(test)]
 mod resource_tests;
+#[cfg(test)]
+mod timed_tests;
 
 type Result<T> = std::result::Result<T, String>;
 // Seedbox PV v3 shared-page ABI. Guest advances LAST while executing; a stopped
@@ -96,7 +99,7 @@ struct State {
 }
 /// Snapshot header. With a disk, the file ends with the store's encoded
 /// overlays after RAM; its base stays with the boot inputs.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Capture {
     memory_bytes: u64,
     layout_version: u32,
@@ -123,6 +126,9 @@ struct Effect {
 }
 struct Machine<B: Backend = Native> {
     native: B,
+    /// Where the loaded boot starts: a rewind resets the vCPU to it before
+    /// restoring a version, as a restore into a new machine does.
+    entry: arch::Entry,
     ram: Rc<Memory>,
     page: Rc<Memory>,
     state: State,
@@ -135,6 +141,8 @@ struct Machine<B: Backend = Native> {
     /// The client released the machine from a hold: the next run continues
     /// a held disk request before anything else, even with no budget.
     resume: bool,
+    /// The retained snapshots of this machine.
+    versions: versions::Versions,
 }
 impl<B: Backend> Machine<B> {
     #[cfg(test)]
@@ -187,6 +195,7 @@ impl<B: Backend> Machine<B> {
         arch::reset(&mut native, &entry)?;
         Ok(Self {
             native,
+            entry,
             ram,
             page,
             state: State {
@@ -199,6 +208,7 @@ impl<B: Backend> Machine<B> {
             output: Vec::new(),
             ended: false,
             resume: false,
+            versions: versions::Versions::new(),
         })
     }
     /// When the machine next has work of its own: its timer, or a pending
@@ -247,7 +257,7 @@ impl<B: Backend> Machine<B> {
         };
         let h = &mut self.state.witness;
         unsafe {
-            self.ram.modify(|ram| {
+            self.ram.guest(|ram| {
                 block.complete_due(ram, now, &mut |kind, status, sector| {
                     *h = seedbox_machine::machine::execution_evidence::chain::record(
                         h,
@@ -272,7 +282,7 @@ impl<B: Backend> Machine<B> {
         let block = self.block.as_mut().expect("held block");
         let h = &mut self.state.witness;
         let reached = unsafe {
-            self.ram.modify(|ram| {
+            self.ram.guest(|ram| {
                 block.resume(ram, now, &mut |kind, status, sector| {
                     *h = seedbox_machine::machine::execution_evidence::chain::record(
                         h,
@@ -437,7 +447,7 @@ impl<B: Backend> Machine<B> {
         self.boundary()?;
         let net = self.state.net.as_mut().expect("checked NIC");
         for frame in frames {
-            unsafe { self.ram.modify(|ram| net.receive(ram, frame)) }?;
+            unsafe { self.ram.guest(|ram| net.receive(ram, frame)) }?;
         }
         self.interrupts()
     }
@@ -456,8 +466,122 @@ impl<B: Backend> Machine<B> {
     fn quiet(&self) -> bool {
         !self.state.timer && self.state.devices.quiet()
     }
+    /// Run the guest from `now` until `upto` at most. However the run ends,
+    /// the stopped machine keeps no trace of `upto` (C3): its page publishes
+    /// its own next wake as the bound, and the next run publishes its own.
     #[allow(clippy::too_many_arguments)]
     fn run(
+        &mut self,
+        now: u64,
+        upto: u64,
+        syscall_cost_ns: u64,
+        shutdown: bool,
+        input: &[u8],
+        frames: Vec<Vec<u8>>,
+        breaks: &[String],
+    ) -> Result<Stop> {
+        let stop = self.run_until(now, upto, syscall_cost_ns, shutdown, input, frames, breaks)?;
+        self.page.set_word(BOUND, self.wake().unwrap_or(u64::MAX));
+        Ok(stop)
+    }
+    /// [`Machine::run`] with a timed inbox: each of `timed`, a frame and its
+    /// time, ascending, after `now` and before `upto`, is delivered at its
+    /// time. The run goes on across every stop at which the client would at
+    /// once start the next run of the same machine inside this one, and
+    /// makes that run here with the same arguments: at a frame's time, with
+    /// the frames due then, and from a block, at its wake or the next
+    /// frame's time, whichever comes first. So the guest sees exactly the
+    /// runs it would see with one run per input (C3). Returns the stop and
+    /// how many timed frames were delivered; any not reached stay with the
+    /// client.
+    #[allow(clippy::too_many_arguments)]
+    fn run_timed(
+        &mut self,
+        now: u64,
+        upto: u64,
+        syscall_cost_ns: u64,
+        shutdown: bool,
+        input: &[u8],
+        frames: Vec<Vec<u8>>,
+        timed: Vec<(u64, Vec<u8>)>,
+        breaks: &[String],
+    ) -> Result<(Stop, usize)> {
+        if timed.first().is_some_and(|&(first, _)| first <= now)
+            || timed.last().is_some_and(|&(last, _)| last >= upto)
+            || timed.windows(2).any(|pair| pair[0].0 > pair[1].0)
+        {
+            return Err("PV timed frames outside their run".into());
+        }
+        let total = timed.len();
+        let mut timed = timed.into_iter().peekable();
+        let mut start = now;
+        let mut frames = frames;
+        let mut first = true;
+        loop {
+            let next = timed.peek().map(|&(at, _)| at);
+            let stop = self.run(
+                start,
+                next.unwrap_or(upto),
+                syscall_cost_ns,
+                shutdown && first,
+                if first { input } else { &[] },
+                std::mem::take(&mut frames),
+                breaks,
+            )?;
+            first = false;
+            let resume = match stop {
+                // It reached the next frame's time.
+                Stop::Horizon => next.filter(|&at| at == self.state.now),
+                // An expired wake goes back to the client, which refuses
+                // it as it would after any run.
+                Stop::Blocked(Some(wake)) if wake <= self.state.now => None,
+                // Idle: the client would run it again from its wake, or
+                // from the next frame, which wakes it.
+                Stop::Blocked(wake) => {
+                    let wake = wake.filter(|&wake| wake < upto);
+                    match (wake, next) {
+                        (Some(wake), Some(at)) => Some(wake.min(at)),
+                        (wake, at) => wake.or(at),
+                    }
+                }
+                _ => None,
+            };
+            let Some(at) = resume else {
+                return Ok((stop, total - timed.len()));
+            };
+            while let Some((_, bytes)) = timed.next_if(|&(due, _)| due == at) {
+                frames.push(bytes);
+            }
+            start = at;
+        }
+    }
+    /// Whether `exit` is the guest's clock yield: it read a time past the
+    /// published bound, or yielded to take a deferred interrupt.
+    fn is_yield(exit: &Exit) -> bool {
+        match *exit {
+            Exit::Mmio {
+                address,
+                write: true,
+                ..
+            } => address == EVENT_MMIO + 24,
+            #[cfg(target_arch = "x86_64")]
+            Exit::Port {
+                port, write: true, ..
+            } => port == arch::YIELD_PORT,
+            _ => false,
+        }
+    }
+    /// Whether a yield is a bound yield: the guest stopped only for this
+    /// run's bound, which is before its own next wake, and takes no deferred
+    /// interrupt there. Whether it happens depends on where the host ends the
+    /// run, so it leaves no trace (C3): no reservation epoch, no witness
+    /// record. The guest continues from it, in the next run, as if it had not
+    /// stopped.
+    fn bound_yield(&mut self, upto: u64) -> Result<bool> {
+        Ok(self.wake().is_none_or(|wake| upto < wake) && !self.takes_deferred()?)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn run_until(
         &mut self,
         now: u64,
         upto: u64,
@@ -482,15 +606,25 @@ impl<B: Backend> Machine<B> {
             None => syscall_cost_ns,
         };
         self.page.set_word(SYSCALL_COST, cost);
-        // Apply old guest ACKs before time/input can raise a new interrupt.
-        self.consume_irq_update()?;
-        self.adopt(now)?;
+        // A run that delivers nothing and starts where the last one stopped
+        // continues the guest as if that stop had not happened (C3): it
+        // consumes nothing and adopts nothing before the guest runs again.
+        let continuing = now == self.state.now
+            && input.is_empty()
+            && frames.is_empty()
+            && !(shutdown && !self.state.shutdown)
+            && !self.resume;
+        if !continuing {
+            // Apply old guest ACKs before time/input can raise a new interrupt.
+            self.consume_irq_update()?;
+            self.adopt(now)?;
+        }
         if !input.is_empty() {
             self.boundary()?;
             self.state.console.input(input);
             unsafe {
                 self.ram
-                    .modify(|ram| self.state.console.process(ram, self.state.now))
+                    .guest(|ram| self.state.console.process(ram, self.state.now))
             }?;
             self.interrupts()?;
         }
@@ -502,7 +636,7 @@ impl<B: Backend> Machine<B> {
             self.state.console.shutdown();
             unsafe {
                 self.ram
-                    .modify(|ram| self.state.console.process(ram, self.state.now))
+                    .guest(|ram| self.state.console.process(ram, self.state.now))
             }?;
             self.interrupts()?;
         }
@@ -538,16 +672,28 @@ impl<B: Backend> Machine<B> {
                 continue;
             }
             // Only a real semantic guest rendezvous invalidates reservations.
-            // Maintenance exits above and host interruptions do not.
-            self.boundary()?;
+            // Maintenance exits above, host interruptions and a yield only
+            // for this run's bound do not.
+            let yielded = Self::is_yield(&exit);
+            let bound = yielded && self.bound_yield(upto)?;
+            if !bound {
+                self.boundary()?;
+            }
             let last = self.page.word(LAST);
             if last == u64::MAX || last > upto {
                 return Err("PV guest crossed accepted horizon".into());
             }
             self.state.now = self.state.now.max(last);
-            self.consume_irq_update()?;
-            self.record_exit(&exit)?;
+            if !bound {
+                self.consume_irq_update()?;
+                self.record_exit(&exit)?;
+            }
             self.complete_disk()?;
+            // Any other yield happens on every schedule; its record does not
+            // hold the bound.
+            if yielded && !bound {
+                self.record_native(b'Y', 0, 0, 0);
+            }
             let mut effect = Effect::default();
             match exit {
                 Exit::Mmio {
@@ -573,7 +719,7 @@ impl<B: Backend> Machine<B> {
                     let offset = address - LIFECYCLE_MMIO;
                     if write {
                         unsafe {
-                            self.ram.modify(|ram| {
+                            self.ram.guest(|ram| {
                                 self.state
                                     .console
                                     .write(ram, offset, value as u32, self.state.now)
@@ -599,7 +745,7 @@ impl<B: Backend> Machine<B> {
                         let h = &mut self.state.witness;
                         let now = self.state.now;
                         let reached = unsafe {
-                            self.ram.modify(|ram| block.write_traced(ram, offset, value as u32, now, &mut |kind, status, sector| {
+                            self.ram.guest(|ram| block.write_traced(ram, offset, value as u32, now, &mut |kind, status, sector| {
                                 *h = seedbox_machine::machine::execution_evidence::chain::record(h, b'd', 0, now, sector, kind as u64 | ((status as u64) << 32));
                             }))
                         }?;
@@ -623,7 +769,7 @@ impl<B: Backend> Machine<B> {
                         let now = self.state.now;
                         unsafe {
                             self.ram
-                                .modify(|ram| net.write(ram, offset, width, value as u32, now))
+                                .guest(|ram| net.write(ram, offset, width, value as u32, now))
                         }?;
                         self.collect_network();
                     } else {
@@ -655,14 +801,19 @@ impl<B: Backend> Machine<B> {
                 self.finish_stop()?;
                 return Ok(Stop::Held(hold));
             }
-            if self.state.now == upto {
-                self.finish_stop()?;
-                return Ok(Stop::Horizon);
-            }
+            // An idle guest blocks whether or not the run ends at this time:
+            // were it to stop at the horizon instead, the next run would enter
+            // it again and add an idle exit no other schedule has (C3). It
+            // blocks even when its wake is before `upto`, so only a run that
+            // starts at the wake takes it (the `Machine::run` contract).
             if effect.idle && self.quiet() {
                 self.state.idle = true;
                 self.finish_stop()?;
                 return Ok(Stop::Blocked(self.wake()));
+            }
+            if self.state.now == upto {
+                self.finish_stop()?;
+                return Ok(Stop::Horizon);
             }
             // Host interruptions re-enter above without preparing anything new.
             self.prepare()?;
@@ -700,7 +851,7 @@ impl<B: Backend> Machine<B> {
                 effect.idle = true;
             }
             24 => {
-                self.record_native(b'Y', 0, upto, 0);
+                // The run loop recorded the yield unless it was a bound yield.
                 if !self.state.devices.deferred() {
                     self.state.now = self
                         .wake()
@@ -748,7 +899,8 @@ impl<B: Backend> Machine<B> {
             .is_ok()
             .then(|| name.to_owned()))
     }
-    fn capture(&mut self, path: &Path) -> Result<()> {
+    /// The header of a snapshot of the stopped machine as it is now.
+    fn header(&mut self) -> Result<Capture> {
         // The client owns an ended boot's exit state without a live worker.
         if self.ended {
             return Err("PV capture after the guest ended its boot".into());
@@ -757,7 +909,7 @@ impl<B: Backend> Machine<B> {
             return Err("PV capture while a guest disk request is held".into());
         }
         let layout = self.ram.layout()?;
-        let state = Capture {
+        Ok(Capture {
             memory_bytes: layout.capacity,
             layout_version: boot::LAYOUT_VERSION,
             page_bytes: PAGE_BYTES as u64,
@@ -770,27 +922,19 @@ impl<B: Backend> Machine<B> {
             architecture: self.native.capture()?,
             block: self.block.as_ref().map(|block| block.transport().clone()),
             disk_faults: self.block.as_ref().map(|block| block.faults().clone()),
-        };
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| format!("PV snapshot create: {e}"))?;
-        protocol::send(&mut file, &state)?;
-        unsafe { file.write_all(self.page.bytes()) }
-            .map_err(|e| format!("PV snapshot page: {e}"))?;
-        for region in &layout.segments {
-            let offset = layout.offset(region.start, (region.end - region.start) as usize)?;
-            let bytes =
-                unsafe { &self.ram.bytes()[offset..offset + (region.end - region.start) as usize] };
-            file.write_all(bytes)
-                .map_err(|e| format!("PV snapshot RAM: {e}"))?;
-        }
-        if let Some(block) = &self.block {
-            file.write_all(&block.store().encode_overlays())
-                .map_err(|e| format!("PV snapshot disk: {e}"))?;
-        }
-        Ok(())
+        })
+    }
+    fn capture(&mut self, path: &Path) -> Result<()> {
+        let capture = self.header()?;
+        let ram = unsafe { self.ram.bytes() };
+        write_snapshot(
+            path,
+            &capture,
+            unsafe { self.page.bytes() },
+            self.ram.layout()?,
+            |file, offset, count| file.write_all(&ram[offset..offset + count]),
+            self.block.as_ref().map(block::Block::store),
+        )
     }
     /// Write the disk's encoded overlays, unchanged, to a new file. Unlike a
     /// capture this is allowed after the guest ended its boot.
@@ -803,6 +947,36 @@ impl<B: Backend> Machine<B> {
             .and_then(|mut file| file.write_all(&block.store().encode_overlays()))
             .map_err(|e| format!("PV disk export: {e}"))
     }
+}
+/// Write a new snapshot file: the header, the PV page, each RAM segment in
+/// layout order as `ram` writes it from its offset in the mapping, then the
+/// disk's encoded overlays.
+fn write_snapshot(
+    path: &Path,
+    capture: &Capture,
+    page: &[u8],
+    layout: &boot::RamLayout,
+    mut ram: impl FnMut(&mut File, usize, usize) -> std::io::Result<()>,
+    disk: Option<&Store>,
+) -> Result<()> {
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("PV snapshot create: {e}"))?;
+    protocol::send(&mut file, capture)?;
+    file.write_all(page)
+        .map_err(|e| format!("PV snapshot page: {e}"))?;
+    for region in &layout.segments {
+        let count = (region.end - region.start) as usize;
+        ram(&mut file, layout.offset(region.start, count)?, count)
+            .map_err(|e| format!("PV snapshot RAM: {e}"))?;
+    }
+    if let Some(store) = disk {
+        file.write_all(&store.encode_overlays())
+            .map_err(|e| format!("PV snapshot disk: {e}"))?;
+    }
+    Ok(())
 }
 /// The boot's disk with the client's overlays applied, plus its base alone
 /// for later restores.
@@ -982,13 +1156,13 @@ pub(crate) fn serve() -> Result<()> {
     };
     let mut io = std::io::BufReader::new(super::shm::accept(capacity, input, stdout.lock())?);
     let mut machine: Option<Machine> = None;
-    while let Some(request) = protocol::receive(&mut io)? {
-        // A Run's frames follow it on the stream; read them before running so
-        // a failed run cannot desynchronize the protocol.
+    while let Some((request, frames)) = super::shm::receive(&mut io, &[], |request, body| {
         let frames = match &request {
-            Request::Run { frames, .. } => super::wire::receive_frames(&mut io, *frames)?,
+            Request::Run { frames, .. } => super::wire::receive_frames(body, *frames)?,
             _ => Vec::new(),
         };
+        Ok((request, frames))
+    })? {
         let mut writes = None;
         let result: Result<Response> = (|| match request {
             Request::Attach { .. } => Err("PV transport already attached".into()),
@@ -1079,18 +1253,42 @@ pub(crate) fn serve() -> Result<()> {
                 frames: _,
                 breaks,
                 resume,
+                timed,
             } => {
                 let vm = machine.as_mut().ok_or("PV run before boot")?;
                 vm.resume = resume;
-                let stop = vm.run(
-                    now,
-                    upto,
-                    syscall_cost_ns,
-                    shutdown,
-                    &lifecycle,
-                    frames,
-                    &breaks,
-                )?;
+                let (stop, delivered) = match timed {
+                    None => (
+                        vm.run(
+                            now,
+                            upto,
+                            syscall_cost_ns,
+                            shutdown,
+                            &lifecycle,
+                            frames,
+                            &breaks,
+                        )?,
+                        0,
+                    ),
+                    Some(timed) => {
+                        let mut frames = frames;
+                        let late = frames
+                            .len()
+                            .checked_sub(timed.len())
+                            .ok_or("PV more timed frames than frames")?;
+                        let timed = timed.into_iter().zip(frames.split_off(late)).collect();
+                        vm.run_timed(
+                            now,
+                            upto,
+                            syscall_cost_ns,
+                            shutdown,
+                            &lifecycle,
+                            frames,
+                            timed,
+                            &breaks,
+                        )?
+                    }
+                };
                 vm.output.clear();
                 let taken = std::mem::take(&mut vm.state.writes);
                 let count = taken.len() as u64;
@@ -1099,6 +1297,7 @@ pub(crate) fn serve() -> Result<()> {
                     time: vm.state.now,
                     stop,
                     writes: count,
+                    taken: delivered as u64,
                 })
             }
             Request::ExecutionEvidence => Ok(Response::ExecutionEvidence(
@@ -1133,15 +1332,46 @@ pub(crate) fn serve() -> Result<()> {
                     .ok_or("PV fault change before boot")?
                     .change_faults(change)?,
             )),
+            Request::Snapshot { limit, verify } => {
+                let vm = machine.as_mut().ok_or("PV snapshot before boot")?;
+                Ok(match vm.snapshot(limit, verify)? {
+                    Ok(taken) => Response::Snapshotted {
+                        id: taken.id,
+                        pages: taken.pages as u64,
+                        held: vm.versions.held(),
+                    },
+                    Err(versions::Full) => Response::Full {
+                        held: vm.versions.held(),
+                    },
+                })
+            }
+            Request::Rewind { id, verify } => Ok(Response::Rewound {
+                pages: machine
+                    .as_mut()
+                    .ok_or("PV rewind before boot")?
+                    .rewind(id, verify)? as u64,
+            }),
+            Request::Release(id) => {
+                machine
+                    .as_mut()
+                    .ok_or("PV release before boot")?
+                    .versions
+                    .release(id)?;
+                Ok(Response::Released)
+            }
+            Request::Export { id, path } => {
+                machine
+                    .as_ref()
+                    .ok_or("PV export before boot")?
+                    .export(id, &path)?;
+                Ok(Response::Exported)
+            }
         })();
         let response = match result {
             Ok(answer) => answer,
             Err(error) => Response::Error(error),
         };
-        protocol::send(io.get_mut(), &response)?;
-        if let Some(writes) = writes {
-            super::wire::send_writes(io.get_mut(), &writes)?;
-        }
+        io.get_mut().reply(&response, writes.as_deref())?;
     }
     Ok(())
 }

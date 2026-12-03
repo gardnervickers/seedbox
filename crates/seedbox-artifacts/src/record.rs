@@ -9,7 +9,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogPolicy {
@@ -55,7 +55,6 @@ pub struct RunRecord {
     /// Distinct executions of the same identity never share output paths.
     pub attempt: String,
     pub identity: RunIdentity,
-    pub performance_parameters: BTreeMap<String, String>,
     pub log_policy: LogPolicy,
     pub omitted_logs: BTreeMap<String, String>,
     pub outcome: Outcome,

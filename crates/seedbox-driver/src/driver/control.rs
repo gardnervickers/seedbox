@@ -1,9 +1,8 @@
 //! Concrete private control ownership. Every machine has a canonical private
 //! key (`machine:N`), which the service uses as its identity for targets,
-//! handles, triggers and replies. Optional display names (which are also
-//! service names) resolve guest and host name targets, never the reverse, so
-//! unnamed machines and duplicate display names stay safely targetable by
-//! identity.
+//! handles and replies. Optional display names (which are also service names)
+//! resolve guest and host name targets, never the reverse, so unnamed machines
+//! and duplicate display names stay safely targetable by identity.
 use super::{Entry, MachineId, Timestamp};
 use crate::{
     definition::MachineDefinition,
@@ -254,6 +253,8 @@ impl Control {
         used.insert(command, (action, origin, false));
         Ok(())
     }
+    /// Record that the guest took `command`, which was offered as an input
+    /// at `at`; the record takes that time, not the run's bound.
     pub(super) fn accepted(
         &mut self,
         id: MachineId,
@@ -261,7 +262,6 @@ impl Control {
         boot: u64,
         command: NonZeroU32,
         at: Timestamp,
-        commit: Timestamp,
     ) -> Result<(), String> {
         let (action, origin, accepted) = self.entries[id.0]
             .commands
@@ -276,7 +276,7 @@ impl Control {
                     *action,
                     *origin,
                     at.as_nanos(),
-                    commit.as_nanos(),
+                    at.as_nanos(),
                 )
                 .map_err(|e| format!("command admission: {e:?}"))?;
             *accepted = true;
@@ -487,111 +487,99 @@ impl<M> Adapter for View<'_, M> {
             .command_owner(boot, id)
             .map_err(|e| format!("command correlation: {e:?}"))
     }
-    fn inspect(
-        &self,
-        handles: &[String],
-        triggers: &[crate::oracle::triggers::Record],
-    ) -> Result<Value, OperationError> {
-        use crate::oracle::{
-            observation::ApplicationCondition,
-            service::{Process, Vm},
-            triggers::{Status, TriggerAction},
-        };
+    fn inspect(&self, handles: &[String]) -> Result<Value, OperationError> {
         let network = self
             .network
             .ok_or_else(|| OperationError::invalid("network view missing"))?;
-        let display = |key: &str| -> Result<String, OperationError> {
-            let i = self.index(key).map_err(OperationError::invalid)?;
-            Ok(self.entries[i]
-                .name
-                .clone()
-                .unwrap_or_else(|| Control::source(MachineId(i))))
-        };
         let mut services = BTreeMap::new();
         let mut machines = Vec::new();
-        for (i, entry) in self.entries.iter().enumerate() {
+        for (name, state) in states(self.entries, self.machines).map_err(OperationError::invalid)? {
+            services.insert(name.clone(), name.clone());
+            machines.push(serde_json::json!({"name":name,"state":state.to_string()}));
+        }
+        Ok(serde_json::json!({
+            "services": services,
+            "machines": machines,
+            "active_handles": handles,
+            "network_counters": network.inspect_counts(),
+        }))
+    }
+}
+
+/// Every machine's display name and state in identity order: what `inspect`
+/// reports to the oracle and [`Barrier::view`](super::Barrier::view) to the host.
+fn states<M>(
+    entries: &[Observed],
+    machines: &[Entry<M>],
+) -> Result<Vec<(String, super::MachineState)>, String> {
+    use super::MachineState;
+    use crate::oracle::{
+        observation::ApplicationCondition,
+        service::{Process, Vm},
+    };
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
             let name = entry
                 .name
                 .clone()
                 .unwrap_or_else(|| Control::source(MachineId(i)));
-            services.insert(name.clone(), name.clone());
-            let state = self.lifecycle(i).map_err(OperationError::invalid)?;
-            let facts = state
-                .facts()
-                .map_err(|_| OperationError::invalid("unavailable observation"))?;
-            let view = state
-                .view()
-                .map_err(|_| OperationError::invalid("unavailable observation"))?;
+            let state = &machines
+                .get(i)
+                .ok_or("machine lacks a lifecycle record")?
+                .lifecycle;
+            let facts = state.facts().map_err(|_| "unavailable observation")?;
+            let view = state.view().map_err(|_| "unavailable observation")?;
             let state = if facts.vm == Vm::Down {
-                "Down".into()
+                MachineState::Down
             } else if facts.physically_ended {
                 match view.first_terminal.map(|t| t.reason) {
                     Some(crate::machine::ExitReason::ProgramExit { code }) => {
-                        format!("Exited({code})")
+                        MachineState::Exited(code)
                     }
-                    Some(crate::machine::ExitReason::Crashed) => "Down".into(),
-                    _ => "Exited(0)".into(),
+                    Some(crate::machine::ExitReason::Crashed) => MachineState::Down,
+                    _ => MachineState::Exited(0),
                 }
             } else if facts.vm == Vm::Paused {
-                "Paused".into()
+                MachineState::Paused
             } else if let (ApplicationCondition::Exited, Some(code)) =
                 (view.application.condition, view.application.exit_code)
             {
                 // The application's leader exited by itself while the machine
                 // stays up, as the world API reports it. Its process is only
                 // eligible for Start; a commanded Stop still shows Stopped.
-                format!("Exited({code})")
+                MachineState::Exited(i32::from(code))
             } else {
                 match facts.process {
-                    Process::Running => "Running",
-                    Process::Stopped => "Stopped",
-                    Process::Frozen => "Frozen",
+                    Process::Running => MachineState::Running,
+                    Process::Stopped => MachineState::Stopped,
+                    Process::Frozen => MachineState::Frozen,
                 }
-                .into()
             };
-            machines.push(serde_json::json!({"name":name,"state":state}));
-        }
-        let mut result = serde_json::json!({"services":services,"machines":machines,"active_handles":handles,"network_counters":network.inspect_counts()});
-        if !triggers.is_empty() {
-            let mut records = Vec::new();
-            for r in triggers {
-                let action = match &r.action {
-                    TriggerAction::Stop(name) => {
-                        serde_json::json!({"action":"stop","machine":display(name)?})
-                    }
-                    TriggerAction::Partition { left, right } => {
-                        let side = |names: &[String]| {
-                            names
-                                .iter()
-                                .map(|n| display(n))
-                                .collect::<Result<Vec<_>, _>>()
-                        };
-                        serde_json::json!({"action":"partition","left":side(left)?,"right":side(right)?})
-                    }
-                };
-                let status = match r.status {
-                    Status::Armed => "armed",
-                    Status::Cancelled => "cancelled",
-                    Status::Matched => "matched",
-                    Status::Expired => "expired",
-                    Status::Rejected => "rejected",
-                    Status::Fired => "fired",
-                    Status::CutOff => "cut_off",
-                };
-                let mut record = serde_json::json!({"id":r.id,"source":display(&r.source)?,"marker":r.marker,"armed_at_ns":r.armed_at,"match_deadline_ns":r.match_deadline,"action":action,"prefix":r.prefix,"seen":r.seen,"resets":r.resets,"matched_at_ns":r.matched_at,"effect_at_ns":r.effect_at,"fault_id":r.fault_id,"cancelled_at_ns":r.cancelled_at,"cut_off_at_ns":r.cut_off_at,"status":status});
-                // A trigger has no fault handle until ordinary admission at
-                // its effect. The retained handle is independent of fault_id.
-                if let Some(handle) = &r.handle {
-                    record["handle"] = serde_json::json!(handle);
-                }
-                if let Some(reason) = &r.rejection_reason {
-                    record["rejection_reason"] = serde_json::json!(reason);
-                }
-                records.push(record);
-            }
-            result["triggers"] = serde_json::json!(records);
-        }
-        Ok(result)
+            Ok((name, state))
+        })
+        .collect()
+}
+impl Control {
+    /// The machines and active handles `inspect` would report now.
+    pub(super) fn world_view<M>(&self, machines: &[Entry<M>]) -> Result<super::WorldView, String> {
+        let machines = states(&self.entries, machines)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, state))| super::MachineView {
+                id: MachineId(i),
+                name: self.entries[i].name.clone(),
+                state,
+            })
+            .collect();
+        let handles = self
+            .service
+            .active_handles()?
+            .into_iter()
+            .map(super::FaultHandle)
+            .collect();
+        Ok(super::WorldView { machines, handles })
     }
 }
 
@@ -622,8 +610,6 @@ pub(super) enum Event {
         action: super::Action,
         handle: Option<super::FaultHandle>,
     },
-    TriggerBoundary,
-    TriggerFinalize,
 }
 impl Control {
     pub(super) fn invoke<T, M>(
@@ -696,7 +682,6 @@ impl Control {
             plans = self.invoke_plans(machines, |service, _| {
                 service.ended(&name, boot, at.as_nanos(), at.as_nanos())
             })?;
-            self.service.source_reset(&name).map_err(|e| e.message)?;
         }
         machines[id.0]
             .lifecycle
@@ -707,53 +692,36 @@ impl Control {
         }
         Ok(plans)
     }
+    /// Fold a committed output into the service and the machine's lifecycle
+    /// record. The record takes the output's own time; the service acts at
+    /// `act`, one floor after it (C1), whichever commit carried it.
     pub(super) fn observe<M>(
         &mut self,
         machines: &mut [Entry<M>],
         output: &super::MachineResponse,
-        commit: Timestamp,
+        act: Timestamp,
     ) -> Result<Vec<crate::oracle::service::Plan>, String> {
         use crate::pv::Response;
         let mut plans = vec![];
         let name = self.name(output.machine);
+        let at = output.at.as_nanos();
+        let act = act.as_nanos();
         match &output.payload {
             Response::CommandAcknowledged { id, result } => {
                 plans.extend(self.invoke_plans(machines, |service, view| {
-                    service.acknowledged(
-                        view,
-                        &name,
-                        output.boot,
-                        *id,
-                        *result,
-                        output.at.as_nanos(),
-                        commit.as_nanos(),
-                    )
+                    service.acknowledged(view, &name, output.boot, *id, *result, at, act)
                 })?)
             }
             Response::ApplicationOutcome { .. } => {
                 plans.extend(self.invoke_plans(machines, |service, _| {
-                    service.application_ended(
-                        &name,
-                        output.boot,
-                        output.at.as_nanos(),
-                        commit.as_nanos(),
-                    )
+                    service.application_ended(&name, output.boot, at, act)
                 })?)
             }
-            Response::ApplicationOutput { bytes, .. } | Response::BootConsole { bytes } => self
-                .service
-                .committed_bytes(&name, output.at.as_nanos(), bytes, commit.as_nanos())
-                .map_err(|e| e.message)?,
             _ => {}
         }
         machines[output.machine.0]
             .lifecycle
-            .response(
-                output.boot,
-                output.at.as_nanos(),
-                commit.as_nanos(),
-                &output.payload,
-            )
+            .response(output.boot, at, at, &output.payload)
             .map_err(|e| format!("control observation response: {e:?}"))?;
         let ready = machines[output.machine.0]
             .lifecycle
@@ -762,29 +730,25 @@ impl Control {
         if ready && matches!(output.payload, Response::CommandAcknowledged { .. }) {
             // A heal queued behind the acknowledged step can go now.
             plans.extend(self.invoke_plans(machines, |service, view| {
-                service.dispatch_waiting(view, &name, output.boot, commit.as_nanos())
+                service.dispatch_waiting(view, &name, output.boot, act)
             })?);
         }
         if matches!(output.payload, Response::Ready) {
             plans.extend(self.invoke_plans(machines, |service, view| {
-                service.ready(
-                    view,
-                    &name,
-                    output.boot,
-                    output.at.as_nanos(),
-                    commit.as_nanos(),
-                )
+                service.ready(view, &name, output.boot, at, act)
             })?);
         }
         Ok(plans)
     }
     /// Fold an accepted physical exit into the committed record: only its first
-    /// occurrence in a boot changes it, never a later adopted boundary.
+    /// occurrence in a boot changes it, never a later adopted boundary. The
+    /// record takes the exit's own time; the service acts at `act`, one floor
+    /// after it (C1).
     pub(super) fn terminal<M>(
         &mut self,
         machines: &mut [Entry<M>],
         id: MachineId,
-        commit: Timestamp,
+        act: Timestamp,
     ) -> Result<Vec<crate::oracle::service::Plan>, String> {
         let crate::machine::StopReason::Exited { reached, reason } = machines[id.0].stopped else {
             return Ok(vec![]);
@@ -792,14 +756,14 @@ impl Control {
         let boot = machines[id.0].lifecycle.boot();
         let change = machines[id.0]
             .lifecycle
-            .terminal(boot, reached.as_nanos(), commit.as_nanos(), reason)
+            .terminal(boot, reached.as_nanos(), reached.as_nanos(), reason)
             .map_err(|e| format!("control terminal: {e:?}"))?;
         if change != crate::oracle::observation::Change::Changed {
             return Ok(vec![]);
         }
         let name = self.name(id);
         self.invoke_plans(machines, |service, _| {
-            service.ended(&name, boot, reached.as_nanos(), commit.as_nanos())
+            service.ended(&name, boot, reached.as_nanos(), act.as_nanos())
         })
     }
 }
@@ -848,7 +812,6 @@ impl Control {
                     machine: self.reply_target(source)?,
                     call: *id,
                 },
-                Requester::Trigger(trigger) => FaultOrigin::Trigger { trigger: *trigger },
                 Requester::Input(key) => FaultOrigin::Input {
                     key: super::InputKey::validated(key.clone()),
                 },
@@ -933,11 +896,8 @@ impl Control {
         &self,
         notice: crate::oracle::service::Notice,
     ) -> Result<(Timestamp, super::EventKind), String> {
-        use super::{EventKind, TriggerResult};
-        use crate::oracle::{
-            service::{breaks::BreakEnd, Notice},
-            triggers::Status,
-        };
+        use super::EventKind;
+        use crate::oracle::service::{breaks::BreakEnd, Notice};
         Ok(match notice {
             Notice::Admitted(a) => (
                 Timestamp::from_nanos(a.admitted_at),
@@ -966,43 +926,6 @@ impl Control {
                     detail: s.detail,
                     network: s.network,
                     counts: s.counts,
-                },
-            ),
-            Notice::TriggerArmed {
-                trigger,
-                source,
-                target,
-                at,
-                deadline,
-            } => (
-                Timestamp::from_nanos(at),
-                EventKind::TriggerArmed {
-                    trigger,
-                    source: self.named(&source)?,
-                    target: target.map(|target| self.named(&target)).transpose()?,
-                    deadline: Timestamp::from_nanos(deadline),
-                },
-            ),
-            Notice::TriggerResolved {
-                trigger,
-                at,
-                status,
-                fault,
-            } => (
-                Timestamp::from_nanos(at),
-                EventKind::TriggerResolved {
-                    trigger,
-                    result: match status {
-                        Status::Fired => TriggerResult::Fired,
-                        Status::Rejected => TriggerResult::Rejected,
-                        Status::Cancelled => TriggerResult::Cancelled,
-                        Status::Expired => TriggerResult::Expired,
-                        Status::CutOff => TriggerResult::CutOff,
-                        Status::Armed | Status::Matched => {
-                            return Err("unresolved trigger notice".into())
-                        }
-                    },
-                    fault: fault.map(super::FaultId),
                 },
             ),
             Notice::BreakHit {

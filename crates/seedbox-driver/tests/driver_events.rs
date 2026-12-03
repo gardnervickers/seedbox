@@ -1,7 +1,7 @@
 //! Public Driver event stream: order, causes, control facts and failure prefixes.
 use seedbox_driver::driver::{
     Action, Cause, Driver, Error, Event, EventKind, FaultAction, FaultId, FaultOrigin, MachineId,
-    SettlementStatus, StepOutcome, Target, Transition, TriggerResult,
+    SettlementStatus, StepOutcome, Target, Transition,
 };
 use seedbox_driver::test_support::{auto_key, key};
 use seedbox_machine::{
@@ -127,14 +127,12 @@ impl RngStream for Rng {
 /// Machines are named `oracle` followed by `names`; returns their identities.
 fn world(
     quantum: u64,
-    workers: usize,
     names: &[&str],
     script: impl Fn(&str) -> Scripted + Send + 'static,
 ) -> (Driver<Scripted>, Vec<MachineId>) {
     let mut driver = Driver::new(
         at(0),
         Duration::from_nanos(quantum),
-        workers,
         Rng,
         || Ok(()),
         seedbox_driver::test_support::definition("oracle"),
@@ -143,7 +141,7 @@ fn world(
             .map(|&n| seedbox_driver::test_support::definition(n))
             .collect(),
         Vec::new(),
-        seedbox_driver::driver::NetworkConfig::default(),
+        seedbox_driver::test_support::floor(Duration::from_nanos(quantum)),
         move |definition| Ok(script(&definition.name)),
     )
     .unwrap();
@@ -193,7 +191,7 @@ fn assert_dense(events: &[Event], first: u64) {
 
 #[test]
 fn outputs_sort_within_a_commit_and_separate_commits_keep_publication_order() {
-    let (mut driver, ids) = world(10, 2, &["a", "b"], |name| Scripted {
+    let (mut driver, ids) = world(10, &["a", "b"], |name| Scripted {
         script: match name {
             "a" => [console(3, b"a3"), console(7, b"a7"), console(13, b"a13")].into(),
             "b" => [console(3, b"b3"), console(5, b"b5")].into(),
@@ -276,7 +274,7 @@ fn outputs_sort_within_a_commit_and_separate_commits_keep_publication_order() {
 
 #[test]
 fn host_inputs_publish_effective_changes_with_their_fault_cause() {
-    let (mut driver, ids) = world(10, 2, &["m"], |_| Scripted::default());
+    let (mut driver, ids) = world(10, &["m"], |_| Scripted::default());
     let m = ids[1];
     let slow = ExecutionConfig::new(2000).unwrap();
     driver.drain_observations();
@@ -361,8 +359,8 @@ fn fault_script(name: &str) -> Scripted {
     }
 }
 
-fn fault_world(workers: usize) -> (Vec<Event>, Vec<MachineId>) {
-    let (mut driver, ids) = world(1, workers, &["caller", "target"], fault_script);
+fn fault_world() -> (Vec<Event>, Vec<MachineId>) {
+    let (mut driver, ids) = world(1, &["caller", "target"], fault_script);
     let mut events = driver.drain_observations().events;
     events.extend(run_to(&mut driver, 14));
     (events, ids)
@@ -370,39 +368,40 @@ fn fault_world(workers: usize) -> (Vec<Event>, Vec<MachineId>) {
 
 #[test]
 fn fault_admission_settlement_and_transitions_are_incremental_pairs() {
-    let (events, ids) = fault_world(2);
+    let (events, ids) = fault_world();
     assert_dense(&events, 0);
     let (caller, target) = (ids[1], ids[2]);
     let fault = |n: usize| Cause::Fault(fault_ids(&events)[n - 1]);
+    // Each call takes effect one floor (1 ns) after it is made.
     assert_eq!(
         transitions(&events),
         [
-            (target, 0, Transition::Paused, fault(1), at(2)),
-            (target, 0, Transition::Resumed, fault(2), at(3)),
+            (target, 0, Transition::Paused, fault(1), at(3)),
+            (target, 0, Transition::Resumed, fault(2), at(4)),
             (
                 target,
                 0,
                 Transition::ExecutionSet(ExecutionConfig::new(2000).unwrap()),
                 fault(3),
-                at(4)
+                at(5)
             ),
             (
                 target,
                 0,
                 Transition::ExecutionSet(ExecutionConfig::default()),
                 fault(4),
-                at(5)
+                at(6)
             ),
-            (target, 0, Transition::Crashed, fault(5), at(6)),
+            (target, 0, Transition::Crashed, fault(5), at(7)),
             (
                 target,
                 0,
                 Transition::Rebooted { new_boot: 1 },
                 fault(7),
-                at(8)
+                at(9)
             ),
-            (target, 1, Transition::Paused, fault(8), at(10)),
-            (target, 1, Transition::Resumed, fault(10), at(11)),
+            (target, 1, Transition::Paused, fault(8), at(11)),
+            (target, 1, Transition::Resumed, fault(10), at(12)),
         ]
     );
     let expected = [
@@ -487,138 +486,9 @@ fn fault_ids(events: &[Event]) -> Vec<FaultId> {
         .collect()
 }
 
-fn trigger_script(name: &str) -> Scripted {
-    let arm = |marker: &[u8], timeout: u64, target: &str| {
-        serde_json::json!({"op":"arm_trigger","source":{"machine":"source"},"marker":marker,
-            "match_timeout_ns":timeout,"fault":{"action":"stop","target":{"machine":target}}})
-    };
-    let script = match name {
-        "oracle" => vec![Output {
-            at: at(8),
-            payload: Response::ApplicationOutcome { code: 0 },
-        }],
-        "caller" => vec![
-            call(2, 1, arm(b"needle", 20, "target")),
-            call(2, 2, arm(b"never", 3, "target")),
-            call(2, 3, arm(b"gone", 20, "target")),
-            call(2, 4, arm(b"late", 100, "target")),
-            call(2, 5, arm(b"needle", 20, "peer")),
-            call(
-                3,
-                6,
-                serde_json::json!({"op":"cancel_trigger","trigger_id":3}),
-            ),
-        ],
-        "source" => vec![console(5, b"xxneedle")],
-        _ => vec![],
-    };
-    Scripted {
-        script: script.into(),
-        ..Scripted::default()
-    }
-}
-
-fn trigger_world(workers: usize) -> (Vec<Event>, Vec<MachineId>, StepOutcome) {
-    let (mut driver, ids) = world(
-        1,
-        workers,
-        &["caller", "source", "target", "peer"],
-        trigger_script,
-    );
-    driver
-        .with_barrier(|b| {
-            b.schedule(
-                at(1),
-                key("peer-pause"),
-                Action::Pause(Target::Machine(ids[4])),
-            )
-        })
-        .unwrap();
-    let mut events = driver.drain_observations().events;
-    let mut outcome;
-    loop {
-        outcome = driver.step(at(20)).unwrap();
-        events.extend(driver.drain_observations().events);
-        if !matches!(outcome, StepOutcome::BarrierReached { .. }) {
-            break;
-        }
-    }
-    (events, ids, outcome)
-}
-
-#[test]
-fn triggers_publish_arm_and_final_resolution_before_caused_admission() {
-    let (events, ids, outcome) = trigger_world(2);
-    assert_eq!(
-        outcome,
-        StepOutcome::Finished {
-            at: at(8),
-            reason: ExitReason::ProgramExit { code: 0 }
-        }
-    );
-    assert_dense(&events, 0);
-    let (source, target, peer) = (ids[2], ids[3], ids[4]);
-    let armed: Vec<_> = events
-        .iter()
-        .filter_map(|e| match e.kind {
-            EventKind::TriggerArmed {
-                trigger,
-                source: s,
-                target: t,
-                deadline,
-            } => Some((trigger, s, t, deadline, e.at)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        armed,
-        [
-            (1, source, Some(target), at(22), at(2)),
-            (2, source, Some(target), at(5), at(2)),
-            (3, source, Some(target), at(22), at(2)),
-            (4, source, Some(target), at(102), at(2)),
-            (5, source, Some(peer), at(22), at(2)),
-        ]
-    );
-    let resolved: Vec<_> = events
-        .iter()
-        .enumerate()
-        .filter_map(|(index, e)| match e.kind {
-            EventKind::TriggerResolved {
-                trigger,
-                result,
-                fault,
-            } => Some((index, trigger, result, fault, e.at)),
-            _ => None,
-        })
-        .collect();
-    let summary: Vec<_> = resolved.iter().map(|r| (r.1, r.2, r.4)).collect();
-    assert_eq!(
-        summary,
-        [
-            (3, TriggerResult::Cancelled, at(3)),
-            (1, TriggerResult::Fired, at(5)),
-            (5, TriggerResult::Rejected, at(5)),
-            (2, TriggerResult::Expired, at(5)),
-            (4, TriggerResult::CutOff, at(8)),
-        ]
-    );
-    let (fired_index, _, _, fault, _) = resolved[1];
-    let fault = fault.expect("fired trigger names its fault");
-    let EventKind::FaultAdmitted(record) = &events[fired_index + 1].kind else {
-        panic!("fault admission follows its trigger resolution");
-    };
-    assert_eq!(record.fault, fault);
-    assert_eq!(record.origin, FaultOrigin::Trigger { trigger: 1 });
-    assert_eq!(machine_boot(&record.target).0, target);
-    assert!(events.iter().any(|e| matches!(&e.kind,
-        EventKind::FaultSettled { record, status: SettlementStatus::Applied, .. } if record.fault == fault)));
-    assert!(resolved.iter().all(|r| r.3.is_none() || r.1 == 1));
-}
-
 #[test]
 fn reply_admission_excludes_discarded_and_retired_replies() {
-    let (mut driver, ids) = world(1, 2, &["caller", "other"], |name| Scripted {
+    let (mut driver, ids) = world(1, &["caller", "other"], |name| Scripted {
         script: match name {
             "caller" => vec![
                 call(2, 1, serde_json::json!({"op":"now"})),
@@ -651,18 +521,19 @@ fn reply_admission_excludes_discarded_and_retired_replies() {
             _ => None,
         })
         .collect();
+    // Each answered call is admitted one floor (1 ns) after it is made.
     assert_eq!(
         replies,
         [
-            (caller, 0, call_id(1), at(2)),
-            (caller, 1, call_id(3), at(9))
+            (caller, 0, call_id(1), at(3)),
+            (caller, 1, call_id(3), at(10))
         ]
     );
 }
 
 #[test]
 fn failed_step_keeps_confirmed_prefix_and_failure_path_settlement() {
-    let (mut driver, ids) = world(1, 2, &["caller", "target"], |name| match name {
+    let (mut driver, ids) = world(1, &["caller", "target"], |name| match name {
         "caller" => Scripted {
             script: [call(2, 1, on("crash", "target"))].into(),
             ..Scripted::default()
@@ -719,7 +590,7 @@ fn failed_step_keeps_confirmed_prefix_and_failure_path_settlement() {
 
 #[test]
 fn successful_addition_survives_its_callback_error() {
-    let (mut driver, _) = world(10, 1, &[], |_| Scripted::default());
+    let (mut driver, _) = world(10, &[], |_| Scripted::default());
     driver.drain_observations();
     let mut added = None;
     let result = driver.with_barrier(|b| {
@@ -733,14 +604,4 @@ fn successful_addition_survives_its_callback_error() {
     assert_eq!(events[0].sequence, 1);
     assert!(matches!(events[0].kind,
         EventKind::MachineAdded { machine, cause: Cause::Host, .. } if Some(machine) == added));
-}
-
-#[test]
-fn full_streams_do_not_depend_on_worker_count() {
-    let faults = fault_world(1).0;
-    let triggers = trigger_world(1).0;
-    for workers in [2, 4] {
-        assert_eq!(fault_world(workers).0, faults);
-        assert_eq!(trigger_world(workers).0, triggers);
-    }
 }

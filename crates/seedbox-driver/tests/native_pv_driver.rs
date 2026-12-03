@@ -1,6 +1,6 @@
 #![cfg(seedbox_pv)]
 use native_fixture::auto_key;
-use seedbox_driver::driver::{Action, StepOutcome, Target};
+use seedbox_driver::driver::{Action, Driver, StepOutcome, Target};
 use seedbox_driver::test_support::native as native_fixture;
 use seedbox_machine::test_support::{SeededRng, SimulationClock};
 use seedbox_machine::{
@@ -78,6 +78,53 @@ impl Environment<RawMachine> {
 
 impl<M: Machine<Context = ()>, R: RngStream> Environment<M, R> {}
 
+/// Cold snapshots exercise context creation on both construction paths.
+#[test]
+fn concrete_pv_drivers_create_only_the_callers_context() {
+    use seedbox_driver::{driver::Driver, test_support::definition};
+    let executable = std::env::current_exe().unwrap();
+    let worker = executable.clone();
+    let create = move |_: &seedbox_machine::definition::MachineDefinition| {
+        fixture::boot(&worker, fixture::timed_guest(), b"initrd".to_vec())
+    };
+    let owner = std::thread::current().id();
+    let context = move || {
+        assert_eq!(std::thread::current().id(), owner);
+        Ok(())
+    };
+    let mut driver = Driver::new_seeded(
+        at(0),
+        std::time::Duration::from_millis(1),
+        1,
+        context,
+        definition("oracle"),
+        vec![definition("peer")],
+        Vec::new(),
+        seedbox_driver::driver::NetworkConfig::default(),
+        create.clone(),
+    )
+    .unwrap();
+    let saved = driver.checkpoint().unwrap();
+    Driver::from_checkpoint(
+        &saved,
+        context,
+        |snap| RawMachine::from_snapshot(&executable, snap).map_err(std::io::Error::other),
+        create,
+    )
+    .unwrap();
+}
+
+/// Step toward `upto` until the run finishes, blocks or stops, or `upto` is
+/// reached; returns the last outcome.
+fn run_to(driver: &mut Driver<PVMachine>, upto: Timestamp) -> StepOutcome {
+    loop {
+        match driver.step(upto).unwrap() {
+            StepOutcome::BarrierReached { at } if at < upto => {}
+            outcome => return outcome,
+        }
+    }
+}
+
 mod machine {
     mod pv {
         mod tests {
@@ -93,7 +140,6 @@ mod machine {
                 let mut driver = native_fixture::driver(
                     at(0),
                     std::time::Duration::from_millis(1),
-                    2,
                     SeededRng::new(0),
                     || Ok(()),
                     || {
@@ -148,10 +194,11 @@ mod machine {
                     driver.step(at(5)).unwrap(),
                     StepOutcome::BarrierReached { at: at(5) }
                 );
+                // Powered off at 5, the run ends one floor (1 ms) later.
                 assert_eq!(
-                    driver.step(at(10)).unwrap(),
+                    run_to(&mut driver, at(2_000_000)),
                     StepOutcome::Finished {
-                        at: at(5),
+                        at: at(1_000_005),
                         reason: ExitReason::Shutdown
                     }
                 );
@@ -160,7 +207,6 @@ mod machine {
                 let mut restored = native_fixture::driver(
                     at(0),
                     std::time::Duration::from_millis(1),
-                    2,
                     SeededRng::new(0),
                     || Ok(()),
                     || {
@@ -179,17 +225,17 @@ mod machine {
                     restored.step(at(5)).unwrap(),
                     StepOutcome::BarrierReached { at: at(5) }
                 );
+                // Powered off at 5, the run ends one floor (1 ms) later.
                 assert_eq!(
-                    restored.step(at(10)).unwrap(),
+                    run_to(&mut restored, at(2_000_000)),
                     StepOutcome::Finished {
-                        at: at(5),
+                        at: at(1_000_005),
                         reason: ExitReason::Shutdown
                     }
                 );
                 let mut second = native_fixture::driver(
                     at(0),
                     std::time::Duration::from_millis(1),
-                    2,
                     SeededRng::new(0),
                     || Ok(()),
                     || {
@@ -208,10 +254,11 @@ mod machine {
                     second.step(at(5)).unwrap(),
                     StepOutcome::BarrierReached { at: at(5) }
                 );
+                // Powered off at 5, the run ends one floor (1 ms) later.
                 assert_eq!(
-                    second.step(at(10)).unwrap(),
+                    run_to(&mut second, at(2_000_000)),
                     StepOutcome::Finished {
-                        at: at(5),
+                        at: at(1_000_005),
                         reason: ExitReason::Shutdown
                     }
                 );
@@ -227,7 +274,6 @@ mod machine {
                 let mut driver = native_fixture::driver(
                     at(0),
                     std::time::Duration::from_millis(1),
-                    2,
                     SeededRng::new(0),
                     || Ok(()),
                     || {
@@ -271,7 +317,6 @@ mod machine {
                 let mut driver = native_fixture::driver(
                     at(0),
                     std::time::Duration::from_millis(1),
-                    2,
                     SeededRng::new(0),
                     || Ok(()),
                     || {
@@ -298,10 +343,11 @@ mod machine {
                         barrier.snapshot(id)
                     })
                     .unwrap();
+                // Powered off at 40, the run ends one floor (1 ms) later.
                 assert_eq!(
-                    driver.step(at(50)).unwrap(),
+                    run_to(&mut driver, at(2_000_000)),
                     StepOutcome::Finished {
-                        at: at(40),
+                        at: at(1_000_040),
                         reason: ExitReason::Shutdown
                     }
                 );
@@ -309,7 +355,6 @@ mod machine {
                 let mut branch = native_fixture::driver(
                     at(40),
                     std::time::Duration::from_millis(1),
-                    2,
                     SeededRng::new(0),
                     || Ok(()),
                     || {
@@ -320,10 +365,11 @@ mod machine {
                     },
                 )
                 .unwrap();
+                // Powered off at 40, the run ends one floor (1 ms) later.
                 assert_eq!(
-                    branch.step(at(50)).unwrap(),
+                    run_to(&mut branch, at(2_000_000)),
                     StepOutcome::Finished {
-                        at: at(40),
+                        at: at(1_000_040),
                         reason: ExitReason::Shutdown
                     }
                 );

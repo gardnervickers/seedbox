@@ -18,8 +18,8 @@ use super::network_scenario::{
 use crate::{
     definition::MachineDefinition,
     driver::{
-        Action, Driver, Event, EventKind, FaultOrigin, FaultTarget, InputKey, MachineId,
-        NetworkConfig, SettlementStatus, StepOutcome, Target,
+        Action, Driver, Event, EventKind, FaultOrigin, FaultTarget, FrameFact, FrameFate, InputKey,
+        MachineId, NetworkConfig, SettlementStatus, StepOutcome, Target,
     },
     machine::{Machine, Timestamp},
     pv::{Response, Stream},
@@ -66,7 +66,6 @@ pub(crate) struct Rule {
 /// Driver configuration and host faults of one run.
 #[derive(Clone, Debug)]
 pub(crate) struct Scenario {
-    pub(crate) workers: usize,
     pub(crate) seed: u64,
     pub(crate) network: NetworkConfig,
     pub(crate) rules: Vec<Rule>,
@@ -74,17 +73,20 @@ pub(crate) struct Scenario {
     pub(crate) server_disk: bool,
     /// Simulated time at which the run stops if the client has not exited.
     pub(crate) limit: u64,
+    /// Machines that honour timed inboxes take frames inside their runs
+    /// (the Driver's default).
+    pub(crate) timed: bool,
 }
 
 impl Default for Scenario {
     fn default() -> Self {
         Self {
-            workers: 1,
             seed: 1,
             network: NetworkConfig::default(),
             rules: Vec::new(),
             server_disk: false,
             limit: LIMIT,
+            timed: true,
         }
     }
 }
@@ -94,6 +96,8 @@ impl Default for Scenario {
 pub(crate) struct Run {
     /// Every drained event, in publication order.
     pub(crate) events: Vec<Event>,
+    /// Routing decisions in publication order.
+    routes: Vec<FrameFact>,
     /// Identities of oracle, server and client.
     pub(crate) ids: [MachineId; 3],
     /// Committed application stdout of each machine, across its boots.
@@ -104,6 +108,8 @@ pub(crate) struct Run {
     pub(crate) scheduled: Vec<(&'static str, u64)>,
     /// The last step outcome.
     pub(crate) outcome: StepOutcome,
+    /// Frames machines took inside their runs (timed inboxes).
+    timed_taken: u64,
 }
 
 /// A rule's key as an input key; keys are fixed test literals.
@@ -144,7 +150,6 @@ where
     let mut driver = Driver::new(
         Timestamp::from_nanos(0),
         QUANTUM,
-        scenario.workers,
         SeededRng::new(scenario.seed),
         || Ok(()),
         oracle,
@@ -154,12 +159,15 @@ where
         factory,
     )
     .expect("driver construction");
+    driver.set_frame_capacity(usize::MAX);
+    driver.set_timed_inbox(scenario.timed);
     let ids: Vec<MachineId> = driver
         .with_barrier(|barrier| Ok(barrier.machines().map(|(id, _)| id).collect()))
         .unwrap();
     let ids: [MachineId; 3] = ids.try_into().expect("three machines");
     let mut run = Run {
         events: Vec::new(),
+        routes: Vec::new(),
         ids,
         stdout: Default::default(),
         stderr: Default::default(),
@@ -167,6 +175,7 @@ where
         outcome: StepOutcome::BarrierReached {
             at: Timestamp::from_nanos(0),
         },
+        timed_taken: 0,
     };
     let mut pending: Vec<Rule> = scenario.rules.clone();
     // Whether each machine has published TCP data, for `When::TcpData`.
@@ -205,7 +214,10 @@ where
         let outcome = driver
             .step(Timestamp::from_nanos(scenario.limit))
             .unwrap_or_else(|error| panic!("driver step: {error:?}"));
-        for event in driver.drain_observations().events {
+        let batch = driver.drain_observations();
+        assert_eq!(batch.frames.omitted, 0);
+        run.routes.extend(batch.frames.facts);
+        for event in batch.events {
             if let EventKind::Output(output) = &event.kind {
                 let index = ids.iter().position(|id| *id == output.machine).unwrap();
                 match &output.payload {
@@ -242,6 +254,7 @@ where
             )
         });
     }
+    run.timed_taken = driver.timed_frames_taken();
     run
 }
 
@@ -304,7 +317,7 @@ impl Run {
 /// the verified 256 KiB TCP echo (every byte compared against the probe's
 /// pattern), with traffic in both directions. The oracle stayed idle, live
 /// and unattached, so the Driver never finished.
-pub(crate) fn check(run: &Run) {
+pub(crate) fn check(run: &Run) -> Transcript {
     let context = || {
         format!(
             "stdout {:?}, stderr {:?}, outcome {:?}",
@@ -325,16 +338,19 @@ pub(crate) fn check(run: &Run) {
     assert_eq!(run.stdout[0], "NETPROBE idle\n", "{}", context());
     assert!(run.transmitted(0).is_empty());
     // The client's markers and the traffic both ways, as for every backend.
-    check_client(&run.transcript());
+    let transcript = run.transcript();
+    check_client(&transcript);
+    transcript
 }
 
-/// Runs of one scenario under different worker counts are identical: every
-/// event in order, all application output, the barriers at which rules were
-/// scheduled and the final outcome.
-pub(crate) fn check_worker_invariance(one: &Run, other: &Run) {
+/// Two runs of one scenario are identical: every event in order, all
+/// application output, the barriers at which rules were scheduled and the
+/// final outcome.
+pub(crate) fn check_same_runs(one: &Run, other: &Run) {
     assert_eq!(one.ids, other.ids);
     assert_eq!(one.outcome, other.outcome);
     assert_eq!(one.scheduled, other.scheduled);
+    assert_eq!(one.routes, other.routes);
     assert_eq!(one.stdout, other.stdout);
     assert_eq!(one.stderr, other.stderr);
     assert_eq!(one.events.len(), other.events.len());
@@ -347,9 +363,13 @@ pub(crate) fn check_worker_invariance(one: &Run, other: &Run) {
 /// destination address and port, sequence number and payload length.
 type Segment = (usize, [u8; 4], u16, [u8; 4], u16, u32, usize);
 
-/// Parse an unfragmented Ethernet II IPv4 TCP frame carrying a nonempty
-/// payload. Anything malformed, truncated or fragmented is `None`.
-fn segment(from: usize, frame: &[u8]) -> Option<Segment> {
+/// A TCP flow: source address and port, destination address and port.
+type Flow = ([u8; 4], u16, [u8; 4], u16);
+
+/// Parse an unfragmented Ethernet II IPv4 TCP frame into its flow, TCP
+/// header (options included) and payload length. Anything malformed,
+/// truncated or fragmented is `None`.
+fn tcp(frame: &[u8]) -> Option<(Flow, &[u8], usize)> {
     if frame.get(12..14)? != [0x08, 0x00] {
         return None;
     }
@@ -371,19 +391,59 @@ fn segment(from: usize, frame: &[u8]) -> Option<Segment> {
     if offset < 20 || offset > tcp.len() {
         return None;
     }
-    let payload = Some(tcp.len() - offset).filter(|&n| n > 0)?;
     let address = |at: usize| -> [u8; 4] { ip[at..at + 4].try_into().unwrap() };
     let port = |at: usize| u16::from_be_bytes([tcp[at], tcp[at + 1]]);
-    let sequence = u32::from_be_bytes(tcp[4..8].try_into().unwrap());
-    Some((
-        from,
-        address(12),
-        port(0),
-        address(16),
-        port(2),
-        sequence,
-        payload,
-    ))
+    let flow = (address(12), port(0), address(16), port(2));
+    Some((flow, &tcp[..offset], tcp.len() - offset))
+}
+
+/// Parse an unfragmented Ethernet II IPv4 TCP frame carrying a nonempty
+/// payload. Anything malformed, truncated or fragmented is `None`.
+fn segment(from: usize, frame: &[u8]) -> Option<Segment> {
+    let ((source, sport, destination, dport), header, payload) = tcp(frame)?;
+    let payload = Some(payload).filter(|&n| n > 0)?;
+    let sequence = u32::from_be_bytes(header[4..8].try_into().unwrap());
+    Some((from, source, sport, destination, dport, sequence, payload))
+}
+
+/// The duplicate range a TCP acknowledgment reports (RFC 2883 D-SACK), keyed
+/// by the flow of the data it acknowledges: a first SACK block below the
+/// cumulative acknowledgment, or one inside the second block. Only a receiver
+/// that already had those bytes sends one.
+fn dsack(frame: &[u8]) -> Option<(Flow, u32, u32)> {
+    let ((source, sport, destination, dport), header, _) = tcp(frame)?;
+    if header[13] & 0x10 == 0 {
+        return None;
+    }
+    let ack = u32::from_be_bytes(header[8..12].try_into().unwrap());
+    let mut options = &header[20..];
+    let blocks = loop {
+        match *options.first()? {
+            0 => return None,
+            1 => options = &options[1..],
+            kind => {
+                let length = usize::from(*options.get(1)?);
+                if length < 2 || length > options.len() {
+                    return None;
+                }
+                if kind == 5 {
+                    break &options[2..length];
+                }
+                options = &options[length..];
+            }
+        }
+    };
+    let block = |at: usize| -> Option<(u32, u32)> {
+        let edge = |at: usize| Some(u32::from_be_bytes(blocks.get(at..at + 4)?.try_into().ok()?));
+        Some((edge(at)?, edge(at + 4)?))
+    };
+    let before = |a: u32, b: u32| (a.wrapping_sub(b) as i32) < 0;
+    let (left, right) = block(0)?;
+    let duplicate = before(left, ack)
+        || block(8).is_some_and(|(outer_left, outer_right)| {
+            !before(left, outer_left) && !before(outer_right, right)
+        });
+    duplicate.then_some(((destination, dport, source, sport), left, right))
 }
 
 impl Run {
@@ -556,6 +616,49 @@ impl Run {
         // The first event cannot repeat an earlier segment.
         self.tcp_retransmissions_between(0, self.events.len())
     }
+
+    /// TCP data segments sent again that no later D-SACK from their receiver
+    /// covers: resends of bytes the receiver did not already have. A spurious
+    /// resend, such as a tail-loss probe racing its acknowledgment, is
+    /// reported back as a duplicate and so is not counted.
+    pub(crate) fn tcp_unexplained_retransmissions(&self) -> usize {
+        let before = |a: u32, b: u32| (a.wrapping_sub(b) as i32) < 0;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut resent = Vec::new();
+        let mut duplicates = Vec::new();
+        for (position, event) in self.events.iter().enumerate() {
+            let EventKind::Output(output) = &event.kind else {
+                continue;
+            };
+            let Response::TransmitFrame { bytes } = &output.payload else {
+                continue;
+            };
+            if let Some((_, source, sport, destination, dport, sequence, length)) =
+                segment(0, bytes)
+            {
+                let flow = (source, sport, destination, dport);
+                if !seen.insert((flow, sequence)) {
+                    resent.push((
+                        position,
+                        flow,
+                        sequence,
+                        sequence.wrapping_add(length as u32),
+                    ));
+                }
+            }
+            if let Some(duplicate) = dsack(bytes) {
+                duplicates.push((position, duplicate));
+            }
+        }
+        resent
+            .into_iter()
+            .filter(|&(sent, flow, start, end)| {
+                !duplicates.iter().any(|&(at, (of, left, right))| {
+                    at > sent && of == flow && before(left, end) && before(start, right)
+                })
+            })
+            .count()
+    }
 }
 
 /// Partition evidence, by publication (routing) order rather than stamps:
@@ -613,9 +716,9 @@ pub(crate) fn check_disk_crash(run: &Run) {
     );
 }
 
-// Shared scenarios. Each runs `runner` with one and four workers, requires
-// identical runs and applies the backend-neutral assertions; backend entries
-// supply only the runner that builds their machines.
+// Shared scenarios. Each runs `runner` with and without timed inboxes,
+// requires identical runs and applies the backend-neutral assertions; backend
+// entries supply only the runner that builds their machines.
 const MS: u64 = 1_000_000;
 
 fn after_client(key: &'static str, text: &'static str, after: u64, action: Action) -> Rule {
@@ -638,25 +741,52 @@ fn after_client_data(key: &'static str, after: u64, action: Action) -> Rule {
     }
 }
 
-/// Run `scenario` with one and four workers; the runs must be identical.
+/// Run `scenario`, and again without timed inboxes when its machines took
+/// frames inside their runs; the runs must be identical.
 fn both(runner: &impl Fn(&Scenario) -> Run, scenario: Scenario) -> Run {
-    let one = runner(&Scenario {
-        workers: 1,
-        ..scenario.clone()
-    });
-    let four = runner(&Scenario {
-        workers: 4,
-        ..scenario
-    });
-    check_worker_invariance(&one, &four);
-    one
+    let run = runner(&scenario);
+    // A backend without timed inboxes (TCG) would run the same schedule.
+    if run.timed_taken > 0 {
+        let untimed = runner(&Scenario {
+            timed: false,
+            ..scenario
+        });
+        assert_eq!(untimed.timed_taken, 0);
+        check_same_runs(&run, &untimed);
+    }
+    run
 }
 
-/// The fault-free exchange; retransmission evidence stays quiet without faults.
+/// The clean link schedules each peer-addressed frame once, FIFO in each direction.
 pub(crate) fn clean_exchange(runner: impl Fn(&Scenario) -> Run) {
     let run = both(&runner, Scenario::default());
-    check(&run);
-    assert_eq!(run.tcp_retransmissions(), 0);
+    let transcript = check(&run);
+    // On ARM64 Linux the server probes the tail of a flight while the client's
+    // covering ACK is already on the return link. Both sends must be routed,
+    // and the client must report the probe as a duplicate: nothing was lost.
+    assert_eq!(
+        run.tcp_unexplained_retransmissions(),
+        0,
+        "a clean link lost TCP data"
+    );
+    let mut last_due = [None; 2];
+    let mut routes = run.routes.iter();
+    for (sent, from, to, _, _) in transcript.frames {
+        let Some(to) = to else { continue };
+        let route = routes
+            .next()
+            .expect("missing route for peer-addressed frame");
+        assert_eq!(route.fate, FrameFate::Scheduled, "{route:?}");
+        assert_eq!((route.from, route.to), (run.ids[1 + from], run.ids[1 + to]));
+        assert_eq!(route.sent.as_nanos(), sent);
+        let due = route.due.expect("scheduled frame has an arrival time");
+        assert!(
+            last_due[from].is_none_or(|last| last < due),
+            "out of order: {route:?}"
+        );
+        last_due[from] = Some(due);
+    }
+    assert_eq!(routes.next(), None, "unexpected extra route");
 }
 
 /// Seeded jitter and 2% loss: dropped TCP data is resent and the run succeeds.
@@ -671,7 +801,8 @@ pub(crate) fn seeded_loss(runner: impl Fn(&Scenario) -> Run) {
         },
     );
     check(&run);
-    assert!(run.tcp_retransmissions() > 0);
+    // Some resends replace dropped data, which the receiver never had.
+    assert!(run.tcp_unexplained_retransmissions() > 0);
 }
 
 /// A partition 2 ms after the barrier at which the client's first TCP data
@@ -967,14 +1098,6 @@ mod tests {
         let pause = run.applied_index("pause-server").unwrap();
         assert!(run.frames_between(1, pause, run.events.len()).is_empty());
         assert!(run.client_exit_at().unwrap() > seen);
-        let wide = scripted(
-            &Scenario {
-                workers: 4,
-                ..scenario
-            },
-            false,
-        );
-        check_worker_invariance(&run, &wide);
     }
 
     /// A client TCP data segment, client to server, with `sequence`.
@@ -1077,6 +1200,71 @@ mod tests {
         );
         assert_eq!(run.client_exit(), None);
         assert!(std::panic::catch_unwind(|| check(&run)).is_err());
+    }
+
+    /// A server-to-client acknowledgment of `ack` carrying `options`.
+    fn server_ack(ack: u32, options: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 14];
+        bytes[12..14].copy_from_slice(&[0x08, 0x00]);
+        let header = 20 + options.len();
+        let mut ip = vec![
+            0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+        ];
+        ip[2..4].copy_from_slice(&((20 + header) as u16).to_be_bytes());
+        let mut tcp = vec![0; 20];
+        tcp[0..2].copy_from_slice(&7000u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&40000u16.to_be_bytes());
+        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+        tcp[12] = ((header / 4) as u8) << 4;
+        tcp[13] = 0x10;
+        bytes.extend(ip);
+        bytes.extend(tcp);
+        bytes.extend(options);
+        bytes
+    }
+
+    /// SACK option bytes, after two NOPs, for `blocks`.
+    fn sack(blocks: &[(u32, u32)]) -> Vec<u8> {
+        let mut bytes = vec![1, 1, 5, (2 + 8 * blocks.len()) as u8];
+        for (left, right) in blocks {
+            bytes.extend(left.to_be_bytes());
+            bytes.extend(right.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn duplicate_reports_are_recognized_and_keyed_by_the_data_flow() {
+        let flow = ([10, 0, 0, 2], 40000, [10, 0, 0, 1], 7000);
+        // A first block below the cumulative acknowledgment is a D-SACK,
+        // also across sequence wraparound.
+        assert_eq!(
+            dsack(&server_ack(200, &sack(&[(100, 200)]))),
+            Some((flow, 100, 200))
+        );
+        assert_eq!(
+            dsack(&server_ack(5, &sack(&[(u32::MAX - 10, 5)]))),
+            Some((flow, u32::MAX - 10, 5))
+        );
+        // A first block inside the second is a D-SACK above the acknowledgment.
+        assert_eq!(
+            dsack(&server_ack(100, &sack(&[(300, 400), (200, 500)]))),
+            Some((flow, 300, 400))
+        );
+        // Ordinary SACKs, acknowledgments without SACK, non-ACKs and
+        // malformed options are not.
+        assert_eq!(dsack(&server_ack(100, &sack(&[(200, 300)]))), None);
+        assert_eq!(
+            dsack(&server_ack(100, &sack(&[(200, 300), (400, 500)]))),
+            None
+        );
+        assert_eq!(dsack(&server_ack(200, &[1, 1, 1, 1])), None);
+        let mut no_ack = server_ack(200, &sack(&[(100, 200)]));
+        no_ack[14 + 20 + 13] = 0;
+        assert_eq!(dsack(&no_ack), None);
+        let mut truncated = sack(&[(100, 200)]);
+        truncated[3] = 40;
+        assert_eq!(dsack(&server_ack(200, &truncated)), None);
     }
 
     #[test]
