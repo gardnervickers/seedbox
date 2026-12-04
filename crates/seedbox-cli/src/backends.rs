@@ -228,7 +228,8 @@ pub fn session_driver_runtime(
                 .clone()
         }
         // An unreadable package reports its usual setup error from extraction.
-        None => match seedbox_driver_execution::admission::file_digest(
+        // Hashed again only when the package changed (see `settled`).
+        None => match seedbox_driver_execution::settled::file_digest(
             &directory.join("driver-runtime.tar.gz"),
         ) {
             Ok(digest) => digest,
