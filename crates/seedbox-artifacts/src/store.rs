@@ -214,7 +214,7 @@ impl ContentStore {
 
     /// Make every owned object a cache object, which outlives this process
     /// as ordinary content until eviction removes it. Returns the promoted
-    /// digests. A server stopping gracefully calls this after reclamation,
+    /// digests, or, after trying every object, the first failure. A server stopping gracefully calls this after reclamation,
     /// so a saved definition that a remaining resource named still resubmits
     /// in the next session; a crashed server promotes nothing.
     pub fn promote_owned(&self) -> Result<Vec<ContentDigest>> {
@@ -222,11 +222,19 @@ impl ContentStore {
             return Ok(Vec::new());
         };
         let _lock = owned.lock();
-        let objects = owned.objects()?;
-        for digest in &objects {
-            self.promote(owned, digest)?;
+        let mut promoted = Vec::new();
+        let mut failed = None;
+        // One object that fails to promote does not keep the others owned.
+        for digest in owned.objects()? {
+            match self.promote(owned, &digest) {
+                Ok(()) => promoted.push(digest),
+                Err(error) => failed = failed.or(Some(error)),
+            }
         }
-        Ok(objects.into_iter().collect())
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(promoted),
+        }
     }
 
     /// Make the owned object `digest`, if there is one, a cache object: link
@@ -446,9 +454,10 @@ impl ContentStore {
             owned,
         } = staged;
         let path = self.directory(durable, owned).join(digest.hex());
+        let into_cache = path == self.path(&digest);
         // Naming a cache or owned object, promoting and reclaiming one are
         // ordered by this lock.
-        let lock = if durable || self.evidence_root.is_none() {
+        let lock = if owned || into_cache {
             self.owned_lock()
         } else {
             None
@@ -456,7 +465,7 @@ impl ContentStore {
         // Only a new object becomes owned: one the cache holds stays a cache
         // object, and an ordinary put of an owned one promotes it.
         let cached = owned && self.holds_in(&self.path(&digest))?;
-        if let (true, false, Some(store)) = (durable, owned, &self.owned) {
+        if let (true, Some(store)) = (into_cache, &self.owned) {
             self.promote(store, &digest)?;
         }
         let published = !cached
@@ -472,13 +481,19 @@ impl ContentStore {
                 }
                 Err(e) => return Err(e.error.into()),
             };
+        // Read under the lock: once it is released, a promotion may move an
+        // owned object out of `path`.
+        let named = if published {
+            Some(Stamp::of_metadata(&fs::metadata(&path)?))
+        } else {
+            None
+        };
         drop(lock);
         // A new object is the file this call just hashed while writing it:
         // trust it, as long as only the rename changed it (its ctime), rather
         // than reading it back. Verify an existing entry; never repair
         // corruption implicitly.
-        if published {
-            let named = Stamp::of_metadata(&fs::metadata(&path)?);
+        if let Some(named) = named {
             if named.same_unmodified_file(&stamp) {
                 self.lock().insert(digest.clone(), named);
                 return Ok(digest);
@@ -711,11 +726,13 @@ impl ContentStore {
     ///
     /// An object this process already hashed, unchanged since, is copied
     /// without hashing again; one that changes while it is copied is an error.
+    /// Only its ctime changing is not a change: a promotion links and unlinks
+    /// the file, which changes nothing else.
     pub fn copy_to(&self, digest: &ContentDigest, output: &mut impl Write) -> Result<()> {
         let mut file = self.open(digest)?;
         if let Some(stamp) = self.trusted(digest, &file)? {
             let copied = copy(&mut file, output)?;
-            if copied == stamp.len && Stamp::of(&file)? == stamp {
+            if copied == stamp.len && Stamp::of(&file)?.same_unmodified_file(&stamp) {
                 return Ok(());
             }
             self.forget(digest);
@@ -965,3 +982,5 @@ fn transfer_observed(
 mod clone_tests;
 #[cfg(test)]
 mod observed_tests;
+#[cfg(test)]
+mod owned_tests;

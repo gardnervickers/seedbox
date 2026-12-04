@@ -308,7 +308,7 @@ fn cache_inputs_with_the_same_bytes_are_never_reclaimed() {
     let root = tempfile::tempdir().unwrap();
     let (manager, execution, store, source) = server(root.path());
     let branched = branch(&manager, &execution, &source, "branch");
-    // A cache input with the same bytes adopts the owned object.
+    // A cache input with the same bytes promotes the owned object.
     let ram = store.put(RAM).unwrap();
     assert!(store.owned_objects().unwrap().is_empty());
     execution.delete(&branched).unwrap();

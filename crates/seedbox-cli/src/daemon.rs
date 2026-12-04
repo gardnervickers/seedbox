@@ -325,15 +325,22 @@ fn serve_inner(
             .map_err(setup)
     });
     // Remove what no remaining resource names and promote the rest into the
-    // cache, where saved definitions still find it until eviction. Whatever
-    // is still owned after a failure goes with the session, as after a crash.
+    // cache, where saved definitions still find it until eviction. A failure
+    // keeps the session, and with it what is still owned, so `server stop`
+    // reports the cleanup as incomplete instead of a clean stop; the next
+    // start removes it, as after a crash.
     let promoted = execution
         .promote_named_content()
         .map(drop)
         .map_err(|error| Error::Setup(format!("content promotion: {error}")));
-    let cleanup = scratch
-        .close()
-        .map_err(|error| Error::Setup(format!("session cleanup {}: {error}", session.display())));
+    let cleanup = if promoted.is_ok() {
+        scratch.close().map_err(|error| {
+            Error::Setup(format!("session cleanup {}: {error}", session.display()))
+        })
+    } else {
+        scratch.keep();
+        Ok(())
+    };
     result?;
     promoted?;
     cleanup?;

@@ -1432,19 +1432,7 @@ fn a_definition_whose_checkpoint_state_was_reclaimed_fails_at_submission() {
     let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let root = root.path();
     let state = root.join("state");
-    let cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_seedbox"))
-            .args(args)
-            .current_dir(root)
-            .env_clear()
-            .env("HOME", root)
-            .env("TMPDIR", root)
-            .env("SEEDBOX_STATE", &state)
-            .env("SEEDBOX_ASSET_DIR", root.join("assets"))
-            .env("PATH", "")
-            .guarded_output()
-            .unwrap()
-    };
+    let cli = isolated_cli(root, &state);
     let file = checkpoint_file(root);
 
     let started = cli(&["server", "start"]);
@@ -1492,6 +1480,23 @@ fn a_definition_whose_checkpoint_state_was_reclaimed_fails_at_submission() {
     );
 }
 
+/// Runs the CLI in `root` alone, with its server state in `state`.
+fn isolated_cli<'a>(root: &'a Path, state: &'a Path) -> impl Fn(&[&str]) -> Output + 'a {
+    move |args| {
+        Command::new(env!("CARGO_BIN_EXE_seedbox"))
+            .args(args)
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .env("SEEDBOX_STATE", state)
+            .env("SEEDBOX_ASSET_DIR", root.join("assets"))
+            .env("PATH", "")
+            .guarded_output()
+            .unwrap()
+    }
+}
+
 /// A checkpoint file of a resolved definition, written without hardware.
 fn checkpoint_file(root: &Path) -> std::path::PathBuf {
     use seedbox_api::InputSource;
@@ -1536,19 +1541,7 @@ fn a_killed_servers_imported_state_goes_with_its_session() {
     let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let root = root.path();
     let state = root.join("state");
-    let cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_seedbox"))
-            .args(args)
-            .current_dir(root)
-            .env_clear()
-            .env("HOME", root)
-            .env("TMPDIR", root)
-            .env("SEEDBOX_STATE", &state)
-            .env("SEEDBOX_ASSET_DIR", root.join("assets"))
-            .env("PATH", "")
-            .guarded_output()
-            .unwrap()
-    };
+    let cli = isolated_cli(root, &state);
     let owned = |ram: &ContentDigest| -> Vec<std::path::PathBuf> {
         fs::read_dir(state.join("sessions"))
             .unwrap()
@@ -1577,21 +1570,83 @@ fn a_killed_servers_imported_state_goes_with_its_session() {
     let pid = runtime.block_on(client.info()).unwrap().process_id as i32;
     // SAFETY: this server answered on the socket inside this test's private HOME.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    let lock = fs::File::open(state.join("server.lock")).unwrap();
+    // The next start removes the session only once its lease is free too.
+    let mut leases = vec![fs::File::open(state.join("server.lock")).unwrap()];
+    for session in owned(&ram) {
+        let session = session.ancestors().nth(3).unwrap();
+        leases.push(fs::File::open(session.join("session.lease")).unwrap());
+    }
     seedbox_test_time::HangGuard::new(
-        "a killed server releases its state lock",
+        "a killed server releases its state lock and session lease",
         std::time::Duration::from_secs(30),
     )
     .wait_for(|| {
-        // SAFETY: the descriptor is open for the call.
-        (unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(())
+        leases
+            .iter()
+            // SAFETY: the descriptor is open for the call.
+            .all(|lease| unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0)
+            .then_some(())
     })
     .unwrap();
-    drop(lock);
+    drop(leases);
     assert_eq!(owned(&ram).len(), 1, "killed, the server removed nothing");
 
     let started = cli(&["server", "start"]);
     assert!(started.status.success(), "{}", stderr(&started));
     assert!(owned(&ram).is_empty());
     assert!(!cached.exists());
+}
+
+/// A promotion that fails at a graceful stop keeps the session, so a
+/// background server's `server stop` reports its cleanup as incomplete
+/// rather than a clean stop; the next start removes the session, as after a
+/// crash.
+#[test]
+fn a_failed_promotion_at_stop_is_reported_by_server_stop() {
+    use seedbox_api::Simulation;
+    use std::os::unix::fs::PermissionsExt;
+    // A short state path keeps the server socket within the platform limit.
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    let state = root.join("state");
+    let cli = isolated_cli(root, &state);
+    let sessions = || -> Vec<std::path::PathBuf> {
+        fs::read_dir(state.join("sessions"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    let file = checkpoint_file(root);
+    let started = cli(&["server", "start"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    let _server = ServerCleanup(state.join("server.sock"));
+    // The simulation still names its imported state at the stop.
+    let run = cli(&["run", file.to_str().unwrap(), "--json"]);
+    let _: Simulation =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|e| panic!("{e}: {}", stderr(&run)));
+    let [session] = sessions().try_into().unwrap();
+    // The server cannot link anything into the cache.
+    let objects = state.join("cache/sha256");
+    fs::create_dir_all(&objects).unwrap();
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o500)).unwrap();
+    let stopped = cli(&["server", "stop"]);
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(stopped.status.code(), Some(2), "{}", stderr(&stopped));
+    assert_eq!(
+        stderr(&stopped),
+        format!(
+            "error: server stopped but session cleanup is incomplete: {}; the next startup will retry\n",
+            session.display()
+        )
+    );
+    assert!(session
+        .join("owned/sha256")
+        .read_dir()
+        .unwrap()
+        .next()
+        .is_some());
+
+    let started = cli(&["server", "start"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert!(!sessions().contains(&session));
 }

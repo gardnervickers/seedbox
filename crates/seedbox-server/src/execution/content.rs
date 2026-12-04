@@ -100,17 +100,6 @@ fn digests_of(value: &impl serde::Serialize) -> Result<BTreeSet<ContentDigest>, 
 }
 
 impl ExecutionService {
-    /// Remove owned content that no remaining resource references. Deletion
-    /// does this itself.
-    pub fn reclaim_content(&self) -> Result<Vec<ContentDigest>, Error> {
-        let _evidence = self
-            .evidence
-            .lock()
-            .map_err(|_| catalogue::Error::StorageFailed)?;
-        let references = self.write_references()?;
-        self.reclaim_unreferenced(&references, None)
-    }
-
     /// For a graceful stop: reclaim what no remaining resource names, then
     /// make what remains cache content, so a saved definition naming it still
     /// resubmits in a later session until eviction removes it. Returns the
