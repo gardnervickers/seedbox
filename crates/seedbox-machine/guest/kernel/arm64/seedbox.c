@@ -36,10 +36,8 @@
 #define SEEDBOX_TRANSLATOR_DIVISOR 10
 /* Translator memory and thread-id bookkeeping, which costs nothing. */
 #define SEEDBOX_MUNMAP_NR 215
-#define SEEDBOX_MREMAP_NR 216
 #define SEEDBOX_MMAP_NR 222
 #define SEEDBOX_MPROTECT_NR 226
-#define SEEDBOX_MADVISE_NR 233
 #define SEEDBOX_GETTID_NR 178
 struct seedbox_page {
 	u64 now, last, bound, abi, deferred_irq_pending, exclusive_epoch;
@@ -203,7 +201,11 @@ bool seedbox_user_tick(void)
  * on its own layout (heap and code-cache page boundaries, TLS setup), not on
  * application work. None of them waits, so a loop of them cannot stall the
  * clock. Futex, yield, sleep and signal syscalls are not here: the translator
- * waits in loops made of them.
+ * waits in loops made of them. Nor is mremap: the translator emulates the
+ * application's brk, and grows the break with a marked mremap of its own.
+ * It shrinks the break with a marked munmap, which cannot be told from the
+ * translator's own, so an application brk shrink is free and never a
+ * preemption point.
  */
 static bool seedbox_translator_free(unsigned int scno)
 {
@@ -211,8 +213,6 @@ static bool seedbox_translator_free(unsigned int scno)
 	case SEEDBOX_MMAP_NR:
 	case SEEDBOX_MUNMAP_NR:
 	case SEEDBOX_MPROTECT_NR:
-	case SEEDBOX_MREMAP_NR:
-	case SEEDBOX_MADVISE_NR:
 	case SEEDBOX_GETTID_NR:
 		return true;
 	default:
