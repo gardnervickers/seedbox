@@ -2,7 +2,8 @@
 //! records, pending reports and device faults outside the bounded private JSON header.
 //! Layout: fixed host/format header, closed metadata, six body descriptors
 //! ([`seedbox_machine::snapshot::body`]), then kernel, initrd, page+mapped RAM,
-//! native overlays, client overlays, base, each one zstd frame or empty.
+//! native overlays, client overlays, base, each empty or one zstd frame; the
+//! PV page and RAM are page runs.
 //! All decoded lengths precede the bodies, allowing one exact retained-body
 //! reservation.
 use super::*;
@@ -222,7 +223,7 @@ impl<'a> Parts<'a> {
         [
             (self.kernel, Frame::Long),
             (self.initrd, Frame::Long),
-            (self.ram, Frame::Plain),
+            (self.ram, Frame::Pages),
             (self.native_overlays, Frame::Plain),
             (self.client, Frame::Plain),
             (base, Frame::Plain),

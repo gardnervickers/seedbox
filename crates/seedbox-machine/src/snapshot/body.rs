@@ -8,16 +8,21 @@
 //! |---|---|
 //! | 0, empty | none |
 //! | 1, zstd | one zstd frame with a content checksum |
+//! | 2, pages | a [page run](super::pages) list, then one zstd frame of the stored units |
 //!
 //! Each backend codec still owns its bodies, their order and their meaning.
 //! Encoding is a pure function of the bytes and the [`Frame`]: one thread and
 //! fixed parameters, with zstd pinned by `Cargo.lock`, so equal snapshots
 //! encode to equal bytes on every host.
-use super::{CodecError, Reader, Result, Writer};
+use super::{
+    pages::{Runs, Scanner, RUN_BYTES, UNIT},
+    CodecError, Reader, Result, Writer,
+};
 use std::io::{self, Read, Write};
 
 const EMPTY: u8 = 0;
 const ZSTD: u8 = 1;
+const PAGES: u8 = 2;
 /// The largest window a frame may use, 128 MiB. The decoder is told to refuse
 /// a frame that asks for more; zstd skips that check only when it decodes a
 /// whole frame of declared size in one pass, straight into the output.
@@ -41,45 +46,101 @@ pub enum Frame {
     /// whose repeats lie far apart, such as boot inputs.
     Long,
     /// Level 1 with zstd's default window, for bodies that long matching only
-    /// slows, such as disk sectors and RAM.
+    /// slows, such as disk sectors.
     Plain,
+    /// Page runs of a memory image, its stored units in one [`Frame::Long`]
+    /// frame whose window is no larger than the image. Zero units cost
+    /// nothing and a unit that repeats the one stored before it costs nothing
+    /// more; long matching finds the copies that are not unit-aligned.
+    Pages,
 }
 
-/// One body ready to write: its decoded length and its frame, if any.
-#[derive(Debug)]
+/// One body ready to write: its kind, decoded length and encoded bytes.
+#[derive(Clone, Debug)]
 pub struct Encoded {
+    kind: u8,
     decoded: u64,
-    frame: Option<Vec<u8>>,
+    bytes: Vec<u8>,
+}
+/// An encoder for a frame of at most `bytes` source bytes, whose buffer has
+/// room for `prefix` more bytes that the caller puts in front of the frame
+/// once it is finished. The worst case is reserved up front: an
+/// incompressible body would otherwise double the buffer as it grows, holding
+/// up to three times its size at once. Capacity never written costs no
+/// memory, and a body lives only until it is written. A refused reservation
+/// is an error, not an abort.
+fn encoder(
+    frame: Frame,
+    window_log: u32,
+    size: Option<u64>,
+    bytes: usize,
+    prefix: usize,
+) -> io::Result<zstd::stream::write::Encoder<'static, Vec<u8>>> {
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(prefix + zstd::zstd_safe::compress_bound(bytes))
+        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "snapshot body frame"))?;
+    let mut encoder = zstd::stream::write::Encoder::new(output, 1)?;
+    encoder.include_checksum(true)?;
+    encoder.set_pledged_src_size(size)?;
+    if frame != Frame::Plain {
+        encoder.long_distance_matching(true)?;
+        encoder.window_log(window_log)?;
+    }
+    Ok(encoder)
+}
+/// A page body's window: the largest power of two no larger than the body,
+/// up to 128 MiB. Its frame declares no content size, so zstd allocates the
+/// whole window to decode it; this keeps that within the body's length.
+fn page_window_log(decoded: u64) -> u32 {
+    decoded.max(1).ilog2().min(WINDOW_LOG_MAX)
 }
 impl Encoded {
-    /// Encode `bytes` as one frame; empty bytes become an empty body.
+    /// Encode `bytes` as one body; empty bytes become an empty body.
     pub fn new(bytes: &[u8], frame: Frame) -> io::Result<Self> {
         if bytes.is_empty() {
             return Ok(Self {
+                kind: EMPTY,
                 decoded: 0,
-                frame: None,
+                bytes: Vec::new(),
             });
         }
-        // Room for the worst case up front: an incompressible body would
-        // otherwise double the frame's buffer as it grows, holding up to three
-        // times its size at once. Capacity never written costs no memory, and
-        // the frame lives only until it is written. A refused reservation is
-        // an error, not an abort.
-        let mut output = Vec::new();
-        output
-            .try_reserve_exact(zstd::zstd_safe::compress_bound(bytes.len()))
-            .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "snapshot body frame"))?;
-        let mut encoder = zstd::stream::write::Encoder::new(output, 1)?;
-        encoder.include_checksum(true)?;
-        encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
-        if frame == Frame::Long {
-            encoder.long_distance_matching(true)?;
-            encoder.window_log(WINDOW_LOG_MAX)?;
+        if frame == Frame::Pages {
+            return Self::pages(bytes);
         }
+        let mut encoder = encoder(
+            frame,
+            WINDOW_LOG_MAX,
+            Some(bytes.len() as u64),
+            bytes.len(),
+            0,
+        )?;
         encoder.write_all(bytes)?;
         Ok(Self {
+            kind: ZSTD,
             decoded: bytes.len() as u64,
-            frame: Some(encoder.finish()?),
+            bytes: encoder.finish()?,
+        })
+    }
+    /// One scan: stored units stream into the frame as they are found, so
+    /// the frame does not declare its size; the run list bounds it.
+    fn pages(bytes: &[u8]) -> io::Result<Self> {
+        // The run list goes in front of the frame once it is known, moved
+        // within the same buffer: at most one run per unit.
+        let runs = 8 + RUN_BYTES as usize * (bytes.len() / UNIT);
+        let window = page_window_log(bytes.len() as u64);
+        let mut frame = encoder(Frame::Pages, window, None, bytes.len(), runs)?;
+        let mut scanner = Scanner::new();
+        scanner.push(bytes, |stored| frame.write_all(&bytes[stored]))?;
+        let runs = scanner.finish();
+        let mut list = Vec::with_capacity(runs.encoded_len() as usize);
+        runs.write(&mut list)?;
+        let mut out = frame.finish()?;
+        out.splice(0..0, list);
+        Ok(Self {
+            kind: PAGES,
+            decoded: bytes.len() as u64,
+            bytes: out,
         })
     }
     /// Encode several bodies, each on its own thread. Every frame is still
@@ -111,28 +172,25 @@ impl Encoded {
     }
     /// The bytes [`Encoded::write`] writes.
     pub fn len(&self) -> u64 {
-        self.frame.as_ref().map_or(0, |f| f.len() as u64)
+        self.bytes.len() as u64
     }
     pub fn is_empty(&self) -> bool {
-        self.frame.is_none()
+        self.kind == EMPTY
     }
     pub fn describe<W: Write>(&self, w: &mut Writer<'_, W>) -> Result<()> {
-        w.u8(if self.frame.is_some() { ZSTD } else { EMPTY })?;
+        w.u8(self.kind)?;
         w.u64(self.decoded)?;
         w.u64(self.len())
     }
     pub fn write<W: Write>(&self, w: &mut Writer<'_, W>) -> Result<()> {
-        match &self.frame {
-            None => Ok(()),
-            Some(frame) => w.raw(frame),
-        }
+        w.raw(&self.bytes)
     }
 }
 
 /// A body as its descriptor declares it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Descriptor {
-    zstd: bool,
+    kind: u8,
     decoded: usize,
     encoded: u64,
 }
@@ -144,11 +202,11 @@ impl Descriptor {
 
 impl<R: Read> Reader<'_, R> {
     /// Read `N` descriptors. Each decoded length is bounded by the blob quota
-    /// and charged, with its decoder's window, before anything is allocated;
+    /// and charged, with its decoder's window and scratch, before anything is allocated;
     /// the encoded bodies must fill the rest of the snapshot exactly.
     pub fn descriptors<const N: usize>(&mut self) -> Result<[Descriptor; N]> {
         let mut descriptors = [Descriptor {
-            zstd: false,
+            kind: EMPTY,
             decoded: 0,
             encoded: 0,
         }; N];
@@ -165,49 +223,59 @@ impl<R: Read> Reader<'_, R> {
         Ok(descriptors)
     }
     fn descriptor(&mut self) -> Result<Descriptor> {
-        let zstd = match self.u8()? {
-            EMPTY => false,
-            ZSTD => true,
-            _ => return Err(CodecError::Invalid("body kind")),
-        };
+        let kind = self.u8()?;
+        if kind > PAGES {
+            return Err(CodecError::Invalid("body kind"));
+        }
         let decoded = self.u64()?;
-        if zstd != (decoded != 0) {
+        if (kind == EMPTY) != (decoded == 0) {
             return Err(CodecError::Invalid("empty body length"));
+        }
+        if kind == PAGES && !decoded.is_multiple_of(UNIT as u64) {
+            return Err(CodecError::Invalid("page body length"));
         }
         if decoded > self.limits.blob_bytes {
             return Err(CodecError::Limit("blob bytes"));
         }
-        // The decoded body, the decoder's window and its other buffers. The
-        // frames written here declare their content size, so zstd's window
-        // buffer is never larger than the body. A frame without one (only a
-        // crafted file has it) makes zstd allocate its header's window, up to
-        // 128 MiB, however small the body; bodies decode one at a time, so
-        // that is one window at most.
+        // The decoded body, the decoder's window, which is no larger, and the
+        // decoder's other buffers. A zstd body's frame declares its content
+        // size, so zstd's window buffer is never larger than the body. A page
+        // body's frame does not, so zstd allocates its whole window; the
+        // decoder refuses one wider than the body (`page_window_log`). A
+        // crafted zstd frame without a size can still make zstd allocate up
+        // to 128 MiB, one body at a time.
         self.charge(decoded)?;
-        if zstd {
+        if kind != EMPTY {
             self.charge(decoded.min(1 << WINDOW_LOG_MAX))?;
             self.charge(DECODER_SCRATCH)?;
         }
         let encoded = self.u64()?;
-        if zstd != (encoded != 0) {
+        if (kind == EMPTY) != (encoded == 0) {
             return Err(CodecError::Invalid("empty body length"));
         }
         if encoded > self.remaining {
             return Err(CodecError::Invalid("body exceeds snapshot"));
         }
+        // A nonempty page body's run list has its count and at least one run.
+        if kind == PAGES && encoded < 8 + RUN_BYTES {
+            return Err(CodecError::Invalid("page run count"));
+        }
         Ok(Descriptor {
-            zstd,
+            kind,
             decoded: usize::try_from(decoded).map_err(|_| CodecError::Limit("host blob length"))?,
             encoded,
         })
     }
-    /// Decode one body into `out`, which must be its decoded length. The frame
-    /// must yield exactly that many bytes and end exactly where the body does.
+    /// Decode one body into `out`, which must be its decoded length and all
+    /// zero: the file chooses the body's kind, and a page body leaves its zero
+    /// units unwritten. The frame must yield exactly the bytes declared and
+    /// end exactly where the body does; a run list must cover the body before
+    /// any of it is written.
     pub fn body(&mut self, descriptor: &Descriptor, out: &mut [u8]) -> Result<()> {
         if out.len() != descriptor.decoded {
             return Err(CodecError::Invalid("body length"));
         }
-        if !descriptor.zstd {
+        if descriptor.kind == EMPTY {
             return Ok(());
         }
         if descriptor.encoded > self.remaining {
@@ -218,14 +286,34 @@ impl<R: Read> Reader<'_, R> {
             left: descriptor.encoded,
             error: None,
         };
-        let result = inflate(&mut source, out);
+        let result = (|| match descriptor.kind {
+            PAGES => {
+                let units = (descriptor.decoded / UNIT) as u64;
+                let count = Runs::count(&mut source, descriptor.encoded, units)?;
+                // Each run is an item and its storage, charged before the
+                // list is reserved.
+                source.reader.claim_items(count)?;
+                source
+                    .reader
+                    .charge(count * std::mem::size_of::<(u8, u32)>() as u64)?;
+                let runs = Runs::read(&mut source, count, units)?;
+                let window = page_window_log(descriptor.decoded as u64);
+                inflate(&mut source, window, Some(&runs), out)
+            }
+            _ => inflate(&mut source, WINDOW_LOG_MAX, None, out),
+        })();
         if let Some(error) = source.error.take() {
             return Err(error.into());
         }
         result
     }
 }
-fn inflate<R: Read>(source: &mut Source<'_, '_, R>, out: &mut [u8]) -> Result<()> {
+fn inflate<R: Read>(
+    source: &mut Source<'_, '_, R>,
+    window_log: u32,
+    runs: Option<&Runs>,
+    out: &mut [u8],
+) -> Result<()> {
     // The format requires the frame's content checksum; zstd would decode a
     // frame without one.
     let mut header = [0u8; 5];
@@ -237,15 +325,18 @@ fn inflate<R: Read>(source: &mut Source<'_, '_, R>, out: &mut [u8]) -> Result<()
     }
     let input = (&header[..]).chain(&mut *source);
     let mut decoder = zstd::stream::read::Decoder::new(input)?.single_frame();
-    decoder.window_log_max(WINDOW_LOG_MAX)?;
-    decoder
-        .read_exact(out)
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::UnexpectedEof => {
-                CodecError::Invalid("compressed body shorter than declared")
-            }
-            _ => CodecError::Invalid("compressed body"),
-        })?;
+    decoder.window_log_max(window_log)?;
+    match runs {
+        None => decoder.read_exact(out).map_err(CodecError::Io),
+        Some(runs) => runs.expand(&mut decoder, out),
+    }
+    .map_err(|error| match error {
+        CodecError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            CodecError::Invalid("compressed body shorter than declared")
+        }
+        CodecError::Io(_) => CodecError::Invalid("compressed body"),
+        other => other,
+    })?;
     // The frame's last bytes (its checksum) may not be read yet, so this can
     // read the underlying reader, which may be interrupted like any other read.
     let mut byte = [0u8];

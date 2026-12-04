@@ -6,8 +6,9 @@ fn limits() -> DecodeLimits {
     DecodeLimits {
         encoded_bytes: 1 << 30,
         allocation_bytes: 1 << 30,
-        collection_items: 1000,
-        total_items: 1000,
+        // A page body claims an item per unit it could hold a run for.
+        collection_items: 1 << 16,
+        total_items: 1 << 16,
         string_bytes: 1000,
         blob_bytes: 64 << 20,
     }
@@ -74,27 +75,34 @@ fn bodies_round_trip_exactly() {
     let bytes = fixture();
     let long = Encoded::new(&bytes, Frame::Long).unwrap();
     let plain = Encoded::new(&bytes, Frame::Plain).unwrap();
+    let pages = Encoded::new(&bytes, Frame::Pages).unwrap();
     let empty = Encoded::new(&[], Frame::Long).unwrap();
     assert!(empty.is_empty());
     assert!(
         long.len() < plain.len(),
         "long matching finds the far repeat"
     );
-    let [a, b, c] = decode::<3>(&wire(&[&long, &empty, &plain]), &limits()).unwrap();
+    let [a, b, c, d] = decode::<4>(&wire(&[&long, &empty, &plain, &pages]), &limits()).unwrap();
     assert_eq!(a, bytes);
     assert!(b.is_empty());
     assert_eq!(c, bytes);
+    assert_eq!(d, bytes);
+    for image in [vec![0u8; 64 * UNIT], vec![0x6bu8; 64 * UNIT]] {
+        let pages = Encoded::new(&image, Frame::Pages).unwrap();
+        assert!(pages.len() < 200, "{}", pages.len());
+        assert_eq!(decode::<1>(&wire(&[&pages]), &limits()).unwrap()[0], image);
+    }
 }
 
 #[test]
 fn one_snapshot_encodes_to_the_same_bytes_every_time() {
     let bytes = fixture();
-    for frame in [Frame::Long, Frame::Plain] {
+    for frame in [Frame::Long, Frame::Plain, Frame::Pages] {
         let first = Encoded::new(&bytes, frame).unwrap();
         let again = Encoded::new(&bytes, frame).unwrap();
-        let [threaded, _] = Encoded::all([(&bytes[..], frame), (&bytes[..1], frame)]).unwrap();
-        assert_eq!(first.frame, again.frame);
-        assert_eq!(first.frame, threaded.frame);
+        let [threaded, _] = Encoded::all([(&bytes[..], frame), (&bytes[..UNIT], frame)]).unwrap();
+        assert_eq!(first.bytes, again.bytes);
+        assert_eq!(first.bytes, threaded.bytes);
     }
 }
 
@@ -110,6 +118,10 @@ fn a_fixed_input_encodes_to_its_checked_in_digest() {
     assert_eq!(
         digest(&Encoded::new(&bytes, Frame::Plain).unwrap()),
         "05d7697f0c08c5be4db9ab519f9e541552aeaa9c6a0686e8c61d00e4fc65c718"
+    );
+    assert_eq!(
+        digest(&Encoded::new(&bytes, Frame::Pages).unwrap()),
+        "d7bd1f3900b7d6c487a12136263913882b80d79c880ada1dd10950ebcbc804c1"
     );
 }
 
@@ -156,6 +168,79 @@ fn oversized_decoded_lengths_are_refused_before_any_body_is_read() {
 }
 
 #[test]
+fn a_page_body_is_charged_its_runs_as_items_and_its_window_within_its_length() {
+    // One stored unit: one run, in a frame that declares no content size, so
+    // zstd allocates its whole window to decode it.
+    let pages = Encoded::new(&[0x6b; UNIT], Frame::Pages).unwrap();
+    let one = wire(&[&pages]);
+    let needed = 2 * UNIT as u64 + DECODER_SCRATCH + std::mem::size_of::<(u8, u32)>() as u64;
+    let enough = DecodeLimits {
+        allocation_bytes: needed,
+        ..limits()
+    };
+    assert_eq!(decode::<1>(&one, &enough).unwrap()[0], [0x6b; UNIT]);
+    for (limits, expected) in [
+        (
+            DecodeLimits {
+                allocation_bytes: needed - 1,
+                ..limits()
+            },
+            "allocation bytes",
+        ),
+        (
+            DecodeLimits {
+                collection_items: 0,
+                ..limits()
+            },
+            "collection items",
+        ),
+        (
+            DecodeLimits {
+                total_items: 0,
+                ..limits()
+            },
+            "aggregate items",
+        ),
+    ] {
+        assert!(matches!(
+            decode::<1>(&one, &limits),
+            Err(CodecError::Limit(found)) if found == expected
+        ));
+    }
+    // Two different stored units are one run, one item, whatever their
+    // encoded length.
+    let mut two = vec![0x6b; 2 * UNIT];
+    two[UNIT] = 0x6c;
+    let pages_two = Encoded::new(&two, Frame::Pages).unwrap();
+    let one_item = DecodeLimits {
+        collection_items: 1,
+        total_items: 1,
+        ..limits()
+    };
+    assert_eq!(
+        decode::<1>(&wire(&[&pages_two]), &one_item).unwrap()[0],
+        two
+    );
+    // The same unit framed with a window wider than the body: zstd would
+    // allocate more than the charge, so the decoder refuses it.
+    let mut frame = encoder(Frame::Pages, WINDOW_LOG_MAX, None, UNIT, 0).unwrap();
+    frame.write_all(&[0x6b; UNIT]).unwrap();
+    let mut scanner = super::super::pages::Scanner::new();
+    scanner.push(&[0x6b; UNIT], |_| Ok(())).unwrap();
+    let mut wide = vec![];
+    scanner.finish().write(&mut wide).unwrap();
+    wide.extend(frame.finish().unwrap());
+    let wide = Encoded {
+        bytes: wide,
+        ..pages.clone()
+    };
+    assert!(matches!(
+        decode::<1>(&wire(&[&wide]), &limits()),
+        Err(CodecError::Invalid("compressed body"))
+    ));
+}
+
+#[test]
 fn frames_that_yield_more_or_less_than_declared_are_refused() {
     let bytes = fixture();
     let body = Encoded::new(&bytes, Frame::Long).unwrap();
@@ -165,7 +250,7 @@ fn frames_that_yield_more_or_less_than_declared_are_refused() {
     ] {
         let lying = Encoded {
             decoded: decoded as u64,
-            frame: body.frame.clone(),
+            ..body.clone()
         };
         assert!(matches!(
             decode::<1>(&wire(&[&lying]), &limits()),
@@ -178,15 +263,15 @@ fn frames_that_yield_more_or_less_than_declared_are_refused() {
 fn a_body_must_end_where_its_frame_does() {
     let bytes = fixture();
     let body = Encoded::new(&bytes, Frame::Plain).unwrap();
-    let frame = body.frame.clone().unwrap();
+    let frame = body.bytes.clone();
     let mut trailing = frame.clone();
     trailing.push(0);
     let mut truncated = frame.clone();
     truncated.pop();
     for frame in [trailing, truncated] {
         let changed = Encoded {
-            decoded: body.decoded,
-            frame: Some(frame),
+            bytes: frame,
+            ..body.clone()
         };
         assert!(matches!(
             decode::<1>(&wire(&[&changed]), &limits()),
@@ -197,12 +282,57 @@ fn a_body_must_end_where_its_frame_does() {
     let middle = corrupt.len() / 2;
     corrupt[middle] ^= 0xff;
     let corrupt = Encoded {
-        decoded: body.decoded,
-        frame: Some(corrupt),
+        bytes: corrupt,
+        ..body.clone()
     };
     assert!(matches!(
         decode::<1>(&wire(&[&corrupt]), &limits()),
         Err(CodecError::Invalid(_))
+    ));
+}
+
+#[test]
+fn page_bodies_check_their_runs_and_frame() {
+    let bytes = fixture();
+    let pages = Encoded::new(&bytes, Frame::Pages).unwrap();
+    // Declared one unit longer, the run list no longer covers the body.
+    let longer = Encoded {
+        decoded: pages.decoded + UNIT as u64,
+        ..pages.clone()
+    };
+    assert!(matches!(
+        decode::<1>(&wire(&[&longer]), &limits()),
+        Err(CodecError::Invalid("page runs do not cover the body"))
+    ));
+    let partial = Encoded {
+        decoded: pages.decoded - 1,
+        ..pages.clone()
+    };
+    assert!(matches!(
+        decode::<1>(&wire(&[&partial]), &limits()),
+        Err(CodecError::Invalid("page body length"))
+    ));
+    let mut truncated = pages.clone();
+    truncated.bytes.pop();
+    assert!(matches!(
+        decode::<1>(&wire(&[&truncated]), &limits()),
+        Err(CodecError::Invalid(_))
+    ));
+    // Shorter than a run count and one run: refused from its descriptor,
+    // before any body byte is read.
+    let short = Encoded {
+        bytes: pages.bytes[..12].to_vec(),
+        ..pages.clone()
+    };
+    let short = wire(&[&short]);
+    let mut input = Descriptors {
+        bytes: &short,
+        descriptors: 17,
+    };
+    let mut r = Reader::new(&mut input, short.len() as u64, 0, &limits()).unwrap();
+    assert!(matches!(
+        r.descriptors::<1>(),
+        Err(CodecError::Invalid("page run count"))
     ));
 }
 
@@ -216,8 +346,9 @@ fn a_frame_that_asks_for_a_larger_window_is_refused() {
     encoder.long_distance_matching(true).unwrap();
     encoder.write_all(&bytes).unwrap();
     let wide = Encoded {
+        kind: ZSTD,
         decoded: bytes.len() as u64,
-        frame: Some(encoder.finish().unwrap()),
+        bytes: encoder.finish().unwrap(),
     };
     assert!(matches!(
         decode::<1>(&wire(&[&wide]), &limits()),
@@ -308,20 +439,18 @@ fn a_frame_without_a_content_checksum_is_refused() {
         .unwrap();
     encoder.write_all(&bytes).unwrap();
     let unchecked = Encoded {
+        kind: ZSTD,
         decoded: bytes.len() as u64,
-        frame: Some(encoder.finish().unwrap()),
+        bytes: encoder.finish().unwrap(),
     };
     // zstd itself decodes it.
-    assert_eq!(
-        zstd::decode_all(&unchecked.frame.as_ref().unwrap()[..]).unwrap(),
-        bytes
-    );
+    assert_eq!(zstd::decode_all(&unchecked.bytes[..]).unwrap(), bytes);
     assert!(matches!(
         decode::<1>(&wire(&[&unchecked]), &limits()),
         Err(CodecError::Invalid("compressed body without a checksum"))
     ));
     let mut short = Encoded::new(&bytes, Frame::Plain).unwrap();
-    short.frame.as_mut().unwrap().truncate(4);
+    short.bytes.truncate(4);
     assert!(matches!(
         decode::<1>(&wire(&[&short]), &limits()),
         Err(CodecError::Invalid("compressed body"))
