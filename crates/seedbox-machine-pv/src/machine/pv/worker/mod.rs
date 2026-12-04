@@ -1090,7 +1090,7 @@ fn read_snapshot(path: &Path, inputs: &BootInputs) -> Result<Saved> {
     let rest = length
         .checked_sub(data_start)
         .ok_or("PV snapshot truncated RAM")?;
-    let runs = seedbox_machine::snapshot::pages::Runs::read(
+    let runs = seedbox_machine::snapshot::pages::Runs::read_list(
         &mut std::io::BufReader::new(&mut file),
         rest,
         image::units(layout.capacity),

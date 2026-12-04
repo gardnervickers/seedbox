@@ -189,7 +189,7 @@ impl<'a> Parts<'a> {
             )?;
             // RAM is in run form: its run list, then its stored units.
             let units = sum(&[PAGE, capture.memory_bytes])? / UNIT as u64;
-            let runs = Runs::read(&mut &image[..], image.len() as u64, units)?;
+            let runs = Runs::read_list(&mut &image[..], image.len() as u64, units)?;
             let count = host(sum(&[runs.encoded_len(), runs.stored() * UNIT as u64])?)?;
             if image.len() < count {
                 return Err(invalid("native RAM length"));
