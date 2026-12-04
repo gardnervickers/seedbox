@@ -593,9 +593,9 @@ pub struct BootSegments {
     /// One per machine: the bootstrap's base archive, if any, then the guest
     /// directories and console, the launch recipe, setup and clock.
     pub machine: Vec<u8>,
-    /// One per engine build and need for a formatter: init, the formatter
-    /// when named volumes need it, and a protected runtime tree at
-    /// `/seedbox/progress`.
+    /// One per backend build and need for a formatter, so it varies by
+    /// backend: the backend's init, its formatter when named volumes need
+    /// it, and on PV the protected runtime tree at `/seedbox/progress`.
     pub runtime: Vec<u8>,
     /// Everything under `/rootfs`: the filesystem view's tree, plus the
     /// runtime's own `/seedbox` directory when the view has none. That entry
@@ -696,10 +696,11 @@ pub fn boot_derived_configured(
 /// Package a workload, a separately supplied runtime tree and explicit setup.
 /// With the canonical private DynamoRIO prefix the two are never merged: the
 /// runtime is rendered into the runtime segment and the image segment depends
-/// on the workload's filesystem alone, with the bytes and tree
-/// [`boot_derived_configured`] gives for [`with_runtime`]'s merge. Other
-/// prefixes merge the runtime into the workload first. Rules are otherwise
-/// those of boot_derived_configured.
+/// on the workload's filesystem and, through the `/seedbox` directory a view
+/// without one takes from it, on the runtime (see [`BootSegments::image`]),
+/// with the bytes and tree [`boot_derived_configured`] gives for
+/// [`with_runtime`]'s merge. Other prefixes merge the runtime into the
+/// workload first. Rules are otherwise those of boot_derived_configured.
 // Each machine still renders its image segment, but from the view as it is:
 // no merged copy of the rootfs is re-tarred and parsed per machine.
 pub fn boot_runtime_configured(
