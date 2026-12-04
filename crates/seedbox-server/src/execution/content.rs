@@ -47,6 +47,8 @@ pub(super) struct Pins {
     /// stream ends.
     transfers: BTreeMap<u64, BTreeSet<ContentDigest>>,
     next_transfer: u64,
+    /// Set by `finish_transfers`: no new checkpoint file may stream.
+    transfers_finished: bool,
 }
 
 /// Keeps a streaming checkpoint file's objects until it is dropped.
@@ -59,6 +61,7 @@ impl Drop for TransferPin<'_> {
     fn drop(&mut self) {
         let mut pins = self.service.pins.lock().unwrap_or_else(|e| e.into_inner());
         pins.transfers.remove(&self.id);
+        self.service.transfer_ended.notify_all();
     }
 }
 
@@ -240,10 +243,36 @@ impl ExecutionService {
             .pins
             .lock()
             .map_err(|_| catalogue::Error::StorageFailed)?;
+        if pins.transfers_finished {
+            return Err(Error::Bundle(
+                "checkpoint export cancelled: the server is stopping".into(),
+            ));
+        }
         let id = pins.next_transfer;
         pins.next_transfer += 1;
         pins.transfers.insert(id, digests);
         Ok(TransferPin { service: self, id })
+    }
+
+    /// Refuse new checkpoint file exports, then wait until every one still
+    /// streaming has dropped its pin. A writer outlives its HTTP request when
+    /// the client goes away, so shutdown calls this after the HTTP server has
+    /// stopped and before the final reclamation; otherwise a pin dropped after
+    /// that sweep would leave its objects in the cache for good. Shutdown has
+    /// cancelled the writers, so the wait is for each to notice.
+    pub fn finish_transfers(&self) -> Result<(), Error> {
+        let mut pins = self
+            .pins
+            .lock()
+            .map_err(|_| catalogue::Error::StorageFailed)?;
+        pins.transfers_finished = true;
+        while !pins.transfers.is_empty() {
+            pins = self
+                .transfer_ended
+                .wait(pins)
+                .map_err(|_| catalogue::Error::StorageFailed)?;
+        }
+        Ok(())
     }
 
     /// Callers hold `references` for reading from the import.
