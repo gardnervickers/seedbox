@@ -341,7 +341,7 @@ fn rewrite_ram(
     snapshot: &Snapshot,
     change: impl FnOnce(&boot::RamLayout, &[u8], &[u8], &mut [u8]),
 ) -> Snapshot {
-    use seedbox_machine::snapshot::pages::{Runs, Scanner, UNIT};
+    use seedbox_machine::snapshot::pages::{Runs, UNIT};
     let whole = snapshot.image().unwrap();
     let mut input = &whole[..];
     let capture: Capture = protocol::receive(&mut input).unwrap().unwrap();
@@ -361,17 +361,8 @@ fn rewrite_ram(
     runs.expand(&mut &body[runs.encoded_len() as usize..form], &mut raw)
         .unwrap();
     change(&layout, kernel, initrd, &mut raw);
-    let mut scanner = Scanner::new();
-    let mut stored = vec![];
-    scanner
-        .push(&raw, |span| {
-            stored.extend_from_slice(&raw[span]);
-            Ok(())
-        })
-        .unwrap();
     let mut changed = header.to_vec();
-    scanner.finish().write(&mut changed).unwrap();
-    changed.extend(stored);
+    changed.extend(seedbox_machine::test_support::pages::run_form(&raw));
     changed.extend_from_slice(&body[form..]);
     let mut bytes = whole[..image_at].to_vec();
     bytes.extend_from_slice(&(changed.len() as u64).to_le_bytes());

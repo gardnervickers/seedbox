@@ -311,7 +311,9 @@ async fn an_object_that_fails_verification_ends_the_export_short_and_the_client_
         .join(ContentDigest::of(b"catalogue-only-binary").hex());
     let mut bytes = std::fs::read(&binary).unwrap();
     bytes[0] ^= 1;
-    std::fs::write(&binary, bytes).unwrap();
+    // The server's store hashed it at put; a changed stamp withdraws that
+    // trust, so the export hashes it again.
+    seedbox_artifacts::test_support::rewrite_in_place(&binary, &bytes);
     let client = serve(source.path(), manager, execution, &Default::default());
     let mut file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
     let error = client
@@ -326,6 +328,26 @@ async fn an_object_that_fails_verification_ends_the_export_short_and_the_client_
     file.rewind().await.unwrap();
     file.read_to_end(&mut written).await.unwrap();
     assert!(!written.ends_with(&[0; 1024]), "the end blocks were sent");
+}
+
+/// An export that fails before its length is declared, here an unknown
+/// checkpoint, is still answered with a structured error.
+#[tokio::test]
+async fn an_export_that_fails_before_its_length_is_a_structured_error() {
+    let source = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (manager, execution, _store, id) =
+        test_support::checkpoint::captured_source(source.path(), b"captured RAM");
+    let client = serve(source.path(), manager, execution, &Default::default());
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+    let error = client
+        .export_checkpoint_bundle(&id, "missing", &mut file, BUNDLE_MAX_BYTES, || false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, seedbox_client::Error::Rejected { .. }),
+        "{error}"
+    );
+    assert_eq!(file.metadata().await.unwrap().len(), 0);
 }
 
 /// Deleting the source while its checkpoint file streams waits for nothing

@@ -3,6 +3,8 @@
 
 mod checkpoint_bundle;
 mod checkpoint_export;
+mod connection;
+pub use connection::Connection;
 
 use crate::{catalogue::Error as CatalogueError, manager::Manager};
 use axum::{
