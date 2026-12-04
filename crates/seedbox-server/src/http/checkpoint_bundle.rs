@@ -286,46 +286,69 @@ mod tests {
     use super::*;
     use seedbox_application::execution::CancellationToken;
 
-    /// The export's writer, blocked on a full queue because the client stopped
-    /// reading, and the import's reader, blocked on an empty one because it
-    /// stopped sending, both return once the server is cancelled, whether
-    /// cancellation comes first or while they wait.
+    /// A side waiting on the other returns once the transfer is cancelled,
+    /// whether cancellation comes first or while it waits.
     #[tokio::test]
-    async fn blocked_transfer_sides_return_when_cancelled() {
+    async fn a_wait_returns_when_cancelled() {
         for cancel_first in [true, false] {
             let cancellation = CancellationToken::default();
-            let (sender, mut receiver) = mpsc::channel(1);
-            sender.send(Ok(vec![1])).await.unwrap();
-            let mut blocks = Blocks {
-                sender,
-                runtime: tokio::runtime::Handle::current(),
-                cancellation: cancellation.clone(),
-            };
-            let (_sender, empty) = mpsc::channel(1);
-            let mut upload = Upload {
-                blocks: empty,
-                runtime: tokio::runtime::Handle::current(),
-                cancellation: cancellation.clone(),
-                block: Vec::new(),
-                offset: 0,
-                ended: false,
-            };
             if cancel_first {
                 cancellation.cancel();
             }
-            let (started, waiting) = oneshot::channel();
-            let sides = tokio::task::spawn_blocking(move || {
-                let _ = started.send(());
-                (
-                    blocks.write(b"x").is_err(),
-                    upload.read(&mut [0; 8]).is_err(),
-                )
+            let (polled, waiting) = oneshot::channel();
+            let runtime = tokio::runtime::Handle::current();
+            let token = cancellation.clone();
+            let side = tokio::task::spawn_blocking(move || {
+                // Never ready; says so once it is being waited on.
+                let mut polled = Some(polled);
+                let pending = std::future::poll_fn(move |_| {
+                    if let Some(polled) = polled.take() {
+                        let _ = polled.send(());
+                    }
+                    std::task::Poll::<()>::Pending
+                });
+                wait(&runtime, &token, Box::pin(pending)).is_err()
             });
-            waiting.await.unwrap();
-            cancellation.cancel();
-            assert_eq!(sides.await.unwrap(), (true, true));
-            assert_eq!(receiver.recv().await.unwrap().unwrap(), vec![1]);
-            assert!(receiver.try_recv().is_err(), "nothing was queued");
+            if !cancel_first {
+                waiting.await.unwrap();
+                cancellation.cancel();
+            }
+            assert!(side.await.unwrap());
         }
+    }
+
+    /// The export's writer, facing a full queue because the client stopped
+    /// reading, and the import's reader, facing an empty one because it
+    /// stopped sending, both wait through `wait`, so a cancelled transfer
+    /// ends them without queueing anything.
+    #[tokio::test]
+    async fn blocked_transfer_sides_return_when_cancelled() {
+        let cancellation = CancellationToken::default();
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender.send(Ok(vec![1])).await.unwrap();
+        let mut blocks = Blocks {
+            sender,
+            runtime: tokio::runtime::Handle::current(),
+            cancellation: cancellation.clone(),
+        };
+        let (_sender, empty) = mpsc::channel(1);
+        let mut upload = Upload {
+            blocks: empty,
+            runtime: tokio::runtime::Handle::current(),
+            cancellation: cancellation.clone(),
+            block: Vec::new(),
+            offset: 0,
+            ended: false,
+        };
+        cancellation.cancel();
+        let sides = tokio::task::spawn_blocking(move || {
+            (
+                blocks.write(b"x").is_err(),
+                upload.read(&mut [0; 8]).is_err(),
+            )
+        });
+        assert_eq!(sides.await.unwrap(), (true, true));
+        assert_eq!(receiver.recv().await.unwrap().unwrap(), vec![1]);
+        assert!(receiver.try_recv().is_err(), "nothing was queued");
     }
 }

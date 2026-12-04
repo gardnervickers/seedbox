@@ -237,7 +237,7 @@ impl Export {
     /// Stream each object straight from the store, verifying it as it is read.
     /// An object that no longer matches its digest or length fails within
     /// `size` bytes: the output is then short, never long, and must not be
-    /// published.
+    /// published. A file larger than `options.max_bytes` is refused unwritten.
     pub fn write_to(
         &self,
         store: &ContentStore,
@@ -245,6 +245,12 @@ impl Export {
         options: &Options,
     ) -> Result<()> {
         options.check()?;
+        if self.size > options.max_bytes {
+            return Err(Error::Integrity(format!(
+                "archive exceeds {} bytes",
+                options.max_bytes
+            )));
+        }
         let mut output = Transfer {
             inner: output,
             remaining: self.size,
@@ -529,10 +535,6 @@ pub struct StagedCheckpoint {
 }
 
 impl StagedCheckpoint {
-    pub fn definition(&self) -> &Definition {
-        &self.definition
-    }
-
     /// Put every object into `store` and return the definition. A failed
     /// publication may leave verified cache objects, but no resource is
     /// registered here.
@@ -787,6 +789,11 @@ mod tests {
         };
         assert!(import_checkpoint(bytes.as_slice(), &store, &short).is_err());
         assert!(export_checkpoint(&definition, &store, Vec::new(), &short).is_err());
+        // Writing holds to its own limit, not only the one planned with.
+        let planned = checkpoint_export(&definition, &store, &exact).unwrap();
+        let mut written = Vec::new();
+        assert!(planned.write_to(&store, &mut written, &short).is_err());
+        assert!(written.is_empty());
         let cancelled = Options::default();
         cancelled.cancellation.cancel();
         assert!(import_checkpoint(bytes.as_slice(), &store, &cancelled).is_err());
