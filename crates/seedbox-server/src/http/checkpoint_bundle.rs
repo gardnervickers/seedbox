@@ -16,9 +16,6 @@ pub(super) async fn export(
 ) -> Result<Response, HttpError> {
     use std::io::{Seek, SeekFrom};
     use tokio::io::AsyncReadExt;
-    if let Some(axum::Extension(axum::extract::ConnectInfo(connection))) = connection {
-        connection.widen_send_buffer();
-    }
     let Path((id, checkpoint)) = id.map_err(|e| HttpError::invalid(e.body_text()))?;
     let mut options = bundle_options(query)?;
     options.cancellation = state.shutdown.owned();
@@ -45,6 +42,11 @@ pub(super) async fn export(
     })
     .await
     .map_err(|e| HttpError::internal(e.to_string()))??;
+    // Only a download that goes ahead gets the wider send buffer, and its
+    // connection closes after it so no later request inherits the buffer.
+    if let Some(axum::Extension(axum::extract::ConnectInfo(connection))) = connection {
+        connection.widen_send_buffer();
+    }
     let stream = futures_util::stream::try_unfold(file, |mut file| async move {
         let mut bytes = vec![0; 64 * 1024];
         let count = file.read(&mut bytes).await?;
@@ -61,6 +63,7 @@ pub(super) async fn export(
                 seedbox_api::CHECKPOINT_CONTENT_TYPE.to_owned(),
             ),
             (axum::http::header::CONTENT_LENGTH, size.to_string()),
+            (axum::http::header::CONNECTION, "close".to_owned()),
         ],
         axum::body::Body::from_stream(stream),
     )
