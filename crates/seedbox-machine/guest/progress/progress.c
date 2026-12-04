@@ -38,9 +38,9 @@ static reg_id_t budget_segment;
  * on a reload.
  *
  * Every block's instrumentation keeps the same length whichever register it
- * uses: fragment sizes decide how the code cache grows. The guest kernel no
- * longer charges DynamoRIO's memory syscalls for that growth, but one more
- * committed page has still moved multi-threaded runs. */
+ * uses: fragment sizes decide how the code cache grows. On AArch64 the guest
+ * kernel does not charge DynamoRIO's memory syscalls for that growth, but one
+ * more committed page can still move multi-threaded runs. */
 enum {
     BUDGET,
     SPILL,

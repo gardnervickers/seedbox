@@ -59,8 +59,8 @@ charges once. The choice must not change simulated time in other ways either,
 so the instrumentation keeps the same length (a NOP replaces the skipped
 reload), which keeps code-cache growth the same, and it marks instructions with
 notes rather than allocating labels, which keeps DynamoRIO's heap growth the
-same. ARM no longer charges DynamoRIO's memory syscalls for that growth, but one
-more committed page has still moved multi-threaded runs.
+same. ARM does not charge DynamoRIO's memory syscalls for that growth, but one
+more committed page can still move multi-threaded runs.
 
 Exhaustion branches to one shared routine instead of emitting a context-save
 sequence in every block. The routine first puts the scratch register's saved
