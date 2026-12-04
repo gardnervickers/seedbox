@@ -420,27 +420,31 @@ impl Client {
         let success = response.status().is_success();
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > RESPONSE_LIMIT - bytes.len() {
-                return Err(Error::ResponseTooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
+            append_response(&mut bytes, &chunk)?;
         }
         document(success, &bytes)
     }
 }
 
+/// Add a received chunk to a response body of at most `RESPONSE_LIMIT` bytes.
+fn append_response(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), Error> {
+    if chunk.len() > RESPONSE_LIMIT - bytes.len() {
+        return Err(Error::ResponseTooLarge);
+    }
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
 /// A response body: the document on success, the server's error otherwise.
 fn document<T: DeserializeOwned>(success: bool, bytes: &[u8]) -> Result<T, Error> {
-    {
-        if !success {
-            let error: ApiError = serde_json::from_slice(bytes)?;
-            return Err(Error::Rejected {
-                code: error.code,
-                message: error.message,
-            });
-        }
-        Ok(serde_json::from_slice(bytes)?)
+    if !success {
+        let error: ApiError = serde_json::from_slice(bytes)?;
+        return Err(Error::Rejected {
+            code: error.code,
+            message: error.message,
+        });
     }
+    Ok(serde_json::from_slice(bytes)?)
 }
 
 /// Percent-encode each segment as one path component, never as API syntax.

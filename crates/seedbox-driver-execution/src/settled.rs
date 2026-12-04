@@ -4,22 +4,25 @@
 //! since this process last hashed it, and only a settled file is remembered.
 //!
 //! Settled means its ctime was at least [`SETTLED`] older than the moment
-//! hashing began, and the opened file kept the same identity (device, inode,
-//! length, mtime, ctime) throughout. Every change to a file's bytes, and every
-//! new file given a reused inode number, gets the current time as its ctime,
-//! which no call can set back. So a remembered identity cannot survive a
-//! change made after hashing began, even with one-second timestamps. What
-//! this does not cover is the system clock stepping back by more than
-//! [`SETTLED`]. A file changed less than that before preparation is hashed
-//! again next time. The cache lives in this process only.
+//! hashing began, and the file kept the same identity (device, inode, length,
+//! mtime, ctime) throughout, both through the descriptor that was hashed and
+//! at the path. Every change to a file's bytes, and every new file given a
+//! reused inode number, gets the current time as its ctime, which ordinary
+//! writes, renames and timestamp calls cannot set back. So a remembered
+//! identity cannot survive a change made after hashing began, even with
+//! one-second timestamps. What this does not cover is the system clock
+//! stepping back by more than [`SETTLED`], or a caller deliberately setting
+//! ctime (macOS `setattrlist` lists it as settable). A file changed less than
+//! [`SETTLED`] before preparation is hashed again next time. The cache lives
+//! in this process only.
 use crate::{
+    admission,
     store::{ContentDigest, ContentStore},
     Context, Error, Result,
 };
 use std::{
     collections::HashMap,
-    fs,
-    io::Read,
+    fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
@@ -73,8 +76,8 @@ fn remembered() -> std::sync::MutexGuard<'static, HashMap<PathBuf, (Identity, Co
     REMEMBERED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The remembered digest of the file `file` opened at `path`, if its identity
-/// is the one remembered.
+/// The remembered digest of the file at `path`, if its identity is the one
+/// remembered.
 fn lookup(path: &Path, identity: Identity) -> Option<ContentDigest> {
     remembered()
         .get(path)
@@ -91,7 +94,7 @@ fn record(
     before: Identity,
     after: Identity,
     digest: &ContentDigest,
-) -> Result<()> {
+) {
     let now = fs::metadata(path).ok().map(|m| Identity::of(&m));
     let mut remembered = remembered();
     if before.settled(started) && after == before && now == Some(before) {
@@ -99,13 +102,18 @@ fn record(
     } else {
         remembered.remove(path);
     }
-    Ok(())
 }
 
-/// SHA-256 of the file at `path`, at most `limit` bytes long, hashed again
-/// only when its identity has changed (see the module documentation).
-pub fn file_digest(path: &Path, limit: u64) -> Result<ContentDigest> {
-    file_digest_at(path, limit, SystemTime::now(), &mut |_| {})
+/// SHA-256 of the runtime input at `path`, at most
+/// [`admission::RUNTIME_INPUT_LIMIT`] bytes long, hashed again only when its
+/// identity has changed (see the module documentation).
+pub fn file_digest(path: &Path) -> Result<ContentDigest> {
+    file_digest_at(
+        path,
+        admission::RUNTIME_INPUT_LIMIT,
+        SystemTime::now(),
+        &mut |_| {},
+    )
 }
 
 fn file_digest_at(
@@ -114,63 +122,47 @@ fn file_digest_at(
     started: SystemTime,
     read: &mut dyn FnMut(usize),
 ) -> Result<ContentDigest> {
-    use sha2::{Digest, Sha256};
-    let input = || format!("runtime input {}", path.display());
-    let mut file = fs::File::open(path).context(Error::Setup, input())?;
-    let before = Identity::of(&file.metadata().context(Error::Setup, input())?);
-    let too_large = || {
-        Error::Setup(format!(
-            "{}: exceeds {}",
-            input(),
-            crate::limits::Size(limit)
-        ))
-    };
-    if before.len > limit {
-        return Err(too_large());
-    }
+    let (mut file, metadata) = admission::open_input(path, Some(limit))?;
+    let before = Identity::of(&metadata);
     if let Some(digest) = lookup(path, before) {
         return Ok(digest);
     }
-    let mut hash = Sha256::new();
-    let mut data = [0; 65536];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut data).context(Error::Setup, input())?;
-        if n == 0 {
-            break;
-        }
-        read(n);
-        total += n as u64;
-        if total > limit {
-            return Err(too_large());
-        }
-        hash.update(&data[..n]);
-    }
-    let digest = ContentDigest::finish(hash);
-    let after = Identity::of(&file.metadata().context(Error::Setup, input())?);
-    record(path, started, before, after, &digest)?;
+    let digest = admission::hash_input(path, &mut file, Some(limit), read)?;
+    let after = Identity::of(
+        &file
+            .metadata()
+            .context(Error::Setup, format!("runtime input {}", path.display()))?,
+    );
+    record(path, started, before, after, &digest);
     Ok(digest)
 }
 
 /// Store the file at `path` as `ContentStore::put_file` does, without
-/// hashing it again while its identity is unchanged and the store still
-/// holds its object intact. An object some resource owns is put again, so
-/// that an ordinary put still makes it a reusable input.
+/// hashing it again while its identity is unchanged and the store's cache
+/// still holds its object intact. Reusing the object adopts it as an ordinary
+/// put would, so an object some resource owned becomes a reusable input.
 pub fn store_file(store: &ContentStore, path: &Path) -> Result<ContentDigest> {
-    store_file_at(store, path, SystemTime::now())
+    store_file_at(store, path, SystemTime::now(), &mut |_| Ok(()))
 }
 
-fn store_file_at(store: &ContentStore, path: &Path, started: SystemTime) -> Result<ContentDigest> {
-    let file = fs::File::open(path)?;
+fn store_file_at(
+    store: &ContentStore,
+    path: &Path,
+    started: SystemTime,
+    progress: &mut impl FnMut(u64) -> io::Result<()>,
+) -> Result<ContentDigest> {
+    let mut file = fs::File::open(path)?;
     let before = Identity::of(&file.metadata()?);
     if let Some(digest) = lookup(path, before) {
-        if !store.owned_objects().contains(&digest) && store.verify(&digest).is_ok() {
+        if store.reuse_cached(&digest)? {
             return Ok(digest);
         }
     }
-    let digest = store.put_file(path)?;
+    // Hashed through this descriptor, so `after` is the identity of the file
+    // whose bytes the digest names.
+    let digest = store.put_open_file_observed(&mut file, progress)?;
     let after = Identity::of(&file.metadata()?);
-    record(path, started, before, after, &digest)?;
+    record(path, started, before, after, &digest);
     Ok(digest)
 }
 

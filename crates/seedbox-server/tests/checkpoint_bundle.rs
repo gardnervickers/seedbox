@@ -330,6 +330,26 @@ async fn an_object_that_fails_verification_ends_the_export_short_and_the_client_
     assert!(!written.ends_with(&[0; 1024]), "the end blocks were sent");
 }
 
+/// An export that fails before its length is declared, here an unknown
+/// checkpoint, is still answered with a structured error.
+#[tokio::test]
+async fn an_export_that_fails_before_its_length_is_a_structured_error() {
+    let source = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (manager, execution, _store, id) =
+        test_support::checkpoint::captured_source(source.path(), b"captured RAM");
+    let client = serve(source.path(), manager, execution, &Default::default());
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+    let error = client
+        .export_checkpoint_bundle(&id, "missing", &mut file, BUNDLE_MAX_BYTES, || false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, seedbox_client::Error::Rejected { .. }),
+        "{error}"
+    );
+    assert_eq!(file.metadata().await.unwrap().len(), 0);
+}
+
 /// Deleting the source while its checkpoint file streams waits for nothing
 /// and removes nothing the file still needs; the object goes at the next
 /// reclamation instead.
