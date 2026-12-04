@@ -245,9 +245,7 @@ pub(super) fn recipe(
     env: &GuestEnvironment,
     prefix: &[String],
 ) -> Result<Vec<u8>, DefinitionError> {
-    let runtime = prefix
-        .first()
-        .is_some_and(|p| p == "/seedbox/progress/bin64/drrun");
+    let runtime = super::protects_runtime(prefix);
     validate(env, runtime)?;
     // DynamoRIO moves its private descriptors to the top of the supplied range,
     // but leaves getrlimit/prlimit results unchanged. Adding its reserve here

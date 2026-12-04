@@ -160,6 +160,14 @@ impl Factory {
         environment
             .check_attachments(definition.disk.is_some(), self.formatter.is_some())
             .map_err(io::Error::other)?;
+        self.assemble_configured(definition, environment)
+    }
+    /// The configured segments, once attachments are checked.
+    fn assemble_configured(
+        &self,
+        definition: &MachineDefinition,
+        environment: &GuestEnvironment,
+    ) -> io::Result<BootSegments> {
         boot_runtime_configured(
             &definition.application,
             &self.runtime,
@@ -182,9 +190,7 @@ impl Factory {
         }
         boot::RamLayout::native(definition.resources.memory_bytes).map_err(io::Error::other)?;
         let initrd = match environment {
-            Some(environment) => self
-                .boot_archive_configured(definition, environment)?
-                .concat(),
+            Some(environment) => self.assemble_configured(definition, environment)?.concat(),
             None => boot_derived(
                 &with_runtime(
                     &definition.application,

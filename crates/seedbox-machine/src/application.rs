@@ -583,15 +583,17 @@ impl Newc {
 /// trailer, which also ends its hard-link table. [`Self::concat`] is
 /// therefore the initramfs a machine boots. Each segment is a whole archive,
 /// no hard link crosses two, and each names the directories its entries need.
-// Split by what each part depends on, so machines of one image and one engine
-// build share the large parts byte for byte.
+// Split by what each part depends on, so machines of one image share the
+// image segment byte for byte, and those that also need the same formatter
+// share the runtime segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BootSegments {
     /// One per machine: the bootstrap's base archive, if any, then the guest
     /// directories and console, the launch recipe, setup and clock.
     pub machine: Vec<u8>,
-    /// One per engine build: init, the formatter when volumes need it, and a
-    /// protected runtime tree at `/seedbox/progress`.
+    /// One per engine build and need for a formatter: init, the formatter
+    /// when named volumes need it, and a protected runtime tree at
+    /// `/seedbox/progress`.
     pub runtime: Vec<u8>,
     /// One per filesystem view: everything under `/rootfs`.
     pub image: Vec<u8>,
@@ -600,10 +602,6 @@ impl BootSegments {
     /// The segments in boot order.
     pub fn parts(&self) -> [&[u8]; 3] {
         [&self.machine, &self.runtime, &self.image]
-    }
-    /// Length of the composed archive.
-    pub fn composed_len(&self) -> u64 {
-        self.parts().iter().map(|part| part.len() as u64).sum()
     }
     /// The archive a machine boots: the segments one after another.
     pub fn concat(&self) -> Vec<u8> {
@@ -697,8 +695,8 @@ pub fn boot_derived_configured(
 /// [`boot_derived_configured`] gives for [`with_runtime`]'s merge. Other
 /// prefixes merge the runtime into the workload first. Rules are otherwise
 /// those of boot_derived_configured.
-// Preparing one image for several machines then renders its rootfs once
-// per view, not once per merged copy.
+// Each machine still renders its image segment, but from the view as it is:
+// no merged copy of the rootfs is re-tarred and parsed per machine.
 pub fn boot_runtime_configured(
     application: &PreparedApplication,
     runtime: &FilesystemArchive,
@@ -833,17 +831,22 @@ fn package(
     }
     let mut nodes = filesystem(&application.filesystem.bytes)?;
     let overlay = runtime.map(|runtime| overlay(&runtime.bytes)).transpose()?;
-    if overlay.is_some() {
-        // As with_runtime's merge: the view's own /seedbox, or a plain
-        // directory for the runtime's mount point beneath it.
-        match nodes.get(b"seedbox".as_slice()) {
-            Some(node) if !matches!(node.kind, Kind::Directory) => {
+    // As with_runtime's merge: the view keeps its own /seedbox, and a view
+    // without one gets the runtime's (as written, or the directory its
+    // entries imply). A runtime with no /seedbox adds nothing.
+    if let Some(overlay) = &overlay {
+        let seedbox = b"seedbox".as_slice();
+        match (nodes.get(seedbox), overlay.get(seedbox)) {
+            (Some(view), _)
+                if !matches!(view.kind, Kind::Directory)
+                    && overlay.keys().any(|n| protected(n)) =>
+            {
                 return Err(invalid("filesystem entry traverses a non-directory"));
             }
-            Some(_) => {}
-            None => {
-                nodes.insert(b"seedbox".to_vec(), directory());
+            (None, Some(runtime)) => {
+                nodes.insert(seedbox.to_vec(), runtime.clone());
             }
+            _ => {}
         }
     }
     let recipe = recipe(&application.launch, prefix)?;
@@ -868,8 +871,8 @@ fn package(
         },
     })
 }
-/// A runtime tree to keep in its own segment: protected names only, under a
-/// plain `seedbox` directory, as with_runtime accepts.
+/// A runtime tree, merged by with_runtime or kept in its own segment by
+/// package: protected names only, under a plain `seedbox` directory.
 fn overlay(bytes: &[u8]) -> Result<BTreeMap<Vec<u8>, Node>, DefinitionError> {
     let nodes = filesystem(bytes)?;
     for (path, node) in &nodes {
@@ -930,9 +933,9 @@ fn runtime_segment(
     protected_tree: Option<&BTreeMap<Vec<u8>, Node>>,
 ) -> Result<Vec<u8>, DefinitionError> {
     let mut archive = Newc::default();
-    // The machine segment made /seedbox already; naming it again keeps this
-    // segment whole. Linux keeps an existing directory and applies the
-    // entry's (identical) owner and mode.
+    // The machine segment made /seedbox already; naming it again when this
+    // segment puts files beneath it keeps the segment whole. Linux keeps an
+    // existing directory and applies the entry's (identical) owner and mode.
     if formatter.is_some() || protected_tree.is_some() {
         archive.owned(b"seedbox", 0o40755, &[])?;
     }
@@ -958,14 +961,13 @@ pub fn with_runtime(
     prefix: &[String],
 ) -> Result<DerivedApplication, DefinitionError> {
     let mut nodes = filesystem(&application.filesystem.bytes)?;
-    let overlay = filesystem(&runtime.bytes)?;
-    let protected = b"seedbox/progress";
+    let overlay = overlay(&runtime.bytes)?;
     // Preserve links between surviving workload names even when the original
     // inode's first tar name is shadowed by the protected runtime tree.
     let original = nodes.clone();
     let mut surviving: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     for (name, node) in &mut nodes {
-        if name == protected || name.starts_with(b"seedbox/progress/") {
+        if protected(name) {
             continue;
         }
         let (key, target) = resolve(&original, name)?;
@@ -981,19 +983,14 @@ pub fn with_runtime(
         }
     }
 
-    nodes.retain(|path, _| !(path == protected || path.starts_with(b"seedbox/progress/")));
+    nodes.retain(|path, _| !protected(path));
     for (path, node) in overlay {
         if path.is_empty() {
             continue;
         }
-        if path == b"seedbox" && matches!(node.kind, Kind::Directory) {
+        if path == b"seedbox" {
             nodes.entry(path).or_insert(node);
             continue;
-        }
-        if path != protected && !path.starts_with(b"seedbox/progress/") {
-            return Err(invalid(
-                "runtime overlay escapes protected helper namespace",
-            ));
         }
         nodes.insert(path, node);
     }

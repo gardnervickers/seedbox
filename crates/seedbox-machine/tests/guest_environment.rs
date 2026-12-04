@@ -144,11 +144,22 @@ fn archive(e: &GuestEnvironment, runtime: bool) -> Vec<u8> {
     let b = bootstrap();
     let formatter = elf(62);
     if runtime {
-        application::boot_derived_configured(
-            &DerivedApplication {
-                application: a,
-                execution_prefix: vec!["/seedbox/progress/bin64/drrun".into()],
-            },
+        // As PV prepares it: the runtime beside the view, which it shadows.
+        let mut tar = tar::Builder::new(vec![]);
+        let data = b"private-runtime-data";
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o755);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(0);
+        h.set_size(data.len() as u64);
+        tar.append_data(&mut h, "seedbox/progress/runtime", &data[..])
+            .unwrap();
+        let runtime = FilesystemArchive::new(tar.into_inner().unwrap()).unwrap();
+        application::boot_runtime_configured(
+            &a,
+            &runtime,
+            &["/seedbox/progress/bin64/drrun".into()],
             &b,
             e,
             Some(&formatter),
