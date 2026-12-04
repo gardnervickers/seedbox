@@ -32,6 +32,7 @@ seedbox-test-time.workspace = true
 seedbox-machine = { workspace = true, features = ["test-support"] }
 seedbox-test.workspace = true
 hex.workspace = true
+zstd.workspace = true
 
 [[bin]]
 name = "seedbox-pv-scratch-fixture"

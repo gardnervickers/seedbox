@@ -9,8 +9,14 @@ use seedbox_machine::{
 use seedbox_machine_tcg::machine::tcg::{Factory, Snapshot, TcgMachine};
 use std::{collections::BTreeMap, fs, path::Path};
 fn entries(wire: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    // The bodies are zstd frames from the first frame magic to the end.
     // Controlled structural kernel/firmware fixtures contain no newc signature.
     // Read the real initramfs retained in the opaque public snapshot stream.
+    let frames = wire[24..]
+        .windows(4)
+        .position(|v| v == [0x28, 0xb5, 0x2f, 0xfd])
+        .unwrap();
+    let wire = zstd::decode_all(&wire[24 + frames..]).unwrap();
     let start = wire.windows(6).position(|s| s == b"070701").unwrap();
     let bytes = &wire[start..];
     let mut at = 0;

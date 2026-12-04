@@ -101,11 +101,32 @@ fn unchecked(
             w.u64(d.capacity_bytes()).unwrap();
         }
     }
+    // Each nonzero decoded length takes the next raw body, compressed; one
+    // with no raw body left declares its decoded length as encoded and its
+    // bytes are absent (counted in `extra`).
+    let mut raw = raw.iter();
+    let mut frames = vec![];
     for l in lengths {
+        if l == 0 {
+            Encoded::new(&[], Frame::Plain)
+                .unwrap()
+                .describe(&mut w)
+                .unwrap();
+            continue;
+        }
+        let frame = raw.next().map(|body| {
+            let mut frame = vec![];
+            let encoded = Encoded::new(body, Frame::Plain).unwrap();
+            encoded.write(&mut Writer::new(&mut frame)).unwrap();
+            frame
+        });
+        w.u8(1).unwrap();
         w.u64(l).unwrap();
+        w.u64(frame.as_ref().map_or(l, |f| f.len() as u64)).unwrap();
+        frames.extend(frame);
     }
-    for body in raw {
-        w.raw(body).unwrap();
+    for frame in frames {
+        w.raw(&frame).unwrap();
     }
     envelope(b, if n.is_some() { NATIVE } else { 0 }, extra)
 }
@@ -485,64 +506,24 @@ fn disk_tag_length_layer_and_native_ownership_errors() {
     all(target_arch = "aarch64", target_os = "macos")
 ))]
 #[test]
-fn live_raw_streams_borrow_capture_and_decode_directly_into_final_owned_body() {
-    use std::ops::Range;
-
-    struct BorrowWitness {
-        source: Range<usize>,
-        large: usize,
-    }
-    impl Write for BorrowWitness {
-        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-            assert!(b.len() <= 65536);
-            if b.len() == 65536 {
-                let start = b.as_ptr() as usize;
-                assert!(start >= self.source.start && start + b.len() <= self.source.end);
-                self.large += b.len();
-            }
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
+fn live_ram_is_compressed_and_decodes_into_the_exact_retained_body() {
     let s = live(false);
-    let start = s.bytes().as_ptr() as usize;
-    let mut witness = BorrowWitness {
-        source: start..start + s.bytes().len(),
-        large: 0,
-    };
-    s.write_to(&mut witness).unwrap();
-    assert!(witness.large >= 2 << 20);
-    struct OwnedWitness {
-        input: io::Cursor<Vec<u8>>,
-        large: Vec<Range<usize>>,
-    }
-    impl Read for OwnedWitness {
-        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-            if b.len() == 65536 {
-                let start = b.as_ptr() as usize;
-                self.large.push(start..start + b.len());
-            }
-            self.input.read(b)
-        }
-    }
     let wire = encode(&s);
-    drop(s);
-    let mut witness = OwnedWitness {
-        input: io::Cursor::new(wire),
-        large: vec![],
-    };
-    let restored = Snapshot::read_from(&mut witness, &limits()).unwrap();
-    let start = restored.bytes().as_ptr() as usize;
-    let end = start + restored.bytes().len();
-    assert!(!witness.large.is_empty());
-    for range in witness.large {
-        assert!(
-            range.start >= start && range.end <= end,
-            "RAM was staged outside returned body"
-        );
-    }
+    assert!(
+        wire.len() < 64 << 10,
+        "2 MiB of repeated RAM is one small frame: {}",
+        wire.len()
+    );
+    // Round trip and size only: this does not show where the frame was
+    // decoded, just that the retained body was reserved at its exact length.
+    let restored = decode(&wire).unwrap();
+    let whole = restored.bytes();
+    assert_eq!(
+        whole.len(),
+        whole.capacity(),
+        "retained body reserved exactly"
+    );
+    assert_eq!(whole, s.bytes());
 }
 
 #[test]
@@ -721,6 +702,26 @@ fn public_live_codec_accepts_actual_mmio_backlog_without_driver_ok() {
     };
     drop(source);
     closure(&s);
+}
+#[test]
+fn kernel_and_initrd_larger_than_guest_memory_are_refused_before_any_body_read() {
+    let mut m = machine(2 << 20, None);
+    let c = metadata(&m.capture().unwrap());
+    // Decoded lengths only: the bodies themselves are absent.
+    let lengths = [c.memory_bytes, INITRD_LEN, 0, 0, 0, 0];
+    let wire = unchecked(&c, None, None, lengths, &[], lengths.iter().sum());
+    let mut reader = BeforeBodies {
+        input: io::Cursor::new(wire),
+    };
+    let result = Snapshot::read_from(&mut reader, &limits());
+    assert!(
+        matches!(
+            &result,
+            Err(CodecError::Invalid("kernel and initrd exceed guest memory"))
+        ),
+        "{:?}",
+        result.err()
+    );
 }
 #[cfg(any(
     all(target_arch = "x86_64", target_os = "linux"),

@@ -7,7 +7,10 @@ use seedbox_machine::{
     machine::{EvidenceDisposition, Machine, RunContext, Timestamp},
     pv::{bridge::GuestBridge, Inbox, Input, Outbox, Output, Request, Response},
     rng::RngStream,
-    snapshot::{DecodeLimits, Writer},
+    snapshot::{
+        body::{Encoded, Frame},
+        DecodeLimits, Writer,
+    },
     test_support::FixedClock,
 };
 use seedbox_machine_pv::machine::pv::{PVMachine, Snapshot};
@@ -87,11 +90,20 @@ fn cold_mode(full: bool) -> Snapshot {
         w.u64(0).unwrap(); // device faults, holds and healed counts
     }
     w.u8(0).unwrap();
-    for n in [kernel.len() as u64, initrd.len() as u64, 0, 0, 0, 0] {
-        w.u64(n).unwrap();
+    let boot = [&kernel[..], &initrd[..]].map(|bytes| Encoded::new(bytes, Frame::Long).unwrap());
+    for body in &boot {
+        body.describe(&mut w).unwrap();
     }
-    w.raw(&kernel).unwrap();
-    w.raw(initrd).unwrap();
+    for _ in 0..4 {
+        // Empty RAM, overlays and base.
+        Encoded::new(&[], Frame::Plain)
+            .unwrap()
+            .describe(&mut w)
+            .unwrap();
+    }
+    for body in &boot {
+        body.write(&mut w).unwrap();
+    }
     let mut out = Vec::new();
     let mut w = Writer::new(&mut out);
     w.raw(b"SBXPVS01").unwrap();

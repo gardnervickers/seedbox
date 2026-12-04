@@ -1,0 +1,353 @@
+use super::*;
+use crate::snapshot::DecodeLimits;
+use sha2::{Digest, Sha256};
+
+fn limits() -> DecodeLimits {
+    DecodeLimits {
+        encoded_bytes: 1 << 30,
+        allocation_bytes: 1 << 30,
+        collection_items: 1000,
+        total_items: 1000,
+        string_bytes: 1000,
+        blob_bytes: 64 << 20,
+    }
+}
+
+/// A fixed input with near and far repeats: pseudo-random 4 KiB pages, some
+/// of them repeated 1 MiB later, and zero runs.
+fn fixture() -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut bytes = vec![0u8; 4 << 20];
+    for (index, page) in bytes.chunks_mut(4096).enumerate() {
+        match index % 5 {
+            0 | 1 => {
+                for byte in page {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    *byte = state as u8 & 0x3f;
+                }
+            }
+            2 => page.fill(0x5a),
+            _ => {}
+        }
+    }
+    let (first, rest) = bytes.split_at_mut(1 << 20);
+    rest[..1 << 20].copy_from_slice(first);
+    bytes
+}
+
+/// Descriptors, then bodies, as a codec writes them.
+fn wire(bodies: &[&Encoded]) -> Vec<u8> {
+    let mut out = vec![];
+    let mut w = Writer::new(&mut out);
+    for body in bodies {
+        body.describe(&mut w).unwrap();
+    }
+    for body in bodies {
+        body.write(&mut w).unwrap();
+    }
+    out
+}
+
+fn decode<const N: usize>(bytes: &[u8], limits: &DecodeLimits) -> Result<[Vec<u8>; N]> {
+    let mut input = bytes;
+    let mut r = Reader::new(&mut input, bytes.len() as u64, 0, limits)?;
+    let descriptors = r.descriptors::<N>()?;
+    let mut out = [(); N].map(|_| Vec::new());
+    for (descriptor, out) in descriptors.iter().zip(&mut out) {
+        out.resize(descriptor.decoded(), 0);
+        r.body(descriptor, out)?;
+    }
+    r.finish()?;
+    Ok(out)
+}
+
+fn digest(encoded: &Encoded) -> String {
+    let mut out = vec![];
+    encoded.write(&mut Writer::new(&mut out)).unwrap();
+    hex::encode(Sha256::digest(&out))
+}
+
+#[test]
+fn bodies_round_trip_exactly() {
+    let bytes = fixture();
+    let long = Encoded::new(&bytes, Frame::Long).unwrap();
+    let plain = Encoded::new(&bytes, Frame::Plain).unwrap();
+    let empty = Encoded::new(&[], Frame::Long).unwrap();
+    assert!(empty.is_empty());
+    assert!(
+        long.len() < plain.len(),
+        "long matching finds the far repeat"
+    );
+    let [a, b, c] = decode::<3>(&wire(&[&long, &empty, &plain]), &limits()).unwrap();
+    assert_eq!(a, bytes);
+    assert!(b.is_empty());
+    assert_eq!(c, bytes);
+}
+
+#[test]
+fn one_snapshot_encodes_to_the_same_bytes_every_time() {
+    let bytes = fixture();
+    for frame in [Frame::Long, Frame::Plain] {
+        let first = Encoded::new(&bytes, frame).unwrap();
+        let again = Encoded::new(&bytes, frame).unwrap();
+        let [threaded, _] = Encoded::all([(&bytes[..], frame), (&bytes[..1], frame)]).unwrap();
+        assert_eq!(first.frame, again.frame);
+        assert_eq!(first.frame, threaded.frame);
+    }
+}
+
+/// A zstd upgrade or a changed parameter changes these digests, and with them
+/// every new capture's: review it rather than finding it in a campaign.
+#[test]
+fn a_fixed_input_encodes_to_its_checked_in_digest() {
+    let bytes = fixture();
+    assert_eq!(
+        digest(&Encoded::new(&bytes, Frame::Long).unwrap()),
+        "ddb06bc55a50af31fca9d6d9e25b7a164c0c64ea8cb9133c2c9ff9f8d0ea2438"
+    );
+    assert_eq!(
+        digest(&Encoded::new(&bytes, Frame::Plain).unwrap()),
+        "05d7697f0c08c5be4db9ab519f9e541552aeaa9c6a0686e8c61d00e4fc65c718"
+    );
+}
+
+/// A reader that fails the test if any body byte is read.
+struct Descriptors<'a> {
+    bytes: &'a [u8],
+    descriptors: usize,
+}
+impl Read for Descriptors<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        assert!(self.descriptors > 0, "a body byte was read");
+        let count = out.len().min(self.descriptors).min(self.bytes.len());
+        out[..count].copy_from_slice(&self.bytes[..count]);
+        self.bytes = &self.bytes[count..];
+        self.descriptors -= count;
+        Ok(count)
+    }
+}
+
+#[test]
+fn oversized_decoded_lengths_are_refused_before_any_body_is_read() {
+    let bytes = vec![7u8; 1 << 20];
+    let body = Encoded::new(&bytes, Frame::Plain).unwrap();
+    let wire = wire(&[&body]);
+    for (blob, allocation, expected) in [
+        ((1 << 20) - 1, 1 << 30, "blob bytes"),
+        (1 << 20, 1 << 20, "allocation bytes"),
+    ] {
+        let limits = DecodeLimits {
+            blob_bytes: blob,
+            allocation_bytes: allocation,
+            ..limits()
+        };
+        let mut input = Descriptors {
+            bytes: &wire,
+            descriptors: 17,
+        };
+        let mut r = Reader::new(&mut input, wire.len() as u64, 0, &limits).unwrap();
+        assert!(matches!(
+            r.descriptors::<1>(),
+            Err(CodecError::Limit(found)) if found == expected
+        ));
+    }
+}
+
+#[test]
+fn frames_that_yield_more_or_less_than_declared_are_refused() {
+    let bytes = fixture();
+    let body = Encoded::new(&bytes, Frame::Long).unwrap();
+    for (decoded, expected) in [
+        (bytes.len() + 4096, "compressed body shorter than declared"),
+        (bytes.len() - 4096, "compressed body longer than declared"),
+    ] {
+        let lying = Encoded {
+            decoded: decoded as u64,
+            frame: body.frame.clone(),
+        };
+        assert!(matches!(
+            decode::<1>(&wire(&[&lying]), &limits()),
+            Err(CodecError::Invalid(found)) if found == expected
+        ));
+    }
+}
+
+#[test]
+fn a_body_must_end_where_its_frame_does() {
+    let bytes = fixture();
+    let body = Encoded::new(&bytes, Frame::Plain).unwrap();
+    let frame = body.frame.clone().unwrap();
+    let mut trailing = frame.clone();
+    trailing.push(0);
+    let mut truncated = frame.clone();
+    truncated.pop();
+    for frame in [trailing, truncated] {
+        let changed = Encoded {
+            decoded: body.decoded,
+            frame: Some(frame),
+        };
+        assert!(matches!(
+            decode::<1>(&wire(&[&changed]), &limits()),
+            Err(CodecError::Invalid(_))
+        ));
+    }
+    let mut corrupt = frame;
+    let middle = corrupt.len() / 2;
+    corrupt[middle] ^= 0xff;
+    let corrupt = Encoded {
+        decoded: body.decoded,
+        frame: Some(corrupt),
+    };
+    assert!(matches!(
+        decode::<1>(&wire(&[&corrupt]), &limits()),
+        Err(CodecError::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_frame_that_asks_for_a_larger_window_is_refused() {
+    let bytes = fixture();
+    // No pledged size, so the frame header keeps the window it was made with.
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    encoder.include_checksum(true).unwrap();
+    encoder.window_log(WINDOW_LOG_MAX + 1).unwrap();
+    encoder.long_distance_matching(true).unwrap();
+    encoder.write_all(&bytes).unwrap();
+    let wide = Encoded {
+        decoded: bytes.len() as u64,
+        frame: Some(encoder.finish().unwrap()),
+    };
+    assert!(matches!(
+        decode::<1>(&wire(&[&wide]), &limits()),
+        Err(CodecError::Invalid("compressed body"))
+    ));
+}
+
+#[test]
+fn framing_tags_and_reader_errors_are_distinct() {
+    let body = Encoded::new(b"seedbox", Frame::Plain).unwrap();
+    let good = wire(&[&body]);
+    let mut kind = good.clone();
+    kind[0] = 9;
+    assert!(matches!(
+        decode::<1>(&kind, &limits()),
+        Err(CodecError::Invalid("body kind"))
+    ));
+    let mut extra = good.clone();
+    extra.push(0);
+    assert!(matches!(
+        decode::<1>(&extra, &limits()),
+        Err(CodecError::Invalid("body framing"))
+    ));
+    struct Broken<'a>(&'a [u8]);
+    impl Read for Broken<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(io::Error::other("injected read"));
+            }
+            let count = out.len().min(self.0.len());
+            out[..count].copy_from_slice(&self.0[..count]);
+            self.0 = &self.0[count..];
+            Ok(count)
+        }
+    }
+    let mut input = Broken(&good[..17]);
+    let mut r = Reader::new(&mut input, good.len() as u64, 0, &limits()).unwrap();
+    let [descriptor] = r.descriptors::<1>().unwrap();
+    let mut out = vec![0; descriptor.decoded()];
+    assert!(matches!(
+        r.body(&descriptor, &mut out),
+        Err(CodecError::Io(_))
+    ));
+}
+
+#[test]
+fn interrupted_reads_are_retried_to_the_end_of_the_frame() {
+    let bytes = b"seedbox ".repeat(4096);
+    let body = Encoded::new(&bytes, Frame::Plain).unwrap();
+    let good = wire(&[&body]);
+    /// One byte per read, each after an interruption, so the frame's last
+    /// bytes are still unread when its output is full.
+    struct Interrupting<'a> {
+        bytes: &'a [u8],
+        interrupt: bool,
+    }
+    impl Read for Interrupting<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let count = out.len().min(self.bytes.len()).min(1);
+            out[..count].copy_from_slice(&self.bytes[..count]);
+            self.bytes = &self.bytes[count..];
+            Ok(count)
+        }
+    }
+    let mut input = Interrupting {
+        bytes: &good,
+        interrupt: false,
+    };
+    let mut r = Reader::new(&mut input, good.len() as u64, 0, &limits()).unwrap();
+    let [descriptor] = r.descriptors::<1>().unwrap();
+    let mut out = vec![0; descriptor.decoded()];
+    r.body(&descriptor, &mut out).unwrap();
+    r.finish().unwrap();
+    assert_eq!(out, bytes);
+}
+
+#[test]
+fn a_frame_without_a_content_checksum_is_refused() {
+    let bytes = fixture();
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    encoder.include_checksum(false).unwrap();
+    encoder
+        .set_pledged_src_size(Some(bytes.len() as u64))
+        .unwrap();
+    encoder.write_all(&bytes).unwrap();
+    let unchecked = Encoded {
+        decoded: bytes.len() as u64,
+        frame: Some(encoder.finish().unwrap()),
+    };
+    // zstd itself decodes it.
+    assert_eq!(
+        zstd::decode_all(&unchecked.frame.as_ref().unwrap()[..]).unwrap(),
+        bytes
+    );
+    assert!(matches!(
+        decode::<1>(&wire(&[&unchecked]), &limits()),
+        Err(CodecError::Invalid("compressed body without a checksum"))
+    ));
+    let mut short = Encoded::new(&bytes, Frame::Plain).unwrap();
+    short.frame.as_mut().unwrap().truncate(4);
+    assert!(matches!(
+        decode::<1>(&wire(&[&short]), &limits()),
+        Err(CodecError::Invalid("compressed body"))
+    ));
+}
+
+#[test]
+fn a_body_is_charged_with_its_window_and_decoder_scratch() {
+    // The parts `DECODER_SCRATCH` names, with zstd's context as built here.
+    let block = 128 << 10;
+    let context = zstd::zstd_safe::DCtx::create().sizeof();
+    let parts = zstd::zstd_safe::DCtx::in_size() + block + 2 * block + 64 + context;
+    assert!(parts as u64 <= DECODER_SCRATCH, "{parts}");
+    let bytes = b"seedbox ".repeat(4096);
+    let body = Encoded::new(&bytes, Frame::Plain).unwrap();
+    let empty = Encoded::new(&[], Frame::Plain).unwrap();
+    let wire = wire(&[&body, &empty]);
+    let charged = 2 * bytes.len() as u64 + DECODER_SCRATCH;
+    let mut tight = DecodeLimits {
+        allocation_bytes: charged - 1,
+        ..limits()
+    };
+    assert!(matches!(
+        decode::<2>(&wire, &tight),
+        Err(CodecError::Limit("allocation bytes"))
+    ));
+    tight.allocation_bytes = charged;
+    assert_eq!(decode::<2>(&wire, &tight).unwrap()[0], bytes);
+}

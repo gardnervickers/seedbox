@@ -1,15 +1,16 @@
 //! Closed persistence of the Rust-owned closure; QEMU migration stays opaque.
 //!
 //! The body retains factory policy, logical/active boot identity, ended RAM
-//! evidence and pending reports before the six raw body lengths. No
+//! evidence and pending reports before the six body descriptors. No
 //! source/engine provenance is recorded.
 //! `SBXTCG01`, LE u32 version, u8 guest arch (1=x86-64), u8 native
 //! format (0=none, 1=patched-QEMU migration), two zero reserved bytes, LE u64
 //! body length. The body contains Linux kind (1), memory MiB, optional MAC,
 //! command line/epoch, reached/state/seed/pending/shutdown, empty stopped-boundary
 //! writes/input, the common closed bridge, disk base kind/capacity and client
-//! ownership. Six LE u64 lengths precede six raw bodies: kernel, initramfs,
-//! firmware, migration, client SBXSTOR1, immutable image base. Strings are
+//! ownership. Six body descriptors ([`seedbox_machine::snapshot::body`]) precede
+//! six bodies, each one zstd frame or empty: kernel, initramfs, firmware,
+//! migration, client SBXSTOR1, immutable image base. Strings are
 //! u64-length UTF-8; booleans/options use only 0/1; states use 0=Ready,
 //! 1=Blocked(optional deadline), 2=Shutdown, 3=Crashed. Unknown tags, reserved
 //! bits and trailing bytes reject. No host paths or executable identity occur.
@@ -17,7 +18,10 @@ use super::{
     Boot, ExitReason, Initramfs, Manifest, Snapshot, State, Timestamp, COMMAND_LINE_CAPACITY,
 };
 use seedbox_machine::definition::{DiskImage, MacAddress};
-use seedbox_machine::snapshot::{reserve, CodecError, DecodeLimits, Reader, Result, Writer};
+use seedbox_machine::snapshot::{
+    body::{Descriptor, Encoded, Frame},
+    reserve, CodecError, DecodeLimits, Reader, Result, Writer,
+};
 use std::io::{Read, Write};
 
 const MAGIC: &[u8; 8] = b"SBXTCG01";
@@ -158,13 +162,32 @@ fn validate_disk(bytes: Option<&[u8]>, disk: Option<&DiskImage>) -> Result<()> {
     }
     Ok(())
 }
-fn write_body<W: Write>(s: &Snapshot, w: &mut Writer<'_, W>) -> Result<()> {
+/// The six bodies in layout order, each with the frame it is written in.
+fn bodies(s: &Snapshot) -> Result<[(&[u8], Frame); 6]> {
+    let (kernel, initrd, firmware, _, _) = boot(&s.manifest.boot)?;
+    let base = s
+        .manifest
+        .disk
+        .as_ref()
+        .and_then(DiskImage::image)
+        .map_or(&[][..], |v| &v[..]);
+    Ok([
+        (kernel, Frame::Long),
+        (initrd, Frame::Long),
+        (firmware, Frame::Long),
+        (s.image.as_deref().unwrap_or(&[]), Frame::Plain),
+        (s.disk.as_deref().unwrap_or(&[]), Frame::Plain),
+        (base, Frame::Plain),
+    ])
+}
+fn write_body<W: Write>(s: &Snapshot, w: &mut Writer<'_, W>, bodies: &[Encoded; 6]) -> Result<()> {
     // Exhaustive closure: adding an owned field requires an explicit decision.
     let Snapshot {
         manifest,
         reached,
         state,
-        image,
+        // Bodies (boot inputs, migration, overlays, base) come from `bodies`.
+        image: _,
         boot_seed,
         pending_boots,
         pending_at,
@@ -187,7 +210,7 @@ fn write_body<W: Write>(s: &Snapshot, w: &mut Writer<'_, W>) -> Result<()> {
         disk: base_disk,
         network,
     } = manifest;
-    let (kernel, initrd, firmware, command, epoch) = boot(boot_input)?;
+    let (_, _, _, command, epoch) = boot(boot_input)?;
     w.u8(1)?; // Linux; raw test programs are not a persisted production boot kind.
     w.u32(*memory_mib)?;
     w.boolean(network.is_some())?;
@@ -214,44 +237,31 @@ fn write_body<W: Write>(s: &Snapshot, w: &mut Writer<'_, W>) -> Result<()> {
         }
     }
     w.boolean(disk.is_some())?;
-    let base = base_disk
-        .as_ref()
-        .and_then(DiskImage::image)
-        .map_or(&[][..], |v| &v[..]);
-    let bodies = [
-        kernel,
-        initrd,
-        firmware,
-        image.as_deref().unwrap_or(&[]),
-        disk.as_deref().unwrap_or(&[]),
-        base,
-    ];
-    for b in bodies {
-        w.u64(b.len() as u64)?;
+    for body in bodies {
+        body.describe(w)?;
     }
-    for b in bodies {
-        w.raw(b)?;
+    for body in bodies {
+        body.write(w)?;
     }
     Ok(())
 }
-fn body<R: Read>(r: &mut Reader<'_, R>, n: usize) -> Result<Vec<u8>> {
+fn body<R: Read>(r: &mut Reader<'_, R>, descriptor: &Descriptor) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    reserve(&mut bytes, n)?;
-    bytes.resize(n, 0);
-    for chunk in bytes.chunks_mut(65536) {
-        r.exact(chunk)?;
-    }
+    reserve(&mut bytes, descriptor.decoded())?;
+    bytes.resize(descriptor.decoded(), 0);
+    r.body(descriptor, &mut bytes)?;
     Ok(bytes)
 }
 impl Snapshot {
     /// Stream one complete versioned x86-64 TCG snapshot, independent of source
     /// files/processes: exact Linux boot inputs, lifecycle and bridge state,
     /// immutable disk base and both unpromoted overlays, or opaque live migration.
-    /// Borrows all bodies in at most 64 KiB writes without copying the migration
-    /// image. No execution, RNG, filesystem lookup or publication occurs. An I/O
+    /// Compresses each body on its own thread, then writes in at most 64 KiB
+    /// chunks. No execution, RNG, filesystem lookup or publication occurs. An I/O
     /// error leaves caller-owned partial output; this unchanged snapshot is reusable.
     /// Trusted bridge validation may allocate fallible identity scratch without
-    /// decode quotas, never a second migration image. Test-only raw Program boots
+    /// decode quotas. Each body's frame is held until it is written, so an
+    /// incompressible migration image is held twice. Test-only raw Program boots
     /// are not part of this persisted format.
     // Each concrete snapshot owns its encoding; a generic serializer would
     // expose private manifest, bridge and migration state.
@@ -266,9 +276,10 @@ impl Snapshot {
             return Err(invalid("empty migration image"));
         }
         validate_disk(self.disk.as_deref(), self.manifest.disk.as_ref())?;
+        let bodies = Encoded::all(bodies(self)?)?;
         let mut sink = std::io::sink();
         let mut count = Writer::new(&mut sink);
-        write_body(self, &mut count)?;
+        write_body(self, &mut count, &bodies)?;
         let mut w = Writer::new(output);
         w.raw(MAGIC)?;
         w.u32(VERSION)?;
@@ -276,7 +287,7 @@ impl Snapshot {
         w.u8(if self.image.is_some() { NATIVE } else { 0 })?;
         w.u16(0)?;
         w.u64(count.count())?;
-        write_body(self, &mut w)
+        write_body(self, &mut w, &bodies)
     }
     /// Decode a closed, exact-EOF x86-64 TCG snapshot under caller-selected wire,
     /// item and logical-storage quotas, including validation indexes and ownership
@@ -361,14 +372,8 @@ impl Snapshot {
         if client != (capacity.is_some() && !live) {
             return Err(invalid("TCG snapshot disk does not match its manifest"));
         }
-        let mut lengths = [0; 6];
-        for n in &mut lengths {
-            *n = r.blob_length()?;
-        }
-        let [nk, ni, nf, nm, no, nb] = lengths;
-        if sum(&lengths)? != r.remaining() {
-            return Err(invalid("raw body framing"));
-        }
+        let bodies = r.descriptors::<6>()?;
+        let [nk, ni, nf, nm, no, nb] = bodies.map(|body| body.decoded());
         if (live && nm == 0)
             || (!live && nm != 0)
             || (!client && no != 0)
@@ -376,7 +381,7 @@ impl Snapshot {
             || (tag != 2 && nb != 0)
             || ni as u64 > u64::from(memory_mib) * 1024 * 1024
         {
-            return Err(invalid("raw body ownership or capacity"));
+            return Err(invalid("body ownership or capacity"));
         }
         if nf == 0 || !nf.is_multiple_of(65536) {
             return Err(invalid("x86 BIOS"));
@@ -392,7 +397,7 @@ impl Snapshot {
         // initramfs, the single opaque migration allocation and the client
         // overlay Vec are never copied.
         r.charge(sum(&[nk, nf, nb])?)?;
-        // Validate scalar boundary ownership before any raw-body allocation/read;
+        // Validate scalar boundary ownership before any body allocation/read;
         // empty Arc boot placeholders allocate no element storage.
         let mut snapshot = Self {
             manifest: Manifest {
@@ -427,11 +432,11 @@ impl Snapshot {
             pending_ends: aux.pending_ends,
         };
         validate_scalars(&snapshot)?;
-        let kernel = body(&mut r, nk)?;
+        let kernel = body(&mut r, &bodies[0])?;
         seedbox_machine::machine::assets::bzimage(&kernel)
             .map_err(|_| invalid("x86-64 bzImage"))?;
-        let initramfs = body(&mut r, ni)?;
-        let firmware = body(&mut r, nf)?;
+        let initramfs = body(&mut r, &bodies[1])?;
+        let firmware = body(&mut r, &bodies[2])?;
         validate_boot(&kernel, &initramfs, &firmware, memory_mib)?;
         match &mut snapshot.manifest.boot {
             Boot::Linux {
@@ -449,15 +454,17 @@ impl Snapshot {
         }
         // Exactly one allocation for the opaque QEMU migration image.
         if live {
-            snapshot.image = Some(body(&mut r, nm)?);
+            snapshot.image = Some(body(&mut r, &bodies[3])?);
         }
         if client {
-            snapshot.disk = Some(body(&mut r, no)?);
+            snapshot.disk = Some(body(&mut r, &bodies[4])?);
         }
         validate_disk(snapshot.disk.as_deref(), snapshot.manifest.disk.as_ref())?;
         if tag == 2 {
-            snapshot.manifest.disk =
-                Some(DiskImage::from_bytes(body(&mut r, nb)?).map_err(|_| invalid("disk base"))?);
+            snapshot.manifest.disk = Some(
+                DiskImage::from_bytes(body(&mut r, &bodies[5])?)
+                    .map_err(|_| invalid("disk base"))?,
+            );
         }
         r.finish()?;
         Ok(snapshot)

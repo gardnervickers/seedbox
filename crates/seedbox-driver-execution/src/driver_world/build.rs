@@ -712,13 +712,23 @@ fn driver_limits(encoded: u64) -> Result<seedbox_driver::driver::DecodeLimits> {
         archive_expanded_bytes: encoded,
     })
 }
+/// The most one native snapshot's bodies may decode to. Bodies are
+/// compressed, so their encoded length bounds nothing. The codecs hold PV RAM,
+/// PV kernel plus initrd, and the TCG initramfs to the machine's memory, and
+/// overlays and base to its disk; the TCG kernel, firmware and migration image
+/// have no tighter bound than this one, which refuses only absurd metadata
+/// before anything that large is allocated. Bodies are digest-checked before
+/// they are decoded.
+const NATIVE_DECODED_BYTES: u64 = 1 << 40;
 fn native_limits(encoded: u64) -> Result<seedbox_machine::snapshot::DecodeLimits> {
     Ok(seedbox_machine::snapshot::DecodeLimits {
         encoded_bytes: encoded,
-        allocation_bytes: allocation(encoded)?,
+        allocation_bytes: allocation(encoded)?
+            .checked_add(NATIVE_DECODED_BYTES)
+            .ok_or_else(|| bad("Driver decode allocation budget overflow"))?,
         collection_items: encoded,
         total_items: encoded.saturating_mul(4),
         string_bytes: encoded,
-        blob_bytes: encoded,
+        blob_bytes: NATIVE_DECODED_BYTES,
     })
 }
