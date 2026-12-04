@@ -206,10 +206,13 @@ fn a_store_digests_like_its_overlays_rebuilt_over_its_base() {
         Store::from_image(image()).unwrap(),
     ] {
         let mut store = empty.clone();
+        // Durable and unflushed writes that straddle chunk boundaries, an
+        // unflushed write over a durable one, and zeros over the image.
         store.write(0, &[1; SECTOR]).unwrap();
-        store.write(CHUNK, &[2; SECTOR * 3]).unwrap();
+        store.write(CHUNK - 1, &[2; SECTOR * 3]).unwrap();
         store.flush();
-        store.write(CHUNK + 1, &[3; SECTOR]).unwrap();
+        store.write(CHUNK, &[3; SECTOR]).unwrap();
+        store.write(2 * CHUNK - 1, &[4; SECTOR * 2]).unwrap();
         store.write(SECTORS - 1, &[0; SECTOR]).unwrap();
         let mut rebuilt = empty.clone();
         rebuilt.replace_overlays(&store.encode_overlays()).unwrap();

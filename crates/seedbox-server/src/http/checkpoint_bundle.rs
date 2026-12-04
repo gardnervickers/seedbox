@@ -70,9 +70,13 @@ impl Write for Blocks {
 
 pub(super) async fn export(
     State(state): State<ApiState>,
+    connection: Option<axum::Extension<axum::extract::ConnectInfo<Connection>>>,
     id: Result<Path<(SimulationId, String)>, PathRejection>,
     query: Result<Query<seedbox_api::BundleTransferQuery>, QueryRejection>,
 ) -> Result<Response, HttpError> {
+    if let Some(axum::Extension(axum::extract::ConnectInfo(connection))) = connection {
+        connection.widen_send_buffer();
+    }
     let Path((id, checkpoint)) = id.map_err(|e| HttpError::invalid(e.body_text()))?;
     let mut options = bundle_options(query)?;
     options.cancellation = state.shutdown.owned();
