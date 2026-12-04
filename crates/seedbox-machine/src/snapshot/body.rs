@@ -53,8 +53,6 @@ pub enum Frame {
     /// larger than the image. Zero units cost nothing and a unit that repeats
     /// the one stored before it costs nothing more; long matching finds the
     /// copies that are not unit-aligned.
-    /// nothing and a unit that repeats the one stored before it costs nothing
-    /// more; long matching finds the copies that are not unit-aligned.
     Pages,
 }
 
@@ -129,6 +127,10 @@ impl Encoded {
     /// the run list bounds it.
     fn pages(form: &[u8]) -> io::Result<Self> {
         let (runs, stored) = Runs::split(form).map_err(io::Error::other)?;
+        // An image of no units is an empty body; a page body is never empty.
+        if runs.units() == 0 {
+            return Self::new(&[], Frame::Pages);
+        }
         let list = &form[..form.len() - stored.len()];
         let decoded = runs.units() * UNIT as u64;
         let window = page_window_log(decoded);
@@ -294,22 +296,38 @@ impl<R: Read> Reader<'_, R> {
     }
     /// Decode a page-run body in run form. `place` gets its validated runs
     /// and returns where the run form goes: exactly the run list's length
-    /// plus the stored units'.
+    /// plus the stored units'. An empty body is an image of no units, whose
+    /// run form is a zero run count.
     pub fn page_body<'o>(
         &mut self,
         descriptor: &Descriptor,
         place: impl FnOnce(&Runs) -> Result<&'o mut [u8]>,
     ) -> Result<()> {
-        if descriptor.kind != PAGES {
-            return Err(CodecError::Invalid("body is not page runs"));
+        // The run form keeps the run list as well as the stored units, so it
+        // can be longer than the decoded length already charged; the excess
+        // is charged before `place` allocates.
+        let excess = |runs: &Runs| form_len(runs).saturating_sub(descriptor.decoded as u64);
+        let fit = |runs: &Runs| {
+            let out = place(runs)?;
+            if out.len() as u64 != form_len(runs) {
+                return Err(CodecError::Invalid("page run form length"));
+            }
+            Ok(out)
+        };
+        match descriptor.kind {
+            EMPTY => {
+                let runs = Runs::default();
+                self.charge(excess(&runs))?;
+                return Ok(runs.write(&mut fit(&runs)?)?);
+            }
+            PAGES => {}
+            _ => return Err(CodecError::Invalid("body is not page runs")),
         }
         self.decode(descriptor, |source| {
             let runs = runs(source, descriptor)?;
+            source.reader.charge(excess(&runs))?;
             let list = runs.encoded_len() as usize;
-            let out = place(&runs)?;
-            if out.len() as u64 != list as u64 + runs.stored() * UNIT as u64 {
-                return Err(CodecError::Invalid("page run form length"));
-            }
+            let out = fit(&runs)?;
             runs.write(&mut &mut out[..list])?;
             Ok(Box::new(move |stored: &mut dyn Read| {
                 stored.read_exact(&mut out[list..]).map_err(CodecError::Io)
@@ -341,6 +359,10 @@ impl<R: Read> Reader<'_, R> {
         }
         result
     }
+}
+/// The length of an image's run form: its run list and stored units.
+fn form_len(runs: &Runs) -> u64 {
+    runs.encoded_len() + runs.stored() * UNIT as u64
 }
 /// A page body's run list. Its validated count is charged, each run as an
 /// item and its storage, before the list is reserved.

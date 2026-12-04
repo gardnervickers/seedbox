@@ -367,6 +367,57 @@ fn page_bodies_decode_to_their_run_form() {
     assert!(Encoded::new(&form[..form.len() - 1], Frame::Pages).is_err());
 }
 
+/// Decode the one page body in `wire` to its run form under `limits`.
+fn page_form(wire: &[u8], limits: &DecodeLimits) -> Result<Vec<u8>> {
+    let mut input = wire;
+    let mut r = Reader::new(&mut input, wire.len() as u64, 0, limits)?;
+    let [descriptor] = r.descriptors::<1>()?;
+    let mut out = vec![];
+    r.page_body(&descriptor, |runs| {
+        out.resize(
+            runs.encoded_len() as usize + runs.stored() as usize * UNIT,
+            0,
+        );
+        Ok(&mut out[..])
+    })?;
+    r.finish()?;
+    Ok(out)
+}
+
+#[test]
+fn a_page_body_in_run_form_is_charged_its_run_list() {
+    // One stored unit: its run form is the 13-byte run list and the unit,
+    // 13 bytes more than the decoded length.
+    let form = form(&[0x6b; UNIT]);
+    let wire = wire(&[&Encoded::new(&form, Frame::Pages).unwrap()]);
+    let needed = 2 * UNIT as u64
+        + DECODER_SCRATCH
+        + std::mem::size_of::<(u8, u32)>() as u64
+        + (8 + RUN_BYTES);
+    let mut tight = DecodeLimits {
+        allocation_bytes: needed - 1,
+        ..limits()
+    };
+    assert!(matches!(
+        page_form(&wire, &tight),
+        Err(CodecError::Limit("allocation bytes"))
+    ));
+    tight.allocation_bytes = needed;
+    assert_eq!(page_form(&wire, &tight).unwrap(), form);
+}
+
+#[test]
+fn an_image_of_no_units_is_an_empty_body() {
+    let form = form(&[]);
+    assert_eq!(form, 0u64.to_le_bytes());
+    let empty = Encoded::new(&form, Frame::Pages).unwrap();
+    assert!(empty.is_empty());
+    let wire = wire(&[&empty]);
+    assert_eq!(page_form(&wire, &limits()).unwrap(), form);
+    let [decoded] = decode::<1>(&wire, &limits()).unwrap();
+    assert!(decoded.is_empty());
+}
+
 #[test]
 fn a_frame_that_asks_for_a_larger_window_is_refused() {
     let bytes = fixture();

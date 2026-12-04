@@ -449,7 +449,8 @@ impl Snapshot {
         // Kernel/initrd precede RAM on the wire; fail before a large RAM read.
         // Reuse the already charged layout scratch and the final-body slices.
         boot_validate(&capture, &bytes[kernel_range], &bytes[initrd_range])?;
-        // The image's length follows it.
+        // The image's length goes before it: reserved here, filled in once
+        // the image is in place.
         let image_at = bytes.len();
         bytes.extend_from_slice(&0u64.to_le_bytes());
         if let Some(header) = &header {
