@@ -29,8 +29,9 @@ pub(super) fn units(capacity: u64) -> u64 {
 type Span = (Option<usize>, std::ops::Range<usize>);
 
 /// Write the PV page and RAM in run form. `ram` passes the mapping's bytes
-/// from an offset for a length to its callback, in order and in whole units;
-/// it is called twice per segment: once to classify, once for stored units.
+/// from an offset for a length to its callback, in order and in whole units.
+/// It is called once per segment to classify the units, then once per span
+/// of stored units (many times, or not at all) to write them.
 pub(super) fn write(
     out: &mut impl Write,
     page: &[u8],

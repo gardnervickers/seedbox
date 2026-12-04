@@ -1,6 +1,6 @@
 use super::*;
-use crate::snapshot::pages::Scanner;
 use crate::snapshot::DecodeLimits;
+use crate::test_support::pages::run_form as form;
 use sha2::{Digest, Sha256};
 
 fn limits() -> DecodeLimits {
@@ -37,22 +37,6 @@ fn fixture() -> Vec<u8> {
     let (first, rest) = bytes.split_at_mut(1 << 20);
     rest[..1 << 20].copy_from_slice(first);
     bytes
-}
-
-/// `bytes` in run form, as the PV worker writes RAM.
-fn form(bytes: &[u8]) -> Vec<u8> {
-    let mut scanner = Scanner::new();
-    let mut stored = vec![];
-    scanner
-        .push(bytes, |span| {
-            stored.extend_from_slice(&bytes[span]);
-            Ok(())
-        })
-        .unwrap();
-    let mut form = vec![];
-    scanner.finish().write(&mut form).unwrap();
-    form.extend(stored);
-    form
 }
 
 /// Descriptors, then bodies, as a codec writes them.

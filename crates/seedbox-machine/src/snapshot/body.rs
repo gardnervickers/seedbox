@@ -263,6 +263,10 @@ impl<R: Read> Reader<'_, R> {
             return Ok(());
         }
         self.decode(descriptor, |source| match descriptor.kind {
+            // No codec reads a body it wrote as page runs here: PV RAM goes
+            // through `page_body`. The reader still decodes any kind a file
+            // declares for any body, as the format allows, so a page body
+            // expands to the image it describes instead of being refused.
             PAGES => {
                 let units = (descriptor.decoded / UNIT) as u64;
                 let runs = Runs::read(source, descriptor.encoded, units)?;

@@ -186,6 +186,14 @@ impl<B: Backend> Machine<B> {
         .map(|(machine, _)| machine)
     }
     /// Boot, and the RAM pages loading the kernel and initrd wrote.
+    ///
+    /// A restore relies on those pages being every RAM byte the boot wrote:
+    /// `image::restore` zeroes a capture's zero units only there and leaves
+    /// the rest of RAM untouched, so it must still be zero. A RAM write made
+    /// here that does not record its page (a raw `ptr()` write in a loader,
+    /// `B::create` or `arch::reset`) would leave boot bytes where the capture
+    /// had zero, and the restored machine would silently differ from its
+    /// source. Write RAM only through `Memory::write`, `set_word` or `guest`.
     fn boot_loaded(
         kernel: &[u8],
         initrd: &[u8],

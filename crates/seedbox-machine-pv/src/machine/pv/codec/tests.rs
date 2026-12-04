@@ -1,4 +1,5 @@
 use super::*;
+use seedbox_machine::test_support::pages::run_form;
 use std::io;
 const INITRD_LEN: u64 = b"exact-initramfs".len() as u64;
 fn limits() -> DecodeLimits {
@@ -41,21 +42,6 @@ fn machine(memory: u64, disk: Option<DiskImage>) -> PVMachine {
         memory,
     )
     .unwrap()
-}
-/// RAM in run form, as the worker writes it.
-fn run_form(ram: &[u8]) -> Vec<u8> {
-    let mut scanner = seedbox_machine::snapshot::pages::Scanner::new();
-    let mut stored = vec![];
-    scanner
-        .push(ram, |span| {
-            stored.extend_from_slice(&ram[span]);
-            Ok(())
-        })
-        .unwrap();
-    let mut form = vec![];
-    scanner.finish().write(&mut form).unwrap();
-    form.extend(stored);
-    form
 }
 fn encode(s: &Snapshot) -> Vec<u8> {
     let mut b = vec![];
@@ -532,7 +518,11 @@ fn live_ram_is_compressed_and_decodes_into_the_exact_retained_body() {
     // decoded, just that the retained body was reserved at its exact length.
     let restored = decode(&wire).unwrap();
     let whole = restored.bytes();
-    assert_eq!(whole.len(), whole.capacity(), "retained body reserved exactly");
+    assert_eq!(
+        whole.len(),
+        whole.capacity(),
+        "retained body reserved exactly"
+    );
     assert_eq!(whole, s.bytes());
 }
 
