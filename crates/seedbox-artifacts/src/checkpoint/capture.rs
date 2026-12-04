@@ -19,10 +19,12 @@ pub fn capture_start(
 /// Capture with cooperative byte-work observation, including verification passes.
 /// An observer error stops capture without returning a partial starting state.
 /// Each binary is named by the digest the checkpoint records for it. One whose
-/// digest the store already holds is referenced, not read: a checkpoint names
-/// its factory inputs at the run's own paths. Any other binary must lie inside
-/// `owned` and match its recorded digest and length; it is retained and owned
-/// by the resources that reference it (`put_reader_owned`).
+/// digest the cache already holds is referenced, not read: a checkpoint names
+/// its factory inputs at the run's own paths, and almost all of them are cache
+/// objects. Any other binary, such as a captured body or a spawned machine's
+/// config the run has not yet retained, must lie inside `owned` and match its
+/// recorded digest and length; it is retained and owned by the resources that
+/// reference it (`put_reader_owned`).
 ///
 /// Also returns the files it copied into the store. Once something keeps the
 /// start's objects from reclamation, the caller may remove them: a later
@@ -70,21 +72,30 @@ pub fn capture_start_observed(
                         Error::Integrity("checkpoint binary length is not a number".into())
                     })?),
                 };
-                if store.holds(&recorded)? {
-                    // An object the store holds, such as a factory input, is
+                if let Some(held) = store.cached_length(&recorded)? {
+                    // An object the cache holds, such as a factory input, is
                     // named by its digest; the file at `text` is not read.
-                    store.verify_observed(&recorded, progress)?;
-                    if length.is_some_and(|length| store.size(&recorded).ok() != Some(length)) {
-                        return Err(Error::Integrity(
-                            "checkpoint binary length differs from its stored object".into(),
-                        ));
+                    if length.is_some_and(|length| length != held) {
+                        return Err(Error::Integrity(format!(
+                            "{}: checkpoint binary length differs from its stored object",
+                            recorded.hex()
+                        )));
                     }
+                    store.verify_observed(&recorded, progress)?;
                 } else {
-                    let path = std::path::Path::new(text).canonicalize()?;
+                    // Not in the cache: a factory input the cache lost, or a
+                    // file of this run. Only the latter can be retained.
+                    let unheld = |problem: &dyn std::fmt::Display| {
+                        Error::Integrity(format!(
+                            "{}: checkpoint binary {text} is not in the store and {problem}",
+                            recorded.hex()
+                        ))
+                    };
+                    let path = std::path::Path::new(text)
+                        .canonicalize()
+                        .map_err(|e| unheld(&format_args!("cannot be read: {e}")))?;
                     if !path.starts_with(owned) {
-                        return Err(Error::Integrity(
-                            "checkpoint binary refers outside its owned execution directory".into(),
-                        ));
+                        return Err(unheld(&"refers outside its owned execution directory"));
                     }
                     store.put_file_owned_named(&path, &recorded, length, progress)?;
                     copied.push(path);
