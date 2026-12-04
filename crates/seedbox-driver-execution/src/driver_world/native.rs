@@ -354,10 +354,12 @@ pub(super) struct Factory {
     environments: Environments,
     boot_archives:
         std::collections::BTreeMap<String, seedbox_engine_protocol::driver_world::BootArchive>,
-    /// QEMU takes one initramfs file, so TCG writes each segmented boot
-    /// archive once, here, by composed digest; machines read it in place.
+    /// QEMU takes one initramfs file, so TCG writes each machine's segmented
+    /// boot archive, whole, into the run's scratch here. The machine segment
+    /// is per machine, so no two machines share a file; each lasts as long
+    /// as this factory.
     scratch: std::path::PathBuf,
-    composed: std::collections::BTreeMap<String, tempfile::NamedTempFile>,
+    composed: Vec<tempfile::NamedTempFile>,
 }
 fn check_boot_memory(
     definition: &seedbox_machine::definition::MachineDefinition,
@@ -370,17 +372,14 @@ fn check_boot_memory(
     Ok(())
 }
 
-/// The file QEMU boots for a segmented archive: its segments written once
-/// into `scratch`, then reused for every machine with that composed digest.
+/// The file QEMU boots for a segmented archive: its segments written in
+/// order into a new file in `scratch`, which `composed` keeps.
 fn compose_file(
-    composed: &mut std::collections::BTreeMap<String, tempfile::NamedTempFile>,
+    composed: &mut Vec<tempfile::NamedTempFile>,
     scratch: &Path,
     boot: &seedbox_engine_protocol::driver_world::BootArchive,
 ) -> crate::Result<std::path::PathBuf> {
     use std::io::Write;
-    if let Some(file) = composed.get(&boot.composed.sha256) {
-        return Ok(file.path().to_owned());
-    }
     let mut file = tempfile::Builder::new()
         .prefix("boot-")
         .tempfile_in(scratch)?;
@@ -395,7 +394,7 @@ fn compose_file(
         ));
     }
     let path = file.path().to_owned();
-    composed.insert(boot.composed.sha256.clone(), file);
+    composed.push(file);
     Ok(path)
 }
 
@@ -525,8 +524,9 @@ impl Factory {
                     })
                     .map_err(|error| error.to_string())
             }
-            // QEMU reads a retained boot archive in place, so the engine
-            // never holds or rewrites its hundreds of MB.
+            // QEMU reads a whole retained boot archive in place. A segmented
+            // one is written out once for this machine, since QEMU takes a
+            // single initramfs file; the engine never holds it in memory.
             FactoryKind::Tcg(factory) => match &retained {
                 Some(boot) => {
                     check_boot_memory(definition, boot.composed.length)?;

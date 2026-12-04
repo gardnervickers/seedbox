@@ -110,17 +110,29 @@ pub(super) fn read_manifest(path: &Path) -> Result<Vec<u8>> {
         .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
-/// The bytes a machine boots: its segments read in order, each checked for
-/// length as it is read. The composed length is checked; the digest is the
-/// segments' own, checked when they were stored or materialized.
+/// The bytes a machine boots: its segments read in order straight into one
+/// buffer, each file checked for its length. The composed length is checked;
+/// the digests are the segments' own, checked when they were stored or
+/// materialized.
 pub(super) fn compose(boot: &wire::BootArchive) -> Result<Vec<u8>> {
     let length = usize::try_from(boot.composed.length)
         .map_err(|_| bad("boot archive exceeds host memory range"))?;
-    let mut bytes = Vec::with_capacity(length);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| bad("boot archive allocation failed"))?;
+    bytes.resize(length, 0);
+    let mut at = 0usize;
     for segment in &boot.segments {
-        bytes.extend(super::build::read_input(segment)?);
+        let end = usize::try_from(segment.length)
+            .ok()
+            .and_then(|length| at.checked_add(length))
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| bad("boot archive segments differ from their composed length"))?;
+        super::build::open_input(segment)?.read_exact(&mut bytes[at..end])?;
+        at = end;
     }
-    if bytes.len() != length {
+    if at != length {
         return Err(bad(
             "boot archive segments differ from their composed length",
         ));

@@ -132,8 +132,8 @@ a request admitted for it boots it early. Spawns and reboots boot at once.
 Repeated OCI preparation reuses finished boot archives and logical filesystem views
 through content-store records. The [key](../crates/seedbox-driver-execution/src/driver_world/preparation/cache.rs)
 covers runtime/engine bytes, the logical rootfs, resolved launch and mounted configs,
-generated machine setup, epoch, progress budget and memory. Hits verify both retained
-objects; missing objects render again. Image resolution, runtime validation, boot
+generated machine setup, epoch, progress budget and memory. Hits verify the boot
+manifest, each of its segments and the view; missing objects render again. Image resolution, runtime validation, boot
 memory checks and retention of the complete replay closure still run on every preparation.
 A server hashes the engine and runtime files again only when their identity (inode,
 length, times) has changed since it last did, and remembers a file only once its
@@ -157,9 +157,12 @@ lengths in order, and the digest and length of their concatenation
 ([`boot.rs`](../crates/seedbox-driver-execution/src/driver_world/boot.rs)). The
 retained inventory lists the segments as artifacts, so the closure, export and
 reclamation carry them like any other input. A `bootArchive` that is a newc archive
-is booted whole, as its own only segment. PV reads the segments into the one buffer it
-boots; TCG writes each composed archive once into the run's scratch for QEMU. The
-memory floor sizes the composed length.
+is booted whole, as its own only segment; one replaced with a manifest the definition
+did not prepare is refused, since its segments are outside the closure. PV reads the
+segments into the one buffer it boots. QEMU takes a single initramfs file, so TCG
+writes each machine's composed archive into the run's scratch, one full-size file per
+machine per run; a whole archive is read in place. The memory floor sizes the composed
+length.
 
 ## PV round execution
 

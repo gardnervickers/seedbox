@@ -68,6 +68,9 @@ pub struct BootArchive {
     pub manifest: Artifact,
     /// In boot order.
     pub segments: Vec<Artifact>,
+    /// The concatenation's identity as preparation recorded it. Booting
+    /// checks the length; the bytes are checked segment by segment, each
+    /// against its own digest.
     pub composed: Composed,
 }
 /// SHA-256 and length of bytes composed from other artifacts.

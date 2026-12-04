@@ -362,11 +362,23 @@ pub(crate) fn request(
         };
         let mut signature = Vec::new();
         fs::File::open(path)?.take(8).read_to_end(&mut signature)?;
+        let paired = boots.get(&machine.name).is_some_and(|retained| {
+            retained.manifest.sha256 == current.sha256 && retained.manifest.length == current.length
+        });
         // A segment manifest is what preparation names; a newc archive is a
         // complete boot supplied whole. Both boot the composed bytes.
         let boot = if super::boot::complete(&signature) {
             Some(wire::BootArchive::whole(current.clone()))
         } else if super::boot::segmented(&signature) {
+            // Only this definition's own manifests have their segments in its
+            // closure; another's would be neither materialized nor exported.
+            if !paired {
+                return Err(Error::Setup(format!(
+                    "machine {}: bootArchive names a boot segment manifest that this \
+                     definition did not prepare; replace it with a complete newc archive",
+                    machine.name
+                )));
+            }
             Some(super::boot::archive(
                 current.clone(),
                 &super::boot::read_manifest(path)?,
@@ -375,10 +387,6 @@ pub(crate) fn request(
             None
         };
         if let Some(boot) = boot {
-            let paired = boots.get(&machine.name).is_some_and(|retained| {
-                retained.manifest.sha256 == current.sha256
-                    && retained.manifest.length == current.length
-            });
             if paired && process_changed {
                 // A matching retained boot proves the original application pair.
                 // Rebuild only for an actual inline launch edit, never for an

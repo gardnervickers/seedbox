@@ -381,8 +381,7 @@ fn preparation_derives_the_epoch_from_image_build_times_unless_resolved_configur
         assert_eq!(first, second);
         for digest in first.guests.values() {
             let archive =
-                seedbox_driver_execution::driver_world::preparation::boot_bytes(&store, digest)
-                    .unwrap();
+                seedbox_driver_execution::test_support::boot_bytes(&store, digest).unwrap();
             assert_boot_epoch_and_budget(&archive, epoch, budget);
         }
     }
@@ -575,7 +574,9 @@ fn machines_of_one_image_share_their_boot_segments() {
             })
         }
     }
-    use seedbox_driver_execution::driver_world::preparation::{boot_bytes, boot_length};
+    use seedbox_driver_execution::{
+        driver_world::preparation::boot_length, test_support::boot_bytes,
+    };
     use seedbox_engine_protocol::driver_world as wire;
     let root = tempfile::tempdir().unwrap();
     let (preparer, mut simulation, store) = fixture(root.path());

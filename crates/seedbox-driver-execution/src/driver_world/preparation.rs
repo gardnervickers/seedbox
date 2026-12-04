@@ -204,14 +204,6 @@ pub struct BootArchive {
 pub fn boot_length(store: &ContentStore, boot: &ContentDigest) -> Result<u64> {
     Ok(super::boot::stored(store, boot)?.composed.length)
 }
-/// The archive a prepared machine boots, composed from its stored segments.
-pub fn boot_bytes(store: &ContentStore, boot: &ContentDigest) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    for segment in super::boot::stored(store, boot)?.segments {
-        store.copy_to(&ContentDigest::try_from(segment.sha256)?, &mut bytes)?;
-    }
-    Ok(bytes)
-}
 #[cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")

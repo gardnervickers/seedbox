@@ -255,7 +255,7 @@ fn changed_config_is_rejected_at_artifact_conversion_before_native_creation() {
 }
 
 #[test]
-fn tcg_writes_one_file_per_segmented_archive_and_reuses_it() {
+fn tcg_writes_each_segmented_archive_to_a_file_the_factory_keeps() {
     let root = tempfile::tempdir().unwrap();
     let mut segments = Vec::new();
     let mut whole = Vec::new();
@@ -282,20 +282,17 @@ fn tcg_writes_one_file_per_segmented_archive_and_reuses_it() {
     };
     let scratch = root.path().join("scratch");
     std::fs::create_dir(&scratch).unwrap();
-    let mut composed = BTreeMap::new();
+    let mut composed = Vec::new();
     let first = compose_file(&mut composed, &scratch, &boot).unwrap();
     assert_eq!(std::fs::read(&first).unwrap(), whole);
-    // A second machine booting the same bytes reads the same file.
-    let second = compose_file(&mut composed, &scratch, &boot).unwrap();
-    assert_eq!(first, second);
     assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
     // A segment of another length is refused, and leaves no file behind.
     let mut short = boot.clone();
-    short.composed.sha256 = "ab".repeat(32);
     short.segments[2].length += 1;
     short.composed.length += 1;
     assert!(compose_file(&mut composed, &scratch, &short).is_err());
     assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
+    // The files go with the factory that keeps them.
     drop(composed);
     assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
 }

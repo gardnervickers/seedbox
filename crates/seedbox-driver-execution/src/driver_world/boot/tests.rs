@@ -216,6 +216,12 @@ fn composing_reads_each_segment_and_checks_the_composed_length() {
         },
     };
     assert_eq!(compose(&boot).unwrap(), b"firstsecond");
-    boot.composed.length = 12;
+    for length in [10, 12] {
+        boot.composed.length = length;
+        assert!(compose(&boot).is_err());
+    }
+    // A segment file whose length is not the one its artifact declares.
+    boot.composed.length = 11;
+    fs::write(&boot.segments[1].artifact, b"second!").unwrap();
     assert!(compose(&boot).is_err());
 }

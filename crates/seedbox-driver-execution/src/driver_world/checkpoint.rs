@@ -330,17 +330,22 @@ fn validate_machine_names<'a>(
     Ok(())
 }
 
-/// Verify the whole closure, hashing each artifact exactly once in place, and
-/// only then decode. Factory inputs include unused future-bootstrap inputs.
-/// The Driver metadata is decoded, and each native body handed out, from the
-/// descriptor that was hashed.
+/// Verify the whole closure, hashing each distinct factory input file once in
+/// place, and only then decode. Machines share boot segments, and a whole boot
+/// archive is its own manifest and segment, so one file can be listed often.
+/// Factory inputs include unused future-bootstrap inputs. The Driver metadata
+/// is decoded, and each native body handed out, from the descriptor that was
+/// hashed.
 pub(super) fn open(
     envelope: &wire::Checkpoint,
     limits: seedbox_driver::driver::DecodeLimits,
 ) -> Result<Checkpoint<Opened>> {
     envelope.validate().map_err(integrity)?;
+    let mut checked = std::collections::BTreeSet::new();
     for artifact in envelope.inventory.artifacts() {
-        verified(artifact)?;
+        if checked.insert((&artifact.sha256, &artifact.artifact, artifact.length)) {
+            verified(artifact)?;
+        }
     }
     let mut metadata = verified(&envelope.driver)?;
     let mut bodies = envelope

@@ -472,8 +472,7 @@ fn prepared_boot_cache_matches_production_pv_and_tcg_archives() {
         assert_eq!(renders.get(), 1);
         assert_eq!(first, hit);
         assert_eq!(
-            seedbox_driver_execution::driver_world::preparation::boot_bytes(&store, &hit.0)
-                .unwrap(),
+            seedbox_driver_execution::test_support::boot_bytes(&store, &hit.0).unwrap(),
             expected.segments.concat()
         );
         assert_eq!(hit.1, expected.filesystem);
