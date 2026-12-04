@@ -532,48 +532,50 @@ impl BootFactory for TestBoot {
     }
 }
 
+/// One image, `/app` in a directory rootfs, for every service.
+struct OneImage;
+impl ImageTransport for OneImage {
+    fn import(
+        &self,
+        service: &config::Service,
+        directory: &Path,
+        store: &ContentStore,
+        _: Option<(&PreparationContext, &str)>,
+        architecture: seedbox_application::guest::Architecture,
+    ) -> seedbox_application::Result<ImportedImage> {
+        fs::create_dir_all(directory)?;
+        let config = serde_json::to_vec(&serde_json::json!({
+            "os": "linux", "architecture": architecture.oci_name(),
+            "config": {"Cmd": ["/app"]},
+        }))?;
+        let digest = ContentDigest::of(&config);
+        fs::write(directory.join(digest.hex()), &config)?;
+        fs::write(
+            directory.join("manifest.json"),
+            serde_json::to_vec(
+                &serde_json::json!({"schemaVersion":2,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":format!("sha256:{}",digest.hex()),"size":config.len()},"layers":[]}),
+            )?,
+        )?;
+        let image = seedbox_application::oci::import_metadata_for_arch(
+            directory,
+            service,
+            store,
+            architecture,
+        )?;
+        let root = directory.join("root");
+        fs::create_dir(&root)?;
+        fs::write(root.join("app"), b"one image for every machine")?;
+        Ok(ImportedImage {
+            image,
+            rootfs: RootFilesystem::Directory(root),
+            auxiliary: BTreeMap::new(),
+            provenance: BTreeMap::new(),
+        })
+    }
+}
+
 #[test]
 fn machines_of_one_image_share_their_boot_segments() {
-    struct Transport;
-    impl ImageTransport for Transport {
-        fn import(
-            &self,
-            service: &config::Service,
-            directory: &Path,
-            store: &ContentStore,
-            _: Option<(&PreparationContext, &str)>,
-            architecture: seedbox_application::guest::Architecture,
-        ) -> seedbox_application::Result<ImportedImage> {
-            fs::create_dir_all(directory)?;
-            let config = serde_json::to_vec(&serde_json::json!({
-                "os": "linux", "architecture": architecture.oci_name(),
-                "config": {"Cmd": ["/app"]},
-            }))?;
-            let digest = ContentDigest::of(&config);
-            fs::write(directory.join(digest.hex()), &config)?;
-            fs::write(
-                directory.join("manifest.json"),
-                serde_json::to_vec(
-                    &serde_json::json!({"schemaVersion":2,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":format!("sha256:{}",digest.hex()),"size":config.len()},"layers":[]}),
-                )?,
-            )?;
-            let image = seedbox_application::oci::import_metadata_for_arch(
-                directory,
-                service,
-                store,
-                architecture,
-            )?;
-            let root = directory.join("root");
-            fs::create_dir(&root)?;
-            fs::write(root.join("app"), b"one image for every machine")?;
-            Ok(ImportedImage {
-                image,
-                rootfs: RootFilesystem::Directory(root),
-                auxiliary: BTreeMap::new(),
-                provenance: BTreeMap::new(),
-            })
-        }
-    }
     use seedbox_driver_execution::{
         driver_world::preparation::boot_length, test_support::boot_bytes,
     };
@@ -586,7 +588,7 @@ fn machines_of_one_image_share_their_boot_segments() {
     let context =
         PreparationContext::new(root.path().join("evidence"), Default::default()).unwrap();
     let inputs = preparer
-        .prepare_with_transport(&simulation, &store, &context, &Transport)
+        .prepare_with_transport(&simulation, &store, &context, &OneImage)
         .unwrap();
     let prepared: wire::Prepared = serde_json::from_slice(
         &store
@@ -635,4 +637,53 @@ fn machines_of_one_image_share_their_boot_segments() {
         assert_eq!(boot.composed.sha256, ContentDigest::of(&bytes).hex());
         assert!(bytes.starts_with(b"070701"));
     }
+}
+
+#[test]
+fn preparation_refuses_a_first_boot_segment_that_is_not_newc() {
+    // A factory whose machine segment Linux could not unpack.
+    struct NotNewc(TestBoot);
+    impl BootFactory for NotNewc {
+        fn boot(&self, request: OciBoot<'_>, store: &ContentStore) -> Result<BootArchive> {
+            let mut boot = self.0.boot(request, store)?;
+            boot.segments.machine = b"not a newc archive".to_vec();
+            Ok(boot)
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (preparer, simulation, store) = fixture(root.path());
+    let context =
+        PreparationContext::new(root.path().join("evidence"), Default::default()).unwrap();
+    let runtime = preparer
+        .runtime_digests(&preparer.runtime, &store, &context)
+        .unwrap();
+    let mut inputs = preparer
+        .prepare_with_factory(
+            &simulation,
+            &store,
+            &context,
+            &OneImage,
+            &runtime,
+            (
+                || Ok(()),
+                |epoch, blocks| TestBoot::new(&preparer.runtime, epoch, blocks).map(NotNewc),
+            ),
+        )
+        .unwrap();
+    let error = seedbox_driver_execution::driver_world::preparation::retain_oci_prepared(
+        &mut inputs,
+        &simulation,
+        &runtime,
+        &store,
+        &|| context.check(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::Integrity(message)
+                if message == "service oracle: OCI preparation did not produce a complete Linux boot archive"
+        ),
+        "{error}"
+    );
 }

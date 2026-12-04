@@ -159,14 +159,15 @@ engine a segment came from, and the prepared boot cache keys on the runtime.
 A prepared machine's `bootArchive` names a small manifest: the segment digests and
 lengths in order, and the digest and length of their concatenation
 ([`boot.rs`](../crates/seedbox-driver-execution/src/driver_world/boot.rs)). The
-retained inventory lists the segments as artifacts, so the closure, export and
-reclamation carry them like any other input. A `bootArchive` that is a newc archive
-is booted whole, as its own only segment; one replaced with a manifest the definition
-did not prepare is refused, since its segments are outside the closure. PV reads the
-segments into the one buffer it boots. QEMU takes a single initramfs file, so TCG
-writes each machine's composed archive into the run's scratch, one full-size file per
-machine per run; a whole archive is read in place. The memory floor sizes the composed
-length.
+per-segment digests and the total length are the check; the concatenation's digest is
+informational, and booting does not hash the composed bytes. The retained inventory
+lists the segments as artifacts, so the closure, export and reclamation carry them like
+any other input. A `bootArchive` that is a newc archive is booted whole, as its own
+only segment; one replaced with a manifest the definition did not prepare is refused,
+since its segments are outside the closure. PV reads the segments into the one buffer
+it boots. QEMU takes a single initramfs file, so TCG writes each machine's composed
+archive into the run's scratch, one full-size file per machine per run; a whole archive
+is read in place. The memory floor sizes the composed length.
 
 ## PV round execution
 

@@ -113,7 +113,8 @@ pub(super) fn read_manifest(path: &Path) -> Result<Vec<u8>> {
 /// The bytes a machine boots: its segments read in order straight into one
 /// buffer, each file checked for its length. The composed length is checked;
 /// the digests are the segments' own, checked when they were stored or
-/// materialized.
+/// materialized. The composed SHA-256 is informational and not hashed here:
+/// the per-segment digests and the total length already fix the bytes.
 pub(super) fn compose(boot: &wire::BootArchive) -> Result<Vec<u8>> {
     let length = usize::try_from(boot.composed.length)
         .map_err(|_| bad("boot archive exceeds host memory range"))?;

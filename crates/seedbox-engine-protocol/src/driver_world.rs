@@ -70,7 +70,9 @@ pub struct BootArchive {
     pub segments: Vec<Artifact>,
     /// The concatenation's identity as preparation recorded it. Booting
     /// checks the length; the bytes are checked segment by segment, each
-    /// against its own digest.
+    /// against its own digest. Those digests and the length are the check:
+    /// the SHA-256 here is informational, and nothing hashes the composed
+    /// bytes to compare with it.
     pub composed: Composed,
 }
 /// SHA-256 and length of bytes composed from other artifacts.

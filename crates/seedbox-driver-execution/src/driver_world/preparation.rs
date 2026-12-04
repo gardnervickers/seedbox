@@ -396,6 +396,14 @@ pub fn retain_oci_prepared(
             .get(name)
             .ok_or_else(|| Error::Integrity(format!("prepared boot missing for {name}")))?;
         let boot = super::boot::stored(store, boot)?;
+        // Reading the manifest checks its shape, not what its segments hold;
+        // Linux unpacks nothing after a first segment that is not newc.
+        let first = ContentDigest::try_from(boot.segments[0].sha256.clone())?;
+        if !super::boot::complete(&store.read_prefix(&first, 6)?) {
+            return Err(Error::Integrity(format!(
+                "service {name}: OCI preparation did not produce a complete Linux boot archive"
+            )));
+        }
         let memory_bytes = u64::from(inputs.memory_mb(name)?) * 1024 * 1024;
         if memory_bytes < super::boot::minimum_memory(boot.composed.length)? {
             return Err(Error::Execution(format!(
