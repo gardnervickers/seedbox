@@ -6,8 +6,9 @@ fn limits() -> DecodeLimits {
     DecodeLimits {
         encoded_bytes: 1 << 30,
         allocation_bytes: 1 << 30,
-        collection_items: 1000,
-        total_items: 1000,
+        // A page body claims an item per unit it could hold a run for.
+        collection_items: 1 << 16,
+        total_items: 1 << 16,
         string_bytes: 1000,
         blob_bytes: 64 << 20,
     }
@@ -120,7 +121,7 @@ fn a_fixed_input_encodes_to_its_checked_in_digest() {
     );
     assert_eq!(
         digest(&Encoded::new(&bytes, Frame::Pages).unwrap()),
-        "c8579aab34238ffbd4381e091024c8628609db6e6a9a39be4e4d20e288cee66a"
+        "d7bd1f3900b7d6c487a12136263913882b80d79c880ada1dd10950ebcbc804c1"
     );
 }
 
@@ -164,6 +165,65 @@ fn oversized_decoded_lengths_are_refused_before_any_body_is_read() {
             Err(CodecError::Limit(found)) if found == expected
         ));
     }
+}
+
+#[test]
+fn a_page_body_is_charged_its_runs_as_items_and_its_window_within_its_length() {
+    // One stored unit: one run, in a frame that declares no content size, so
+    // zstd allocates its whole window to decode it.
+    let pages = Encoded::new(&[0x6b; UNIT], Frame::Pages).unwrap();
+    let one = wire(&[&pages]);
+    let needed = 2 * UNIT as u64 + std::mem::size_of::<(u8, u32)>() as u64;
+    let enough = DecodeLimits {
+        allocation_bytes: needed,
+        ..limits()
+    };
+    assert_eq!(decode::<1>(&one, &enough).unwrap()[0], [0x6b; UNIT]);
+    for (limits, expected) in [
+        (
+            DecodeLimits {
+                allocation_bytes: needed - 1,
+                ..limits()
+            },
+            "allocation bytes",
+        ),
+        (
+            DecodeLimits {
+                collection_items: 0,
+                ..limits()
+            },
+            "collection items",
+        ),
+        (
+            DecodeLimits {
+                total_items: 0,
+                ..limits()
+            },
+            "aggregate items",
+        ),
+    ] {
+        assert!(matches!(
+            decode::<1>(&one, &limits),
+            Err(CodecError::Limit(found)) if found == expected
+        ));
+    }
+    // The same unit framed with a window wider than the body: zstd would
+    // allocate more than the charge, so the decoder refuses it.
+    let mut frame = encoder(Frame::Pages, WINDOW_LOG_MAX, None, UNIT, 0).unwrap();
+    frame.write_all(&[0x6b; UNIT]).unwrap();
+    let mut scanner = super::super::pages::Scanner::new();
+    scanner.push(&[0x6b; UNIT], |_| Ok(())).unwrap();
+    let mut wide = vec![];
+    scanner.finish().write(&mut wide).unwrap();
+    wide.extend(frame.finish().unwrap());
+    let wide = Encoded {
+        bytes: wide,
+        ..pages.clone()
+    };
+    assert!(matches!(
+        decode::<1>(&wire(&[&wide]), &limits()),
+        Err(CodecError::Invalid("compressed body"))
+    ));
 }
 
 #[test]
@@ -240,7 +300,19 @@ fn page_bodies_check_their_runs_and_frame() {
     ));
     let mut truncated = pages.clone();
     truncated.bytes.pop();
-    assert!(decode::<1>(&wire(&[&truncated]), &limits()).is_err());
+    assert!(matches!(
+        decode::<1>(&wire(&[&truncated]), &limits()),
+        Err(CodecError::Invalid(_))
+    ));
+    // Shorter than a run count: refused as framing, not read past its end.
+    let short = Encoded {
+        bytes: pages.bytes[..4].to_vec(),
+        ..pages.clone()
+    };
+    assert!(matches!(
+        decode::<1>(&wire(&[&short]), &limits()),
+        Err(CodecError::Invalid("page run count"))
+    ));
 }
 
 #[test]

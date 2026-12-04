@@ -39,9 +39,9 @@ pub enum Frame {
     /// slows, such as disk sectors.
     Plain,
     /// Page runs of a memory image, its stored units in one [`Frame::Long`]
-    /// frame. Zero units cost nothing and a unit that repeats the one stored
-    /// before it costs nothing more; long matching finds the copies that are
-    /// not unit-aligned.
+    /// frame whose window is no larger than the image. Zero units cost
+    /// nothing and a unit that repeats the one stored before it costs nothing
+    /// more; long matching finds the copies that are not unit-aligned.
     Pages,
 }
 
@@ -61,6 +61,7 @@ pub struct Encoded {
 /// is an error, not an abort.
 fn encoder(
     frame: Frame,
+    window_log: u32,
     size: Option<u64>,
     bytes: usize,
     prefix: usize,
@@ -74,9 +75,15 @@ fn encoder(
     encoder.set_pledged_src_size(size)?;
     if frame != Frame::Plain {
         encoder.long_distance_matching(true)?;
-        encoder.window_log(WINDOW_LOG_MAX)?;
+        encoder.window_log(window_log)?;
     }
     Ok(encoder)
+}
+/// A page body's window: the largest power of two no larger than the body,
+/// up to 128 MiB. Its frame declares no content size, so zstd allocates the
+/// whole window to decode it; this keeps that within the body's length.
+fn page_window_log(decoded: u64) -> u32 {
+    decoded.max(1).ilog2().min(WINDOW_LOG_MAX)
 }
 impl Encoded {
     /// Encode `bytes` as one body; empty bytes become an empty body.
@@ -91,7 +98,13 @@ impl Encoded {
         if frame == Frame::Pages {
             return Self::pages(bytes);
         }
-        let mut encoder = encoder(frame, Some(bytes.len() as u64), bytes.len(), 0)?;
+        let mut encoder = encoder(
+            frame,
+            WINDOW_LOG_MAX,
+            Some(bytes.len() as u64),
+            bytes.len(),
+            0,
+        )?;
         encoder.write_all(bytes)?;
         Ok(Self {
             kind: ZSTD,
@@ -105,7 +118,8 @@ impl Encoded {
         // The run list goes in front of the frame once it is known, moved
         // within the same buffer: at most one run per unit.
         let runs = 8 + RUN_BYTES as usize * (bytes.len() / UNIT);
-        let mut frame = encoder(Frame::Pages, None, bytes.len(), runs)?;
+        let window = page_window_log(bytes.len() as u64);
+        let mut frame = encoder(Frame::Pages, window, None, bytes.len(), runs)?;
         let mut scanner = Scanner::new();
         scanner.push(bytes, |stored| frame.write_all(&bytes[stored]))?;
         let runs = scanner.finish();
@@ -210,11 +224,12 @@ impl<R: Read> Reader<'_, R> {
         if decoded > self.limits.blob_bytes {
             return Err(CodecError::Limit("blob bytes"));
         }
-        // The decoded body, and the decoder's window. The frames written here
-        // declare their content size, so zstd's buffer is never larger than
-        // the body. A frame without one (only a crafted file has it) makes
-        // zstd allocate its header's window, up to 128 MiB, however small the
-        // body; bodies decode one at a time, so that is one window at most.
+        // The decoded body, and the decoder's window, which is no larger. A
+        // zstd body's frame declares its content size, so zstd's buffer is
+        // never larger than the body. A page body's frame does not, so zstd
+        // allocates its whole window; the decoder refuses one wider than the
+        // body (`page_window_log`). A crafted zstd frame without a size can
+        // still make zstd allocate up to 128 MiB, one body at a time.
         self.charge(decoded)?;
         self.charge(decoded.min(1 << WINDOW_LOG_MAX))?;
         let encoded = self.u64()?;
@@ -225,8 +240,10 @@ impl<R: Read> Reader<'_, R> {
             return Err(CodecError::Invalid("body exceeds snapshot"));
         }
         if kind == PAGES {
-            // A run list holds at most one run per unit and per encoded run.
+            // A run list holds at most one run per unit and per encoded run;
+            // each is an item and its storage, charged before it is reserved.
             let runs = (decoded / UNIT as u64).min(encoded / RUN_BYTES);
+            self.claim_items(runs)?;
             self.charge(runs * std::mem::size_of::<(u8, u32)>() as u64)?;
         }
         Ok(Descriptor {
@@ -235,8 +252,9 @@ impl<R: Read> Reader<'_, R> {
             encoded,
         })
     }
-    /// Decode one body into `out`, which must be its decoded length and, for
-    /// page runs, zero. The frame must yield exactly the bytes declared and
+    /// Decode one body into `out`, which must be its decoded length and all
+    /// zero: the file chooses the body's kind, and a page body leaves its zero
+    /// units unwritten. The frame must yield exactly the bytes declared and
     /// end exactly where the body does; a run list must cover the body before
     /// any of it is written.
     pub fn body(&mut self, descriptor: &Descriptor, out: &mut [u8]) -> Result<()> {
@@ -254,16 +272,17 @@ impl<R: Read> Reader<'_, R> {
             left: descriptor.encoded,
             error: None,
         };
-        let result = (|| {
-            let runs = match descriptor.kind {
-                PAGES => Some(Runs::read(
+        let result = (|| match descriptor.kind {
+            PAGES => {
+                let runs = Runs::read(
                     &mut source,
                     descriptor.encoded,
                     (descriptor.decoded / UNIT) as u64,
-                )?),
-                _ => None,
-            };
-            inflate(&mut source, runs.as_ref(), out)
+                )?;
+                let window = page_window_log(descriptor.decoded as u64);
+                inflate(&mut source, window, Some(&runs), out)
+            }
+            _ => inflate(&mut source, WINDOW_LOG_MAX, None, out),
         })();
         if let Some(error) = source.error.take() {
             return Err(error.into());
@@ -273,11 +292,12 @@ impl<R: Read> Reader<'_, R> {
 }
 fn inflate<R: Read>(
     source: &mut Source<'_, '_, R>,
+    window_log: u32,
     runs: Option<&Runs>,
     out: &mut [u8],
 ) -> Result<()> {
     let mut decoder = zstd::stream::read::Decoder::new(&mut *source)?.single_frame();
-    decoder.window_log_max(WINDOW_LOG_MAX)?;
+    decoder.window_log_max(window_log)?;
     match runs {
         None => decoder.read_exact(out).map_err(CodecError::Io),
         Some(runs) => runs.expand(&mut decoder, out),
