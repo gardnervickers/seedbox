@@ -260,7 +260,8 @@ impl Snapshot {
     /// chunks. No execution, RNG, filesystem lookup or publication occurs. An I/O
     /// error leaves caller-owned partial output; this unchanged snapshot is reusable.
     /// Trusted bridge validation may allocate fallible identity scratch without
-    /// decode quotas, never a second migration image. Test-only raw Program boots
+    /// decode quotas. Each body's frame is held until it is written, so an
+    /// incompressible migration image is held twice. Test-only raw Program boots
     /// are not part of this persisted format.
     // Each concrete snapshot owns its encoding; a generic serializer would
     // expose private manifest, bridge and migration state.
@@ -396,7 +397,7 @@ impl Snapshot {
         // initramfs, the single opaque migration allocation and the client
         // overlay Vec are never copied.
         r.charge(sum(&[nk, nf, nb])?)?;
-        // Validate scalar boundary ownership before any raw-body allocation/read;
+        // Validate scalar boundary ownership before any body allocation/read;
         // empty Arc boot placeholders allocate no element storage.
         let mut snapshot = Self {
             manifest: Manifest {

@@ -1038,13 +1038,9 @@ fn body_lengths_overflows_and_native_ownership_reject_before_raw_bytes() {
     };
     let (mut bad, m) = f.wire();
     patch64(&mut bad, m["image_len"], 2 * 1024 * 1024 * 1024);
-    // Declared body covers the image, but the caller's blob quota rejects its
-    // length before any image read or reservation, without allocating 2 GiB.
-    let declared = bad.len() as u64 - 24 + 2 * 1024 * 1024 * 1024;
-    patch64(&mut bad, 16, declared);
-    let mut l = limits();
-    l.encoded_bytes = declared + 24;
-    prefix_error(&bad, m["image_len"] + 8, &l, "blob bytes");
+    // The caller's blob quota rejects the decoded length before any image read
+    // or reservation, without allocating 2 GiB.
+    prefix_error(&bad, m["image_len"] + 8, &limits(), "blob bytes");
 }
 
 #[test]

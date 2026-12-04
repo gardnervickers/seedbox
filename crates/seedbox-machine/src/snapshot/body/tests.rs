@@ -7,8 +7,9 @@ fn limits() -> DecodeLimits {
     DecodeLimits {
         encoded_bytes: 1 << 30,
         allocation_bytes: 1 << 30,
-        collection_items: 1000,
-        total_items: 1000,
+        // A page body claims an item per unit it could hold a run for.
+        collection_items: 1 << 16,
+        total_items: 1 << 16,
         string_bytes: 1000,
         blob_bytes: 64 << 20,
     }
@@ -144,7 +145,7 @@ fn a_fixed_input_encodes_to_its_checked_in_digest() {
     );
     assert_eq!(
         digest(&Encoded::new(&form(&bytes), Frame::Pages).unwrap()),
-        "c8579aab34238ffbd4381e091024c8628609db6e6a9a39be4e4d20e288cee66a"
+        "d7bd1f3900b7d6c487a12136263913882b80d79c880ada1dd10950ebcbc804c1"
     );
 }
 
@@ -188,6 +189,63 @@ fn oversized_decoded_lengths_are_refused_before_any_body_is_read() {
             Err(CodecError::Limit(found)) if found == expected
         ));
     }
+}
+
+#[test]
+fn a_page_body_is_charged_its_runs_as_items_and_its_window_within_its_length() {
+    // One stored unit: one run, in a frame that declares no content size, so
+    // zstd allocates its whole window to decode it.
+    let pages = Encoded::new(&form(&[0x6b; UNIT]), Frame::Pages).unwrap();
+    let one = wire(&[&pages]);
+    let needed = 2 * UNIT as u64 + std::mem::size_of::<(u8, u32)>() as u64;
+    let enough = DecodeLimits {
+        allocation_bytes: needed,
+        ..limits()
+    };
+    assert_eq!(decode::<1>(&one, &enough).unwrap()[0], [0x6b; UNIT]);
+    for (limits, expected) in [
+        (
+            DecodeLimits {
+                allocation_bytes: needed - 1,
+                ..limits()
+            },
+            "allocation bytes",
+        ),
+        (
+            DecodeLimits {
+                collection_items: 0,
+                ..limits()
+            },
+            "collection items",
+        ),
+        (
+            DecodeLimits {
+                total_items: 0,
+                ..limits()
+            },
+            "aggregate items",
+        ),
+    ] {
+        assert!(matches!(
+            decode::<1>(&one, &limits),
+            Err(CodecError::Limit(found)) if found == expected
+        ));
+    }
+    // The same unit framed with a window wider than the body: zstd would
+    // allocate more than the charge, so the decoder refuses it.
+    let mut frame = encoder(Frame::Pages, WINDOW_LOG_MAX, None, UNIT, 0).unwrap();
+    frame.write_all(&[0x6b; UNIT]).unwrap();
+    let mut wide = form(&[0x6b; UNIT]);
+    wide.truncate(wide.len() - UNIT);
+    wide.extend(frame.finish().unwrap());
+    let wide = Encoded {
+        bytes: wide,
+        ..pages.clone()
+    };
+    assert!(matches!(
+        decode::<1>(&wire(&[&wide]), &limits()),
+        Err(CodecError::Invalid("compressed body"))
+    ));
 }
 
 #[test]
@@ -264,7 +322,19 @@ fn page_bodies_check_their_runs_and_frame() {
     ));
     let mut truncated = pages.clone();
     truncated.bytes.pop();
-    assert!(decode::<1>(&wire(&[&truncated]), &limits()).is_err());
+    assert!(matches!(
+        decode::<1>(&wire(&[&truncated]), &limits()),
+        Err(CodecError::Invalid(_))
+    ));
+    // Shorter than a run count: refused as framing, not read past its end.
+    let short = Encoded {
+        bytes: pages.bytes[..4].to_vec(),
+        ..pages.clone()
+    };
+    assert!(matches!(
+        decode::<1>(&wire(&[&short]), &limits()),
+        Err(CodecError::Invalid("page run count"))
+    ));
 }
 
 #[test]
@@ -347,4 +417,39 @@ fn framing_tags_and_reader_errors_are_distinct() {
         r.body(&descriptor, &mut out),
         Err(CodecError::Io(_))
     ));
+}
+
+#[test]
+fn interrupted_reads_are_retried_to_the_end_of_the_frame() {
+    let bytes = b"seedbox ".repeat(4096);
+    let body = Encoded::new(&bytes, Frame::Plain).unwrap();
+    let good = wire(&[&body]);
+    /// One byte per read, each after an interruption, so the frame's last
+    /// bytes are still unread when its output is full.
+    struct Interrupting<'a> {
+        bytes: &'a [u8],
+        interrupt: bool,
+    }
+    impl Read for Interrupting<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let count = out.len().min(self.bytes.len()).min(1);
+            out[..count].copy_from_slice(&self.bytes[..count]);
+            self.bytes = &self.bytes[count..];
+            Ok(count)
+        }
+    }
+    let mut input = Interrupting {
+        bytes: &good,
+        interrupt: false,
+    };
+    let mut r = Reader::new(&mut input, good.len() as u64, 0, &limits()).unwrap();
+    let [descriptor] = r.descriptors::<1>().unwrap();
+    let mut out = vec![0; descriptor.decoded()];
+    r.body(&descriptor, &mut out).unwrap();
+    r.finish().unwrap();
+    assert_eq!(out, bytes);
 }

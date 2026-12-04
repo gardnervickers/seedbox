@@ -412,7 +412,7 @@ A held, admitted fault is capturable; a prepared but uncommitted intervention re
 Capture needs paused, application-ready execution at a committed boundary with no outstanding I/O cost.
 It consumes the required commit handoff before optional publication, without waiting for observers or releasing held effects.
 The [service envelope](../crates/seedbox-driver-execution/src/driver_world/checkpoint.rs) retains input authority, not observation history.
-Each native snapshot body is one zstd frame ([framing](../crates/seedbox-machine/src/snapshot/body.rs)), made on one thread with fixed parameters by the zstd that `Cargo.lock` pins, so equal state encodes to equal bytes on either architecture.
+Each native snapshot body is one zstd frame ([framing](../crates/seedbox-machine/src/snapshot/body.rs)), except PV RAM: a [page run](../crates/seedbox-machine/src/snapshot/pages.rs) list, then one frame of the stored units. Frames are made on one thread with fixed parameters (a page frame's window is a function of the body's length) by the zstd that `Cargo.lock` pins, so equal state encodes to equal bytes on either architecture.
 A zstd upgrade changes the digests of new captures; a test checks a fixed input's encoded digest so that the change shows in review.
 
 ## Owned cache objects

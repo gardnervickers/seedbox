@@ -609,7 +609,16 @@ pub fn checkpoint_file_on_empty_server(
         .tempdir_in("/tmp")
         .map_err(|e| e.to_string())?;
     let second = empty.path().join("state");
-    let server = Server::start(cli, &second)?;
+    let server = match Server::start(cli, &second) {
+        Ok(server) => server,
+        Err(error) => {
+            let retained = empty.keep();
+            return Err(format!(
+                "{error}; retained empty server state: {}",
+                retained.display()
+            ));
+        }
+    };
     let result = (|| {
         let restored = submitted(&invoke_stdout(
             cli,
@@ -651,7 +660,13 @@ pub fn checkpoint_file_on_empty_server(
         Ok(())
     })();
     drop(server);
-    result
+    result.map_err(|error| {
+        let retained = empty.keep();
+        format!(
+            "{error}\nretained empty server state: {}",
+            retained.display()
+        )
+    })
 }
 
 /// Run a disk workload (durability.yaml, two-crash.yaml) under the torn-write
