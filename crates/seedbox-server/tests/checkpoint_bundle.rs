@@ -311,7 +311,9 @@ async fn an_object_that_fails_verification_ends_the_export_short_and_the_client_
         .join(ContentDigest::of(b"catalogue-only-binary").hex());
     let mut bytes = std::fs::read(&binary).unwrap();
     bytes[0] ^= 1;
-    std::fs::write(&binary, bytes).unwrap();
+    // The server's store hashed it at put; a changed stamp withdraws that
+    // trust, so the export hashes it again.
+    seedbox_artifacts::test_support::rewrite_in_place(&binary, &bytes);
     let client = serve(source.path(), manager, execution, &Default::default());
     let mut file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
     let error = client
