@@ -68,7 +68,8 @@ impl Runs {
         Ok(())
     }
     /// Read a run list of at most `limit` encoded bytes that must cover
-    /// exactly `units` units. A caller charges at most one run per unit.
+    /// exactly `units` units. A caller charges, as items and storage, at most
+    /// one run per unit and per `RUN_BYTES` of `limit`.
     pub fn read(input: &mut impl Read, limit: u64, units: u64) -> Result<Self> {
         let runs = Self::read_within(input, limit, units)?;
         if runs.units != units {
@@ -86,10 +87,13 @@ impl Runs {
         Ok((runs, input))
     }
     fn read_within(input: &mut impl Read, limit: u64, units: u64) -> Result<Self> {
+        if limit < 8 {
+            return Err(CodecError::Invalid("page run count"));
+        }
         let mut count = [0u8; 8];
         input.read_exact(&mut count)?;
         let count = u64::from_le_bytes(count);
-        if limit < 8 || count > (limit - 8) / RUN_BYTES || count > units {
+        if count > (limit - 8) / RUN_BYTES || count > units {
             return Err(CodecError::Invalid("page run count"));
         }
         let mut runs = Runs::default();
