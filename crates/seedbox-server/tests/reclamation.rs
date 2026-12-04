@@ -4,38 +4,16 @@
 use seedbox_api::*;
 use seedbox_application::{
     definition,
-    execution::{CancellationToken, PreparedInputs},
     store::{ContentDigest, ContentStore},
 };
 use seedbox_artifacts::archive::Options;
-use seedbox_server::{
-    catalogue::Catalogue,
-    execution::{BackendProvider, Backends, ExecutionService},
-    manager::Manager,
-    test_support,
+use seedbox_server::{execution::ExecutionService, manager::Manager, test_support};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
-use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
-
-struct NeverExecute;
-impl BackendProvider for NeverExecute {
-    fn project(
-        &self,
-        _: &seedbox_application::config::Simulation,
-        _: seedbox_spec::backend::CpuBackend,
-        _: &ContentStore,
-        _: &CancellationToken,
-    ) -> seedbox_application::Result<Backends> {
-        panic!("reclamation tests never prepare images")
-    }
-    fn retained(
-        &self,
-        _: &PreparedInputs,
-        _: &ContentStore,
-    ) -> seedbox_application::Result<Box<dyn seedbox_application::execution::ExecutionBackend>>
-    {
-        panic!("reclamation tests never execute")
-    }
-}
 
 const RAM: &[u8] = b"captured checkpoint RAM";
 
@@ -55,90 +33,7 @@ fn markers(root: &Path) -> usize {
 
 /// A server whose completed `source` captured checkpoint `capture` natively.
 fn server(root: &Path) -> (Arc<Manager>, ExecutionService, ContentStore, SimulationId) {
-    let store = ContentStore::with_ephemeral_evidence(root.join("cache"), root.join("evidence"))
-        .with_owned_objects();
-    // Inputs the cache already holds are never reclaimed.
-    store.put(b"catalogue-only-binary").unwrap();
-    let mut catalogue = Catalogue::in_memory();
-    let mut simulation = catalogue
-        .submit(test_support::resolved_request("source"))
-        .unwrap()
-        .0;
-    let id = simulation.metadata.id.clone();
-    for phase in [Phase::Preparing, Phase::Running] {
-        simulation.status.phase = phase;
-        simulation = catalogue.update(simulation).unwrap();
-    }
-    let request = ControlRequest {
-        request_id: "capture".into(),
-        command: ControlCommand::Checkpoint,
-    };
-    catalogue.accept_control(&id, request).unwrap();
-    let state = ControlState::Acknowledged {
-        status: PlaybackStatus {
-            position: Default::default(),
-            rate: PlaybackRate::Paused,
-            achieved_rate: None,
-            stepping: false,
-            before_next_fault: false,
-            terminal: false,
-            application_ready: true,
-        },
-        error: None,
-        intervention: None,
-        detail: None,
-        checkpoint: Some(CheckpointStatus {
-            request_id: "capture".into(),
-            position: Default::default(),
-            state: CheckpointState::Captured,
-        }),
-    };
-    catalogue
-        .acknowledge_control(&id, "capture", state)
-        .unwrap();
-    simulation.status.phase = Phase::Completed;
-    catalogue.update(simulation).unwrap();
-    let manager = Arc::new(Manager::new(catalogue));
-    let execution = ExecutionService::new(
-        manager.clone(),
-        root.into(),
-        store.clone(),
-        Arc::new(NeverExecute),
-    )
-    .unwrap();
-    let attempt = root.join("runs").join(id.as_str()).join("attempt");
-    fs::create_dir_all(attempt.join("output/machines")).unwrap();
-    let memory = std::path::absolute(attempt.join("ram.bin")).unwrap();
-    fs::write(&memory, RAM).unwrap();
-    let native = serde_json::json!({
-        "state": {"world": {"input_program": {"inputs": [], "next": 0, "admissions": [], "rejections": []}}},
-        "ram": {"path": memory, "sha256": ContentDigest::of(RAM).hex()},
-    });
-    fs::write(
-        attempt.join("output/machines/checkpoint-capture.json"),
-        serde_json::to_vec(&native).unwrap(),
-    )
-    .unwrap();
-    seedbox_artifacts::interventions::Journal::initialize(&attempt.join("interventions.json"))
-        .unwrap();
-    let InputSource::Resolved {
-        definition: resolved,
-    } = &manager.describe(&id).unwrap().spec.inputs
-    else {
-        unreachable!()
-    };
-    let prepared = definition::prepared(resolved, &store).unwrap();
-    fs::write(
-        root.join("inputs").join(format!("{id}.json")),
-        serde_json::to_vec(&serde_json::json!({
-            "checkpoint": null,
-            "prepared": prepared,
-            "attempt": std::path::absolute(&attempt).unwrap(),
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    (manager, execution, store, id)
+    test_support::checkpoint::captured_source(root, RAM)
 }
 
 /// Submit and complete `spec` without executing it.
@@ -233,7 +128,7 @@ fn a_checkpoint_file_keeps_its_state_until_the_branch_submitted_from_it_is_delet
     let ram = ContentDigest::of(RAM);
     let mut bytes = Vec::new();
     execution
-        .export_checkpoint_bundle(&source, "capture", &mut bytes, &Options::default())
+        .export_checkpoint_bundle(&source, "capture", &Options::default(), |_| Ok(&mut bytes))
         .unwrap();
     execution.delete(&source).unwrap();
     assert_eq!(cache(root.path()), baseline);
@@ -262,7 +157,7 @@ fn deleting_the_only_branch_submitted_from_an_upload_reclaims_its_state() {
     let baseline = cache(root.path());
     let mut bytes = Vec::new();
     execution
-        .export_checkpoint_bundle(&source, "capture", &mut bytes, &Options::default())
+        .export_checkpoint_bundle(&source, "capture", &Options::default(), |_| Ok(&mut bytes))
         .unwrap();
     execution.delete(&source).unwrap();
     let definition = execution
@@ -289,7 +184,7 @@ fn deleting_the_only_branch_submitted_from_an_upload_reclaims_its_state() {
 fn checkpoint_file(execution: &ExecutionService, source: &SimulationId) -> Vec<u8> {
     let mut bytes = Vec::new();
     execution
-        .export_checkpoint_bundle(source, "capture", &mut bytes, &Options::default())
+        .export_checkpoint_bundle(source, "capture", &Options::default(), |_| Ok(&mut bytes))
         .unwrap();
     execution.delete(source).unwrap();
     bytes
@@ -420,7 +315,7 @@ fn a_branch_whose_state_was_reclaimed_is_refused_before_admission_until_its_file
     let fetched = execution.checkpoint_definition(&source, "capture").unwrap();
     let mut bytes = Vec::new();
     execution
-        .export_checkpoint_bundle(&source, "capture", &mut bytes, &Options::default())
+        .export_checkpoint_bundle(&source, "capture", &Options::default(), |_| Ok(&mut bytes))
         .unwrap();
     let branched = complete(&manager, &execution, "branch", Some(fetched.spec.clone()));
     execution.delete(&source).unwrap();
@@ -446,4 +341,115 @@ fn a_branch_whose_state_was_reclaimed_is_refused_before_admission_until_its_file
         .import_checkpoint_bundle(bytes.as_slice(), &Options::default())
         .unwrap();
     execution.submit(request).unwrap();
+}
+
+/// The attempt directory of `source`, and a bodies directory of its checkpoint
+/// `capture` inside it.
+fn attempt_and_bodies(root: &Path, source: &SimulationId) -> (PathBuf, PathBuf) {
+    let attempt = root.join("runs").join(source.as_str()).join("attempt");
+    let bodies = std::path::absolute(attempt.join("output/machines").join(format!(
+        "{}fixture",
+        seedbox_artifacts::checkpoint::bodies_prefix("capture")
+    )))
+    .unwrap();
+    fs::create_dir_all(&bodies).unwrap();
+    (attempt, bodies)
+}
+
+fn write_capture(attempt: &Path, binaries: serde_json::Value) {
+    let mut native = serde_json::json!({
+        "state": {"world": {"input_program": {"inputs": [], "next": 0, "admissions": [], "rejections": []}}},
+    });
+    native
+        .as_object_mut()
+        .unwrap()
+        .extend(binaries.as_object().unwrap().clone());
+    fs::write(
+        attempt.join("output/machines/checkpoint-capture.json"),
+        serde_json::to_vec(&native).unwrap(),
+    )
+    .unwrap();
+}
+
+/// A fetch copies the captured files into the store and removes the
+/// checkpoint's bodies only once its checkpoint is pinned. One that fails
+/// partway leaves them all, so a reclamation in between cannot lose what a
+/// retry needs. Other files of the run it copies, such as a spawned machine's
+/// configs that the running source still reads, stay.
+#[test]
+fn a_fetch_removes_only_its_bodies_and_only_after_pinning_them() {
+    let root = tempfile::tempdir().unwrap();
+    let (manager, execution, store, source) = server(root.path());
+    let (attempt, bodies) = attempt_and_bodies(root.path(), &source);
+    let ram = bodies.join("ram.bin");
+    let disk = bodies.join("disk.bin");
+    fs::write(&ram, RAM).unwrap();
+    fs::write(&disk, b"changed after capture").unwrap();
+    let config = std::path::absolute(attempt.join("output/machines/spawn/m/config-0")).unwrap();
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, b"spawned machine config").unwrap();
+    // Visited in key order: the RAM is copied before the disk fails.
+    write_capture(
+        &attempt,
+        serde_json::json!({
+            "a_ram": {"path": ram, "sha256": ContentDigest::of(RAM).hex()},
+            "b_disk": {"path": disk, "sha256": ContentDigest::of(b"captured disk").hex()},
+            "c_config": {"path": config, "sha256": ContentDigest::of(b"spawned machine config").hex()},
+        }),
+    );
+    assert!(execution.checkpoint_definition(&source, "capture").is_err());
+    assert!(ram.exists() && disk.exists());
+    // Nothing pinned the RAM's object, so an unrelated deletion reclaims it.
+    let unrelated = complete(&manager, &execution, "unrelated", None);
+    execution.delete(&unrelated).unwrap();
+    assert!(store.verify(&ContentDigest::of(RAM)).is_err());
+    fs::write(&disk, b"captured disk").unwrap();
+    let branched = branch(&manager, &execution, &source, "branch");
+    assert!(
+        !bodies.exists(),
+        "the bodies and their directory are removed"
+    );
+    assert_eq!(fs::read(&config).unwrap(), b"spawned machine config");
+    // A second fetch finds the objects and needs no body file.
+    let replayed = branch(&manager, &execution, &source, "replay");
+    for id in [branched, replayed, source] {
+        execution.delete(&id).unwrap();
+    }
+    assert!(store.owned_objects().is_empty());
+}
+
+/// A body whose object the cache already holds, copied by a failed fetch or
+/// identical to another body, is removed as well.
+#[test]
+fn a_retried_fetch_removes_bodies_already_in_the_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let (manager, execution, store, source) = server(root.path());
+    let (attempt, bodies) = attempt_and_bodies(root.path(), &source);
+    let ram = bodies.join("ram.bin");
+    let again = bodies.join("ram-again.bin");
+    let disk = bodies.join("disk.bin");
+    fs::write(&ram, RAM).unwrap();
+    fs::write(&again, RAM).unwrap();
+    fs::write(&disk, b"changed after capture").unwrap();
+    write_capture(
+        &attempt,
+        serde_json::json!({
+            "a_ram": {"path": ram, "sha256": ContentDigest::of(RAM).hex()},
+            "b_disk": {"path": disk, "sha256": ContentDigest::of(b"captured disk").hex()},
+            "c_ram": {"path": again, "sha256": ContentDigest::of(RAM).hex()},
+        }),
+    );
+    assert!(execution.checkpoint_definition(&source, "capture").is_err());
+    store.verify(&ContentDigest::of(RAM)).unwrap();
+    // No reclamation in between: the retry finds the RAM's object.
+    fs::write(&disk, b"captured disk").unwrap();
+    let branched = branch(&manager, &execution, &source, "branch");
+    assert!(
+        !bodies.exists(),
+        "the bodies and their directory are removed"
+    );
+    for id in [branched, source] {
+        execution.delete(&id).unwrap();
+    }
+    assert!(store.owned_objects().is_empty());
 }

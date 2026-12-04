@@ -20,6 +20,18 @@ def connect():
             time.sleep(0.05)
 
 
+def await_server():
+    # The server can boot after the client, and a UDP probe sent before it binds draws an
+    # ICMP refusal that the kernel rate-limits. It listens here only once UDP 8000 is bound,
+    # so a connection is the signal; each refusal is a TCP reset.
+    while True:
+        try:
+            socket.create_connection(("server", 8001)).close()
+            return
+        except ConnectionRefusedError:
+            pass
+
+
 def client():
     with socket.socket() as listener, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         listener.bind(("0.0.0.0", 9000))
@@ -36,6 +48,8 @@ def client():
                         udp.send(b"b" * 1400)
                     result = {"sent": 256}
                 else:
+                    if op == "ready":
+                        await_server()
                     marker = op.encode() + bytes(1400 - len(op))
                     start = time.monotonic_ns()
                     udp.send(marker)
@@ -79,8 +93,10 @@ def scenario():
 if __name__ == "__main__":
     role = sys.argv[1]
     if role == "server":
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, socket.socket() as ready:
             udp.bind(("0.0.0.0", 8000))
+            ready.bind(("0.0.0.0", 8001))
+            ready.listen()  # The kernel completes the client's connection; no accept needed.
             while True:
                 data, address = udp.recvfrom(2048)
                 udp.sendto(data, address)

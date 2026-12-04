@@ -135,6 +135,11 @@ covers runtime/engine bytes, the logical rootfs, resolved launch and mounted con
 generated machine setup, epoch, progress budget and memory. Hits verify both retained
 objects; missing objects render again. Image resolution, runtime validation, boot
 memory checks and retention of the complete replay closure still run on every preparation.
+A server hashes the engine and runtime files again only when their identity (inode,
+length, times) has changed since it last did, and remembers a file only once its
+last change is two seconds older than the hash: every change sets ctime to the current
+time, which ordinary writes and timestamp calls cannot set back
+([settled files](../crates/seedbox-driver-execution/src/settled.rs)).
 
 ## PV round execution
 
@@ -412,8 +417,11 @@ The [service envelope](../crates/seedbox-driver-execution/src/driver_world/check
 ## Owned cache objects
 
 Checkpoint capture and imports create *owned* cache objects; the running server remembers each new one in memory.
+Once a fetch has pinned its checkpoint, it removes that checkpoint's body files from the attempt, so `checkpoint-<name>.json` then names files that are gone and every later fetch reads the objects, pinned while the source remains; run log retention skips bodies directories.
 An ordinary put of the same bytes makes an owned object a reusable input.
-Deletion removes owned objects that no resource, retained input, export of a remaining source or unreleased checkpoint upload names; creators hold a reference lock until one does, and admission holds it too.
+Deletion removes owned objects that no resource, retained input, export of a remaining source, unreleased checkpoint upload or checkpoint file still streaming names; creators hold a reference lock until one does, and admission holds it too.
+A file streaming while its source is deleted keeps its objects until it ends; the next reclamation after that removes them and records its own deletion, or nothing if it is the one at shutdown.
+A file's writer can outlive its request once the client goes away, so `serve` refuses new exports and waits for every streaming file to drop its pin before returning, and the shutdown reclamation after it sees them all ended.
 Any resource created after an upload that names all its content releases it, even the one being deleted, so an upload of the same file that was not yet submitted may be reclaimed with it.
 Deletion holds the lock for writing from removing the catalogue entry until it records what it reclaimed, so concurrent imports and submissions see the catalogue either before or after.
 Ownership ends with the server: after graceful shutdown, a crash or a failed reclamation, remaining objects stay as ordinary cache content, so an uncertain path leaks rather than deletes.
