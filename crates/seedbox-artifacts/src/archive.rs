@@ -234,10 +234,12 @@ impl Export {
         self.size
     }
 
-    /// Stream each object straight from the store, verifying it as it is read.
-    /// An object that no longer matches its digest or length fails within
-    /// `size` bytes: the output is then short, never long, and must not be
-    /// published.
+    /// Stream each object straight from the store with `ContentStore::copy_to`:
+    /// one this process already hashed, unchanged since, is copied without
+    /// hashing again; any other is verified as it is read. An object whose
+    /// length or stamp changed, or that no longer matches its digest, fails
+    /// within `size` bytes: the output is then short, never long, and must not
+    /// be published.
     pub fn write_to(
         &self,
         store: &ContentStore,
@@ -880,7 +882,11 @@ mod tests {
             .join(ContentDigest::of(b"checkpoint-memory").hex());
         for changed in [&b"checkpoint-memorx"[..], b"checkpoint-memory, longer"] {
             let export = checkpoint_export(&definition, &store, &Options::default()).unwrap();
-            std::fs::write(&state, changed).unwrap();
+            if changed.len() == b"checkpoint-memory".len() {
+                crate::test_support::rewrite_in_place(&state, changed);
+            } else {
+                std::fs::write(&state, changed).unwrap();
+            }
             let mut bytes = Vec::new();
             assert!(export
                 .write_to(&store, &mut bytes, &Options::default())

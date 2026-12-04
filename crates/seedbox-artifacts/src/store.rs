@@ -351,14 +351,17 @@ impl ContentStore {
             objects.insert(digest.clone());
         }
         drop(objects);
-        // A new object is the file this call just hashed while writing it:
+        // A new object holds the bytes that were hashed as they were staged:
         // trust it, as long as only the rename changed it (its ctime), rather
-        // than reading it back. Verify an existing entry; never repair
-        // corruption implicitly.
-        if published {
+        // than reading it back. Only when it is the file reads are served
+        // from: an evidence object shadowed by a cache one is verified through
+        // the cache one. Verify an existing entry; never repair corruption
+        // implicitly.
+        if published && path == self.object_path(&digest) {
             let named = Stamp::of_metadata(&fs::metadata(&path)?);
             if named.same_unmodified_file(&stamp) {
                 self.lock().insert(digest.clone(), named);
+                progress(0)?;
                 return Ok(digest);
             }
         }
