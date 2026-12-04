@@ -707,6 +707,26 @@ fn public_live_codec_accepts_actual_mmio_backlog_without_driver_ok() {
     drop(source);
     closure(&s);
 }
+#[test]
+fn kernel_and_initrd_larger_than_guest_memory_are_refused_before_any_body_read() {
+    let mut m = machine(2 << 20, None);
+    let c = metadata(&m.capture().unwrap());
+    // Decoded lengths only: the bodies themselves are absent.
+    let lengths = [c.memory_bytes, INITRD_LEN, 0, 0, 0, 0];
+    let wire = unchecked(&c, None, None, lengths, &[], lengths.iter().sum());
+    let mut reader = BeforeBodies {
+        input: io::Cursor::new(wire),
+    };
+    let result = Snapshot::read_from(&mut reader, &limits());
+    assert!(
+        matches!(
+            &result,
+            Err(CodecError::Invalid("kernel and initrd exceed guest memory"))
+        ),
+        "{:?}",
+        result.err()
+    );
+}
 #[cfg(any(
     all(target_arch = "x86_64", target_os = "linux"),
     all(target_arch = "aarch64", target_os = "macos")
