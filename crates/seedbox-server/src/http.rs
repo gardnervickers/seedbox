@@ -879,4 +879,73 @@ mod tests {
         ));
         assert_eq!(error.status, StatusCode::CONFLICT);
     }
+
+    /// A playback request for a running simulation that the periodic driver
+    /// has not sampled reads the worker itself. No control driver runs here,
+    /// so only the request's own inspection can produce the observation.
+    #[tokio::test]
+    async fn playback_request_reads_a_running_worker_with_no_sample() {
+        use crate::controls::tests::{attach, receive, reply, running};
+        use seedbox_engine_protocol::host_control::{
+            BoundaryPosition, Reply, Request, MAX_DATAGRAM,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let guard = seedbox_test_time::HangGuard::new(
+            "the fake worker answers a playback request's inspection",
+            std::time::Duration::from_secs(60),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let manager = Arc::new(Manager::new(crate::catalogue::Catalogue::in_memory()));
+        let (id, _cancellation) = running(&manager, "fresh");
+        let (submissions, _queue) = mpsc::channel(1);
+        let state = ApiState::new(manager.clone(), submissions);
+        let request = || playback(State(state.clone()), Ok(Path(id.clone())));
+
+        // With no worker attached there is nothing to read: still refused.
+        let Err(refused) = request().await else {
+            panic!("an unattached worker produced a playback observation");
+        };
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            refused.error.message,
+            "worker has not published a playback observation yet"
+        );
+
+        let (socket, _) = attach(&manager, directory.path(), &id, "fresh");
+        let position = BoundaryPosition {
+            boundary_index: 3,
+            completed_rounds: 2,
+            simulated_time_ns: 46_163_409_078,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let peer = {
+            let (guard, stop) = (guard.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut buffer = [0; MAX_DATAGRAM + 1];
+                while let Some((count, from)) = receive(&guard, &socket, &stop, &mut buffer) {
+                    let request: Request = serde_json::from_slice(&buffer[..count]).unwrap();
+                    let bytes = serde_json::to_vec(&Reply {
+                        position,
+                        ..reply(request.id)
+                    })
+                    .unwrap();
+                    socket.send_to(&bytes, from.as_pathname().unwrap()).unwrap();
+                }
+            })
+        };
+        // An inspection waits one bounded attempt for the reply. On a loaded
+        // host the reply can miss it; the next request resolves the same
+        // retained status request.
+        let observation = loop {
+            guard.remaining().unwrap();
+            match request().await {
+                Ok(Json(observation)) => break observation,
+                Err(error) => assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE),
+            }
+        };
+        assert_eq!(observation.state.position, position);
+        assert!(observation.state.application_ready);
+        stop.store(true, Ordering::Release);
+        peer.join().unwrap();
+    }
 }
