@@ -230,9 +230,9 @@ pub(super) fn serve(
     startup_handshake: bool,
 ) -> Result<u8> {
     let mut ready = false;
-    let result = serve_inner(state, inputs, || {
+    let result = serve_inner(state, inputs, |warnings| {
         if startup_handshake {
-            startup::ready()?;
+            startup::ready(warnings)?;
         }
         ready = true;
         Ok(())
@@ -269,7 +269,9 @@ fn prepare_directory(root: &Path) -> Result<()> {
 fn serve_inner(
     state: Option<PathBuf>,
     inputs: RuntimeInputs,
-    ready: impl FnOnce() -> Result<()>,
+    // Called once the server listens, with the startup diagnostics it wrote
+    // to its stderr, which a background server's starter prints for it.
+    ready: impl FnOnce(&[String]) -> Result<()>,
 ) -> Result<u8> {
     let root = state_directory(state)?;
     prepare_directory(&root)?;
@@ -296,11 +298,14 @@ fn serve_inner(
     let store = session_store(&root, &session)?;
     // Only a server writes the cache, and this one holds the lock: any
     // unfinished write there is a dead server's.
+    let mut warnings = Vec::new();
     if let Err(error) = store.remove_unfinished_writes() {
-        eprintln!(
+        let warning = format!(
             "cache cleanup {}: {error}; unfinished writes kept",
             root.join("cache").display()
         );
+        eprintln!("{warning}");
+        warnings.push(warning);
     }
     let manager = Arc::new(Manager::new(catalogue));
     let execution = Arc::new(
@@ -326,7 +331,7 @@ fn serve_inner(
     let result = runtime.block_on(async {
         let listener = tokio::net::UnixListener::bind(&socket)
             .map_err(|e| Error::Setup(format!("server socket {}: {e}", socket.display())))?;
-        ready()?;
+        ready(&warnings)?;
         let capacity = NonZeroUsize::MIN.saturating_add(1);
         seedbox_server::serve(listener, manager, execution.clone(), capacity, shutdown)
             .await

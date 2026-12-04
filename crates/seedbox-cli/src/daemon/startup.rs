@@ -21,12 +21,23 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 enum Handshake {
-    Ready,
-    Error { message: String },
+    /// Listening. A background server's stderr is discarded, so its starter
+    /// prints the diagnostics it wrote there during startup.
+    Ready {
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+    Error {
+        message: String,
+    },
 }
 
-pub(super) fn ready() -> Result<()> {
-    handshake(&Handshake::Ready)
+pub(super) fn ready(warnings: &[String]) -> Result<()> {
+    let warnings = warnings
+        .iter()
+        .map(|warning| warning.chars().take(2048).collect())
+        .collect();
+    handshake(&Handshake::Ready { warnings })
 }
 
 pub(super) fn failed(error: &Error) {
@@ -165,7 +176,12 @@ fn start(root: &Path, inputs: crate::RuntimeInputs, deadline: Instant) -> Result
                     if bytes.len() > 16 * 1024 { return Err(Error::Setup("server readiness response exceeds limit".into())); }
                     if bytes.contains(&b'\n') {
                         return match serde_json::from_slice::<Handshake>(&bytes)? {
-                            Handshake::Ready => Ok(()),
+                            Handshake::Ready { warnings } => {
+                                for warning in warnings {
+                                    eprintln!("{warning}");
+                                }
+                                Ok(())
+                            }
                             Handshake::Error { message } => Err(Error::Setup(message)),
                         };
                     }

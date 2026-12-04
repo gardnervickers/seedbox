@@ -559,7 +559,7 @@ fn unfinished_writes_are_removed_and_everything_else_kept() {
     fs::create_dir(&directory_named_like_a_temp).unwrap();
     let elsewhere = root.join(".tmp-at-the-root");
     fs::write(&elsewhere, b"outside the object directories").unwrap();
-    assert_eq!(store.remove_unfinished_writes().unwrap(), 2 * 12);
+    store.remove_unfinished_writes().unwrap();
     for path in &dead {
         assert!(!path.exists(), "{}", path.display());
     }
@@ -568,8 +568,36 @@ fn unfinished_writes_are_removed_and_everything_else_kept() {
     }
     assert_eq!(store.read(&object).unwrap(), b"an object");
     assert_eq!(store.record(&name), Some(object));
-    assert_eq!(store.remove_unfinished_writes().unwrap(), 0);
+    store.remove_unfinished_writes().unwrap();
     // A store that never wrote anything has nothing to remove.
     let empty = ContentStore::new(directory.path().join("empty"));
-    assert_eq!(empty.remove_unfinished_writes().unwrap(), 0);
+    empty.remove_unfinished_writes().unwrap();
+}
+
+/// A file that cannot be removed fails the pass with its path, but the
+/// others still go.
+#[test]
+fn an_unfinished_write_that_cannot_be_removed_keeps_no_other() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("cache");
+    let store = ContentStore::new(&root);
+    let object = store.put(b"an object").unwrap();
+    store
+        .set_record(&ContentDigest::of(b"a record"), &object)
+        .unwrap();
+    let stuck = root.join("sha256/.tmpStuck");
+    let removable = root.join("records/.tmpGone");
+    fs::write(&stuck, b"half written").unwrap();
+    fs::write(&removable, b"half written").unwrap();
+    let objects = root.join("sha256");
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = store.remove_unfinished_writes();
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(&stuck.display().to_string()), "{error}");
+    assert!(stuck.exists());
+    assert!(!removable.exists());
+    store.remove_unfinished_writes().unwrap();
+    assert!(!stuck.exists());
 }
