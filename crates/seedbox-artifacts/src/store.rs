@@ -312,6 +312,45 @@ impl ContentStore {
         self.put_file_with(path, true, progress)
     }
 
+    /// `put_file_observed` for a file the caller already opened, hashed and
+    /// copied from its start through this descriptor, so a caller can check
+    /// the file it hashed kept its identity.
+    pub fn put_open_file_observed(
+        &self,
+        file: &mut fs::File,
+        progress: &mut impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<ContentDigest> {
+        progress(0)?;
+        file.seek(io::SeekFrom::Start(0))?;
+        self.put_opened(file, false, progress)
+    }
+
+    /// Reuse the cache object `digest` as an ordinary put of the same bytes
+    /// would, without reading those bytes from their source. If the cache
+    /// holds it (a session evidence copy does not count), it stops being
+    /// owned, is verified, and this returns true; a corrupt object is an
+    /// integrity error. If the cache lacks it, this returns false and the
+    /// caller puts the bytes.
+    pub fn reuse_cached(&self, digest: &ContentDigest) -> Result<bool> {
+        let existing = {
+            // Looking the object up and adopting it are one step against
+            // owned publication and reclamation.
+            let mut objects = self.owned_lock();
+            let existing = fs::File::open(self.path(digest));
+            if existing.is_ok() {
+                Self::adopt(objects.as_mut(), digest);
+            }
+            existing
+        };
+        let Ok(existing) = existing else {
+            return Ok(false);
+        };
+        if self.trusted(digest, &existing)?.is_none() {
+            self.verify(digest)?;
+        }
+        Ok(true)
+    }
+
     fn put_file_with(
         &self,
         path: &Path,
@@ -320,9 +359,18 @@ impl ContentStore {
     ) -> Result<ContentDigest> {
         progress(0)?;
         let mut file = fs::File::open(path)?;
+        self.put_opened(&mut file, owned, progress)
+    }
+
+    fn put_opened(
+        &self,
+        file: &mut fs::File,
+        owned: bool,
+        progress: &mut impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<ContentDigest> {
         // External files can be rewritten or have their inode reused without
         // changing a coarse filesystem timestamp. Read their bytes each time.
-        let digest = transfer_observed(&mut file, &mut io::sink(), progress)?;
+        let digest = transfer_observed(file, &mut io::sink(), progress)?;
         progress(0)?;
         let existing = {
             let mut objects = self.owned_lock();
@@ -339,7 +387,7 @@ impl ContentStore {
             return Ok(digest);
         }
         file.seek(io::SeekFrom::Start(0))?;
-        self.put_reader_observed(&mut file, true, owned, progress)
+        self.put_reader_observed(file, true, owned, progress)
     }
 
     /// The object a named record points at, if the record exists and is
