@@ -1,7 +1,10 @@
 //! Page runs: a memory image cut into 4 KiB units on every architecture.
 //! Each unit is zero, a repeat of the last stored unit, or stored. A run list
-//! is a LE u64 run count, then one `(kind u8, count LE u32)` pair per run;
-//! the stored units follow it, concatenated, in order.
+//! is a LE u64 run count, then one `(kind u8, count LE u32)` pair per run.
+//! An image's *run form* is its run list, then its stored units, concatenated
+//! in order. The PV worker writes and reads RAM in run form, a PV snapshot
+//! holds it, and a snapshot body is its run list and one frame of the stored
+//! units.
 //!
 //! A run list is validated whole, against the image's unit count, before any
 //! unit is written.
@@ -82,6 +85,30 @@ impl Runs {
     /// Read the `count` runs after [`Runs::count`], which must cover exactly
     /// `units` units.
     pub fn read(input: &mut impl Read, count: u64, units: u64) -> Result<Self> {
+        let runs = Self::read_within(input, count, units)?;
+        if runs.units != units {
+            return Err(CodecError::Invalid("page runs do not cover the body"));
+        }
+        Ok(runs)
+    }
+    /// [`Runs::count`], then [`Runs::read`], for a list held or read where
+    /// nothing charges it.
+    pub fn read_list(input: &mut impl Read, limit: u64, units: u64) -> Result<Self> {
+        let count = Self::count(input, limit, units)?;
+        Self::read(input, count, units)
+    }
+    /// An image in run form, as its runs and its stored units.
+    pub fn split(form: &[u8]) -> Result<(Self, &[u8])> {
+        let mut input = form;
+        let units = u64::MAX / UNIT as u64;
+        let count = Self::count(&mut input, form.len() as u64, units)?;
+        let runs = Self::read_within(&mut input, count, units)?;
+        if input.len() as u64 != runs.stored * UNIT as u64 {
+            return Err(CodecError::Invalid("page run stored units"));
+        }
+        Ok((runs, input))
+    }
+    fn read_within(input: &mut impl Read, count: u64, units: u64) -> Result<Self> {
         let mut runs = Runs::default();
         runs.runs
             .try_reserve_exact(count as usize)
@@ -111,9 +138,6 @@ impl Runs {
                 return Err(CodecError::Invalid("page runs exceed the body"));
             }
             runs.runs.push((kind, n));
-        }
-        if runs.units != units {
-            return Err(CodecError::Invalid("page runs do not cover the body"));
         }
         Ok(runs)
     }

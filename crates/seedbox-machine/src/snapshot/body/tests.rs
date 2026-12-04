@@ -1,5 +1,6 @@
 use super::*;
 use crate::snapshot::DecodeLimits;
+use crate::test_support::pages::run_form as form;
 use sha2::{Digest, Sha256};
 
 fn limits() -> DecodeLimits {
@@ -75,7 +76,7 @@ fn bodies_round_trip_exactly() {
     let bytes = fixture();
     let long = Encoded::new(&bytes, Frame::Long).unwrap();
     let plain = Encoded::new(&bytes, Frame::Plain).unwrap();
-    let pages = Encoded::new(&bytes, Frame::Pages).unwrap();
+    let pages = Encoded::new(&form(&bytes), Frame::Pages).unwrap();
     let empty = Encoded::new(&[], Frame::Long).unwrap();
     assert!(empty.is_empty());
     assert!(
@@ -88,7 +89,7 @@ fn bodies_round_trip_exactly() {
     assert_eq!(c, bytes);
     assert_eq!(d, bytes);
     for image in [vec![0u8; 64 * UNIT], vec![0x6bu8; 64 * UNIT]] {
-        let pages = Encoded::new(&image, Frame::Pages).unwrap();
+        let pages = Encoded::new(&form(&image), Frame::Pages).unwrap();
         assert!(pages.len() < 200, "{}", pages.len());
         assert_eq!(decode::<1>(&wire(&[&pages]), &limits()).unwrap()[0], image);
     }
@@ -97,10 +98,17 @@ fn bodies_round_trip_exactly() {
 #[test]
 fn one_snapshot_encodes_to_the_same_bytes_every_time() {
     let bytes = fixture();
-    for frame in [Frame::Long, Frame::Plain, Frame::Pages] {
-        let first = Encoded::new(&bytes, frame).unwrap();
-        let again = Encoded::new(&bytes, frame).unwrap();
-        let [threaded, _] = Encoded::all([(&bytes[..], frame), (&bytes[..UNIT], frame)]).unwrap();
+    let pages = form(&bytes);
+    let small = form(&bytes[..UNIT]);
+    for (bytes, frame) in [
+        (&bytes, Frame::Long),
+        (&bytes, Frame::Plain),
+        (&pages, Frame::Pages),
+    ] {
+        let first = Encoded::new(bytes, frame).unwrap();
+        let again = Encoded::new(bytes, frame).unwrap();
+        let [threaded, _] =
+            Encoded::all([(&bytes[..], frame), (&small[..], Frame::Pages)]).unwrap();
         assert_eq!(first.bytes, again.bytes);
         assert_eq!(first.bytes, threaded.bytes);
     }
@@ -120,7 +128,7 @@ fn a_fixed_input_encodes_to_its_checked_in_digest() {
         "05d7697f0c08c5be4db9ab519f9e541552aeaa9c6a0686e8c61d00e4fc65c718"
     );
     assert_eq!(
-        digest(&Encoded::new(&bytes, Frame::Pages).unwrap()),
+        digest(&Encoded::new(&form(&bytes), Frame::Pages).unwrap()),
         "d7bd1f3900b7d6c487a12136263913882b80d79c880ada1dd10950ebcbc804c1"
     );
 }
@@ -171,7 +179,7 @@ fn oversized_decoded_lengths_are_refused_before_any_body_is_read() {
 fn a_page_body_is_charged_its_runs_as_items_and_its_window_within_its_length() {
     // One stored unit: one run, in a frame that declares no content size, so
     // zstd allocates its whole window to decode it.
-    let pages = Encoded::new(&[0x6b; UNIT], Frame::Pages).unwrap();
+    let pages = Encoded::new(&form(&[0x6b; UNIT]), Frame::Pages).unwrap();
     let one = wire(&[&pages]);
     let needed = 2 * UNIT as u64 + DECODER_SCRATCH + std::mem::size_of::<(u8, u32)>() as u64;
     let enough = DecodeLimits {
@@ -211,7 +219,7 @@ fn a_page_body_is_charged_its_runs_as_items_and_its_window_within_its_length() {
     // encoded length.
     let mut two = vec![0x6b; 2 * UNIT];
     two[UNIT] = 0x6c;
-    let pages_two = Encoded::new(&two, Frame::Pages).unwrap();
+    let pages_two = Encoded::new(&form(&two), Frame::Pages).unwrap();
     let one_item = DecodeLimits {
         collection_items: 1,
         total_items: 1,
@@ -225,10 +233,8 @@ fn a_page_body_is_charged_its_runs_as_items_and_its_window_within_its_length() {
     // allocate more than the charge, so the decoder refuses it.
     let mut frame = encoder(Frame::Pages, WINDOW_LOG_MAX, None, UNIT, 0).unwrap();
     frame.write_all(&[0x6b; UNIT]).unwrap();
-    let mut scanner = super::super::pages::Scanner::new();
-    scanner.push(&[0x6b; UNIT], |_| Ok(())).unwrap();
-    let mut wide = vec![];
-    scanner.finish().write(&mut wide).unwrap();
+    let mut wide = form(&[0x6b; UNIT]);
+    wide.truncate(wide.len() - UNIT);
     wide.extend(frame.finish().unwrap());
     let wide = Encoded {
         bytes: wide,
@@ -294,7 +300,7 @@ fn a_body_must_end_where_its_frame_does() {
 #[test]
 fn page_bodies_check_their_runs_and_frame() {
     let bytes = fixture();
-    let pages = Encoded::new(&bytes, Frame::Pages).unwrap();
+    let pages = Encoded::new(&form(&bytes), Frame::Pages).unwrap();
     // Declared one unit longer, the run list no longer covers the body.
     let longer = Encoded {
         decoded: pages.decoded + UNIT as u64,
@@ -334,6 +340,82 @@ fn page_bodies_check_their_runs_and_frame() {
         r.descriptors::<1>(),
         Err(CodecError::Invalid("page run count"))
     ));
+}
+
+#[test]
+fn page_bodies_decode_to_their_run_form() {
+    let bytes = fixture();
+    let form = form(&bytes);
+    let wire = wire(&[&Encoded::new(&form, Frame::Pages).unwrap()]);
+    let mut input = &wire[..];
+    let mut r = Reader::new(&mut input, wire.len() as u64, 0, &limits()).unwrap();
+    let [descriptor] = r.descriptors::<1>().unwrap();
+    assert_eq!(descriptor.decoded(), bytes.len());
+    let mut out = vec![];
+    r.page_body(&descriptor, |runs| {
+        assert_eq!(runs.units() * UNIT as u64, bytes.len() as u64);
+        out.resize(
+            runs.encoded_len() as usize + runs.stored() as usize * UNIT,
+            0,
+        );
+        Ok(&mut out[..])
+    })
+    .unwrap();
+    r.finish().unwrap();
+    assert_eq!(out, form);
+    // A run form that is not one is refused before encoding.
+    assert!(Encoded::new(&form[..form.len() - 1], Frame::Pages).is_err());
+}
+
+/// Decode the one page body in `wire` to its run form under `limits`.
+fn page_form(wire: &[u8], limits: &DecodeLimits) -> Result<Vec<u8>> {
+    let mut input = wire;
+    let mut r = Reader::new(&mut input, wire.len() as u64, 0, limits)?;
+    let [descriptor] = r.descriptors::<1>()?;
+    let mut out = vec![];
+    r.page_body(&descriptor, |runs| {
+        out.resize(
+            runs.encoded_len() as usize + runs.stored() as usize * UNIT,
+            0,
+        );
+        Ok(&mut out[..])
+    })?;
+    r.finish()?;
+    Ok(out)
+}
+
+#[test]
+fn a_page_body_in_run_form_is_charged_its_run_list() {
+    // One stored unit: its run form is the 13-byte run list and the unit,
+    // 13 bytes more than the decoded length.
+    let form = form(&[0x6b; UNIT]);
+    let wire = wire(&[&Encoded::new(&form, Frame::Pages).unwrap()]);
+    let needed = 2 * UNIT as u64
+        + DECODER_SCRATCH
+        + std::mem::size_of::<(u8, u32)>() as u64
+        + (8 + RUN_BYTES);
+    let mut tight = DecodeLimits {
+        allocation_bytes: needed - 1,
+        ..limits()
+    };
+    assert!(matches!(
+        page_form(&wire, &tight),
+        Err(CodecError::Limit("allocation bytes"))
+    ));
+    tight.allocation_bytes = needed;
+    assert_eq!(page_form(&wire, &tight).unwrap(), form);
+}
+
+#[test]
+fn an_image_of_no_units_is_an_empty_body() {
+    let form = form(&[]);
+    assert_eq!(form, 0u64.to_le_bytes());
+    let empty = Encoded::new(&form, Frame::Pages).unwrap();
+    assert!(empty.is_empty());
+    let wire = wire(&[&empty]);
+    assert_eq!(page_form(&wire, &limits()).unwrap(), form);
+    let [decoded] = decode::<1>(&wire, &limits()).unwrap();
+    assert!(decoded.is_empty());
 }
 
 #[test]

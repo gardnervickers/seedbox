@@ -187,6 +187,20 @@ impl Memory {
     pub(super) fn tracked(&self) -> bool {
         self.dirty.borrow().is_some()
     }
+    /// Run `f`, returning also the pages it wrote. Recording is otherwise
+    /// unchanged: pages it wrote are still recorded on a tracked mapping.
+    pub(super) fn recording<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> (T, Vec<u32>) {
+        let previous = self.dirty.replace(Some(PageSet::new(self.pages())));
+        let result = f(self);
+        let written = self
+            .dirty
+            .replace(previous)
+            .map_or_else(Vec::new, |mut set| set.take());
+        for &page in &written {
+            self.mark_page(page as usize);
+        }
+        (result, written)
+    }
     /// Record a write to these bytes.
     pub(super) fn mark(&self, offset: usize, length: usize) {
         if length == 0 {
@@ -238,3 +252,6 @@ impl Drop for Memory {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
