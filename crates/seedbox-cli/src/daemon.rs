@@ -475,7 +475,7 @@ pub(super) fn shutdown(state: Option<PathBuf>) -> Result<u8> {
             let entry = entry?;
             if entry.file_name().to_string_lossy().starts_with("session-") {
                 return Err(Error::Setup(format!(
-                    "server stopped but session cleanup is incomplete: {}; the next startup will retry",
+                    "server stopped but session cleanup is incomplete: {}; the next startup removes it, with any checkpoint state and imported binaries it still holds",
                     entry.path().display()
                 )));
             }
