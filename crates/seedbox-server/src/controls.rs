@@ -67,31 +67,62 @@ fn drive(
         Err(TryLockError::WouldBlock) => return Ok(()),
         Err(TryLockError::Poisoned(_)) => return Err(Error::StorageFailed),
     };
-    drive_locked(manager, id, request, &mut worker)
+    drive_locked(manager, id, &mut worker, |worker| {
+        drive_worker(manager, id, request, worker)
+    })
 }
+
+/// How long one playback request keeps reading a worker that has not
+/// answered. Each read is one bounded transport attempt; a healthy worker's
+/// first reply can land just after one, and a client makes one request.
+const INSPECTION_WINDOW: Duration = Duration::from_secs(5);
 
 /// Sample a running simulation's worker now, waiting for its gate. The
 /// periodic driver samples each worker at most every 250 ms, so a run that
 /// has just started executing can have no playback observation yet; a
-/// playback request reads the worker instead of refusing.
+/// playback request reads the worker instead of refusing. A read that times
+/// out is retried, with the same wire request, until the window closes; the
+/// gate is released between attempts so pending mutations keep their turn.
 pub(crate) fn inspect_now(manager: &Manager, id: &SimulationId) -> Result<(), Error> {
-    let Some(worker) = manager.worker(id)? else {
-        return Ok(());
-    };
-    let mut worker = worker.lock().map_err(|_| Error::StorageFailed)?;
-    drive_locked(manager, id, None, &mut worker)
+    let started = std::time::Instant::now();
+    loop {
+        let Some(worker) = manager.worker(id)? else {
+            return Ok(());
+        };
+        let mut worker = worker.lock().map_err(|_| Error::StorageFailed)?;
+        // The periodic driver may have published while this waited for the gate.
+        let resource = manager.describe(id)?;
+        if resource.status.playback.is_some()
+            || resource.status.phase != seedbox_api::Phase::Running
+        {
+            return Ok(());
+        }
+        let missed = drive_locked(manager, id, &mut worker, |worker| {
+            sample(manager, id, worker)
+        })?;
+        if !missed {
+            return Ok(());
+        }
+        #[cfg(test)]
+        worker.report_missed_inspection();
+        if started.elapsed() >= INSPECTION_WINDOW {
+            return Ok(());
+        }
+    }
 }
 
-fn drive_locked(
+/// Run one step on a live worker. A protocol failure is recorded, cancels the
+/// simulation and retires the worker; the step then yields its default.
+fn drive_locked<T: Default>(
     manager: &Manager,
     id: &SimulationId,
-    request: Option<ControlRequest>,
     worker: &mut crate::worker::Worker,
-) -> Result<(), Error> {
+    step: impl FnOnce(&mut crate::worker::Worker) -> Result<T, Error>,
+) -> Result<T, Error> {
     if worker.is_retired() {
-        return Ok(());
+        return Ok(T::default());
     }
-    match drive_worker(manager, id, request, worker) {
+    match step(worker) {
         Err(Error::WorkerControl(message)) => {
             #[cfg(test)]
             worker.await_failure_publication();
@@ -99,10 +130,28 @@ fn drive_locked(
             // deletion cannot retire this connection and overtake the error.
             manager.record_worker_control_failure(id, message)?;
             worker.retire();
-            Ok(())
+            Ok(T::default())
         }
         result => result,
     }
+}
+
+/// Read the worker's status once and publish it. Returns whether the read
+/// timed out, leaving its wire request pending for the next attempt.
+fn sample(
+    manager: &Manager,
+    id: &SimulationId,
+    worker: &mut crate::worker::Worker,
+) -> Result<bool, Error> {
+    match worker.inspect() {
+        Ok(status) => manager.observe_playback(id, status)?,
+        Err(error @ (ClientError::Protocol(_) | ClientError::Exhausted)) => {
+            return Err(Error::WorkerControl(error.to_string()));
+        }
+        Err(ClientError::Timeout { .. }) => return Ok(true),
+        Err(_) => {}
+    }
+    Ok(false)
 }
 
 fn drive_worker(
@@ -112,14 +161,7 @@ fn drive_worker(
     worker: &mut crate::worker::Worker,
 ) -> Result<(), Error> {
     let Some(request) = request else {
-        match worker.inspect() {
-            Ok(status) => manager.observe_playback(id, status)?,
-            Err(error @ (ClientError::Protocol(_) | ClientError::Exhausted)) => {
-                return Err(Error::WorkerControl(error.to_string()));
-            }
-            Err(_) => {}
-        }
-        return Ok(());
+        return sample(manager, id, worker).map(|_| ());
     };
     let result = worker.apply(&request);
     let receipt = match result {

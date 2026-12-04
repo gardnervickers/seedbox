@@ -515,6 +515,21 @@ async fn playback(
             crate::controls::inspect_now(&state.manager, &id)?;
             resource = state.manager.describe(&id)?;
         }
+        if resource.status.playback.is_none()
+            && resource.status.phase == seedbox_api::Phase::Running
+        {
+            // A failed read of the worker cancelled the simulation; say so
+            // rather than inviting a retry of a worker that is gone.
+            if let Some(seedbox_api::ExecutionTermination::Error { message }) =
+                &resource.status.termination
+            {
+                return Err(HttpError::new(
+                    StatusCode::CONFLICT,
+                    ErrorCode::Conflict,
+                    message.clone(),
+                ));
+            }
+        }
         resource.status.playback.map(Json).ok_or_else(|| {
             HttpError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -880,29 +895,113 @@ mod tests {
         assert_eq!(error.status, StatusCode::CONFLICT);
     }
 
+    /// The playback handler with no control driver running, so only a
+    /// request's own inspection can read the worker.
+    struct Fixture {
+        guard: seedbox_test_time::HangGuard,
+        directory: tempfile::TempDir,
+        manager: Arc<Manager>,
+        state: ApiState,
+        id: SimulationId,
+        cancellation: seedbox_application::execution::CancellationToken,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let guard = seedbox_test_time::HangGuard::new(
+                "the fake worker answers a playback request's inspection",
+                std::time::Duration::from_secs(60),
+            );
+            let manager = Arc::new(Manager::new(crate::catalogue::Catalogue::in_memory()));
+            let (id, cancellation) = crate::controls::tests::running(&manager, name);
+            let (submissions, _queue) = mpsc::channel(1);
+            let state = ApiState::new(manager.clone(), submissions);
+            Self {
+                guard,
+                directory: tempfile::tempdir().unwrap(),
+                manager,
+                state,
+                id,
+                cancellation,
+            }
+        }
+
+        async fn request(&self) -> Result<Json<seedbox_api::PlaybackObservation>, HttpError> {
+            playback(State(self.state.clone()), Ok(Path(self.id.clone()))).await
+        }
+
+        async fn observe(&self) -> seedbox_api::PlaybackObservation {
+            match self.request().await {
+                Ok(Json(observation)) => observation,
+                Err(error) => panic!(
+                    "playback refused: {}: {}",
+                    error.status, error.error.message
+                ),
+            }
+        }
+
+        /// Attach a fake worker that answers each status request it receives
+        /// with `answer`'s bytes, or drops it when `answer` returns `None`.
+        fn worker(
+            &self,
+            name: &str,
+            mut answer: impl FnMut(u64) -> Option<Vec<u8>> + Send + 'static,
+        ) -> FakeWorker {
+            use crate::controls::tests::{attach, receive};
+            use seedbox_engine_protocol::host_control::{Request, MAX_DATAGRAM};
+            let (socket, _) = attach(&self.manager, self.directory.path(), &self.id, name);
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread = {
+                let (guard, stop) = (self.guard.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut buffer = [0; MAX_DATAGRAM + 1];
+                    while let Some((count, from)) = receive(&guard, &socket, &stop, &mut buffer) {
+                        let request: Request = serde_json::from_slice(&buffer[..count]).unwrap();
+                        if let Some(bytes) = answer(request.id) {
+                            socket.send_to(&bytes, from.as_pathname().unwrap()).unwrap();
+                        }
+                    }
+                })
+            };
+            FakeWorker { stop, thread }
+        }
+    }
+
+    struct FakeWorker {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl FakeWorker {
+        fn finish(self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            self.thread.join().unwrap();
+        }
+    }
+
+    const POSITION: seedbox_engine_protocol::host_control::BoundaryPosition =
+        seedbox_engine_protocol::host_control::BoundaryPosition {
+            boundary_index: 3,
+            completed_rounds: 2,
+            simulated_time_ns: 46_163_409_078,
+        };
+
+    fn answer(id: u64) -> Vec<u8> {
+        serde_json::to_vec(&seedbox_engine_protocol::host_control::Reply {
+            position: POSITION,
+            ..crate::controls::tests::reply(id)
+        })
+        .unwrap()
+    }
+
     /// A playback request for a running simulation that the periodic driver
-    /// has not sampled reads the worker itself. No control driver runs here,
-    /// so only the request's own inspection can produce the observation.
+    /// has not sampled reads the worker itself.
     #[tokio::test]
     async fn playback_request_reads_a_running_worker_with_no_sample() {
-        use crate::controls::tests::{attach, receive, reply, running};
-        use seedbox_engine_protocol::host_control::{
-            BoundaryPosition, Reply, Request, MAX_DATAGRAM,
-        };
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let guard = seedbox_test_time::HangGuard::new(
-            "the fake worker answers a playback request's inspection",
-            std::time::Duration::from_secs(60),
-        );
-        let directory = tempfile::tempdir().unwrap();
-        let manager = Arc::new(Manager::new(crate::catalogue::Catalogue::in_memory()));
-        let (id, _cancellation) = running(&manager, "fresh");
-        let (submissions, _queue) = mpsc::channel(1);
-        let state = ApiState::new(manager.clone(), submissions);
-        let request = || playback(State(state.clone()), Ok(Path(id.clone())));
+        let fixture = Fixture::new("fresh");
 
         // With no worker attached there is nothing to read: still refused.
-        let Err(refused) = request().await else {
+        let Err(refused) = fixture.request().await else {
             panic!("an unattached worker produced a playback observation");
         };
         assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -911,41 +1010,67 @@ mod tests {
             "worker has not published a playback observation yet"
         );
 
-        let (socket, _) = attach(&manager, directory.path(), &id, "fresh");
-        let position = BoundaryPosition {
-            boundary_index: 3,
-            completed_rounds: 2,
-            simulated_time_ns: 46_163_409_078,
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-        let peer = {
-            let (guard, stop) = (guard.clone(), stop.clone());
-            std::thread::spawn(move || {
-                let mut buffer = [0; MAX_DATAGRAM + 1];
-                while let Some((count, from)) = receive(&guard, &socket, &stop, &mut buffer) {
-                    let request: Request = serde_json::from_slice(&buffer[..count]).unwrap();
-                    let bytes = serde_json::to_vec(&Reply {
-                        position,
-                        ..reply(request.id)
-                    })
-                    .unwrap();
-                    socket.send_to(&bytes, from.as_pathname().unwrap()).unwrap();
+        let worker = fixture.worker("fresh", |id| Some(answer(id)));
+        let observation = fixture.observe().await;
+        assert_eq!(observation.state.position, POSITION);
+        assert!(observation.state.application_ready);
+        worker.finish();
+    }
+
+    /// A worker's first reply can land after the request's first read has
+    /// timed out. The same request keeps reading and returns that reply.
+    #[tokio::test]
+    async fn one_playback_request_returns_a_reply_that_missed_its_first_read() {
+        let fixture = Fixture::new("delayed");
+        let (missed, misses) = std::sync::mpsc::channel();
+        let answered_after_miss = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Drop every status request until the handler reports a read that
+        // timed out, then answer.
+        let worker = {
+            let answered_after_miss = answered_after_miss.clone();
+            fixture.worker("delayed", move |id| {
+                if !answered_after_miss.load(std::sync::atomic::Ordering::Acquire) {
+                    misses.try_recv().ok()?;
+                    answered_after_miss.store(true, std::sync::atomic::Ordering::Release);
                 }
+                Some(answer(id))
             })
         };
-        // An inspection waits one bounded attempt for the reply. On a loaded
-        // host the reply can miss it; the next request resolves the same
-        // retained status request.
-        let observation = loop {
-            guard.remaining().unwrap();
-            match request().await {
-                Ok(Json(observation)) => break observation,
-                Err(error) => assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE),
-            }
+        fixture
+            .manager
+            .worker(&fixture.id)
+            .unwrap()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .observe_missed_inspections(missed);
+
+        let observation = fixture.observe().await;
+        assert_eq!(observation.state.position, POSITION);
+        assert!(answered_after_miss.load(std::sync::atomic::Ordering::Acquire));
+        worker.finish();
+    }
+
+    /// A malformed reply to a request's own read cancels the simulation, and
+    /// that request reports the failure instead of asking for a retry.
+    #[tokio::test]
+    async fn playback_request_reports_a_worker_that_failed_its_read() {
+        let fixture = Fixture::new("broken");
+        let worker = fixture.worker("broken", |_| Some(b"malformed reply".to_vec()));
+
+        let Err(error) = fixture.request().await else {
+            panic!("a malformed reply produced a playback observation");
         };
-        assert_eq!(observation.state.position, position);
-        assert!(observation.state.application_ready);
-        stop.store(true, Ordering::Release);
-        peer.join().unwrap();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert!(
+            error
+                .error
+                .message
+                .starts_with("worker control: invalid worker control reply:"),
+            "{}",
+            error.error.message
+        );
+        assert!(fixture.cancellation.is_cancelled());
+        worker.finish();
     }
 }
