@@ -407,6 +407,8 @@ fn segments_unpack_to_the_single_archive_tree() {
     }
 }
 
+/// So one view's image segment differs between runtimes: nothing may reuse
+/// it by view alone.
 #[test]
 fn a_view_without_seedbox_takes_the_runtimes_own() {
     let boot = bootstrap(vec![]);
