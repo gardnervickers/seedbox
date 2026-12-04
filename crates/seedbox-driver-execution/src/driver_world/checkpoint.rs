@@ -107,7 +107,7 @@ where
             return Err(integrity("Driver checkpoint identity already published"));
         }
         let staging = tempfile::Builder::new()
-            .prefix(&format!("checkpoint-{request_id}-bodies-"))
+            .prefix(&seedbox_artifacts::checkpoint::bodies_prefix(request_id))
             .tempdir_in(&output)?;
         let final_dir = staging.path().to_path_buf();
         // Publish exactly once before native capture. A failed publisher has lost

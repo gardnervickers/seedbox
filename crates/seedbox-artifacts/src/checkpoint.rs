@@ -6,7 +6,7 @@ use seedbox_engine_protocol::driver_world::Program;
 use seedbox_spec::definition::Start;
 
 mod capture;
-pub use capture::{capture_start, capture_start_observed};
+pub use capture::{bodies_prefix, capture_start, capture_start_observed, is_bodies_directory};
 
 /// Validate a checkpoint's captured input cursor without a backend.
 pub fn validate(start: &Start) -> Result<()> {

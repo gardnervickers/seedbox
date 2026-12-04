@@ -404,17 +404,18 @@ impl ContentStore {
     ) -> Result<()> {
         progress(0)?;
         let mut file = fs::File::open(path)?;
-        let before = Stamp::of(&file)?;
-        if length.is_some_and(|length| before.len != length) {
-            return Err(Error::Integrity(format!(
-                "{}: length differs from its recorded length",
-                path.display()
-            )));
+        if let Some(length) = length {
+            if file.metadata()?.len() != length {
+                return Err(Error::Integrity(format!(
+                    "{}: length differs from its recorded length",
+                    path.display()
+                )));
+            }
         }
         let staged = self.stage_observed(&mut file, true, true, progress)?;
         // Checked on the bytes copied, so a file that changes meanwhile is
         // refused rather than named.
-        if staged.digest != *expected || Stamp::of(&file)? != before {
+        if staged.digest != *expected {
             return Err(Error::Integrity(format!(
                 "{}: content differs from its recorded digest",
                 path.display()
