@@ -376,6 +376,11 @@ impl Snapshot {
         let bodies = r.descriptors::<6>()?;
         let [kernel_len, initrd_len, ram_len, native_overlay_len, client_len, base_len] =
             bodies.map(|body| body.decoded());
+        // The boot loads both into guest RAM, so together they cannot exceed
+        // it. Refuse before reserving their bytes.
+        if sum(&[kernel_len as u64, initrd_len as u64])? > capture.memory_bytes {
+            return Err(invalid("kernel and initrd exceed guest memory"));
+        }
         let expected_ram = if capture.live {
             sum(&[PAGE, capture.memory_bytes])?
         } else {
