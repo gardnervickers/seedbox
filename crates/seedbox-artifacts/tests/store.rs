@@ -382,6 +382,19 @@ fn an_intact_executable_another_process_left_is_kept_and_other_bytes_replaced() 
         path
     );
     assert_eq!((inode(&path), mode(&path)), (kept, 0o500));
+    // An intact copy at a mode other than the one published is replaced,
+    // at the published mode.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let fresh = ContentStore::new(directory.path().join("store"));
+    assert_eq!(
+        fresh.materialize_executable(&digest, &shared).unwrap(),
+        path
+    );
+    assert_ne!(inode(&path), kept);
+    assert_eq!(
+        (fs::read(&path).unwrap(), mode(&path)),
+        (bytes.to_vec(), 0o500)
+    );
     // Other bytes under the name are replaced by the retained bytes.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(&path, b"#!/bin/sh\nexit 1\n").unwrap();

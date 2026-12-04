@@ -711,9 +711,9 @@ impl ContentStore {
     /// would not.
     ///
     /// A file this process did not materialize, such as one an earlier
-    /// server left in a directory that outlives it, is kept when it is
-    /// executable and its bytes hash to `digest`; otherwise a fresh copy
-    /// replaces it.
+    /// server left in a directory that outlives it, is kept when it is a
+    /// regular file with mode 0o500, as published here, and its bytes hash
+    /// to `digest`; otherwise a fresh copy replaces it.
     pub fn materialize_executable(
         &self,
         digest: &ContentDigest,
@@ -747,14 +747,16 @@ impl ContentStore {
         Ok(path)
     }
 
-    /// The stamp of the file at `path`, if its owner may execute it and its
-    /// bytes hash to `digest` without changing while they were hashed. The
-    /// mode matters because `materialize` publishes the same name
-    /// unexecutable (0o600) in a directory it shares with this.
+    /// The stamp of the file at `path`, if it is a regular file with exactly
+    /// the mode `materialize_executable` publishes (0o500) and its bytes hash
+    /// to `digest` without changing while they were hashed. Any other mode
+    /// is replaced: `materialize` publishes the same name unexecutable
+    /// (0o600) in a directory it shares with this, and a writable copy is
+    /// not one this wrote.
     fn intact_executable(digest: &ContentDigest, path: &Path) -> Option<Stamp> {
         let mut file = fs::File::open(path).ok()?;
         let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o100 == 0 {
+        if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o500 {
             return None;
         }
         let before = Stamp::of_metadata(&metadata);
