@@ -303,8 +303,9 @@ impl ContentStore {
         })
     }
 
-    /// Name a staged object. An object already present is verified instead;
-    /// never repair corruption implicitly.
+    /// Name a staged object. A durable object already present is verified
+    /// instead, never repaired; an unsynced one that fails verification (a
+    /// host crash can leave it short) is replaced by the staged bytes.
     pub(crate) fn publish(&self, staged: Staged) -> Result<ContentDigest> {
         self.publish_observed(staged, &mut |_| Ok(()))
     }
@@ -350,14 +351,17 @@ impl ContentStore {
             objects.insert(digest.clone());
         }
         drop(objects);
-        // A new object is the file this call just hashed while writing it:
+        // A new object holds the bytes that were hashed as they were staged:
         // trust it, as long as only the rename changed it (its ctime), rather
-        // than reading it back. Verify an existing entry; never repair
-        // corruption implicitly.
-        if published {
+        // than reading it back. Only when it is the file reads are served
+        // from: an evidence object shadowed by a cache one is verified through
+        // the cache one. Verify an existing entry; never repair corruption
+        // implicitly.
+        if published && path == self.object_path(&digest) {
             let named = Stamp::of_metadata(&fs::metadata(&path)?);
             if named.same_unmodified_file(&stamp) {
                 self.lock().insert(digest.clone(), named);
+                progress(0)?;
                 return Ok(digest);
             }
         }
@@ -383,23 +387,14 @@ impl ContentStore {
         path: &Path,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
-        self.put_file_with(path, false, progress)
+        self.put_file_with(path, progress)
     }
 
-    /// `put_file_observed` for an object that belongs to a resource
-    /// (`put_reader_owned`).
-    pub fn put_file_owned_observed(
-        &self,
-        path: &Path,
-        progress: &mut impl FnMut(u64) -> io::Result<()>,
-    ) -> Result<ContentDigest> {
-        self.put_file_with(path, true, progress)
-    }
-
-    /// `put_file_owned_observed` for a file another process named: it must
-    /// have `length` bytes, when given, and hash to `expected`, both checked
-    /// before anything is published. Its bytes are read once, hashed as they
-    /// are copied into the store; an object already there is verified instead.
+    /// `put_file_observed` for a file another process named, as an object that
+    /// belongs to a resource (`put_reader_owned`): it must have `length` bytes,
+    /// when given, and hash to `expected`. Its bytes are read once, hashed as
+    /// they are copied into the store, and checked before anything is
+    /// published; an object already there is verified instead.
     pub fn put_file_owned_named(
         &self,
         path: &Path,
@@ -409,17 +404,18 @@ impl ContentStore {
     ) -> Result<()> {
         progress(0)?;
         let mut file = fs::File::open(path)?;
-        let before = Stamp::of(&file)?;
-        if length.is_some_and(|length| before.len != length) {
-            return Err(Error::Integrity(format!(
-                "{}: length differs from its recorded length",
-                path.display()
-            )));
+        if let Some(length) = length {
+            if file.metadata()?.len() != length {
+                return Err(Error::Integrity(format!(
+                    "{}: length differs from its recorded length",
+                    path.display()
+                )));
+            }
         }
         let staged = self.stage_observed(&mut file, true, true, progress)?;
         // Checked on the bytes copied, so a file that changes meanwhile is
         // refused rather than named.
-        if staged.digest != *expected || Stamp::of(&file)? != before {
+        if staged.digest != *expected {
             return Err(Error::Integrity(format!(
                 "{}: content differs from its recorded digest",
                 path.display()
@@ -429,23 +425,67 @@ impl ContentStore {
         Ok(())
     }
 
+    /// `put_file_observed` for a file the caller already opened, hashed and
+    /// copied from its start through this descriptor, so a caller can check
+    /// the file it hashed kept its identity.
+    pub fn put_open_file_observed(
+        &self,
+        file: &mut fs::File,
+        progress: &mut impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<ContentDigest> {
+        progress(0)?;
+        file.seek(io::SeekFrom::Start(0))?;
+        self.put_opened(file, progress)
+    }
+
+    /// Reuse the cache object `digest` as an ordinary put of the same bytes
+    /// would, without reading those bytes from their source. If the cache
+    /// holds it (a session evidence copy does not count), it stops being
+    /// owned, is verified, and this returns true; a corrupt object is an
+    /// integrity error. If the cache lacks it, this returns false and the
+    /// caller puts the bytes.
+    pub fn reuse_cached(&self, digest: &ContentDigest) -> Result<bool> {
+        let existing = {
+            // Looking the object up and adopting it are one step against
+            // owned publication and reclamation.
+            let mut objects = self.owned_lock();
+            let existing = fs::File::open(self.path(digest));
+            if existing.is_ok() {
+                Self::adopt(objects.as_mut(), digest);
+            }
+            existing
+        };
+        let Ok(existing) = existing else {
+            return Ok(false);
+        };
+        if self.trusted(digest, &existing)?.is_none() {
+            self.verify(digest)?;
+        }
+        Ok(true)
+    }
+
     fn put_file_with(
         &self,
         path: &Path,
-        owned: bool,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
         progress(0)?;
         let mut file = fs::File::open(path)?;
+        self.put_opened(&mut file, progress)
+    }
+
+    fn put_opened(
+        &self,
+        file: &mut fs::File,
+        progress: &mut impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<ContentDigest> {
         // External files can be rewritten or have their inode reused without
         // changing a coarse filesystem timestamp. Read their bytes each time.
-        let digest = transfer_observed(&mut file, &mut io::sink(), progress)?;
+        let digest = transfer_observed(file, &mut io::sink(), progress)?;
         progress(0)?;
         let existing = {
             let mut objects = self.owned_lock();
-            if !owned {
-                Self::adopt(objects.as_mut(), &digest);
-            }
+            Self::adopt(objects.as_mut(), &digest);
             fs::File::open(self.path(&digest))
         };
         if let Ok(existing) = existing {
@@ -456,7 +496,7 @@ impl ContentStore {
             return Ok(digest);
         }
         file.seek(io::SeekFrom::Start(0))?;
-        self.put_reader_observed(&mut file, true, owned, progress)
+        self.put_reader_observed(file, true, false, progress)
     }
 
     /// The object a named record points at, if the record exists and is
@@ -522,16 +562,18 @@ impl ContentStore {
         fs::File::open(self.object_path(digest)).context(Error::Integrity, digest.hex())
     }
 
-    /// Whether the store holds an object with this digest. Only its absence
-    /// is `false`; any other failure to look is an error.
-    pub fn holds(&self, digest: &ContentDigest) -> Result<bool> {
-        match fs::symlink_metadata(self.object_path(digest)) {
-            Ok(metadata) if metadata.is_file() => Ok(true),
+    /// The length of the cache object with this digest, if the cache holds
+    /// one. Session evidence does not count: an object only there is not kept
+    /// past the session. Only absence is `None`; any other failure to look is
+    /// an error.
+    pub fn cached_length(&self, digest: &ContentDigest) -> Result<Option<u64>> {
+        match fs::symlink_metadata(self.path(digest)) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
             Ok(_) => Err(Error::Integrity(format!(
                 "{}: object is not a regular file",
                 digest.hex()
             ))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
@@ -716,9 +758,9 @@ impl ContentStore {
     }
 
     /// Remove each file in `directory`, a directory given to
-    /// `materialize_executable`, that is not the copy of an object this store
-    /// holds: the copy of a reclaimed object, or a temporary copy a killed
-    /// process left. Call it only while no execution can use `directory`.
+    /// `materialize_executable`, that is not the copy of an object the cache
+    /// holds (session evidence does not count): the copy of a reclaimed
+    /// object, or a temporary copy a killed process left. Call it only while no execution can use `directory`.
     pub fn remove_unheld_executables(&self, directory: &Path) -> Result<()> {
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
@@ -733,7 +775,7 @@ impl ContentStore {
                 .and_then(|name| name.to_str())
                 .and_then(|name| ContentDigest::try_from(name.to_owned()).ok());
             if let Some(digest) = digest {
-                if self.holds(&digest)? {
+                if self.cached_length(&digest)?.is_some() {
                     continue;
                 }
             }

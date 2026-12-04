@@ -571,6 +571,15 @@ fn retain_logs(
         .map(|entry| entry.map(|e| e.path()))
         .collect::<std::io::Result<BTreeSet<_>>>()?;
     for path in entries {
+        // A checkpoint's bodies are not logs: a fetch retains them as owned
+        // objects and then removes them, possibly while this walk runs.
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(seedbox_artifacts::checkpoint::is_bodies_directory)
+        {
+            continue;
+        }
         let kind = fs::symlink_metadata(&path)?.file_type();
         if kind.is_dir() {
             retain_logs(base, &path, store, record, retained_bytes)?;

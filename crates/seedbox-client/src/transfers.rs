@@ -64,17 +64,15 @@ impl Client {
                 &format!("/v1/simulations/{id}/checkpoints/{checkpoint}/bundle"),
             )
             .query(&BundleTransferQuery { max_bytes });
-        cancellable(&cancelled, async {
-            let response = request.send().await?;
-            self.binary(
-                response,
-                output,
-                max_bytes,
-                seedbox_api::CHECKPOINT_CONTENT_TYPE,
-                None,
-            )
-            .await
-        })
+        let response = cancellable(&cancelled, async { Ok(request.send().await?) }).await?;
+        self.binary(
+            response,
+            output,
+            max_bytes,
+            seedbox_api::CHECKPOINT_CONTENT_TYPE,
+            None,
+            &cancelled,
+        )
         .await
     }
 
@@ -146,13 +144,7 @@ impl Client {
     ) -> Result<T, Error> {
         use futures_util::TryStreamExt;
         use http_body_util::BodyExt;
-        let socket = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::UnixStream::connect(&self.socket),
-        )
-        .await
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-        widen_send_buffer(&socket);
+        let socket = connect(&self.socket).await?;
         let failed = |e: hyper::Error| Error::Binary(e.to_string());
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket))
@@ -174,23 +166,24 @@ impl Client {
             let mut bytes = Vec::new();
             while let Some(frame) = body.frame().await {
                 if let Ok(chunk) = frame.map_err(failed)?.into_data() {
-                    if chunk.len() > super::RESPONSE_LIMIT - bytes.len() {
-                        return Err(Error::ResponseTooLarge);
-                    }
-                    bytes.extend_from_slice(&chunk);
+                    super::append_response(&mut bytes, &chunk)?;
                 }
             }
             super::document(success, &bytes)
         };
         // The connection is driven here, so dropping this future (a
-        // cancelled transfer) closes it.
+        // cancelled transfer) closes it. The exchange decides the result: a
+        // connection that ends in the same poll that delivered the response
+        // (a reply with `Connection: close`, or an early rejection whose
+        // upload then fails to send) has left it in the exchange's channel,
+        // and one that ended without a response fails the exchange.
+        tokio::pin!(exchange, connection);
         tokio::select! {
-            result = exchange => result,
-            closed = connection => Err(Error::Binary(match closed {
-                Ok(()) => "connection closed before the response".into(),
-                Err(error) => error.to_string(),
-            })),
+            biased;
+            result = &mut exchange => return result,
+            _ = &mut connection => {}
         }
+        exchange.await
     }
 
     pub async fn diagnostics(
@@ -215,36 +208,35 @@ impl Client {
         cancelled: impl Fn() -> bool,
     ) -> Result<u64, Error> {
         validate_limit(max_bytes)?;
-        cancellable(&cancelled, async {
-            let response = self
-                .request(
-                    Method::GET,
-                    &format!("/v1/simulations/{id}/diagnostics/file"),
-                )
-                .query(&seedbox_api::DiagnosticFileQuery {
-                    name: file.name.clone(),
-                    max_bytes,
-                })
-                .send()
-                .await?;
-            if response.status().is_success() && response.content_length() != Some(file.size_bytes)
-            {
-                return Err(Error::Binary(
-                    "diagnostic size differs from metadata".into(),
-                ));
-            }
-            self.binary(
-                response,
-                output,
-                max_bytes,
-                "application/octet-stream",
-                Some(&file.sha256),
+        let request = self
+            .request(
+                Method::GET,
+                &format!("/v1/simulations/{id}/diagnostics/file"),
             )
-            .await
-        })
+            .query(&seedbox_api::DiagnosticFileQuery {
+                name: file.name.clone(),
+                max_bytes,
+            });
+        let response = cancellable(&cancelled, async { Ok(request.send().await?) }).await?;
+        if response.status().is_success() && response.content_length() != Some(file.size_bytes) {
+            return Err(Error::Binary(
+                "diagnostic size differs from metadata".into(),
+            ));
+        }
+        self.binary(
+            response,
+            output,
+            max_bytes,
+            "application/octet-stream",
+            Some(&file.sha256),
+            &cancelled,
+        )
         .await
     }
 
+    /// Receive a binary response into `output`. Cancellation is checked here,
+    /// not around the call, so a block write in flight on `output`'s
+    /// duplicate descriptor has ended before this returns.
     async fn binary(
         &self,
         mut response: reqwest::Response,
@@ -252,10 +244,14 @@ impl Client {
         max_bytes: u64,
         content_type: &str,
         digest: Option<&str>,
+        cancelled: &impl Fn() -> bool,
     ) -> Result<u64, Error> {
         if !response.status().is_success() {
-            let _: Simulation = self.decode(response).await?;
-            return Err(Error::Binary("unexpected successful error response".into()));
+            return cancellable(cancelled, async {
+                let _: Simulation = self.decode(response).await?;
+                Err(Error::Binary("unexpected successful error response".into()))
+            })
+            .await;
         }
         if response
             .headers()
@@ -298,8 +294,8 @@ impl Client {
         }
         let mut hash = Sha256::new();
         let mut total = 0;
-        let mut blocks = Blocks::new(output).await?;
-        let received = async {
+        let mut blocks = Blocks::new(output, length).await?;
+        let received = cancellable(cancelled, async {
             while let Some(bytes) = response.chunk().await? {
                 total += bytes.len() as u64;
                 if total > max_bytes || total > length {
@@ -313,7 +309,7 @@ impl Client {
                 blocks.write(&bytes).await?;
             }
             Ok(())
-        }
+        })
         .await;
         if let Err(error) = received {
             let _ = blocks.written().await;
@@ -333,11 +329,27 @@ impl Client {
 /// macOS gives a Unix stream socket 8 KiB buffers, and a sender has at most
 /// its send buffer in flight: an upload would cross in 8 KiB pieces. Raise it;
 /// a host limit below this size keeps that limit.
+/// Connect to the server's socket for an upload, with its send buffer raised.
+async fn connect(socket: &std::path::Path) -> Result<tokio::net::UnixStream, Error> {
+    let connecting =
+        |e: std::io::Error| Error::Binary(format!("connecting to {}: {e}", socket.display()));
+    let socket = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::UnixStream::connect(socket),
+    )
+    .await
+    .map_err(|_| connecting(std::io::ErrorKind::TimedOut.into()))?
+    .map_err(connecting)?;
+    widen_send_buffer(&socket);
+    Ok(socket)
+}
+
 fn widen_send_buffer(socket: &tokio::net::UnixStream) {
     use std::os::fd::AsRawFd;
     const SIZE: libc::c_int = 4 * 1024 * 1024;
-    // SAFETY: an open socket, and an option value of the size given. A refusal
-    // leaves the default buffer, which only costs speed.
+    // SAFETY: an open socket, and an option value of the size given. Linux
+    // clamps a larger request to its host limit; macOS refuses one and keeps
+    // the default. Either only costs speed.
     unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
@@ -355,39 +367,52 @@ fn widen_send_buffer(socket: &tokio::net::UnixStream) {
 struct Blocks {
     file: std::sync::Arc<std::fs::File>,
     block: Vec<u8>,
+    /// The block being written. It stays here until its write has ended, so
+    /// a wait for it that is dropped (cancellation) leaves it to the next.
     writing: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
 }
 
 const BLOCK: usize = 4 * 1024 * 1024;
 
 impl Blocks {
-    /// Writes go through a duplicate descriptor, which shares `output`'s offset.
-    async fn new(output: &tokio::fs::File) -> Result<Self, Error> {
+    /// Writes go through a duplicate descriptor, which shares `output`'s
+    /// offset. A response of `length` bytes needs no larger buffer.
+    async fn new(output: &tokio::fs::File, length: u64) -> Result<Self, Error> {
         Ok(Self {
             file: std::sync::Arc::new(output.try_clone().await?.into_std().await),
-            block: Vec::with_capacity(BLOCK),
+            block: Vec::with_capacity(BLOCK.min(usize::try_from(length).unwrap_or(BLOCK))),
             writing: None,
         })
     }
 
-    async fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.block.extend_from_slice(bytes);
-        if self.block.len() >= BLOCK {
-            self.submit().await?;
+    async fn write(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
+        while !bytes.is_empty() {
+            if self.block.capacity() == 0 {
+                self.block.reserve_exact(BLOCK);
+            }
+            // Fill the block exactly, so it never outgrows its buffer.
+            let take = bytes.len().min(BLOCK - self.block.len());
+            self.block.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.block.len() == BLOCK {
+                self.submit().await?;
+            }
         }
         Ok(())
     }
 
-    /// Wait for the block in flight; its buffer comes back for reuse.
-    async fn written(&mut self) -> Result<Vec<u8>, Error> {
-        match self.writing.take() {
-            Some(writing) => Ok(writing.await.map_err(std::io::Error::other)??),
-            None => Ok(Vec::with_capacity(BLOCK)),
-        }
+    /// Wait for the block in flight, if any; its buffer comes back for reuse.
+    async fn written(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        let Some(writing) = self.writing.as_mut() else {
+            return Ok(None);
+        };
+        let result = writing.await;
+        self.writing = None;
+        Ok(Some(result.map_err(std::io::Error::other)??))
     }
 
     async fn submit(&mut self) -> Result<(), Error> {
-        let spare = self.written().await?;
+        let spare = self.written().await?.unwrap_or_default();
         let mut block = std::mem::replace(&mut self.block, spare);
         let file = self.file.clone();
         self.writing = Some(tokio::task::spawn_blocking(move || {
@@ -498,11 +523,15 @@ mod tests {
     #[tokio::test]
     async fn downloads_larger_than_a_block_arrive_whole_and_short_ones_are_refused() {
         let body: Vec<u8> = (0..2 * BLOCK + 3).map(|i| (i % 251) as u8).collect();
-        for sent in [body.len(), BLOCK + 1] {
+        for (body, sent) in [
+            (&body[..], body.len()),
+            (&body[..2 * BLOCK], 2 * BLOCK),
+            (&body[..], BLOCK + 1),
+        ] {
             let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
             let socket = root.path().join("api.sock");
             let listener = UnixListener::bind(&socket).unwrap();
-            let bytes = body.clone();
+            let bytes = body.to_vec();
             let thread = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 headers(&mut stream);
@@ -552,9 +581,14 @@ mod tests {
             assert_eq!(result, 0);
             size
         };
-        let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
-        let before = send_buffer(&socket);
-        widen_send_buffer(&socket);
+        let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let path = root.path().join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (default, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let before = send_buffer(&default);
+        // The socket an upload is sent from, as `post_stream` connects it.
+        let socket = connect(&path).await.unwrap();
+        let _accepted = listener.accept().await.unwrap();
         let after = send_buffer(&socket);
         // macOS honours the size; Linux doubles it and caps it at wmem_max.
         if cfg!(target_os = "macos") {
@@ -562,6 +596,129 @@ mod tests {
         } else {
             assert!(after >= before, "{before} -> {after}");
         }
+        // A failed connect names the server's socket, not a transfer file.
+        drop(listener);
+        let error = connect(&root.path().join("absent.sock")).await.unwrap_err();
+        assert!(error.to_string().contains("absent.sock"), "{error}");
+    }
+
+    /// A reply to a fully read upload is the result even when the server then
+    /// closes the connection, as a shutting-down server does: a rejection
+    /// stays a rejection and an acceptance stays an acceptance.
+    #[tokio::test]
+    async fn an_upload_reply_followed_by_a_closed_connection_is_the_result() {
+        let rejection = r#"{"code":"unavailable","message":"server shutting down"}"#;
+        let accepted = r#"{"restored":true}"#;
+        for (status, body, close) in [
+            ("503 Service Unavailable", rejection, true),
+            ("400 Bad Request", rejection, false),
+            ("200 OK", accepted, true),
+            ("200 OK", accepted, false),
+        ] {
+            let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+            let socket = root.path().join("api.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let thread = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(headers(&mut stream), 5);
+                let close = if close { "Connection: close\r\n" } else { "" };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{close}Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                // Then the stream is dropped.
+            });
+            let mut file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+            file.write_all(b"hello").await.unwrap();
+            let result = Client::connect_to(&socket)
+                .unwrap()
+                .upload_bundle::<serde_json::Value>(
+                    file,
+                    10,
+                    || false,
+                    "/v1/checkpoint-bundles",
+                    CHECKPOINT_CONTENT_TYPE,
+                )
+                .await;
+            thread.join().unwrap();
+            if status.starts_with("200") {
+                assert_eq!(result.unwrap(), serde_json::json!({"restored": true}));
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(
+                        &error,
+                        Error::Rejected { message, .. } if message == "server shutting down"
+                    ),
+                    "{status}: {error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_wait_leaves_the_block_write_to_the_next() {
+        // A socket with nobody reading holds a block's write in flight.
+        let (writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        let output =
+            tokio::fs::File::from_std(std::fs::File::from(std::os::fd::OwnedFd::from(writer)));
+        let mut blocks = Blocks::new(&output, u64::MAX).await.unwrap();
+        let block: Vec<u8> = (0..BLOCK).map(|i| (i % 251) as u8).collect();
+        blocks.write(&block).await.unwrap();
+        // The next block waits for that write; abandon the wait, as
+        // cancellation does. The write must stay tracked, not detached.
+        assert!(futures_util::FutureExt::now_or_never(blocks.write(&block)).is_none());
+        assert!(blocks.writing.is_some(), "the write in flight was detached");
+        let reading = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            reader.read_to_end(&mut all).unwrap();
+            all
+        });
+        assert!(blocks.written().await.unwrap().is_some());
+        assert!(blocks.writing.is_none());
+        drop(blocks);
+        drop(output);
+        assert!(reading.join().unwrap() == block, "not the first block once");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_download_returns_after_its_block_write_ends() {
+        let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let socket = root.path().join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (returned, client_returned) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            headers(&mut stream);
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {CHECKPOINT_CONTENT_TYPE}\r\nContent-Length: {}\r\n\r\n", 2 * BLOCK + 3).unwrap();
+            stream.write_all(&vec![7; BLOCK + 1]).unwrap();
+            // Stall until the client has returned.
+            client_returned
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        });
+        let file = tempfile::tempfile().unwrap();
+        let probe = file.try_clone().unwrap();
+        let mut output = tokio::fs::File::from_std(file);
+        // Cancel once the first block's write has begun to land.
+        let result = Client::connect_to(&socket)
+            .unwrap()
+            .export_checkpoint_bundle(
+                &"k7m2p9qx".parse().unwrap(),
+                "ckpt",
+                &mut output,
+                BUNDLE_MAX_BYTES,
+                || probe.metadata().unwrap().len() > 0,
+            )
+            .await;
+        // Nothing still writes: the whole block is there, and only it.
+        let length = probe.metadata().unwrap().len();
+        returned.send(()).unwrap();
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(length, BLOCK as u64);
+        thread.join().unwrap();
     }
 
     #[tokio::test]
