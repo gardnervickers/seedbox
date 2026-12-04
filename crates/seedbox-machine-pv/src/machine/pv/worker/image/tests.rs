@@ -90,20 +90,94 @@ fn restore_reproduces_the_image_and_zeroes_what_the_boot_loaded() {
 
 #[test]
 fn restore_refuses_runs_that_do_not_cover_the_image() {
-    let layout = boot::RamLayout::native(8 << 20).unwrap();
-    let short = boot::RamLayout::native(4 << 20).unwrap();
-    let (page, ram) = image(&short);
-    let form = written(&page, &ram, &short, usize::MAX);
+    let large = boot::RamLayout::native(8 << 20).unwrap();
+    let small = boot::RamLayout::native(4 << 20).unwrap();
+    for (from, into, expected) in [
+        (&small, &large, "do not cover the image"),
+        (&large, &small, "exceed the image"),
+    ] {
+        let (page, ram) = image(from);
+        let form = written(&page, &ram, from, usize::MAX);
+        let (runs, stored) = Runs::split(&form).unwrap();
+        let mut target = vec![0u8; into.span];
+        let populated = vec![false; target.len() / GRANULE];
+        let error = restore(
+            &runs,
+            &mut &stored[..],
+            &mut page.clone(),
+            &mut target,
+            into,
+            &populated,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+/// Two segments around a hole, as an x86-64 MMIO hole lays out a large
+/// machine, at a size a test can hold.
+fn split_layout() -> boot::RamLayout {
+    let base = 0x4000_0000;
+    boot::RamLayout {
+        capacity: 7 << 20,
+        base,
+        span: 8 << 20,
+        segments: vec![base..base + (3 << 20), base + (4 << 20)..base + (8 << 20)],
+    }
+}
+
+#[test]
+fn restore_writes_only_stored_repeated_and_boot_loaded_units_across_a_hole() {
+    let layout = split_layout();
+    let (page, mut ram) = image(&layout);
+    let [(first, length), (second, _)] = segments(&layout).unwrap()[..] else {
+        panic!("two segments");
+    };
+    // A stored unit, then repeats that run on across the hole.
+    let end = first + length;
+    ram[end - 3 * UNIT..end].fill(0x3c);
+    ram[second..second + 3 * UNIT].fill(0x3c);
+    let form = written(&page, &ram, &layout, GRANULE);
     let (runs, stored) = Runs::split(&form).unwrap();
-    let mut target = vec![0u8; layout.span];
-    let populated = vec![false; target.len() / GRANULE];
-    assert!(restore(
+    assert!(runs
+        .iter()
+        .any(|(kind, count)| kind == Kind::Repeat && count >= 6));
+    // The boot loaded a granule of the second segment that holds zero units
+    // of the capture; everywhere else RAM is still zero.
+    let zero = |index: usize| second + index * UNIT;
+    let loaded = zero(12) / GRANULE;
+    let mut populated = vec![false; ram.len() / GRANULE];
+    populated[loaded] = true;
+    let mut target = vec![0u8; ram.len()];
+    target[loaded * GRANULE..(loaded + 1) * GRANULE].fill(0xee);
+    // Sentinels where restore must not write: the hole, and a zero unit of
+    // the capture in a granule the boot did not load.
+    let hole = first + length + UNIT;
+    let untouched = (13..)
+        .step_by(6)
+        .map(zero)
+        .find(|at| at / GRANULE != loaded)
+        .unwrap();
+    assert!(ram[untouched..untouched + UNIT].iter().all(|&b| b == 0));
+    target[hole] = 0x99;
+    target[untouched] = 0x99;
+    let mut target_page = vec![0x77u8; PAGE_BYTES];
+    restore(
         &runs,
         &mut &stored[..],
-        &mut page.clone(),
+        &mut target_page,
         &mut target,
         &layout,
-        &populated
+        &populated,
     )
-    .is_err());
+    .unwrap();
+    assert_eq!(target[hole], 0x99, "the hole was written");
+    assert_eq!(
+        target[untouched], 0x99,
+        "an untouched zero unit was written"
+    );
+    target[hole] = 0;
+    target[untouched] = 0;
+    assert_eq!(target_page, page);
+    assert_eq!(target, ram);
 }

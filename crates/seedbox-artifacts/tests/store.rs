@@ -212,9 +212,11 @@ fn put_file_hashes_same_length_source_rewrites() {
 }
 
 fn put_file_owned(store: &ContentStore, path: &std::path::Path) -> ContentDigest {
+    let digest = ContentDigest::of(&fs::read(path).unwrap());
     store
-        .put_file_owned_observed(path, &mut |_| Ok(()))
-        .unwrap()
+        .put_file_owned_named(path, &digest, None, &mut |_| Ok(()))
+        .unwrap();
+    digest
 }
 
 /// The digest-named files in `directory/sha256`.
@@ -600,4 +602,36 @@ fn an_unfinished_write_that_cannot_be_removed_keeps_no_other() {
     assert!(!removable.exists());
     store.remove_unfinished_writes().unwrap();
     assert!(!stuck.exists());
+}
+
+#[test]
+fn reusing_a_cached_object_promotes_it_and_ignores_session_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let store = ContentStore::with_ephemeral_evidence(&cache, directory.path().join("session"))
+        .with_owned_objects(directory.path().join("owned"));
+    // Absent, and present only as session evidence: the caller must put it.
+    assert!(!store.reuse_cached(&ContentDigest::of(b"absent")).unwrap());
+    let evidence = store.put_unsynced(b"evidence bytes").unwrap();
+    assert!(!store.reuse_cached(&evidence).unwrap());
+    // An owned object becomes an ordinary input that reclaiming keeps.
+    let owned = store.put_reader_owned(&b"owned bytes"[..]).unwrap();
+    assert!(store.reuse_cached(&owned).unwrap());
+    assert!(store.owned_objects().unwrap().is_empty());
+    assert!(store.reclaim_owned(&Default::default()).unwrap().is_empty());
+    store.verify(&owned).unwrap();
+    // A corrupt cache object is an integrity error, never repaired.
+    fs::write(cache.join("sha256").join(owned.hex()), b"corrupt").unwrap();
+    assert!(ContentStore::new(&cache).reuse_cached(&owned).is_err());
+    // Putting an open file hashes it through that descriptor from its start.
+    let path = directory.path().join("input");
+    fs::write(&path, b"opened input").unwrap();
+    let mut file = fs::File::open(&path).unwrap();
+    std::io::Read::read_exact(&mut file, &mut [0; 3]).unwrap();
+    assert_eq!(
+        store
+            .put_open_file_observed(&mut file, &mut |_| Ok(()))
+            .unwrap(),
+        ContentDigest::of(b"opened input")
+    );
 }

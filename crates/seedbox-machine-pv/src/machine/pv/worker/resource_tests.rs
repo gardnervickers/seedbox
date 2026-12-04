@@ -41,14 +41,22 @@ fn inputs(memory: u64) -> BootInputs {
         network: None,
     }
 }
-/// A snapshot file of all-zero RAM: one zero run, no stored units.
-fn file(header: &Capture, delta: i64) -> tempfile::NamedTempFile {
+/// A snapshot file whose first `stored` units are stored and the rest zero,
+/// `delta` bytes longer than that.
+fn file(header: &Capture, stored: u32, delta: i64) -> tempfile::NamedTempFile {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     protocol::send(&mut file, header).unwrap();
-    let units = (header.page_bytes + header.memory_bytes) / 4096;
-    file.write_all(&1u64.to_le_bytes()).unwrap();
-    file.write_all(&[0]).unwrap();
-    file.write_all(&(units as u32).to_le_bytes()).unwrap();
+    let units = ((header.page_bytes + header.memory_bytes) / 4096) as u32;
+    let mut runs = vec![(2u8, stored), (0, units - stored)];
+    runs.retain(|&(_, count)| count != 0);
+    file.write_all(&(runs.len() as u64).to_le_bytes()).unwrap();
+    for (kind, count) in runs {
+        file.write_all(&[kind]).unwrap();
+        file.write_all(&count.to_le_bytes()).unwrap();
+    }
+    for _ in 0..stored {
+        file.write_all(&[0x5a; 4096]).unwrap();
+    }
     let length = file.stream_position().unwrap();
     file.as_file()
         .set_len(length.checked_add_signed(delta).unwrap())
@@ -59,7 +67,7 @@ fn file(header: &Capture, delta: i64) -> tempfile::NamedTempFile {
 fn large_native_header_is_checked_without_allocating_or_reading_guest_ram() {
     let memory = 2048 << 20;
     let capture = header(memory);
-    let file = file(&capture, 0);
+    let file = file(&capture, 0, 0);
     let saved = read_snapshot(file.path(), &inputs(memory)).unwrap();
     assert_eq!(saved.capture.memory_bytes, memory);
     assert!(saved.overlays.is_empty());
@@ -83,6 +91,7 @@ fn native_size_layout_version_and_trailing_mismatch_fail_before_target_allocatio
         }
         let file = file(
             &capture,
+            0,
             if kind == 3 {
                 -1
             } else if kind == 4 {
@@ -95,5 +104,20 @@ fn native_size_layout_version_and_trailing_mismatch_fail_before_target_allocatio
             read_snapshot(file.path(), &inputs(memory)).is_err(),
             "kind={kind}"
         );
+    }
+}
+#[test]
+fn stored_units_short_of_their_runs_are_truncated_ram() {
+    let memory = 128 << 20;
+    let capture = header(memory);
+    let saved = read_snapshot(file(&capture, 2, 0).path(), &inputs(memory)).unwrap();
+    assert_eq!(saved.runs.stored(), 2);
+    assert_eq!(
+        saved.file.metadata().unwrap().len(),
+        saved.stored_start + 2 * 4096
+    );
+    match read_snapshot(file(&capture, 2, -1).path(), &inputs(memory)) {
+        Err(error) => assert!(error.to_string().contains("truncated RAM"), "{error}"),
+        Ok(_) => panic!("stored units one byte short were accepted"),
     }
 }
