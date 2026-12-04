@@ -387,22 +387,13 @@ impl ContentStore {
         path: &Path,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
-        self.put_file_with(path, false, None, progress)
+        self.put_file_with(path, None, progress)
     }
 
-    /// `put_file_observed` for an object that belongs to a resource
-    /// (`put_reader_owned`).
-    pub fn put_file_owned_observed(
-        &self,
-        path: &Path,
-        progress: &mut impl FnMut(u64) -> io::Result<()>,
-    ) -> Result<ContentDigest> {
-        self.put_file_with(path, true, None, progress)
-    }
-
-    /// `put_file_owned_observed` for a file another process named: it must
-    /// have `length` bytes, when given, and hash to `expected`, both checked
-    /// before anything is published.
+    /// `put_file_observed` for a file another process named, as an object that
+    /// belongs to a resource (`put_reader_owned`): it must have `length` bytes,
+    /// when given, and hash to `expected`. Both are checked before anything is
+    /// published, the digest again on the bytes copied.
     pub fn put_file_owned_named(
         &self,
         path: &Path,
@@ -410,24 +401,18 @@ impl ContentStore {
         length: Option<u64>,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<()> {
-        let digest = self.put_file_with(path, true, Some((expected, length)), progress)?;
-        // The file can still change between its hash and its copy.
-        if digest != *expected {
-            return Err(Error::Integrity(format!(
-                "{}: content differs from its recorded digest",
-                path.display()
-            )));
-        }
+        self.put_file_with(path, Some((expected, length)), progress)?;
         Ok(())
     }
 
+    /// A named file (`expected`) becomes an owned object.
     fn put_file_with(
         &self,
         path: &Path,
-        owned: bool,
         expected: Option<(&ContentDigest, Option<u64>)>,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
+        let owned = expected.is_some();
         progress(0)?;
         let mut file = fs::File::open(path)?;
         if let Some((_, Some(length))) = expected {
@@ -463,7 +448,17 @@ impl ContentStore {
             return Ok(digest);
         }
         file.seek(io::SeekFrom::Start(0))?;
-        self.put_reader_observed(&mut file, true, owned, progress)
+        let staged = self.stage_observed(&mut file, true, owned, progress)?;
+        // The file can change between its hash and its copy: a named file is
+        // refused, not published under another digest.
+        if let Some((expected, _)) = expected.filter(|(expected, _)| staged.digest != **expected) {
+            return Err(Error::Integrity(format!(
+                "{}: content changed from its recorded digest {} while it was copied",
+                path.display(),
+                expected.hex()
+            )));
+        }
+        self.publish_observed(staged, progress)
     }
 
     /// The object a named record points at, if the record exists and is
@@ -529,16 +524,18 @@ impl ContentStore {
         fs::File::open(self.object_path(digest)).context(Error::Integrity, digest.hex())
     }
 
-    /// Whether the store holds an object with this digest. Only its absence
-    /// is `false`; any other failure to look is an error.
-    pub fn holds(&self, digest: &ContentDigest) -> Result<bool> {
-        match fs::symlink_metadata(self.object_path(digest)) {
-            Ok(metadata) if metadata.is_file() => Ok(true),
+    /// The length of the cache object with this digest, if the cache holds
+    /// one. Session evidence does not count: an object only there is not kept
+    /// past the session. Only absence is `None`; any other failure to look is
+    /// an error.
+    pub fn cached_length(&self, digest: &ContentDigest) -> Result<Option<u64>> {
+        match fs::symlink_metadata(self.path(digest)) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
             Ok(_) => Err(Error::Integrity(format!(
                 "{}: object is not a regular file",
                 digest.hex()
             ))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
     }

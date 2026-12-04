@@ -730,8 +730,112 @@ fn captured_bodies_must_match_their_recorded_digest_and_length() {
         // Nothing was published under the body's actual digest either.
         let actual = changed["driver"]["artifact"].as_str().unwrap();
         let digest = crate::store::ContentDigest::of(&fs::read(actual).unwrap());
-        assert!(!store.holds(&digest).unwrap());
+        assert_eq!(store.cached_length(&digest).unwrap(), None);
     }
+}
+
+/// Capture `inventory` into a fresh run directory under `root`.
+fn captured(root: &Path, inventory: &Inventory) -> (PathBuf, PathBuf) {
+    let output = root.join("source-run");
+    fs::create_dir_all(&output).unwrap();
+    let mut driver = driver(1, Arc::default(), Arc::default(), None);
+    let mut state = state(1);
+    let path = capture(
+        &mut driver,
+        Capture {
+            inventory,
+            state: &mut state,
+            prepared: false,
+        },
+        &output,
+        "saved",
+        publish,
+        encode,
+    )
+    .unwrap();
+    (path, output)
+}
+
+#[test]
+fn a_held_input_must_match_its_recorded_length_and_its_stored_digest() {
+    let root = tempfile::tempdir().unwrap();
+    let inventory = fixture_inventory(&root.path().join("authority"));
+    let (path, output) = captured(root.path(), &inventory);
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let wire::Inventory::Pv { kernel, .. } = &inventory else {
+        unreachable!()
+    };
+    // A recorded length the held object does not have.
+    let store = crate::store::ContentStore::new(root.path().join("store-length"));
+    retain_inventory(&store, &inventory);
+    let mut changed = original.clone();
+    changed["inventory"]["kernel"]["length"] = (kernel.length + 1).into();
+    fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    let error = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("length differs from its stored object"),
+        "{error}"
+    );
+    // A corrupt held object fails, though the run's own file is intact: the
+    // file is not a fallback. A fresh store has no stamp to trust, so it
+    // hashes the same-length corruption.
+    fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+    let cache = root.path().join("store-corrupt");
+    retain_inventory(&crate::store::ContentStore::new(&cache), &inventory);
+    let digest = crate::store::ContentDigest::try_from(kernel.sha256.clone()).unwrap();
+    let object = cache.join("sha256").join(digest.hex());
+    let mut corrupt = fs::read(&object).unwrap();
+    corrupt[0] ^= 1;
+    fs::write(&object, &corrupt).unwrap();
+    let store = crate::store::ContentStore::new(&cache);
+    let error = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap_err();
+    assert!(error.to_string().contains("hash mismatch"), "{error}");
+    assert_eq!(fs::read(&object).unwrap(), corrupt, "not repaired");
+    assert_eq!(fs::read(&kernel.artifact).unwrap(), b"authority kernel");
+}
+
+#[test]
+fn an_unheld_input_inside_the_run_is_retained_from_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mut inventory = fixture_inventory(&root.path().join("authority"));
+    let store = crate::store::ContentStore::new(root.path().join("store")).with_owned_objects();
+    retain_inventory(&store, &inventory);
+    // Like a spawned machine's config, which the run retains only at its end.
+    let config = root.path().join("source-run/machines/spawn/m/config-0");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, b"spawned machine config").unwrap();
+    let wire::Inventory::Pv { environments, .. } = &mut inventory else {
+        unreachable!()
+    };
+    environments.insert(
+        "oracle".into(),
+        wire::Environment {
+            hostname: "oracle".into(),
+            hosts: "127.0.0.1 localhost\n".into(),
+            anonymous_volumes: vec![],
+            named_volumes: vec![],
+            configs: BTreeMap::from([("/config-0".into(), describe(&config, &config).unwrap())]),
+            limits: wire::GuestLimits {
+                max_map_count: std::num::NonZeroU32::new(262_144).unwrap(),
+                nofile: std::num::NonZeroU32::new(1_048_576).unwrap(),
+            },
+            control_socket: true,
+        },
+    );
+    let (path, output) = captured(root.path(), &inventory);
+    let start = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap();
+    let seedbox_spec::definition::Start::Checkpoint { assets, .. } = start else {
+        panic!("expected checkpoint")
+    };
+    let digest = crate::store::ContentDigest::of(b"spawned machine config");
+    assert!(assets
+        .values()
+        .any(|asset| asset.0 == format!("sha256:{}", digest.hex())));
+    assert!(store.owned_objects().contains(&digest));
+    fs::remove_dir_all(output).unwrap();
+    assert_eq!(store.read(&digest).unwrap(), b"spawned machine config");
 }
 
 #[test]
