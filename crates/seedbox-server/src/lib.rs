@@ -34,7 +34,9 @@ mod worker;
 mod world;
 
 /// Run HTTP and owned execution together. The executable supplies a socket in
-/// its private state directory and handles signals through `shutdown`.
+/// its private state directory and handles signals through `shutdown`. Once
+/// this returns no checkpoint file still streams, so a reclamation afterwards
+/// sees every transfer pin dropped.
 #[cfg(unix)]
 pub async fn serve(
     listener: tokio::net::UnixListener,
@@ -82,13 +84,18 @@ pub async fn serve(
         http_finished.cancel();
         result
     };
+    let service = execution.clone();
     let (http, execution, controls, seeds) = tokio::join!(
         http,
         execution.run(receiver, capacity, shutdown),
         controls,
         seeds
     );
+    // No request remains, but a checkpoint file's writer can still hold its
+    // pin; the caller's final reclamation must see it dropped.
+    let transfers = tokio::task::spawn_blocking(move || service.finish_transfers()).await;
     recovery.await?;
+    transfers??;
     execution?;
     controls?;
     seeds?;

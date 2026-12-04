@@ -315,7 +315,12 @@ impl Client {
             let _ = blocks.written().await;
             return Err(error);
         }
+        // The last write is waited for whole, as on the error path, and a
+        // cancellation that arrived meanwhile still wins over success.
         blocks.finish().await?;
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
         if total != length {
             return Err(Error::Binary("truncated binary response".into()));
         }
@@ -718,6 +723,36 @@ mod tests {
         returned.send(()).unwrap();
         assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
         assert_eq!(length, BLOCK as u64);
+        thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_download_cancelled_during_its_last_write_is_cancelled() {
+        let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let socket = root.path().join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            headers(&mut stream);
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {CHECKPOINT_CONTENT_TYPE}\r\nContent-Length: 5\r\n\r\nhello").unwrap();
+        });
+        let file = tempfile::tempfile().unwrap();
+        let probe = file.try_clone().unwrap();
+        let mut output = tokio::fs::File::from_std(file);
+        // The whole body fits one partial block, so nothing reaches the file
+        // before the response ends; cancel once that last write has landed.
+        let result = Client::connect_to(&socket)
+            .unwrap()
+            .export_checkpoint_bundle(
+                &"k7m2p9qx".parse().unwrap(),
+                "ckpt",
+                &mut output,
+                BUNDLE_MAX_BYTES,
+                || probe.metadata().unwrap().len() > 0,
+            )
+            .await;
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(probe.metadata().unwrap().len(), 5);
         thread.join().unwrap();
     }
 
