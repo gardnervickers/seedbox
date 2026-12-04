@@ -234,10 +234,12 @@ impl Export {
         self.size
     }
 
-    /// Stream each object straight from the store, verifying it as it is read.
-    /// An object that no longer matches its digest or length fails within
-    /// `size` bytes: the output is then short, never long, and must not be
-    /// published.
+    /// Stream each object straight from the store with `ContentStore::copy_to`:
+    /// one this process already hashed, unchanged since, is copied without
+    /// hashing again; any other is verified as it is read. An object whose
+    /// length or stamp changed, or that no longer matches its digest, fails
+    /// within `size` bytes: the output is then short, never long, and must not
+    /// be published.
     pub fn write_to(
         &self,
         store: &ContentStore,
@@ -491,8 +493,9 @@ pub fn export_checkpoint(
     checkpoint_export(definition, store, options)?.write_to(store, output, options)
 }
 
-/// A checkpoint file read and validated, its objects in private staging.
-/// Reading takes as long as the transfer; publishing only the local copies.
+/// A checkpoint file read and validated, its objects written to unnamed files
+/// in the destination store. Reading takes as long as the transfer; publishing
+/// only renames each file into place, or verifies an object already present.
 pub struct StagedCheckpoint {
     definition: Definition,
     staging: Staging,
@@ -715,7 +718,10 @@ mod tests {
         assert!(text.contains("\"/test\""));
         metadata[0].2 = text.replace("\"/test\"", "\"/tesu\"").into_bytes();
         cases.push(metadata);
+        // Missing every object, and missing one after another was staged.
         cases.push(original[..1].to_vec());
+        assert_eq!(original.len(), 3);
+        cases.push(original[..2].to_vec());
         for name in [
             "../outside",
             "/tmp/outside",
@@ -750,12 +756,19 @@ mod tests {
                 "invalid archive left objects or staged files"
             );
         }
+        // A bad end block is found only after every object has been staged.
         let mut trailer = bytes.clone();
         trailer.push(1);
-        assert!(import_checkpoint(trailer.as_slice(), &store, &Options::default()).is_err());
-        assert!(
-            import_checkpoint(&bytes[..bytes.len() - 513], &store, &Options::default()).is_err()
-        );
+        for case in [trailer.as_slice(), &bytes[..bytes.len() - 513]] {
+            let destination = tempfile::tempdir().unwrap();
+            let store = ContentStore::new(destination.path());
+            assert!(import_checkpoint(case, &store, &Options::default()).is_err());
+            assert_eq!(
+                files(destination.path()),
+                Vec::<String>::new(),
+                "a rejected end block left objects or staged files"
+            );
+        }
     }
 
     #[test]
@@ -783,13 +796,17 @@ mod tests {
 
         let state = ContentDigest::of(b"checkpoint-memory");
         let destination = tempfile::tempdir().unwrap();
-        let target = ContentStore::new(destination.path());
-        target.put(b"checkpoint-memory").unwrap();
+        ContentStore::new(destination.path())
+            .put(b"checkpoint-memory")
+            .unwrap();
         std::fs::write(
             destination.path().join("sha256").join(state.hex()),
             b"checkpoint-memorx",
         )
         .unwrap();
+        // A fresh store has no stamp to trust, so it hashes the same-length
+        // corruption even where the rewrite left the timestamps unchanged.
+        let target = ContentStore::new(destination.path());
         assert!(import_checkpoint(bytes.as_slice(), &target, &Options::default()).is_err());
         assert_eq!(
             std::fs::read(destination.path().join("sha256").join(state.hex())).unwrap(),
@@ -865,7 +882,11 @@ mod tests {
             .join(ContentDigest::of(b"checkpoint-memory").hex());
         for changed in [&b"checkpoint-memorx"[..], b"checkpoint-memory, longer"] {
             let export = checkpoint_export(&definition, &store, &Options::default()).unwrap();
-            std::fs::write(&state, changed).unwrap();
+            if changed.len() == b"checkpoint-memory".len() {
+                crate::test_support::rewrite_in_place(&state, changed);
+            } else {
+                std::fs::write(&state, changed).unwrap();
+            }
             let mut bytes = Vec::new();
             assert!(export
                 .write_to(&store, &mut bytes, &Options::default())
