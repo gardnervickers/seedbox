@@ -394,6 +394,18 @@ fn an_intact_executable_another_process_left_is_kept_and_other_bytes_replaced() 
         (fs::read(&path).unwrap(), mode(&path)),
         (bytes.to_vec(), 0o500)
     );
+    // So is the unexecutable copy `materialize` publishes under the name.
+    let plain = directory.path().join("plain");
+    let copy = replaced.materialize(&digest, &plain).unwrap();
+    assert_eq!(mode(&copy) & 0o100, 0);
+    assert_eq!(
+        replaced.materialize_executable(&digest, &plain).unwrap(),
+        copy
+    );
+    assert_eq!(
+        (fs::read(&copy).unwrap(), mode(&copy)),
+        (bytes.to_vec(), 0o500)
+    );
 }
 
 #[test]
