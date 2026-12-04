@@ -72,7 +72,7 @@ impl Runs {
             return Err(CodecError::Invalid("page run count"));
         }
         let mut count = [0u8; 8];
-        input.read_exact(&mut count)?;
+        exact(input, &mut count)?;
         let count = u64::from_le_bytes(count);
         if count > (limit - 8) / RUN_BYTES || count > units {
             return Err(CodecError::Invalid("page run count"));
@@ -89,7 +89,7 @@ impl Runs {
         let mut previous = None;
         for _ in 0..count {
             let mut run = [0u8; RUN_BYTES as usize];
-            input.read_exact(&mut run)?;
+            exact(input, &mut run)?;
             let kind = match run[0] {
                 ZERO => Kind::Zero,
                 REPEAT => Kind::Repeat,
@@ -144,6 +144,15 @@ impl Runs {
         }
         Ok(())
     }
+}
+
+/// Read part of a run list: one that ends early is invalid, not an I/O
+/// failure. Other read errors stay I/O errors.
+fn exact(input: &mut impl Read, bytes: &mut [u8]) -> Result<()> {
+    input.read_exact(bytes).map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => CodecError::Invalid("truncated page run list"),
+        _ => e.into(),
+    })
 }
 
 /// Classifies an image's units in order as its bytes are pushed.
