@@ -24,9 +24,10 @@ pub struct DecodeLimits {
     pub total_items: u64,
     /// UTF-8 bytes in any one string.
     pub string_bytes: u64,
-    /// Raw bytes in any one byte vector or length-declared body. A live PV
-    /// RAM body includes its 16,384-byte page plus configured RAM capacity;
-    /// callers must cover that sum, not only the configured capacity.
+    /// Bytes in any one byte vector, or decoded bytes in any one compressed
+    /// body, whose encoded length no longer bounds them. A live PV RAM body
+    /// includes its 16,384-byte page plus configured RAM capacity; callers
+    /// must cover that sum, not only the configured capacity.
     pub blob_bytes: u64,
 }
 /// Invalid or unsupported records, explicit quota exhaustion, or ordinary I/O.
@@ -92,9 +93,6 @@ impl<'a, R: Read> Reader<'a, R> {
             allocated: 0,
             items: 0,
         })
-    }
-    pub fn remaining(&self) -> u64 {
-        self.remaining
     }
     /// Charge logical allocation cumulatively, including temporary copies.
     /// Conservatively charging released scratch again is allowed.
@@ -174,7 +172,7 @@ impl<'a, R: Read> Reader<'a, R> {
     }
     /// Validate and charge one length-prefixed byte body before reading it.
     /// The caller may append it directly into its final retained representation.
-    pub fn blob_length(&mut self) -> Result<usize> {
+    fn blob_length(&mut self) -> Result<usize> {
         let n = self.u64()?;
         if n > self.remaining {
             return Err(CodecError::Invalid("blob exceeds body"));
@@ -236,8 +234,9 @@ pub fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<()> {
         .map_err(|_| CodecError::Limit("allocation failed"))
 }
 /// Streaming field writer. All raw writes are at most 64 KiB. A sink writer
-/// supplies exact encoded sizing without staging a body. Failure leaves an
-/// ordinary caller-owned partial output and does not roll it back.
+/// supplies exact encoded sizing; the codecs compress every body before they
+/// size or write anything. Failure leaves an ordinary caller-owned partial
+/// output and does not roll it back.
 pub struct Writer<'a, W> {
     output: &'a mut W,
     count: u64,

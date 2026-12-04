@@ -56,7 +56,7 @@ pub(super) fn json_len<T: Serialize>(value: &T) -> Result<usize> {
     result.map_err(|_| CodecError::Invalid("private metadata serialization"))?;
     usize::try_from(count.bytes).map_err(|_| CodecError::Limit("host metadata length"))
 }
-/// Caller reserves the counted metadata plus all following raw bodies first.
+/// Caller reserves the counted metadata plus all following decoded bodies first.
 pub(super) fn json_write<T: Serialize>(value: &T, out: &mut Vec<u8>) -> Result<()> {
     let n = json_len(value)?;
     out.extend_from_slice(&(n as u32).to_le_bytes());
@@ -433,7 +433,7 @@ impl Snapshot {
             },
         ])?;
         // Preflight the base's separate Vec -> Arc<[u8]> ownership copy as
-        // well, before reading any raw body or reserving mapped RAM storage.
+        // well, before reading any body or reserving mapped RAM storage.
         r.charge(sum(&[
             structure,
             std::mem::size_of::<Vec<u8>>() as u64,

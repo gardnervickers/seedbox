@@ -514,9 +514,11 @@ fn live_ram_is_compressed_and_decodes_into_the_exact_retained_body() {
         "2 MiB of repeated RAM is one small frame: {}",
         wire.len()
     );
+    // Round trip and size only: this does not show where the frame was
+    // decoded, just that the retained body was reserved at its exact length.
     let restored = decode(&wire).unwrap();
     let whole = restored.bytes();
-    assert_eq!(whole.len(), whole.capacity(), "no second RAM image");
+    assert_eq!(whole.len(), whole.capacity(), "retained body reserved exactly");
     assert_eq!(whole, s.bytes());
 }
 
