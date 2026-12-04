@@ -35,14 +35,77 @@ fn a_settled_file_is_hashed_once_until_it_changes() {
     assert_eq!(hashed(&path, later()), (replaced, 0));
 }
 
+/// The file's own ctime, so the test does not depend on how long it runs.
+fn ctime(path: &Path) -> SystemTime {
+    let metadata = fs::metadata(path).unwrap();
+    SystemTime::UNIX_EPOCH
+        + Duration::new(
+            metadata.ctime().try_into().unwrap(),
+            metadata.ctime_nsec().try_into().unwrap(),
+        )
+}
+
 #[test]
 fn a_recently_changed_file_is_hashed_every_time() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("engine");
     fs::write(&path, vec![7; 64 * 1024]).unwrap();
-    let now = SystemTime::now();
-    let (digest, _) = hashed(&path, now);
-    assert_eq!(hashed(&path, now), (digest, 64 * 1024));
+    let changed = ctime(&path);
+    let (digest, _) = hashed(&path, changed);
+    assert_eq!(hashed(&path, changed), (digest.clone(), 64 * 1024));
+    // Exactly SETTLED after the change is still too recent; any later is not.
+    assert_eq!(
+        hashed(&path, changed + SETTLED),
+        (digest.clone(), 64 * 1024)
+    );
+    let settled = changed + SETTLED + Duration::from_nanos(1);
+    assert_eq!(hashed(&path, settled), (digest.clone(), 64 * 1024));
+    assert_eq!(hashed(&path, settled), (digest, 0));
+}
+
+#[test]
+fn a_same_length_rewrite_with_new_times_is_hashed_again() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("engine");
+    fs::write(&path, vec![7; 64 * 1024]).unwrap();
+    let (_, bytes) = hashed(&path, later());
+    assert_eq!(bytes, 64 * 1024);
+    // Same inode and length: only the times tell the rewrite apart. Setting
+    // mtime makes it differ even with one-second timestamps.
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut &file, &[8; 64 * 1024]).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))
+        .unwrap();
+    drop(file);
+    assert_eq!(
+        hashed(&path, later()),
+        (ContentDigest::of(&[8; 64 * 1024]), 64 * 1024)
+    );
+}
+
+#[test]
+fn a_file_changed_while_it_is_hashed_is_not_remembered() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("engine");
+    fs::write(&path, vec![7; 200 * 1024]).unwrap();
+    let mut changed = false;
+    file_digest_at(&path, u64::MAX, later(), &mut |_| {
+        if !changed {
+            changed = true;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))
+                .unwrap();
+        }
+    })
+    .unwrap();
+    assert!(changed);
+    let (digest, bytes) = hashed(&path, later());
+    assert_eq!(digest, ContentDigest::of(&[7; 200 * 1024]));
+    assert_eq!(bytes, 200 * 1024);
+    assert_eq!(hashed(&path, later()), (digest, 0));
 }
 
 #[test]
@@ -57,34 +120,65 @@ fn the_size_limit_holds_for_remembered_files() {
         .contains("exceeds"));
 }
 
+/// The digest `store_file_at` gives and the bytes the store read for it.
+fn stored(store: &ContentStore, path: &Path) -> Result<(ContentDigest, u64)> {
+    let mut bytes = 0;
+    let digest = store_file_at(store, path, later(), &mut |n| {
+        bytes += n;
+        Ok(())
+    })?;
+    Ok((digest, bytes))
+}
+
 #[test]
-fn a_stored_file_is_reused_only_while_its_object_is_intact_and_not_owned() {
+fn a_stored_file_is_reused_only_while_its_object_is_intact() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("engine");
     fs::write(&path, b"engine bytes").unwrap();
     let store = ContentStore::new(root.path().join("store")).with_owned_objects();
     let object = root.path().join("store/sha256");
-    let digest = store_file_at(&store, &path, later()).unwrap();
+    let (digest, bytes) = stored(&store, &path).unwrap();
     assert_eq!(digest, ContentDigest::of(b"engine bytes"));
-    // Remembered and present: the same digest without a put.
-    assert_eq!(store_file_at(&store, &path, later()).unwrap(), digest);
+    assert!(bytes > 0);
+    // Remembered and present: the same digest without reading the file.
+    assert_eq!(stored(&store, &path).unwrap(), (digest.clone(), 0));
     // A removed object is stored again from the file.
     fs::remove_file(object.join(digest.hex())).unwrap();
-    assert_eq!(store_file_at(&store, &path, later()).unwrap(), digest);
+    let (again, bytes) = stored(&store, &path).unwrap();
+    assert_eq!(again, digest);
+    assert!(bytes > 0);
     store.verify(&digest).unwrap();
     // A corrupt object is refused, never repaired.
     fs::write(object.join(digest.hex()), b"corrupt bytes").unwrap();
-    assert!(matches!(
-        store_file_at(&store, &path, later()),
-        Err(Error::Integrity(_))
-    ));
-    // An owned object becomes a reusable input through an ordinary put.
+    assert!(matches!(stored(&store, &path), Err(Error::Integrity(_))));
+    // An owned object is adopted as a reusable input, as a put would.
     fs::remove_file(object.join(digest.hex())).unwrap();
     assert_eq!(
         store.put_reader_owned(&b"engine bytes"[..]).unwrap(),
         digest
     );
     assert!(store.owned_objects().contains(&digest));
-    assert_eq!(store_file_at(&store, &path, later()).unwrap(), digest);
+    assert_eq!(stored(&store, &path).unwrap(), (digest.clone(), 0));
     assert!(store.owned_objects().is_empty());
+    assert!(store.reclaim_owned(&Default::default()).unwrap().is_empty());
+    store.verify(&digest).unwrap();
+}
+
+#[test]
+fn a_session_evidence_copy_does_not_count_as_stored() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("command-line");
+    fs::write(&path, b"same bytes as a log").unwrap();
+    let cache = root.path().join("cache");
+    let session = root.path().join("session");
+    let store = ContentStore::with_ephemeral_evidence(&cache, &session);
+    // Remembered, and present only as session evidence.
+    let (digest, _) = hashed(&path, later());
+    assert_eq!(store.put_unsynced(b"same bytes as a log").unwrap(), digest);
+    assert!(!cache.join("sha256").join(digest.hex()).exists());
+    let (stored_digest, bytes) = stored(&store, &path).unwrap();
+    assert_eq!(stored_digest, digest);
+    assert!(bytes > 0);
+    fs::remove_dir_all(&session).unwrap();
+    ContentStore::new(&cache).verify(&digest).unwrap();
 }
