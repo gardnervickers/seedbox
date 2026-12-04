@@ -74,9 +74,6 @@ pub(super) async fn export(
     id: Result<Path<(SimulationId, String)>, PathRejection>,
     query: Result<Query<seedbox_api::BundleTransferQuery>, QueryRejection>,
 ) -> Result<Response, HttpError> {
-    if let Some(axum::Extension(axum::extract::ConnectInfo(connection))) = connection {
-        connection.widen_send_buffer();
-    }
     let Path((id, checkpoint)) = id.map_err(|e| HttpError::invalid(e.body_text()))?;
     let mut options = bundle_options(query)?;
     options.cancellation = state.shutdown.owned();
@@ -122,6 +119,11 @@ pub(super) async fn export(
             "checkpoint export ended before its length",
         ));
     };
+    // Only a download that goes ahead gets the wider send buffer, and its
+    // connection closes after it so no later request inherits the buffer.
+    if let Some(axum::Extension(axum::extract::ConnectInfo(connection))) = connection {
+        connection.widen_send_buffer();
+    }
     let stream = futures_util::stream::unfold((body, cancel), |(mut body, cancel)| async move {
         let block = body.recv().await?;
         Some((block, (body, cancel)))
@@ -133,6 +135,7 @@ pub(super) async fn export(
                 seedbox_api::CHECKPOINT_CONTENT_TYPE.to_owned(),
             ),
             (axum::http::header::CONTENT_LENGTH, size.to_string()),
+            (axum::http::header::CONNECTION, "close".to_owned()),
         ],
         axum::body::Body::from_stream(stream),
     )

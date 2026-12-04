@@ -67,26 +67,10 @@ impl Runs {
         }
         Ok(())
     }
-    /// Read a run list of at most `limit` encoded bytes that must cover
-    /// exactly `units` units. A caller charges, as items and storage, at most
-    /// one run per unit and per `RUN_BYTES` of `limit`.
-    pub fn read(input: &mut impl Read, limit: u64, units: u64) -> Result<Self> {
-        let runs = Self::read_within(input, limit, units)?;
-        if runs.units != units {
-            return Err(CodecError::Invalid("page runs do not cover the body"));
-        }
-        Ok(runs)
-    }
-    /// An image in run form, as its runs and its stored units.
-    pub fn split(form: &[u8]) -> Result<(Self, &[u8])> {
-        let mut input = form;
-        let runs = Self::read_within(&mut input, form.len() as u64, u64::MAX / UNIT as u64)?;
-        if input.len() as u64 != runs.stored * UNIT as u64 {
-            return Err(CodecError::Invalid("page run stored units"));
-        }
-        Ok((runs, input))
-    }
-    fn read_within(input: &mut impl Read, limit: u64, units: u64) -> Result<Self> {
+    /// Read the run count of a list of at most `limit` encoded bytes for
+    /// `units` units: no more runs than either allows. The caller charges
+    /// the count, as items and storage, before [`Runs::read`] reserves it.
+    pub fn count(input: &mut impl Read, limit: u64, units: u64) -> Result<u64> {
         if limit < 8 {
             return Err(CodecError::Invalid("page run count"));
         }
@@ -96,6 +80,35 @@ impl Runs {
         if count > (limit - 8) / RUN_BYTES || count > units {
             return Err(CodecError::Invalid("page run count"));
         }
+        Ok(count)
+    }
+    /// Read the `count` runs after [`Runs::count`], which must cover exactly
+    /// `units` units.
+    pub fn read(input: &mut impl Read, count: u64, units: u64) -> Result<Self> {
+        let runs = Self::read_within(input, count, units)?;
+        if runs.units != units {
+            return Err(CodecError::Invalid("page runs do not cover the body"));
+        }
+        Ok(runs)
+    }
+    /// [`Runs::count`], then [`Runs::read`], for a list held or read where
+    /// nothing charges it.
+    pub fn read_list(input: &mut impl Read, limit: u64, units: u64) -> Result<Self> {
+        let count = Self::count(input, limit, units)?;
+        Self::read(input, count, units)
+    }
+    /// An image in run form, as its runs and its stored units.
+    pub fn split(form: &[u8]) -> Result<(Self, &[u8])> {
+        let mut input = form;
+        let units = u64::MAX / UNIT as u64;
+        let count = Self::count(&mut input, form.len() as u64, units)?;
+        let runs = Self::read_within(&mut input, count, units)?;
+        if input.len() as u64 != runs.stored * UNIT as u64 {
+            return Err(CodecError::Invalid("page run stored units"));
+        }
+        Ok((runs, input))
+    }
+    fn read_within(input: &mut impl Read, count: u64, units: u64) -> Result<Self> {
         let mut runs = Runs::default();
         runs.runs
             .try_reserve_exact(count as usize)
