@@ -144,13 +144,7 @@ impl Client {
     ) -> Result<T, Error> {
         use futures_util::TryStreamExt;
         use http_body_util::BodyExt;
-        let socket = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::UnixStream::connect(&self.socket),
-        )
-        .await
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-        widen_send_buffer(&socket);
+        let socket = connect(&self.socket).await?;
         let failed = |e: hyper::Error| Error::Binary(e.to_string());
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket))
@@ -172,23 +166,24 @@ impl Client {
             let mut bytes = Vec::new();
             while let Some(frame) = body.frame().await {
                 if let Ok(chunk) = frame.map_err(failed)?.into_data() {
-                    if chunk.len() > super::RESPONSE_LIMIT - bytes.len() {
-                        return Err(Error::ResponseTooLarge);
-                    }
-                    bytes.extend_from_slice(&chunk);
+                    super::append_response(&mut bytes, &chunk)?;
                 }
             }
             super::document(success, &bytes)
         };
         // The connection is driven here, so dropping this future (a
-        // cancelled transfer) closes it.
+        // cancelled transfer) closes it. The exchange decides the result: a
+        // connection that ends in the same poll that delivered the response
+        // (a reply with `Connection: close`, or an early rejection whose
+        // upload then fails to send) has left it in the exchange's channel,
+        // and one that ended without a response fails the exchange.
+        tokio::pin!(exchange, connection);
         tokio::select! {
-            result = exchange => result,
-            closed = connection => Err(Error::Binary(match closed {
-                Ok(()) => "connection closed before the response".into(),
-                Err(error) => error.to_string(),
-            })),
+            biased;
+            result = &mut exchange => return result,
+            _ = &mut connection => {}
         }
+        exchange.await
     }
 
     pub async fn diagnostics(
@@ -334,11 +329,27 @@ impl Client {
 /// macOS gives a Unix stream socket 8 KiB buffers, and a sender has at most
 /// its send buffer in flight: an upload would cross in 8 KiB pieces. Raise it;
 /// a host limit below this size keeps that limit.
+/// Connect to the server's socket for an upload, with its send buffer raised.
+async fn connect(socket: &std::path::Path) -> Result<tokio::net::UnixStream, Error> {
+    let connecting =
+        |e: std::io::Error| Error::Binary(format!("connecting to {}: {e}", socket.display()));
+    let socket = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::UnixStream::connect(socket),
+    )
+    .await
+    .map_err(|_| connecting(std::io::ErrorKind::TimedOut.into()))?
+    .map_err(connecting)?;
+    widen_send_buffer(&socket);
+    Ok(socket)
+}
+
 fn widen_send_buffer(socket: &tokio::net::UnixStream) {
     use std::os::fd::AsRawFd;
     const SIZE: libc::c_int = 4 * 1024 * 1024;
-    // SAFETY: an open socket, and an option value of the size given. A refusal
-    // leaves the default buffer, which only costs speed.
+    // SAFETY: an open socket, and an option value of the size given. Linux
+    // clamps a larger request to its host limit; macOS refuses one and keeps
+    // the default. Either only costs speed.
     unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
@@ -570,15 +581,80 @@ mod tests {
             assert_eq!(result, 0);
             size
         };
-        let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
-        let before = send_buffer(&socket);
-        widen_send_buffer(&socket);
+        let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let path = root.path().join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (default, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let before = send_buffer(&default);
+        // The socket an upload is sent from, as `post_stream` connects it.
+        let socket = connect(&path).await.unwrap();
+        let _accepted = listener.accept().await.unwrap();
         let after = send_buffer(&socket);
         // macOS honours the size; Linux doubles it and caps it at wmem_max.
         if cfg!(target_os = "macos") {
             assert_eq!(after, 4 * 1024 * 1024);
         } else {
             assert!(after >= before, "{before} -> {after}");
+        }
+        // A failed connect names the server's socket, not a transfer file.
+        drop(listener);
+        let error = connect(&root.path().join("absent.sock")).await.unwrap_err();
+        assert!(error.to_string().contains("absent.sock"), "{error}");
+    }
+
+    /// A reply to a fully read upload is the result even when the server then
+    /// closes the connection, as a shutting-down server does: a rejection
+    /// stays a rejection and an acceptance stays an acceptance.
+    #[tokio::test]
+    async fn an_upload_reply_followed_by_a_closed_connection_is_the_result() {
+        let rejection = r#"{"code":"unavailable","message":"server shutting down"}"#;
+        let accepted = r#"{"restored":true}"#;
+        for (status, body, close) in [
+            ("503 Service Unavailable", rejection, true),
+            ("400 Bad Request", rejection, false),
+            ("200 OK", accepted, true),
+            ("200 OK", accepted, false),
+        ] {
+            let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+            let socket = root.path().join("api.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let thread = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(headers(&mut stream), 5);
+                let close = if close { "Connection: close\r\n" } else { "" };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{close}Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                // Then the stream is dropped.
+            });
+            let mut file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+            file.write_all(b"hello").await.unwrap();
+            let result = Client::connect_to(&socket)
+                .unwrap()
+                .upload_bundle::<serde_json::Value>(
+                    file,
+                    10,
+                    || false,
+                    "/v1/checkpoint-bundles",
+                    CHECKPOINT_CONTENT_TYPE,
+                )
+                .await;
+            thread.join().unwrap();
+            if status.starts_with("200") {
+                assert_eq!(result.unwrap(), serde_json::json!({"restored": true}));
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(
+                        &error,
+                        Error::Rejected { message, .. } if message == "server shutting down"
+                    ),
+                    "{status}: {error}"
+                );
+            }
         }
     }
 
