@@ -387,13 +387,14 @@ impl ContentStore {
         path: &Path,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
-        self.put_file_with(path, None, progress)
+        self.put_file_with(path, progress)
     }
 
     /// `put_file_observed` for a file another process named, as an object that
     /// belongs to a resource (`put_reader_owned`): it must have `length` bytes,
-    /// when given, and hash to `expected`. Both are checked before anything is
-    /// published, the digest again on the bytes copied.
+    /// when given, and hash to `expected`. Its bytes are read once, hashed as
+    /// they are copied into the store, and checked before anything is
+    /// published; an object already there is verified instead.
     pub fn put_file_owned_named(
         &self,
         path: &Path,
@@ -401,7 +402,26 @@ impl ContentStore {
         length: Option<u64>,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<()> {
-        self.put_file_with(path, Some((expected, length)), progress)?;
+        progress(0)?;
+        let mut file = fs::File::open(path)?;
+        if let Some(length) = length {
+            if file.metadata()?.len() != length {
+                return Err(Error::Integrity(format!(
+                    "{}: length differs from its recorded length",
+                    path.display()
+                )));
+            }
+        }
+        let staged = self.stage_observed(&mut file, true, true, progress)?;
+        // Checked on the bytes copied, so a file that changes meanwhile is
+        // refused rather than named.
+        if staged.digest != *expected {
+            return Err(Error::Integrity(format!(
+                "{}: content differs from its recorded digest",
+                path.display()
+            )));
+        }
+        self.publish_observed(staged, progress)?;
         Ok(())
     }
 
@@ -415,7 +435,7 @@ impl ContentStore {
     ) -> Result<ContentDigest> {
         progress(0)?;
         file.seek(io::SeekFrom::Start(0))?;
-        self.put_opened(file, None, progress)
+        self.put_opened(file, progress)
     }
 
     /// Reuse the cache object `digest` as an ordinary put of the same bytes
@@ -444,52 +464,28 @@ impl ContentStore {
         Ok(true)
     }
 
-    /// A named file (`expected`) becomes an owned object.
     fn put_file_with(
         &self,
         path: &Path,
-        expected: Option<(&ContentDigest, Option<u64>)>,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
         progress(0)?;
         let mut file = fs::File::open(path)?;
-        if let Some((_, Some(length))) = expected {
-            if file.metadata()?.len() != length {
-                return Err(Error::Integrity(format!(
-                    "{}: length differs from its recorded length",
-                    path.display()
-                )));
-            }
-        }
-        let named = expected.map(|(expected, _)| (path, expected));
-        self.put_opened(&mut file, named, progress)
+        self.put_opened(&mut file, progress)
     }
 
-    /// Put `file` from its current position. A named file (`named`, its path
-    /// and recorded digest) becomes an owned object and must hash to that
-    /// digest, both when it is read and when it is copied.
     fn put_opened(
         &self,
         file: &mut fs::File,
-        named: Option<(&Path, &ContentDigest)>,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
-        let owned = named.is_some();
         // External files can be rewritten or have their inode reused without
         // changing a coarse filesystem timestamp. Read their bytes each time.
         let digest = transfer_observed(file, &mut io::sink(), progress)?;
         progress(0)?;
-        if let Some((path, _)) = named.filter(|(_, expected)| **expected != digest) {
-            return Err(Error::Integrity(format!(
-                "{}: content differs from its recorded digest",
-                path.display()
-            )));
-        }
         let existing = {
             let mut objects = self.owned_lock();
-            if !owned {
-                Self::adopt(objects.as_mut(), &digest);
-            }
+            Self::adopt(objects.as_mut(), &digest);
             fs::File::open(self.path(&digest))
         };
         if let Ok(existing) = existing {
@@ -500,17 +496,7 @@ impl ContentStore {
             return Ok(digest);
         }
         file.seek(io::SeekFrom::Start(0))?;
-        let staged = self.stage_observed(file, true, owned, progress)?;
-        // The file can change between its hash and its copy: a named file is
-        // refused, not published under another digest.
-        if let Some((path, expected)) = named.filter(|(_, expected)| staged.digest != **expected) {
-            return Err(Error::Integrity(format!(
-                "{}: content changed from its recorded digest {} while it was copied",
-                path.display(),
-                expected.hex()
-            )));
-        }
-        self.publish_observed(staged, progress)
+        self.put_reader_observed(file, true, false, progress)
     }
 
     /// The object a named record points at, if the record exists and is

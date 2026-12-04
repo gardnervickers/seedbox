@@ -226,7 +226,7 @@ fn a_fresh_put_reads_its_bytes_once_and_an_existing_corrupt_object_still_fails()
 }
 
 #[test]
-fn a_named_file_is_refused_before_it_is_named() {
+fn a_named_file_is_read_once_and_refused_before_it_is_named() {
     let root = tempfile::tempdir().unwrap();
     let store = ContentStore::new(root.path().join("store")).with_owned_objects();
     let bytes = vec![3; 256 * 1024];
@@ -243,12 +243,12 @@ fn a_named_file_is_refused_before_it_is_named() {
         store.put_file_owned_named(&source, &digest, Some(1), &mut |_| Ok(())),
         Err(Error::Integrity(e)) if e.contains("differs from its recorded length")
     ));
-    // A file rewritten after it was hashed is refused on the bytes copied.
+    // A file rewritten while it is copied is refused on the bytes copied.
     let mut seen = 0;
     let mut rewritten = false;
     let result = store.put_file_owned_named(&source, &digest, length, &mut |count| {
         seen += count;
-        if seen == bytes.len() as u64 && count == 0 && !rewritten {
+        if seen > 0 && !rewritten {
             rewritten = true;
             fs::write(&source, vec![4; bytes.len()])?;
         }
@@ -257,7 +257,7 @@ fn a_named_file_is_refused_before_it_is_named() {
     assert!(rewritten);
     assert!(matches!(
         result,
-        Err(Error::Integrity(e)) if e.contains("while it was copied")
+        Err(Error::Integrity(e)) if e.contains("differs from its recorded digest")
     ));
     // No refusal left an object or a staged file.
     let directory = store.root.join("sha256");
@@ -267,11 +267,14 @@ fn a_named_file_is_refused_before_it_is_named() {
     );
     assert!(store.owned_objects().is_empty());
     fs::write(&source, &bytes).unwrap();
+    let before = hashed();
     store
         .put_file_owned_named(&source, &digest, length, &mut |_| Ok(()))
         .unwrap();
+    assert_eq!(hashed(), before + bytes.len() as u64, "one pass");
     assert_eq!(fs::read(store.path(&digest)).unwrap(), bytes);
     assert_eq!(store.owned_objects(), BTreeSet::from([digest]));
+    assert!(source.exists(), "the caller removes its file");
 }
 
 #[test]

@@ -8,7 +8,12 @@ use seedbox_application::{
 };
 use seedbox_artifacts::archive::Options;
 use seedbox_server::{execution::ExecutionService, manager::Manager, test_support};
-use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 const RAM: &[u8] = b"captured checkpoint RAM";
 
@@ -336,4 +341,115 @@ fn a_branch_whose_state_was_reclaimed_is_refused_before_admission_until_its_file
         .import_checkpoint_bundle(bytes.as_slice(), &Options::default())
         .unwrap();
     execution.submit(request).unwrap();
+}
+
+/// The attempt directory of `source`, and a bodies directory of its checkpoint
+/// `capture` inside it.
+fn attempt_and_bodies(root: &Path, source: &SimulationId) -> (PathBuf, PathBuf) {
+    let attempt = root.join("runs").join(source.as_str()).join("attempt");
+    let bodies = std::path::absolute(attempt.join("output/machines").join(format!(
+        "{}fixture",
+        seedbox_artifacts::checkpoint::bodies_prefix("capture")
+    )))
+    .unwrap();
+    fs::create_dir_all(&bodies).unwrap();
+    (attempt, bodies)
+}
+
+fn write_capture(attempt: &Path, binaries: serde_json::Value) {
+    let mut native = serde_json::json!({
+        "state": {"world": {"input_program": {"inputs": [], "next": 0, "admissions": [], "rejections": []}}},
+    });
+    native
+        .as_object_mut()
+        .unwrap()
+        .extend(binaries.as_object().unwrap().clone());
+    fs::write(
+        attempt.join("output/machines/checkpoint-capture.json"),
+        serde_json::to_vec(&native).unwrap(),
+    )
+    .unwrap();
+}
+
+/// A fetch copies the captured files into the store and removes the
+/// checkpoint's bodies only once its checkpoint is pinned. One that fails
+/// partway leaves them all, so a reclamation in between cannot lose what a
+/// retry needs. Other files of the run it copies, such as a spawned machine's
+/// configs that the running source still reads, stay.
+#[test]
+fn a_fetch_removes_only_its_bodies_and_only_after_pinning_them() {
+    let root = tempfile::tempdir().unwrap();
+    let (manager, execution, store, source) = server(root.path());
+    let (attempt, bodies) = attempt_and_bodies(root.path(), &source);
+    let ram = bodies.join("ram.bin");
+    let disk = bodies.join("disk.bin");
+    fs::write(&ram, RAM).unwrap();
+    fs::write(&disk, b"changed after capture").unwrap();
+    let config = std::path::absolute(attempt.join("output/machines/spawn/m/config-0")).unwrap();
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, b"spawned machine config").unwrap();
+    // Visited in key order: the RAM is copied before the disk fails.
+    write_capture(
+        &attempt,
+        serde_json::json!({
+            "a_ram": {"path": ram, "sha256": ContentDigest::of(RAM).hex()},
+            "b_disk": {"path": disk, "sha256": ContentDigest::of(b"captured disk").hex()},
+            "c_config": {"path": config, "sha256": ContentDigest::of(b"spawned machine config").hex()},
+        }),
+    );
+    assert!(execution.checkpoint_definition(&source, "capture").is_err());
+    assert!(ram.exists() && disk.exists());
+    // Nothing pinned the RAM's object, so an unrelated deletion reclaims it.
+    let unrelated = complete(&manager, &execution, "unrelated", None);
+    execution.delete(&unrelated).unwrap();
+    assert!(store.verify(&ContentDigest::of(RAM)).is_err());
+    fs::write(&disk, b"captured disk").unwrap();
+    let branched = branch(&manager, &execution, &source, "branch");
+    assert!(
+        !bodies.exists(),
+        "the bodies and their directory are removed"
+    );
+    assert_eq!(fs::read(&config).unwrap(), b"spawned machine config");
+    // A second fetch finds the objects and needs no body file.
+    let replayed = branch(&manager, &execution, &source, "replay");
+    for id in [branched, replayed, source] {
+        execution.delete(&id).unwrap();
+    }
+    assert!(store.owned_objects().is_empty());
+}
+
+/// A body whose object the cache already holds, copied by a failed fetch or
+/// identical to another body, is removed as well.
+#[test]
+fn a_retried_fetch_removes_bodies_already_in_the_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let (manager, execution, store, source) = server(root.path());
+    let (attempt, bodies) = attempt_and_bodies(root.path(), &source);
+    let ram = bodies.join("ram.bin");
+    let again = bodies.join("ram-again.bin");
+    let disk = bodies.join("disk.bin");
+    fs::write(&ram, RAM).unwrap();
+    fs::write(&again, RAM).unwrap();
+    fs::write(&disk, b"changed after capture").unwrap();
+    write_capture(
+        &attempt,
+        serde_json::json!({
+            "a_ram": {"path": ram, "sha256": ContentDigest::of(RAM).hex()},
+            "b_disk": {"path": disk, "sha256": ContentDigest::of(b"captured disk").hex()},
+            "c_ram": {"path": again, "sha256": ContentDigest::of(RAM).hex()},
+        }),
+    );
+    assert!(execution.checkpoint_definition(&source, "capture").is_err());
+    store.verify(&ContentDigest::of(RAM)).unwrap();
+    // No reclamation in between: the retry finds the RAM's object.
+    fs::write(&disk, b"captured disk").unwrap();
+    let branched = branch(&manager, &execution, &source, "branch");
+    assert!(
+        !bodies.exists(),
+        "the bodies and their directory are removed"
+    );
+    for id in [branched, source] {
+        execution.delete(&id).unwrap();
+    }
+    assert!(store.owned_objects().is_empty());
 }

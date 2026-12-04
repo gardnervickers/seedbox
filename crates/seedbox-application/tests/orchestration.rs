@@ -1012,6 +1012,51 @@ fn oversized_logs_are_explicitly_omitted_from_store_and_preserved_in_attempt() {
 }
 
 #[test]
+fn checkpoint_bodies_are_not_retained_or_listed_as_logs() {
+    let mut fixture = Fixture::new();
+    fixture.backend.extra_logs = BTreeMap::from([
+        ("machines/checkpoint-saved.json".into(), b"{}".to_vec()),
+        (
+            "machines/checkpoint-saved-bodies-x/machine-0.bin".into(),
+            vec![0; 40],
+        ),
+        // Only directories directly under `machines` are bodies: the manifest
+        // of a checkpoint whose ID contains `-bodies-`, and the same name
+        // anywhere else in the output, are logs.
+        (
+            "machines/checkpoint-save-bodies-now.json".into(),
+            b"{}".to_vec(),
+        ),
+        (
+            "machines/spawn/checkpoint-a-bodies-b/log".into(),
+            b"spawn".to_vec(),
+        ),
+        ("checkpoint-a-bodies-b/log".into(), b"top".to_vec()),
+    ]);
+    let run = fixture.run();
+    assert_eq!(run.record.outcome, Outcome::Pass);
+    for log in [
+        "machines/checkpoint-saved.json",
+        "machines/checkpoint-save-bodies-now.json",
+        "machines/spawn/checkpoint-a-bodies-b/log",
+        "checkpoint-a-bodies-b/log",
+    ] {
+        assert!(run.record.logs.contains_key(log), "{log}");
+    }
+    assert!(!run
+        .record
+        .logs
+        .keys()
+        .chain(run.record.omitted_logs.keys())
+        .any(|name| name.contains("checkpoint-saved-bodies-")));
+    // A fetch removes them from the attempt; until then they are there.
+    assert!(run
+        .directory
+        .join("output/machines/checkpoint-saved-bodies-x/machine-0.bin")
+        .is_file());
+}
+
+#[test]
 fn early_termination_preserves_reason_and_specific_fault_error() {
     let mut fixture = Fixture::new();
     for (reason, outcome) in [

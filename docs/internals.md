@@ -417,6 +417,7 @@ The [service envelope](../crates/seedbox-driver-execution/src/driver_world/check
 ## Owned cache objects
 
 Checkpoint capture and imports create *owned* cache objects; the running server remembers each new one in memory.
+Once a fetch has pinned its checkpoint, it removes that checkpoint's body files from the attempt, so `checkpoint-<name>.json` then names files that are gone and every later fetch reads the objects, pinned while the source remains; run log retention skips bodies directories.
 An ordinary put of the same bytes makes an owned object a reusable input.
 Deletion removes owned objects that no resource, retained input, export of a remaining source, unreleased checkpoint upload or checkpoint file still streaming names; creators hold a reference lock until one does, and admission holds it too.
 A file streaming while its source is deleted keeps its objects until it ends; the next reclamation after that removes them and records its own deletion, or nothing if it is the one at shutdown.
