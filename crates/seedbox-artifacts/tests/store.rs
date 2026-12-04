@@ -361,7 +361,7 @@ fn an_executable_is_copied_once_into_a_directory_while_unchanged() {
 }
 
 #[test]
-fn an_intact_executable_another_process_left_is_kept_and_anything_else_replaced() {
+fn an_intact_executable_another_process_left_is_kept_and_other_bytes_replaced() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let directory = tempfile::tempdir().unwrap();
     let bytes = b"#!/bin/sh\nexit 0\n";
@@ -373,15 +373,14 @@ fn an_intact_executable_another_process_left_is_kept_and_anything_else_replaced(
     let path = earlier.materialize_executable(&digest, &shared).unwrap();
     let kept = inode(&path);
     // A later process (a store without this one's memory) keeps the same
-    // file, so macOS does not assess a new one, and restores its mode.
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    // file, so macOS does not assess a new one.
     let later = ContentStore::new(directory.path().join("store"));
     assert_eq!(
         later.materialize_executable(&digest, &shared).unwrap(),
         path
     );
     assert_eq!((inode(&path), mode(&path)), (kept, 0o500));
-    // Other bytes under the name, or a link, are replaced by the retained bytes.
+    // Other bytes under the name are replaced by the retained bytes.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(&path, b"#!/bin/sh\nexit 1\n").unwrap();
     let replaced = ContentStore::new(directory.path().join("store"));
@@ -393,18 +392,26 @@ fn an_intact_executable_another_process_left_is_kept_and_anything_else_replaced(
         (fs::read(&path).unwrap(), mode(&path)),
         (bytes.to_vec(), 0o500)
     );
-    let target = directory.path().join("target");
-    fs::write(&target, bytes).unwrap();
-    fs::remove_file(&path).unwrap();
-    std::os::unix::fs::symlink(&target, &path).unwrap();
-    let linked = ContentStore::new(directory.path().join("store"));
-    assert_eq!(
-        linked.materialize_executable(&digest, &shared).unwrap(),
-        path
-    );
-    assert!(fs::symlink_metadata(&path).unwrap().is_file());
-    assert_eq!(
-        (fs::read(&path).unwrap(), mode(&path)),
-        (bytes.to_vec(), 0o500)
-    );
+}
+
+#[test]
+fn only_copies_of_held_objects_stay_in_an_executables_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let shared = directory.path().join("shared");
+    let store = ContentStore::new(directory.path().join("store"));
+    // A missing directory has nothing to remove.
+    store.remove_unheld_executables(&shared).unwrap();
+    let held = store.put(b"held").unwrap();
+    let kept = store.materialize_executable(&held, &shared).unwrap();
+    let inode = fs::metadata(&kept).unwrap().ino();
+    // The copy of an object the store no longer holds, and a temporary copy
+    // a killed process left.
+    let reclaimed = shared.join(ContentDigest::of(b"reclaimed").hex());
+    let unfinished = shared.join(".tmpAbCdEf");
+    fs::write(&reclaimed, b"reclaimed").unwrap();
+    fs::write(&unfinished, b"hel").unwrap();
+    store.remove_unheld_executables(&shared).unwrap();
+    assert_eq!(fs::metadata(&kept).unwrap().ino(), inode);
+    assert!(!reclaimed.exists() && !unfinished.exists());
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 1);
 }

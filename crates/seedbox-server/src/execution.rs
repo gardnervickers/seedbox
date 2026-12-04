@@ -150,8 +150,10 @@ impl ExecutionService {
     /// (beside the content store) keeps the engine the same file from one
     /// server to the next, so macOS assesses it once, not on every server's
     /// first run. Monitors hold the session lease, so session cleanup never
-    /// removes the default directory under a running execution; this
-    /// directory is never cleaned up, only checked before each reuse.
+    /// removes the default directory under a running execution. The caller
+    /// prunes a directory it supplies (`ContentStore::remove_unheld_executables`)
+    /// while no execution runs; a new process hashes a file it finds there
+    /// before reusing it.
     pub fn with_executables(mut self, directory: PathBuf) -> Self {
         self.executables = directory;
         self

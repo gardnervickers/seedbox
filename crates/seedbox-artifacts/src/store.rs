@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs,
     io::{self, Read, Seek, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -669,9 +669,8 @@ impl ContentStore {
     /// would not.
     ///
     /// A file this process did not materialize, such as one an earlier
-    /// server left in a directory that outlives it, is kept when it is a
-    /// regular file whose bytes hash to `digest`; it is made executable
-    /// (0o500) if it is not. Anything else there is replaced.
+    /// server left in a directory that outlives it, is kept when its bytes
+    /// hash to `digest`; otherwise a fresh copy replaces it.
     pub fn materialize_executable(
         &self,
         digest: &ContentDigest,
@@ -686,7 +685,7 @@ impl ContentStore {
             if unchanged {
                 return Ok(path);
             }
-        } else if let Some(stamp) = Self::intact_executable(digest, &path)? {
+        } else if let Some(stamp) = Self::intact_executable(digest, &path) {
             materialized.insert(path.clone(), stamp);
             return Ok(path);
         }
@@ -705,29 +704,43 @@ impl ContentStore {
         Ok(path)
     }
 
-    /// The stamp of the regular file at `path`, made executable, if its
-    /// bytes hash to `digest` and did not change while they were hashed.
-    fn intact_executable(digest: &ContentDigest, path: &Path) -> Result<Option<Stamp>> {
-        let mut file = match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(_) => return Ok(None),
+    /// The stamp of the file at `path`, if its bytes hash to `digest` and
+    /// did not change while they were hashed. Its mode is not checked, as
+    /// for a file this process materialized: every file published at the
+    /// path was renamed there already executable.
+    fn intact_executable(digest: &ContentDigest, path: &Path) -> Option<Stamp> {
+        let mut file = fs::File::open(path).ok()?;
+        let before = Stamp::of(&file).ok()?;
+        let hashed = transfer(&mut file, &mut io::sink()).ok()?;
+        (hashed == *digest && Stamp::of(&file).ok()? == before).then_some(before)
+    }
+
+    /// Remove each file in `directory`, a directory given to
+    /// `materialize_executable`, that is not the copy of an object this store
+    /// holds: the copy of a reclaimed object, or a temporary copy a killed
+    /// process left. Call it only while no execution can use `directory`.
+    pub fn remove_unheld_executables(&self, directory: &Path) -> Result<()> {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
         };
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Ok(None);
+        let mut materialized = self.executables.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in entries {
+            let path = entry?.path();
+            let digest = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| ContentDigest::try_from(name.to_owned()).ok());
+            if let Some(digest) = digest {
+                if self.holds(&digest)? {
+                    continue;
+                }
+            }
+            materialized.remove(&path);
+            remove_if_present(&path).context(Error::Setup, path.display())?;
         }
-        let before = Stamp::of_metadata(&metadata);
-        if transfer(&mut file, &mut io::sink())? != *digest || Stamp::of(&file)? != before {
-            return Ok(None);
-        }
-        if metadata.permissions().mode() & 0o7777 != 0o500 {
-            file.set_permissions(fs::Permissions::from_mode(0o500))?;
-        }
-        Ok(Some(Stamp::of(&file)?))
+        Ok(())
     }
 }
 
