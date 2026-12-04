@@ -720,3 +720,41 @@ fn a_timed_run_leaves_the_frames_it_does_not_reach() {
     // Frames must lie inside the run, in order.
     super::super::timed_tests::a_timed_run_refuses_frames_outside_it(networked);
 }
+/// A live disk is digested in the worker exactly as the client digested its
+/// exported overlays rebuilt over the base, for both torn-write settings, and
+/// digesting leaves both layers as they were.
+#[test]
+fn live_disk_digests_like_its_exported_overlays_over_its_base() {
+    use seedbox_machine::machine::disk::Store;
+    let mut kernel = vec![0; 64];
+    kernel[16..24].copy_from_slice(&4096u64.to_le_bytes());
+    kernel[56..60].copy_from_slice(b"ARM\x64");
+    let base =
+        Store::from_image((0..16 * 512).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+    let mut store = base.clone();
+    store.write(1, &[3; 512]).unwrap();
+    store.flush();
+    store.write(2, &[5; 512]).unwrap();
+    store.write(1, &[7; 512]).unwrap();
+    let vm: Machine<Scripted> =
+        Machine::boot(&kernel, b"initrd", 7, "", Some(store), None).unwrap();
+    let digests = [false, true].map(|torn| vm.disk_digest(torn).unwrap());
+    assert_ne!(digests[0], digests[1]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("export");
+    vm.export_disk(&path).unwrap();
+    let exported = std::fs::read(&path).unwrap();
+    let mut rebuilt = base.clone();
+    rebuilt.replace_overlays(&exported).unwrap();
+    for (torn, digest) in [false, true].into_iter().zip(&digests) {
+        assert_eq!(&rebuilt.state_digest(torn).unwrap(), digest);
+    }
+    assert_eq!(
+        vm.block.as_ref().unwrap().store().encode_overlays(),
+        exported
+    );
+    assert_eq!(
+        machine().disk_digest(false).unwrap_err(),
+        "PV disk digest without a disk"
+    );
+}
