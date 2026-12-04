@@ -97,6 +97,8 @@ pub struct ExecutionService {
     /// (`content.rs`).
     references: RwLock<()>,
     pins: Mutex<content::Pins>,
+    /// Signalled with `pins` each time a streaming checkpoint file drops its pin.
+    transfer_ended: std::sync::Condvar,
     admission: Mutex<(usize, BTreeMap<tokio::task::Id, SimulationId>)>,
 }
 
@@ -141,6 +143,7 @@ impl ExecutionService {
             evidence: Mutex::new(()),
             references: RwLock::new(()),
             pins: Mutex::default(),
+            transfer_ended: std::sync::Condvar::new(),
             admission: Mutex::new((0, BTreeMap::new())),
         })
     }

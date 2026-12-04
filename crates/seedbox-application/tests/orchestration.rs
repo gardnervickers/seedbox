@@ -1020,19 +1020,35 @@ fn checkpoint_bodies_are_not_retained_or_listed_as_logs() {
             "machines/checkpoint-saved-bodies-x/machine-0.bin".into(),
             vec![0; 40],
         ),
+        // Only directories directly under `machines` are bodies: the manifest
+        // of a checkpoint whose ID contains `-bodies-`, and the same name
+        // anywhere else in the output, are logs.
+        (
+            "machines/checkpoint-save-bodies-now.json".into(),
+            b"{}".to_vec(),
+        ),
+        (
+            "machines/spawn/checkpoint-a-bodies-b/log".into(),
+            b"spawn".to_vec(),
+        ),
+        ("checkpoint-a-bodies-b/log".into(), b"top".to_vec()),
     ]);
     let run = fixture.run();
     assert_eq!(run.record.outcome, Outcome::Pass);
-    assert!(run
-        .record
-        .logs
-        .contains_key("machines/checkpoint-saved.json"));
+    for log in [
+        "machines/checkpoint-saved.json",
+        "machines/checkpoint-save-bodies-now.json",
+        "machines/spawn/checkpoint-a-bodies-b/log",
+        "checkpoint-a-bodies-b/log",
+    ] {
+        assert!(run.record.logs.contains_key(log), "{log}");
+    }
     assert!(!run
         .record
         .logs
         .keys()
         .chain(run.record.omitted_logs.keys())
-        .any(|name| name.contains("-bodies-")));
+        .any(|name| name.contains("checkpoint-saved-bodies-")));
     // A fetch removes them from the attempt; until then they are there.
     assert!(run
         .directory

@@ -181,7 +181,7 @@ fn a_page_body_is_charged_its_runs_as_items_and_its_window_within_its_length() {
     // zstd allocates its whole window to decode it.
     let pages = Encoded::new(&form(&[0x6b; UNIT]), Frame::Pages).unwrap();
     let one = wire(&[&pages]);
-    let needed = 2 * UNIT as u64 + std::mem::size_of::<(u8, u32)>() as u64;
+    let needed = 2 * UNIT as u64 + DECODER_SCRATCH + std::mem::size_of::<(u8, u32)>() as u64;
     let enough = DecodeLimits {
         allocation_bytes: needed,
         ..limits()
@@ -215,6 +215,20 @@ fn a_page_body_is_charged_its_runs_as_items_and_its_window_within_its_length() {
             Err(CodecError::Limit(found)) if found == expected
         ));
     }
+    // Two different stored units are one run, one item, whatever their
+    // encoded length.
+    let mut two = vec![0x6b; 2 * UNIT];
+    two[UNIT] = 0x6c;
+    let pages_two = Encoded::new(&form(&two), Frame::Pages).unwrap();
+    let one_item = DecodeLimits {
+        collection_items: 1,
+        total_items: 1,
+        ..limits()
+    };
+    assert_eq!(
+        decode::<1>(&wire(&[&pages_two]), &one_item).unwrap()[0],
+        two
+    );
     // The same unit framed with a window wider than the body: zstd would
     // allocate more than the charge, so the decoder refuses it.
     let mut frame = encoder(Frame::Pages, WINDOW_LOG_MAX, None, UNIT, 0).unwrap();
@@ -310,13 +324,20 @@ fn page_bodies_check_their_runs_and_frame() {
         decode::<1>(&wire(&[&truncated]), &limits()),
         Err(CodecError::Invalid(_))
     ));
-    // Shorter than a run count: refused as framing, not read past its end.
+    // Shorter than a run count and one run: refused from its descriptor,
+    // before any body byte is read.
     let short = Encoded {
-        bytes: pages.bytes[..4].to_vec(),
+        bytes: pages.bytes[..12].to_vec(),
         ..pages.clone()
     };
+    let short = wire(&[&short]);
+    let mut input = Descriptors {
+        bytes: &short,
+        descriptors: 17,
+    };
+    let mut r = Reader::new(&mut input, short.len() as u64, 0, &limits()).unwrap();
     assert!(matches!(
-        decode::<1>(&wire(&[&short]), &limits()),
+        r.descriptors::<1>(),
         Err(CodecError::Invalid("page run count"))
     ));
 }
@@ -346,11 +367,63 @@ fn page_bodies_decode_to_their_run_form() {
     assert!(Encoded::new(&form[..form.len() - 1], Frame::Pages).is_err());
 }
 
+/// Decode the one page body in `wire` to its run form under `limits`.
+fn page_form(wire: &[u8], limits: &DecodeLimits) -> Result<Vec<u8>> {
+    let mut input = wire;
+    let mut r = Reader::new(&mut input, wire.len() as u64, 0, limits)?;
+    let [descriptor] = r.descriptors::<1>()?;
+    let mut out = vec![];
+    r.page_body(&descriptor, |runs| {
+        out.resize(
+            runs.encoded_len() as usize + runs.stored() as usize * UNIT,
+            0,
+        );
+        Ok(&mut out[..])
+    })?;
+    r.finish()?;
+    Ok(out)
+}
+
+#[test]
+fn a_page_body_in_run_form_is_charged_its_run_list() {
+    // One stored unit: its run form is the 13-byte run list and the unit,
+    // 13 bytes more than the decoded length.
+    let form = form(&[0x6b; UNIT]);
+    let wire = wire(&[&Encoded::new(&form, Frame::Pages).unwrap()]);
+    let needed = 2 * UNIT as u64
+        + DECODER_SCRATCH
+        + std::mem::size_of::<(u8, u32)>() as u64
+        + (8 + RUN_BYTES);
+    let mut tight = DecodeLimits {
+        allocation_bytes: needed - 1,
+        ..limits()
+    };
+    assert!(matches!(
+        page_form(&wire, &tight),
+        Err(CodecError::Limit("allocation bytes"))
+    ));
+    tight.allocation_bytes = needed;
+    assert_eq!(page_form(&wire, &tight).unwrap(), form);
+}
+
+#[test]
+fn an_image_of_no_units_is_an_empty_body() {
+    let form = form(&[]);
+    assert_eq!(form, 0u64.to_le_bytes());
+    let empty = Encoded::new(&form, Frame::Pages).unwrap();
+    assert!(empty.is_empty());
+    let wire = wire(&[&empty]);
+    assert_eq!(page_form(&wire, &limits()).unwrap(), form);
+    let [decoded] = decode::<1>(&wire, &limits()).unwrap();
+    assert!(decoded.is_empty());
+}
+
 #[test]
 fn a_frame_that_asks_for_a_larger_window_is_refused() {
     let bytes = fixture();
     // No pledged size, so the frame header keeps the window it was made with.
     let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    encoder.include_checksum(true).unwrap();
     encoder.window_log(WINDOW_LOG_MAX + 1).unwrap();
     encoder.long_distance_matching(true).unwrap();
     encoder.write_all(&bytes).unwrap();
@@ -436,4 +509,56 @@ fn interrupted_reads_are_retried_to_the_end_of_the_frame() {
     r.body(&descriptor, &mut out).unwrap();
     r.finish().unwrap();
     assert_eq!(out, bytes);
+}
+
+#[test]
+fn a_frame_without_a_content_checksum_is_refused() {
+    let bytes = fixture();
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    encoder.include_checksum(false).unwrap();
+    encoder
+        .set_pledged_src_size(Some(bytes.len() as u64))
+        .unwrap();
+    encoder.write_all(&bytes).unwrap();
+    let unchecked = Encoded {
+        kind: ZSTD,
+        decoded: bytes.len() as u64,
+        bytes: encoder.finish().unwrap(),
+    };
+    // zstd itself decodes it.
+    assert_eq!(zstd::decode_all(&unchecked.bytes[..]).unwrap(), bytes);
+    assert!(matches!(
+        decode::<1>(&wire(&[&unchecked]), &limits()),
+        Err(CodecError::Invalid("compressed body without a checksum"))
+    ));
+    let mut short = Encoded::new(&bytes, Frame::Plain).unwrap();
+    short.bytes.truncate(4);
+    assert!(matches!(
+        decode::<1>(&wire(&[&short]), &limits()),
+        Err(CodecError::Invalid("compressed body"))
+    ));
+}
+
+#[test]
+fn a_body_is_charged_with_its_window_and_decoder_scratch() {
+    // The parts `DECODER_SCRATCH` names, with zstd's context as built here.
+    let block = 128 << 10;
+    let context = zstd::zstd_safe::DCtx::create().sizeof();
+    let parts = zstd::zstd_safe::DCtx::in_size() + block + 2 * block + 64 + context;
+    assert!(parts as u64 <= DECODER_SCRATCH, "{parts}");
+    let bytes = b"seedbox ".repeat(4096);
+    let body = Encoded::new(&bytes, Frame::Plain).unwrap();
+    let empty = Encoded::new(&[], Frame::Plain).unwrap();
+    let wire = wire(&[&body, &empty]);
+    let charged = 2 * bytes.len() as u64 + DECODER_SCRATCH;
+    let mut tight = DecodeLimits {
+        allocation_bytes: charged - 1,
+        ..limits()
+    };
+    assert!(matches!(
+        decode::<2>(&wire, &tight),
+        Err(CodecError::Limit("allocation bytes"))
+    ));
+    tight.allocation_bytes = charged;
+    assert_eq!(decode::<2>(&wire, &tight).unwrap()[0], bytes);
 }
