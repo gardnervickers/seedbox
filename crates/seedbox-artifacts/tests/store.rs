@@ -359,10 +359,31 @@ fn promotion_makes_owned_objects_cache_content() {
         error.contains(&format!("promoting owned object {}", blocked.hex())),
         "{error}"
     );
-    assert_eq!(next.owned_objects().unwrap(), [blocked].into());
+    assert_eq!(next.owned_objects().unwrap(), [blocked.clone()].into());
     assert_eq!(
         ContentStore::new(&cache).read(&movable).unwrap(),
         b"movable"
+    );
+    fs::remove_dir(objects_directory.join(blocked.hex())).unwrap();
+    next.promote_owned().unwrap();
+
+    // A corrupt cache copy does not replace an intact owned one: the
+    // promotion fails and the owned copy stays until the cache's is gone.
+    let guarded = next.put_reader_owned(&b"guarded state"[..]).unwrap();
+    let corrupt = objects_directory.join(guarded.hex());
+    fs::write(&corrupt, b"guarded stat!").unwrap();
+    let error = next.promote_owned().unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("promoting owned object {}", guarded.hex()))
+            && error.contains("corrupt"),
+        "{error}"
+    );
+    assert_eq!(next.owned_objects().unwrap(), [guarded.clone()].into());
+    fs::remove_file(&corrupt).unwrap();
+    assert_eq!(next.promote_owned().unwrap(), vec![guarded.clone()]);
+    assert_eq!(
+        ContentStore::new(&cache).read(&guarded).unwrap(),
+        b"guarded state"
     );
 }
 
@@ -387,7 +408,7 @@ impl<F: FnOnce()> std::io::Write for BeforeFirstWrite<F> {
 
 /// A promotion links and unlinks an object a copy is reading, which changes
 /// only its ctime: the copy stands. A changed modification time still fails
-/// it.
+/// it, and so does a ctime change no promotion made.
 #[test]
 fn a_copy_survives_a_promotion_of_its_object() {
     let directory = tempfile::tempdir().unwrap();
@@ -417,6 +438,34 @@ fn a_copy_survives_a_promotion_of_its_object() {
     };
     let error = store
         .copy_to(&changed, &mut output)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("changed while it was copied"), "{error}");
+
+    let touched = store.put(b"ctime changed while copied").unwrap();
+    store.verify(&touched).unwrap();
+    let path = cache.join("sha256").join(touched.hex());
+    let mut output = BeforeFirstWrite {
+        written: Vec::new(),
+        // Mode changes until the ctime shows one: a coarse filesystem clock
+        // can give the first the ctime the object already had.
+        hook: Some(|| {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let ctime = |path: &std::path::Path| {
+                let metadata = fs::metadata(path).unwrap();
+                (metadata.ctime(), metadata.ctime_nsec())
+            };
+            let before = ctime(&path);
+            for mode in [0o400, 0o600].into_iter().cycle() {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                if ctime(&path) != before {
+                    break;
+                }
+            }
+        }),
+    };
+    let error = store
+        .copy_to(&touched, &mut output)
         .unwrap_err()
         .to_string();
     assert!(error.contains("changed while it was copied"), "{error}");
