@@ -451,6 +451,7 @@ pub(crate) fn preboot_errors(executable: &Path) -> Result<Vec<Option<String>>> {
     Ok(vec![
         worker.call(Request::Capture(unused.clone())).err(),
         worker.call(Request::ExportDisk(unused)).err(),
+        worker.call(Request::DiskDigest { torn: false }).err(),
         worker
             .send_run(run, &[vec![0; 60]])
             .and_then(|_| worker.receive_run())

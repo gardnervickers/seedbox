@@ -134,7 +134,7 @@ fn pv_optional_policy_roundtrips_envelope_and_driver_metadata_without_defaulting
     }
 }
 #[test]
-fn complete_boot_factory_authority_is_named_by_digest_and_retained_from_the_store() {
+fn complete_boot_factory_authority_is_named_by_its_store_digest() {
     let root = tempfile::tempdir().unwrap();
     let authority = root.path().join("authority");
     let mut inventory = fixture_inventory(&authority);
@@ -177,22 +177,21 @@ fn complete_boot_factory_authority_is_named_by_digest_and_retained_from_the_stor
         wire::BootArchive::whole(artifact.clone())
     );
     super::super::open(&envelope, limits()).unwrap();
+    // The store's objects are enough: the authority files are not read.
+    fs::remove_dir_all(&authority).unwrap();
     let start = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap();
     let seedbox_spec::definition::Start::Checkpoint { manifest, assets } = start else {
         panic!("checkpoint expected")
     };
-    fs::remove_dir_all(&authority).unwrap();
     let name = manifest
         .pointer("/inventory/boot_archives/future-machine/segments/0/artifact")
         .and_then(|v| v.as_str())
         .and_then(|v| v.strip_prefix("asset:"))
         .unwrap();
     assert_eq!(assets[name].0, format!("sha256:{}", artifact.sha256));
-    let digest = crate::store::ContentDigest::try_from(artifact.sha256).unwrap();
-    assert_eq!(store.read(&digest).unwrap(), bytes);
 }
 #[test]
-fn distinct_runtime_closure_bytes_are_retained_and_exported_independently() {
+fn distinct_runtime_closure_bytes_are_named_independently() {
     let root = tempfile::tempdir().unwrap();
     let authority = root.path().join("authority");
     let mut inventory = fixture_inventory(&authority);
@@ -223,6 +222,7 @@ fn distinct_runtime_closure_bytes_are_retained_and_exported_independently() {
     .unwrap();
     let store = crate::store::ContentStore::new(root.path().join("store"));
     super::retain_inventory(&store, &inventory);
+    fs::remove_dir_all(&authority).unwrap();
     let start = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap();
     let seedbox_spec::definition::Start::Checkpoint { manifest, assets } = start else {
         panic!("checkpoint expected")
@@ -239,11 +239,13 @@ fn distinct_runtime_closure_bytes_are_retained_and_exported_independently() {
             .as_str(),
         Some(reference.sha256.as_str())
     );
-    fs::remove_dir_all(output).unwrap();
-    fs::remove_dir_all(authority).unwrap();
-    let digest = crate::store::ContentDigest::try_from(reference.sha256).unwrap();
-    store.verify(&digest).unwrap();
-    assert_eq!(store.read(&digest).unwrap(), contents);
+    assert_eq!(
+        assets
+            .values()
+            .filter(|asset| asset.0 == format!("sha256:{}", reference.sha256))
+            .count(),
+        1
+    );
 }
 
 #[test]

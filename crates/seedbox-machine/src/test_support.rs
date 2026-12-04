@@ -16,6 +16,7 @@ pub mod guest_service_snapshot_tests;
 pub mod guest_services;
 pub mod kernel_terminal_tests;
 pub mod network_scenario;
+pub mod pages;
 pub mod prepared_application;
 pub mod prepared_fixture;
 pub mod prepared_image;

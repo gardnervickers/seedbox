@@ -145,8 +145,10 @@ struct Retained {
 }
 /// How a machine keeps the snapshots of its live boots.
 ///
-/// Without it each is a whole capture: taking one copies all of RAM out of
-/// the worker and restoring one loads all of it into a new worker. With it
+/// Without it each is a whole capture: taking one copies RAM out of the
+/// worker and restoring one loads it into a new worker, in run form, so only
+/// its stored units cross, and the restore writes only stored and repeated
+/// units and zeroes those the new worker's boot loaded. With it
 /// the boot's worker keeps the snapshot and copies only the RAM pages written
 /// since its last one, and [`PVMachine::from_snapshot`] rewinds that worker
 /// in place when no machine is running in it ([`Restored`]).
@@ -199,8 +201,9 @@ impl std::fmt::Display for SnapshotStoreFull {
 }
 impl std::error::Error for SnapshotStoreFull {}
 /// How [`PVMachine::from_snapshot`] produced a machine. Only `Rewound` costs
-/// less than loading all of RAM into a new worker, so a caller that expects
-/// rewinds counts the others.
+/// less than loading RAM into a new worker (its stored units, and zeroes
+/// where that worker's boot loaded), so a caller that expects rewinds counts
+/// the others.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Restored {
