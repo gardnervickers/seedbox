@@ -240,7 +240,9 @@ impl ContentStore {
     /// Make the owned object `digest`, if there is one, a cache object: link
     /// it into the cache, then unlink it from the owned store, so a reader
     /// always finds one of the two (`locate`). One the cache already holds
-    /// stays as it is, and the owned copy goes. Callers hold the owned lock.
+    /// stays as it is, and the owned copy goes once the cache's hashes to
+    /// `digest`; a corrupt cache copy is an error that keeps the owned one.
+    /// Callers hold the owned lock.
     fn promote(&self, owned: &Owned, digest: &ContentDigest) -> Result<()> {
         let from = owned.path(digest);
         let to = self.path(digest);
@@ -258,10 +260,19 @@ impl ContentStore {
         fs::create_dir_all(self.root.join("sha256")).map_err(failed)?;
         match fs::hard_link(&from, &to) {
             Ok(()) => {}
-            // The cache holds it already: keep that one.
+            // The cache holds it already: keep that one, if it is intact.
             Err(e)
                 if e.kind() == io::ErrorKind::AlreadyExists
-                    && fs::symlink_metadata(&to).is_ok_and(|m| m.is_file()) => {}
+                    && fs::symlink_metadata(&to).is_ok_and(|m| m.is_file()) =>
+            {
+                if !self.intact(digest, &to)? {
+                    return Err(Error::Integrity(format!(
+                        "promoting owned object {}: the cache's copy is corrupt; \
+                         keeping the owned copy",
+                        digest.hex()
+                    )));
+                }
+            }
             Err(e) => return Err(failed(e)),
         }
         remove_if_present(&from).map_err(failed)?;
@@ -279,6 +290,24 @@ impl ContentStore {
             }
         }
         Ok(())
+    }
+
+    /// Whether the file at `path` holds `digest`'s bytes: trusted as this
+    /// process last hashed it, or hashed now. Bytes that hash to `digest`
+    /// without changing while hashed become trusted.
+    fn intact(&self, digest: &ContentDigest, path: &Path) -> Result<bool> {
+        let mut file = fs::File::open(path)?;
+        if self.trusted(digest, &file)?.is_some() {
+            return Ok(true);
+        }
+        let before = Stamp::of(&file)?;
+        if transfer(&mut file, &mut io::sink())? != *digest {
+            return Ok(false);
+        }
+        if Stamp::of(&file)? == before {
+            self.lock().insert(digest.clone(), before);
+        }
+        Ok(true)
     }
 
     /// The owned lock, if this store owns objects.
@@ -779,13 +808,18 @@ impl ContentStore {
     ///
     /// An object this process already hashed, unchanged since, is copied
     /// without hashing again; one that changes while it is copied is an error.
-    /// Only its ctime changing is not a change: a promotion links and unlinks
-    /// the file, which changes nothing else.
+    /// Only a promotion's ctime change is not a change: a promotion links and
+    /// unlinks the file, which changes nothing else, and records the stamp it
+    /// leaves as trusted.
     pub fn copy_to(&self, digest: &ContentDigest, output: &mut impl Write) -> Result<()> {
         let mut file = self.open(digest)?;
         if let Some(stamp) = self.trusted(digest, &file)? {
             let copied = copy(&mut file, output)?;
-            if copied == stamp.len && Stamp::of(&file)?.same_unmodified_file(&stamp) {
+            let after = Stamp::of(&file)?;
+            let promoted = || {
+                after.same_unmodified_file(&stamp) && self.lock().get(digest) == Some(&after)
+            };
+            if copied == stamp.len && (after == stamp || promoted()) {
                 return Ok(());
             }
             self.forget(digest);
