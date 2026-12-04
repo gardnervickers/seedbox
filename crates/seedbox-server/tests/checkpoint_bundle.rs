@@ -348,6 +348,69 @@ async fn an_export_that_fails_before_its_length_is_a_structured_error() {
     assert_eq!(file.metadata().await.unwrap().len(), 0);
 }
 
+/// Only a download that goes ahead closes its connection after the body, so
+/// no later request on that connection inherits its widened send buffer; a
+/// refused one leaves the connection open for the next request.
+#[tokio::test]
+async fn a_checkpoint_download_closes_its_connection_and_a_refused_one_does_not() {
+    use std::io::{BufRead, Read};
+    let source = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (manager, execution, _store, id) =
+        test_support::checkpoint::captured_source(source.path(), b"captured RAM");
+    let socket = source.path().join("api.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (submissions, _) = tokio::sync::mpsc::channel(1);
+    let state = ApiState::new(manager, submissions).with_execution(Arc::new(execution));
+    let service =
+        router(state).into_make_service_with_connect_info::<seedbox_server::http::Connection>();
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    tokio::task::spawn_blocking(move || {
+        let stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        // Containment only: a connection left open fails the EOF read below.
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut request = |checkpoint: &str| {
+            write!(
+                &stream,
+                "GET /v1/simulations/{id}/checkpoints/{checkpoint}/bundle HTTP/1.1\r\nHost: seedbox\r\n\r\n"
+            )
+            .unwrap();
+            let mut status = String::new();
+            reader.read_line(&mut status).unwrap();
+            let (mut length, mut close) = (0, false);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                match name.to_ascii_lowercase().as_str() {
+                    "content-length" => length = value.trim().parse().unwrap(),
+                    "connection" => close = value.trim().eq_ignore_ascii_case("close"),
+                    _ => {}
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            (status, close)
+        };
+        let (status, close) = request("missing");
+        assert!(status.starts_with("HTTP/1.1 4"), "{status}");
+        assert!(!close, "a refused download closed its connection");
+        let (status, close) = request("capture");
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert!(close, "a download left its connection open");
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
 /// Deleting the source while its checkpoint file streams waits for nothing
 /// and removes nothing the file still needs; the object goes at the next
 /// reclamation instead.
@@ -397,6 +460,81 @@ fn a_deletion_during_an_export_neither_waits_for_it_nor_shortens_it() {
     store.verify(&digest).unwrap();
     assert_eq!(execution.reclaim_content().unwrap(), vec![digest.clone()]);
     assert!(store.verify(&digest).is_err());
+}
+
+/// Shutdown's final reclamation waits for a checkpoint file still streaming
+/// from a deleted source, so its objects go instead of outliving the pin.
+#[test]
+fn finishing_transfers_waits_for_a_streaming_export_and_refuses_new_ones() {
+    struct Held {
+        started: Option<std::sync::mpsc::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+        released: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Write for Held {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            // Hold the first write until released.
+            if let Some(started) = self.started.take() {
+                started.send(()).unwrap();
+                self.release
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .unwrap();
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.released
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let ram = large_ram();
+    let source = tempfile::tempdir().unwrap();
+    let (_manager, execution, _store, id) =
+        test_support::checkpoint::captured_source(source.path(), &ram);
+    let (started, export_started) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = Held {
+        started: Some(started),
+        release: held,
+        released: released.clone(),
+    };
+    std::thread::scope(|scope| {
+        let export = scope.spawn(|| {
+            execution.export_checkpoint_bundle(&id, "capture", &Options::default(), |_| Ok(writer))
+        });
+        export_started
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap();
+        let shutdown = scope.spawn(|| {
+            execution.finish_transfers().unwrap();
+            let released = released.load(std::sync::atomic::Ordering::Acquire);
+            (released, execution.reclaim_content().unwrap())
+        });
+        // Once finishing has begun, a new export is refused.
+        let refused = loop {
+            match execution.export_checkpoint_bundle(&id, "capture", &Options::default(), |_| {
+                Ok(std::io::sink())
+            }) {
+                Err(error) => break error.to_string(),
+                Ok(()) if shutdown.is_finished() => break "finished without refusing".into(),
+                Ok(()) => {}
+            }
+        };
+        assert!(refused.contains("server is stopping"), "{refused}");
+        // Deleted while its file streams: only the pin keeps the object.
+        execution.delete(&id).unwrap();
+        release.send(()).unwrap();
+        export.join().unwrap().unwrap();
+        let (released, reclaimed) = shutdown.join().unwrap();
+        assert!(released, "finishing returned while the export still wrote");
+        assert_eq!(reclaimed, vec![ContentDigest::of(&ram)]);
+    });
 }
 
 /// A client that stops sending mid-upload gets an answer when the server
