@@ -872,9 +872,8 @@ impl ContentStore {
         if let Some(stamp) = self.trusted(digest, &file)? {
             let copied = copy(&mut file, output)?;
             let after = Stamp::of(&file)?;
-            let promoted = || {
-                after.same_unmodified_file(&stamp) && self.lock().get(digest) == Some(&after)
-            };
+            let promoted =
+                || after.same_unmodified_file(&stamp) && self.lock().get(digest) == Some(&after);
             if copied == stamp.len && (after == stamp || promoted()) {
                 return Ok(());
             }
