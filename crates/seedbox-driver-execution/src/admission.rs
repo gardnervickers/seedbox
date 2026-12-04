@@ -11,7 +11,7 @@ pub fn check_kvm_access() -> Result<()> {
 }
 
 /// Bound guest/runtime asset hashing before OCI preparation or host state changes.
-const RUNTIME_INPUT_LIMIT: u64 = 256 * 1024 * 1024;
+pub(crate) const RUNTIME_INPUT_LIMIT: u64 = 256 * 1024 * 1024;
 
 pub fn file_digest(path: &Path) -> Result<ContentDigest> {
     digest(path, Some(RUNTIME_INPUT_LIMIT))
@@ -25,30 +25,57 @@ pub(crate) fn engine_digest(path: &Path) -> Result<ContentDigest> {
 }
 
 fn digest(path: &Path, limit: Option<u64>) -> Result<ContentDigest> {
+    let (mut file, _) = open_input(path, limit)?;
+    hash_input(path, &mut file, limit, &mut |_| {})
+}
+
+fn input(path: &Path) -> String {
+    format!("runtime input {}", path.display())
+}
+
+fn check_size(path: &Path, limit: Option<u64>, size: u64) -> Result<()> {
+    match limit.filter(|limit| size > *limit) {
+        Some(limit) => Err(Error::Setup(format!(
+            "{}: exceeds {}",
+            input(path),
+            Size(limit)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Open a runtime input with its metadata, refusing one longer than `limit`.
+pub(crate) fn open_input(
+    path: &Path,
+    limit: Option<u64>,
+) -> Result<(std::fs::File, std::fs::Metadata)> {
+    let file = std::fs::File::open(path).context(Error::Setup, input(path))?;
+    let metadata = file.metadata().context(Error::Setup, input(path))?;
+    check_size(path, limit, metadata.len())?;
+    Ok((file, metadata))
+}
+
+/// SHA-256 of the rest of `file`, opened at `path`, with bounded memory,
+/// refusing it once it reads more than `limit` bytes. `read` sees the length
+/// of each chunk read.
+pub(crate) fn hash_input(
+    path: &Path,
+    file: &mut std::fs::File,
+    limit: Option<u64>,
+    read: &mut dyn FnMut(usize),
+) -> Result<ContentDigest> {
     use sha2::{Digest, Sha256};
-    let input = || format!("runtime input {}", path.display());
-    let check_size = |size| {
-        if let Some(limit) = limit.filter(|limit| size > *limit) {
-            return Err(Error::Setup(format!(
-                "{}: exceeds {}",
-                input(),
-                Size(limit)
-            )));
-        }
-        Ok(())
-    };
-    let mut file = std::fs::File::open(path).context(Error::Setup, input())?;
-    check_size(file.metadata().context(Error::Setup, input())?.len())?;
     let mut hash = Sha256::new();
     let mut data = [0; 65536];
     let mut total = 0;
     loop {
-        let n = file.read(&mut data).context(Error::Setup, input())?;
+        let n = file.read(&mut data).context(Error::Setup, input(path))?;
         if n == 0 {
             break;
         }
+        read(n);
         total += n as u64;
-        check_size(total)?;
+        check_size(path, limit, total)?;
         hash.update(&data[..n]);
     }
     Ok(ContentDigest::finish(hash))

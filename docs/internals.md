@@ -135,6 +135,11 @@ covers runtime/engine bytes, the logical rootfs, resolved launch and mounted con
 generated machine setup, epoch, progress budget and memory. Hits verify both retained
 objects; missing objects render again. Image resolution, runtime validation, boot
 memory checks and retention of the complete replay closure still run on every preparation.
+A server hashes the engine and runtime files again only when their identity (inode,
+length, times) has changed since it last did, and remembers a file only once its
+last change is two seconds older than the hash: every change sets ctime to the current
+time, which ordinary writes and timestamp calls cannot set back
+([settled files](../crates/seedbox-driver-execution/src/settled.rs)).
 
 ## PV round execution
 
