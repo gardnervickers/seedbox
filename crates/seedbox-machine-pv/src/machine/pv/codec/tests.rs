@@ -519,13 +519,14 @@ fn live_ram_is_compressed_and_decodes_into_the_exact_retained_body() {
         wire.len()
     );
     // Round trip and size only: this does not show where the frame was
-    // decoded, just that the retained body was reserved at its exact length.
+    // decoded, just that the retained body's final capacity equals its
+    // length. It is reserved in two steps, so the peak is not shown either.
     let restored = decode(&wire).unwrap();
     let whole = restored.bytes();
     assert_eq!(
         whole.len(),
         whole.capacity(),
-        "retained body reserved exactly"
+        "retained body's final capacity equals its length"
     );
     assert_eq!(whole, s.bytes());
 }

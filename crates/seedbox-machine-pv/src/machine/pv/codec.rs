@@ -5,8 +5,9 @@
 //! native overlays, client overlays, base, each empty or one zstd frame; the
 //! PV page and RAM are page runs. A snapshot holds them in run form, as the
 //! worker writes them, so no full-size RAM image is ever made.
-//! All decoded lengths precede the bodies; the retained body is reserved
-//! exactly, RAM's run form once its run list is read.
+//! All decoded lengths precede the bodies. The retained body is reserved in
+//! two steps: everything but RAM first, then RAM's run form once its run list
+//! is read. Only the final capacity equals the body's length.
 use super::*;
 use seedbox_machine::snapshot::{
     body::{Descriptor, Encoded, Frame},
@@ -413,8 +414,10 @@ impl Snapshot {
                 return Err(invalid("overlay length exceeds disk geometry"));
             }
         }
-        // Exact sizing of the retained body but RAM, whose run form is sized
-        // once its run list is read. No staging buffer holds a RAM image.
+        // The first of two reservations: the retained body but RAM, whose run
+        // form is reserved once its run list is read, so only the final
+        // capacity equals the body's length. No staging buffer holds a RAM
+        // image.
         let outer_json = json_len(&capture)?;
         let native_json = header
             .as_ref()
