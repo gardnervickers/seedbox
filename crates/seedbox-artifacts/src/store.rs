@@ -276,6 +276,8 @@ impl ContentStore {
             Err(e) => return Err(failed(e)),
         }
         remove_if_present(&from).map_err(failed)?;
+        #[cfg(test)]
+        hook(Hook::Promoted);
         // Still the file this process hashed, if it did: a link changes only
         // its ctime.
         let mut verified = self.lock();
@@ -810,15 +812,16 @@ impl ContentStore {
     /// without hashing again; one that changes while it is copied is an error.
     /// Only a promotion's ctime change is not a change: a promotion links and
     /// unlinks the file, which changes nothing else, and records the stamp it
-    /// leaves as trusted.
+    /// leaves as trusted; a copy that ends in between waits for that record.
+    /// The bytes stream without holding any lock.
     pub fn copy_to(&self, digest: &ContentDigest, output: &mut impl Write) -> Result<()> {
         let mut file = self.open(digest)?;
         if let Some(stamp) = self.trusted(digest, &file)? {
             let copied = copy(&mut file, output)?;
             let after = Stamp::of(&file)?;
-            let promoted =
-                || after.same_unmodified_file(&stamp) && self.lock().get(digest) == Some(&after);
-            if copied == stamp.len && (after == stamp || promoted()) {
+            if copied == stamp.len
+                && (after == stamp || self.promoted(digest, &file, &stamp, &after)?)
+            {
                 return Ok(());
             }
             self.forget(digest);
@@ -838,6 +841,35 @@ impl ContentStore {
             self.lock().insert(digest.clone(), before);
         }
         Ok(())
+    }
+
+    /// Whether a promotion explains why `file`, trusted as `stamp`, is now
+    /// `after`: only its ctime changed, and the stamp a promotion recorded is
+    /// the file's. A promotion links and unlinks before it records that
+    /// stamp, so one may still be running: wait for it under the owned lock
+    /// (then the verified map, the order `promote` takes them in) and look at
+    /// the file again.
+    fn promoted(
+        &self,
+        digest: &ContentDigest,
+        file: &fs::File,
+        stamp: &Stamp,
+        after: &Stamp,
+    ) -> io::Result<bool> {
+        if !after.same_unmodified_file(stamp) {
+            return Ok(false);
+        }
+        if self.lock().get(digest) == Some(after) {
+            return Ok(true);
+        }
+        if self.owned.is_none() {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        hook(Hook::Rechecking);
+        let _owned = self.owned_lock();
+        let now = Stamp::of(file)?;
+        Ok(now.same_unmodified_file(stamp) && self.lock().get(digest) == Some(&now))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ContentDigest, Stamp>> {
@@ -1033,6 +1065,30 @@ fn copy(input: &mut impl Read, output: &mut impl Write) -> io::Result<u64> {
 thread_local! {
     /// Bytes this thread has hashed, so tests can see which calls hash.
     static HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Run at each [`Hook`] this thread reaches, so a test can pause one side
+    /// of a race at a known step.
+    static HOOK: std::cell::RefCell<Option<Box<dyn FnMut(Hook)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Steps a test can pause at (`HOOK`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hook {
+    /// `promote` has linked and unlinked an object, and not yet recorded the
+    /// stamp that leaves.
+    Promoted,
+    /// `copy_to` saw only a ctime change and is about to wait for promotions.
+    Rechecking,
+}
+
+#[cfg(test)]
+fn hook(at: Hook) {
+    HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(at)
+        }
+    });
 }
 
 fn transfer(input: &mut impl Read, output: &mut impl Write) -> Result<ContentDigest> {
