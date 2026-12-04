@@ -99,6 +99,21 @@ impl Stamp {
     }
 }
 
+/// An object written into the store's directory and hashed, not yet named.
+/// Dropping it removes the file.
+pub(crate) struct Staged {
+    path: tempfile::TempPath,
+    digest: ContentDigest,
+    durable: bool,
+    owned: bool,
+}
+
+impl Staged {
+    pub(crate) fn digest(&self) -> &ContentDigest {
+        &self.digest
+    }
+}
+
 impl ContentStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
@@ -234,23 +249,78 @@ impl ContentStore {
         owned: bool,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
-        progress(0)?;
+        let staged = self.stage_observed(reader, durable, owned, progress)?;
+        self.publish_observed(staged, progress)
+    }
+
+    /// Where an object of this durability is written.
+    fn directory(&self, durable: bool) -> PathBuf {
         let root = if durable {
             &self.root
         } else {
             self.evidence_root.as_ref().unwrap_or(&self.root)
         };
-        let directory = root.join("sha256");
+        root.join("sha256")
+    }
+
+    /// Write and hash `reader` into the directory its object will live in,
+    /// without naming it: `publish` does that with a rename. A durable object
+    /// is synced here. Dropping the result removes the file.
+    pub(crate) fn stage(
+        &self,
+        reader: &mut impl Read,
+        durable: bool,
+        owned: bool,
+    ) -> Result<Staged> {
+        self.stage_observed(reader, durable, owned, &mut |_| Ok(()))
+    }
+
+    fn stage_observed(
+        &self,
+        reader: &mut impl Read,
+        durable: bool,
+        owned: bool,
+        progress: &mut impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<Staged> {
+        progress(0)?;
+        let directory = self.directory(durable);
         fs::create_dir_all(&directory)?;
         let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
         let digest = transfer_observed(reader, &mut temp, progress)?;
-        let path = directory.join(digest.hex());
         if durable {
             temp.as_file().sync_all()?;
         }
+        // Closed, so a caller can hold many staged objects at once.
+        Ok(Staged {
+            path: temp.into_temp_path(),
+            digest,
+            durable,
+            owned,
+        })
+    }
+
+    /// Name a staged object. A durable object already present is verified
+    /// instead, never repaired; an unsynced one that fails verification (a
+    /// host crash can leave it short) is replaced by the staged bytes.
+    pub(crate) fn publish(&self, staged: Staged) -> Result<ContentDigest> {
+        self.publish_observed(staged, &mut |_| Ok(()))
+    }
+
+    fn publish_observed(
+        &self,
+        staged: Staged,
+        progress: &mut impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<ContentDigest> {
         progress(0)?;
+        let Staged {
+            path: temp,
+            digest,
+            durable,
+            owned,
+        } = staged;
+        let path = self.directory(durable).join(digest.hex());
         // Naming a cache object and reclaiming one are ordered by this lock.
-        let mut objects = if *root == self.root {
+        let mut objects = if durable || self.evidence_root.is_none() {
             self.owned_lock()
         } else {
             None
@@ -261,12 +331,12 @@ impl ContentStore {
             Self::adopt(objects.as_mut(), &digest);
         }
         let published = match temp.persist_noclobber(&path) {
-            Ok(_) => true,
+            Ok(()) => true,
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 // A host crash can leave an unsynced object named but short.
                 // These bytes hash to the digest, so put them in its place.
                 if !durable && self.verify(&digest).is_err() {
-                    e.file.persist(&path).map_err(|e| e.error)?;
+                    e.path.persist(&path).map_err(|e| e.error)?;
                 }
                 false
             }
