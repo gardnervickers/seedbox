@@ -1067,9 +1067,11 @@ thread_local! {
     static HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Run at each [`Hook`] this thread reaches, so a test can pause one side
     /// of a race at a known step.
-    static HOOK: std::cell::RefCell<Option<Box<dyn FnMut(Hook)>>> =
-        const { std::cell::RefCell::new(None) };
+    static HOOK: std::cell::RefCell<Option<HookFn>> = const { std::cell::RefCell::new(None) };
 }
+
+#[cfg(test)]
+type HookFn = Box<dyn FnMut(Hook)>;
 
 /// Steps a test can pause at (`HOOK`).
 #[cfg(test)]
