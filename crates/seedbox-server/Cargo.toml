@@ -33,6 +33,7 @@ seedbox-spec.workspace = true
 [dev-dependencies]
 # Integration tests use this crate's own request fixtures and case cleanup.
 seedbox-server = { workspace = true, features = ["test-support"] }
+seedbox-artifacts = { workspace = true, features = ["test-support"] }
 seedbox-driver.workspace = true
 seedbox-test-time.workspace = true
 seedbox-client.workspace = true
