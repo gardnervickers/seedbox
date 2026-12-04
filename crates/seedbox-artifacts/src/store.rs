@@ -303,8 +303,9 @@ impl ContentStore {
         })
     }
 
-    /// Name a staged object. An object already present is verified instead;
-    /// never repair corruption implicitly.
+    /// Name a staged object. A durable object already present is verified
+    /// instead, never repaired; an unsynced one that fails verification (a
+    /// host crash can leave it short) is replaced by the staged bytes.
     pub(crate) fn publish(&self, staged: Staged) -> Result<ContentDigest> {
         self.publish_observed(staged, &mut |_| Ok(()))
     }
