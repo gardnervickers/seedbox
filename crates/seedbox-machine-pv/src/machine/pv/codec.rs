@@ -11,7 +11,7 @@ use seedbox_machine::snapshot::{
     reserve, CodecError, DecodeLimits, Reader, Record, Result, Writer,
 };
 use std::io::{Read, Write};
-const MAGIC: &[u8; 8] = b"SBXPVS02";
+const MAGIC: &[u8; 8] = b"SBXPVS01";
 const HEADER_BYTES: u64 = 24;
 const VERSION: u32 = 1;
 #[cfg(target_arch = "x86_64")]
