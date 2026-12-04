@@ -68,6 +68,8 @@ pub(crate) struct Worker {
     fault: Option<FaultTransaction>,
     #[cfg(test)]
     failure_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    missed_inspections: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Worker {
@@ -80,6 +82,8 @@ impl Worker {
             fault: None,
             #[cfg(test)]
             failure_gate: None,
+            #[cfg(test)]
+            missed_inspections: None,
         }
     }
 
@@ -99,6 +103,21 @@ impl Worker {
         if let Some((entered, release)) = self.failure_gate.take() {
             entered.send(()).expect("failure observer dropped");
             release.recv().expect("failure publication gate dropped");
+        }
+    }
+
+    /// Report each on-demand status read that timed out, while the reader
+    /// still owns this connection gate.
+    #[cfg(test)]
+    pub(crate) fn observe_missed_inspections(&mut self, missed: std::sync::mpsc::Sender<()>) {
+        assert!(self.missed_inspections.replace(missed).is_none());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_missed_inspection(&mut self) {
+        if let Some(missed) = &self.missed_inspections {
+            // The observer may have finished with the probe.
+            let _ = missed.send(());
         }
     }
 
