@@ -18,8 +18,9 @@ use std::io::{self, Read, Write};
 
 const EMPTY: u8 = 0;
 const ZSTD: u8 = 1;
-/// The largest window a frame may use, 128 MiB. A decoder refuses a frame
-/// that asks for more.
+/// The largest window a frame may use, 128 MiB. The decoder is told to refuse
+/// a frame that asks for more; zstd skips that check only when it decodes a
+/// whole frame of declared size in one pass, straight into the output.
 pub const WINDOW_LOG_MAX: u32 = 27;
 
 /// How a body's zstd frame is made. Changing one changes the bytes of every
@@ -52,8 +53,12 @@ impl Encoded {
         // Room for the worst case up front: an incompressible body would
         // otherwise double the frame's buffer as it grows, holding up to three
         // times its size at once. Capacity never written costs no memory, and
-        // the frame lives only until it is written.
-        let output = Vec::with_capacity(zstd::zstd_safe::compress_bound(bytes.len()));
+        // the frame lives only until it is written. A refused reservation is
+        // an error, not an abort.
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(zstd::zstd_safe::compress_bound(bytes.len()))
+            .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "snapshot body frame"))?;
         let mut encoder = zstd::stream::write::Encoder::new(output, 1)?;
         encoder.include_checksum(true)?;
         encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
@@ -159,7 +164,11 @@ impl<R: Read> Reader<'_, R> {
         if decoded > self.limits.blob_bytes {
             return Err(CodecError::Limit("blob bytes"));
         }
-        // The decoded body, and the decoder's window, which is never larger.
+        // The decoded body, and the decoder's window. The frames written here
+        // declare their content size, so zstd's buffer is never larger than
+        // the body. A frame without one (only a crafted file has it) makes
+        // zstd allocate its header's window, up to 128 MiB, however small the
+        // body; bodies decode one at a time, so that is one window at most.
         self.charge(decoded)?;
         self.charge(decoded.min(1 << WINDOW_LOG_MAX))?;
         let encoded = self.u64()?;
@@ -210,12 +219,17 @@ fn inflate<R: Read>(source: &mut Source<'_, '_, R>, out: &mut [u8]) -> Result<()
             }
             _ => CodecError::Invalid("compressed body"),
         })?;
+    // The frame's last bytes (its checksum) may not be read yet, so this can
+    // read the underlying reader, which may be interrupted like any other read.
     let mut byte = [0u8];
-    if decoder
-        .read(&mut byte)
-        .map_err(|_| CodecError::Invalid("compressed body"))?
-        != 0
-    {
+    let more = loop {
+        match decoder.read(&mut byte) {
+            Ok(read) => break read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(CodecError::Invalid("compressed body")),
+        }
+    };
+    if more != 0 {
         return Err(CodecError::Invalid("compressed body longer than declared"));
     }
     let rest = decoder.finish();

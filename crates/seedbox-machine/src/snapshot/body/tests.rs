@@ -261,3 +261,38 @@ fn framing_tags_and_reader_errors_are_distinct() {
         Err(CodecError::Io(_))
     ));
 }
+
+#[test]
+fn interrupted_reads_are_retried_to_the_end_of_the_frame() {
+    let bytes = b"seedbox ".repeat(4096);
+    let body = Encoded::new(&bytes, Frame::Plain).unwrap();
+    let good = wire(&[&body]);
+    /// One byte per read, each after an interruption, so the frame's last
+    /// bytes are still unread when its output is full.
+    struct Interrupting<'a> {
+        bytes: &'a [u8],
+        interrupt: bool,
+    }
+    impl Read for Interrupting<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let count = out.len().min(self.bytes.len()).min(1);
+            out[..count].copy_from_slice(&self.bytes[..count]);
+            self.bytes = &self.bytes[count..];
+            Ok(count)
+        }
+    }
+    let mut input = Interrupting {
+        bytes: &good,
+        interrupt: false,
+    };
+    let mut r = Reader::new(&mut input, good.len() as u64, 0, &limits()).unwrap();
+    let [descriptor] = r.descriptors::<1>().unwrap();
+    let mut out = vec![0; descriptor.decoded()];
+    r.body(&descriptor, &mut out).unwrap();
+    r.finish().unwrap();
+    assert_eq!(out, bytes);
+}
