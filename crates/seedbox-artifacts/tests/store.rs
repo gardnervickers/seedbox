@@ -212,9 +212,11 @@ fn put_file_hashes_same_length_source_rewrites() {
 }
 
 fn put_file_owned(store: &ContentStore, path: &std::path::Path) -> ContentDigest {
+    let digest = ContentDigest::of(&fs::read(path).unwrap());
     store
-        .put_file_owned_observed(path, &mut |_| Ok(()))
-        .unwrap()
+        .put_file_owned_named(path, &digest, None, &mut |_| Ok(()))
+        .unwrap();
+    digest
 }
 
 #[test]

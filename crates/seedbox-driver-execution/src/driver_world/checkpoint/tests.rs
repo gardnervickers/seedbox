@@ -319,7 +319,6 @@ fn streamed_world_capture_survives_source_drop_and_branches() {
     source_driver.step(Timestamp::from_nanos(20)).unwrap();
     let expected = session_events(source_driver.drain_observations().events);
     drop(source_driver);
-    fs::remove_dir_all(source).unwrap();
     let envelope = load(&manifest).unwrap();
     assert_eq!(
         serde_json::to_value(&envelope.state).unwrap(),
@@ -564,10 +563,21 @@ fn body_manifest_mismatch_and_unused_entries_are_not_silently_accepted() {
         .contains("unused"));
 }
 
+/// Put every factory input in the store, as preparation does before a run.
+fn retain_inventory(store: &crate::store::ContentStore, inventory: &Inventory) {
+    for artifact in inventory.artifacts() {
+        let digest = store.put_file(Path::new(&artifact.artifact)).unwrap();
+        assert_eq!(digest.hex(), artifact.sha256);
+    }
+}
+
 #[test]
 fn durable_capture_exports_without_source_paths() {
     let root = tempfile::tempdir().unwrap();
-    let inventory = fixture_inventory(&root.path().join("authority"));
+    let authority = root.path().join("authority");
+    let inventory = fixture_inventory(&authority);
+    let store = crate::store::ContentStore::new(root.path().join("store"));
+    retain_inventory(&store, &inventory);
     let mut driver = driver(1, Arc::default(), Arc::default(), None);
     let mut state = state(1);
     let output = root.path().join("source-run");
@@ -585,7 +595,17 @@ fn durable_capture_exports_without_source_paths() {
         encode,
     )
     .unwrap();
-    let store = crate::store::ContentStore::new(root.path().join("store"));
+    // The envelope names factory inputs where the run reads them; only the
+    // captured bodies are written beside it.
+    assert_eq!(load(&path).unwrap().inventory, inventory);
+    let mut written = walk(&output);
+    written.sort();
+    assert_eq!(
+        written,
+        ["checkpoint-saved.json", "driver.bin", "machine-0.bin"]
+    );
+    // The store's objects are enough: the run's input files are not read.
+    fs::remove_dir_all(authority).unwrap();
     let start = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap();
     let seedbox_spec::definition::Start::Checkpoint { manifest, assets } = start else {
         panic!("expected checkpoint")
@@ -600,10 +620,10 @@ fn durable_capture_exports_without_source_paths() {
         0
     );
     fs::remove_dir_all(output).unwrap();
-    assert!(!assets.is_empty());
-    // Each binary was captured in the store; no source-run path is needed to
-    // retain the exported definition. Full definition materialization is owned
-    // by existing definition tests, and this test verifies our walker shape.
+    // Each binary is in the store, factory inputs by their existing objects:
+    // no source-run path or input file is needed to retain the definition.
+    // Full definition materialization is owned by existing definition tests,
+    // and this test verifies our walker shape.
     for asset in assets.values() {
         let digest = crate::store::ContentDigest::try_from(
             asset.0.strip_prefix("sha256:").unwrap().to_owned(),
@@ -611,6 +631,211 @@ fn durable_capture_exports_without_source_paths() {
         .unwrap();
         store.verify(&digest).unwrap();
     }
+}
+
+/// File names under `root`, at any depth.
+fn walk(root: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            names.extend(walk(&path));
+        } else {
+            names.push(path.file_name().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    names
+}
+
+#[test]
+fn capture_refuses_an_unheld_binary_outside_its_run() {
+    let root = tempfile::tempdir().unwrap();
+    let inventory = fixture_inventory(&root.path().join("authority"));
+    let store = crate::store::ContentStore::new(root.path().join("store"));
+    let mut driver = driver(1, Arc::default(), Arc::default(), None);
+    let mut state = state(1);
+    let output = root.path().join("source-run");
+    fs::create_dir(&output).unwrap();
+    let path = capture(
+        &mut driver,
+        Capture {
+            inventory: &inventory,
+            state: &mut state,
+            prepared: false,
+        },
+        &output,
+        "saved",
+        publish,
+        encode,
+    )
+    .unwrap();
+    // Factory inputs the store does not hold are not copied from elsewhere.
+    let error = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("outside its owned execution directory"));
+}
+
+#[test]
+fn captured_bodies_must_match_their_recorded_digest_and_length() {
+    let root = tempfile::tempdir().unwrap();
+    let inventory = fixture_inventory(&root.path().join("authority"));
+    let output = root.path().join("source-run");
+    fs::create_dir(&output).unwrap();
+    let mut driver = driver(1, Arc::default(), Arc::default(), None);
+    let mut state = state(1);
+    let path = capture(
+        &mut driver,
+        Capture {
+            inventory: &inventory,
+            state: &mut state,
+            prepared: false,
+        },
+        &output,
+        "saved",
+        publish,
+        encode,
+    )
+    .unwrap();
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let other = crate::store::ContentDigest::of(b"other bytes");
+    for (index, (field, value, expected)) in [
+        (
+            "sha256",
+            "not a digest".into(),
+            "expected a lowercase SHA-256 digest",
+        ),
+        (
+            "sha256",
+            other.hex().into(),
+            "content differs from its recorded digest",
+        ),
+        (
+            "length",
+            1.into(),
+            "length differs from its recorded length",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store = crate::store::ContentStore::new(root.path().join(format!("store-{index}")));
+        retain_inventory(&store, &inventory);
+        let mut changed: serde_json::Value = original.clone();
+        changed["driver"][field] = value;
+        fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let error =
+            seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        // Nothing was published under the body's actual digest either.
+        let actual = changed["driver"]["artifact"].as_str().unwrap();
+        let digest = crate::store::ContentDigest::of(&fs::read(actual).unwrap());
+        assert_eq!(store.cached_length(&digest).unwrap(), None);
+    }
+}
+
+/// Capture `inventory` into a fresh run directory under `root`.
+fn captured(root: &Path, inventory: &Inventory) -> (PathBuf, PathBuf) {
+    let output = root.join("source-run");
+    fs::create_dir_all(&output).unwrap();
+    let mut driver = driver(1, Arc::default(), Arc::default(), None);
+    let mut state = state(1);
+    let path = capture(
+        &mut driver,
+        Capture {
+            inventory,
+            state: &mut state,
+            prepared: false,
+        },
+        &output,
+        "saved",
+        publish,
+        encode,
+    )
+    .unwrap();
+    (path, output)
+}
+
+#[test]
+fn a_held_input_must_match_its_recorded_length_and_its_stored_digest() {
+    let root = tempfile::tempdir().unwrap();
+    let inventory = fixture_inventory(&root.path().join("authority"));
+    let (path, output) = captured(root.path(), &inventory);
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let wire::Inventory::Pv { kernel, .. } = &inventory else {
+        unreachable!()
+    };
+    // A recorded length the held object does not have.
+    let store = crate::store::ContentStore::new(root.path().join("store-length"));
+    retain_inventory(&store, &inventory);
+    let mut changed = original.clone();
+    changed["inventory"]["kernel"]["length"] = (kernel.length + 1).into();
+    fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    let error = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("length differs from its stored object"),
+        "{error}"
+    );
+    // A corrupt held object fails, though the run's own file is intact: the
+    // file is not a fallback. A fresh store has no stamp to trust, so it
+    // hashes the same-length corruption.
+    fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+    let cache = root.path().join("store-corrupt");
+    retain_inventory(&crate::store::ContentStore::new(&cache), &inventory);
+    let digest = crate::store::ContentDigest::try_from(kernel.sha256.clone()).unwrap();
+    let object = cache.join("sha256").join(digest.hex());
+    let mut corrupt = fs::read(&object).unwrap();
+    corrupt[0] ^= 1;
+    fs::write(&object, &corrupt).unwrap();
+    let store = crate::store::ContentStore::new(&cache);
+    let error = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap_err();
+    assert!(error.to_string().contains("hash mismatch"), "{error}");
+    assert_eq!(fs::read(&object).unwrap(), corrupt, "not repaired");
+    assert_eq!(fs::read(&kernel.artifact).unwrap(), b"authority kernel");
+}
+
+#[test]
+fn an_unheld_input_inside_the_run_is_retained_from_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mut inventory = fixture_inventory(&root.path().join("authority"));
+    let store = crate::store::ContentStore::new(root.path().join("store")).with_owned_objects();
+    retain_inventory(&store, &inventory);
+    // Like a spawned machine's config, which the run retains only at its end.
+    let config = root.path().join("source-run/machines/spawn/m/config-0");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, b"spawned machine config").unwrap();
+    let wire::Inventory::Pv { environments, .. } = &mut inventory else {
+        unreachable!()
+    };
+    environments.insert(
+        "oracle".into(),
+        wire::Environment {
+            hostname: "oracle".into(),
+            hosts: "127.0.0.1 localhost\n".into(),
+            anonymous_volumes: vec![],
+            named_volumes: vec![],
+            configs: BTreeMap::from([("/config-0".into(), describe(&config, &config).unwrap())]),
+            limits: wire::GuestLimits {
+                max_map_count: std::num::NonZeroU32::new(262_144).unwrap(),
+                nofile: std::num::NonZeroU32::new(1_048_576).unwrap(),
+            },
+            control_socket: true,
+        },
+    );
+    let (path, output) = captured(root.path(), &inventory);
+    let start = seedbox_artifacts::checkpoint::capture_start(&path, &output, &store).unwrap();
+    let seedbox_spec::definition::Start::Checkpoint { assets, .. } = start else {
+        panic!("expected checkpoint")
+    };
+    let digest = crate::store::ContentDigest::of(b"spawned machine config");
+    assert!(assets
+        .values()
+        .any(|asset| asset.0 == format!("sha256:{}", digest.hex())));
+    assert!(store.owned_objects().contains(&digest));
+    fs::remove_dir_all(output).unwrap();
+    assert_eq!(store.read(&digest).unwrap(), b"spawned machine config");
 }
 
 #[test]

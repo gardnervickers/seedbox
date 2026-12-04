@@ -224,3 +224,77 @@ fn a_fresh_put_reads_its_bytes_once_and_an_existing_corrupt_object_still_fails()
     assert_eq!(hashed(), before + 2 * bytes.len() as u64);
     assert_eq!(fs::read(store.path(&digest)).unwrap(), corrupt);
 }
+
+#[test]
+fn a_named_file_is_refused_before_it_is_named() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ContentStore::new(root.path().join("store")).with_owned_objects();
+    let bytes = vec![3; 256 * 1024];
+    let digest = ContentDigest::of(&bytes);
+    let source = root.path().join("body.bin");
+    fs::write(&source, &bytes).unwrap();
+    let length = Some(bytes.len() as u64);
+    let other = ContentDigest::of(b"other bytes");
+    assert!(matches!(
+        store.put_file_owned_named(&source, &other, length, &mut |_| Ok(())),
+        Err(Error::Integrity(e)) if e.contains("differs from its recorded digest")
+    ));
+    assert!(matches!(
+        store.put_file_owned_named(&source, &digest, Some(1), &mut |_| Ok(())),
+        Err(Error::Integrity(e)) if e.contains("differs from its recorded length")
+    ));
+    // A file rewritten after it was hashed is refused on the bytes copied.
+    let mut seen = 0;
+    let mut rewritten = false;
+    let result = store.put_file_owned_named(&source, &digest, length, &mut |count| {
+        seen += count;
+        if seen == bytes.len() as u64 && count == 0 && !rewritten {
+            rewritten = true;
+            fs::write(&source, vec![4; bytes.len()])?;
+        }
+        Ok(())
+    });
+    assert!(rewritten);
+    assert!(matches!(
+        result,
+        Err(Error::Integrity(e)) if e.contains("while it was copied")
+    ));
+    // No refusal left an object or a staged file.
+    let directory = store.root.join("sha256");
+    assert_eq!(
+        fs::read_dir(&directory).map_or(0, |entries| entries.count()),
+        0
+    );
+    assert!(store.owned_objects().is_empty());
+    fs::write(&source, &bytes).unwrap();
+    store
+        .put_file_owned_named(&source, &digest, length, &mut |_| Ok(()))
+        .unwrap();
+    assert_eq!(fs::read(store.path(&digest)).unwrap(), bytes);
+    assert_eq!(store.owned_objects(), BTreeSet::from([digest]));
+}
+
+#[test]
+fn cached_length_counts_only_regular_cache_objects() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ContentStore::with_ephemeral_evidence(
+        root.path().join("cache"),
+        root.path().join("evidence"),
+    );
+    let cached = store.put(b"cache object").unwrap();
+    assert_eq!(store.cached_length(&cached).unwrap(), Some(12));
+    // Session evidence is not kept past the session, so it does not count.
+    let evidence = store.put_unsynced(b"evidence object").unwrap();
+    store.verify(&evidence).unwrap();
+    assert_eq!(store.cached_length(&evidence).unwrap(), None);
+    assert_eq!(
+        store.cached_length(&ContentDigest::of(b"absent")).unwrap(),
+        None
+    );
+    let directory = ContentDigest::of(b"a directory");
+    fs::create_dir(store.path(&directory)).unwrap();
+    assert!(matches!(
+        store.cached_length(&directory),
+        Err(Error::Integrity(_))
+    ));
+}
