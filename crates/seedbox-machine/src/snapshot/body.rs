@@ -256,12 +256,9 @@ impl<R: Read> Reader<'_, R> {
         if encoded > self.remaining {
             return Err(CodecError::Invalid("body exceeds snapshot"));
         }
-        if kind == PAGES {
-            // A run list holds at most one run per unit and per encoded run;
-            // each is an item and its storage, charged before it is reserved.
-            let runs = (decoded / UNIT as u64).min(encoded / RUN_BYTES);
-            self.claim_items(runs)?;
-            self.charge(runs * std::mem::size_of::<(u8, u32)>() as u64)?;
+        // A nonempty page body's run list has its count and at least one run.
+        if kind == PAGES && encoded < 8 + RUN_BYTES {
+            return Err(CodecError::Invalid("page run count"));
         }
         Ok(Descriptor {
             kind,
@@ -291,11 +288,15 @@ impl<R: Read> Reader<'_, R> {
         };
         let result = (|| match descriptor.kind {
             PAGES => {
-                let runs = Runs::read(
-                    &mut source,
-                    descriptor.encoded,
-                    (descriptor.decoded / UNIT) as u64,
-                )?;
+                let units = (descriptor.decoded / UNIT) as u64;
+                let count = Runs::count(&mut source, descriptor.encoded, units)?;
+                // Each run is an item and its storage, charged before the
+                // list is reserved.
+                source.reader.claim_items(count)?;
+                source
+                    .reader
+                    .charge(count * std::mem::size_of::<(u8, u32)>() as u64)?;
+                let runs = Runs::read(&mut source, count, units)?;
                 let window = page_window_log(descriptor.decoded as u64);
                 inflate(&mut source, window, Some(&runs), out)
             }

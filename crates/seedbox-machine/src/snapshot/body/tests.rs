@@ -207,6 +207,20 @@ fn a_page_body_is_charged_its_runs_as_items_and_its_window_within_its_length() {
             Err(CodecError::Limit(found)) if found == expected
         ));
     }
+    // Two different stored units are one run, one item, whatever their
+    // encoded length.
+    let mut two = vec![0x6b; 2 * UNIT];
+    two[UNIT] = 0x6c;
+    let pages_two = Encoded::new(&two, Frame::Pages).unwrap();
+    let one_item = DecodeLimits {
+        collection_items: 1,
+        total_items: 1,
+        ..limits()
+    };
+    assert_eq!(
+        decode::<1>(&wire(&[&pages_two]), &one_item).unwrap()[0],
+        two
+    );
     // The same unit framed with a window wider than the body: zstd would
     // allocate more than the charge, so the decoder refuses it.
     let mut frame = encoder(Frame::Pages, WINDOW_LOG_MAX, None, UNIT, 0).unwrap();
@@ -304,13 +318,20 @@ fn page_bodies_check_their_runs_and_frame() {
         decode::<1>(&wire(&[&truncated]), &limits()),
         Err(CodecError::Invalid(_))
     ));
-    // Shorter than a run count: refused as framing, not read past its end.
+    // Shorter than a run count and one run: refused from its descriptor,
+    // before any body byte is read.
     let short = Encoded {
-        bytes: pages.bytes[..4].to_vec(),
+        bytes: pages.bytes[..12].to_vec(),
         ..pages.clone()
     };
+    let short = wire(&[&short]);
+    let mut input = Descriptors {
+        bytes: &short,
+        descriptors: 17,
+    };
+    let mut r = Reader::new(&mut input, short.len() as u64, 0, &limits()).unwrap();
     assert!(matches!(
-        decode::<1>(&wire(&[&short]), &limits()),
+        r.descriptors::<1>(),
         Err(CodecError::Invalid("page run count"))
     ));
 }
