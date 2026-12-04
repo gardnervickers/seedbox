@@ -29,7 +29,8 @@ impl Connection {
     /// has at most its send buffer in flight: a 14 GB checkpoint file would
     /// cross in 1.7 million reads. Raise this connection's send buffer for
     /// such a download. Only that: a stalled reader of logs or events must
-    /// still hold the server back at the default buffer.
+    /// still hold the server back at the default buffer, so the download's
+    /// response closes the connection rather than leave it for reuse.
     ///
     /// Linux clamps a larger request to its host limit (`net.core.wmem_max`);
     /// macOS refuses one above `kern.ipc.maxsockbuf` and keeps the default.
