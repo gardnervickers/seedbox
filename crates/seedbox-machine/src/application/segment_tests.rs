@@ -494,7 +494,7 @@ fn segments_are_aligned_whole_archives_whose_links_stay_inside() {
 }
 
 #[test]
-fn the_image_segment_depends_on_the_view_alone() {
+fn machines_of_one_view_and_runtime_share_the_image_segment() {
     let app = application();
     let mut other = application();
     other.launch.argv = vec!["/other".into()];

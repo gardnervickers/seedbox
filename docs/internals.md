@@ -145,16 +145,16 @@ time, which ordinary writes and timestamp calls cannot set back
 
 A machine's initramfs is three newc archives one after another
 ([`BootSegments`](../crates/seedbox-machine/src/application.rs)): the machine's
-recipe, setup and clock; the engine's init, protected runtime and, for a machine with
-named volumes, formatter; and the image's `rootfs`. Linux unpacks each in turn; a
-trailer ends its hard-link table, so no link crosses segments. A runtime segment that
-puts files under `/seedbox` names it again, which Linux keeps, applying the same owner
-and mode. A view without its own `/seedbox` takes the runtime's directory, so the
-image segment depends on the runtime as well as the view. Machines of one image and
-engine share the image segment byte for byte, and machines of one engine with the same
-need for a formatter share the runtime segment. The store keeps each once: sharing is
-by content digest only, never by the view or engine a segment came from, and the
-prepared boot cache keys on the runtime.
+recipe, setup and clock; the backend's init, its formatter for a machine with named
+volumes and, on PV, the protected runtime tree at `/seedbox/progress`; and the image's
+`rootfs`. Linux unpacks each in turn; a trailer ends its hard-link table, so no link
+crosses segments. A runtime segment that puts files under `/seedbox` names it again,
+which Linux keeps, applying the same owner and mode. A view without its own `/seedbox`
+takes the runtime's directory, so the image segment depends on the runtime as well as
+the view. Machines of one image and engine share the image segment byte for byte, and
+machines of one engine with the same need for a formatter share the runtime segment.
+The store keeps each once: sharing is by content digest only, never by the view or
+engine a segment came from, and the prepared boot cache keys on the runtime.
 
 A prepared machine's `bootArchive` names a small manifest: the segment digests and
 lengths in order, and the digest and length of their concatenation
