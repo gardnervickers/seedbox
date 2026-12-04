@@ -137,6 +137,7 @@ pub fn preboot_requests(binary: &Path) {
         [
             Some("PV capture before boot".into()),
             Some("PV disk export before boot".into()),
+            Some("PV disk digest before boot".into()),
             Some("PV run before boot".into()),
         ]
     );
