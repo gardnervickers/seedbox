@@ -149,9 +149,12 @@ recipe, setup and clock; the engine's init, protected runtime and, for a machine
 named volumes, formatter; and the image's `rootfs`. Linux unpacks each in turn; a
 trailer ends its hard-link table, so no link crosses segments. A runtime segment that
 puts files under `/seedbox` names it again, which Linux keeps, applying the same owner
-and mode. Machines of one image share the image segment byte for byte, machines of
-one engine with the same need for a formatter share the runtime segment, and the
-store keeps each once.
+and mode. A view without its own `/seedbox` takes the runtime's directory, so the
+image segment depends on the runtime as well as the view. Machines of one image and
+engine share the image segment byte for byte, and machines of one engine with the same
+need for a formatter share the runtime segment. The store keeps each once: sharing is
+by content digest only, never by the view or engine a segment came from, and the
+prepared boot cache keys on the runtime.
 
 A prepared machine's `bootArchive` names a small manifest: the segment digests and
 lengths in order, and the digest and length of their concatenation

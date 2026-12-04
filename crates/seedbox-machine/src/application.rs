@@ -583,9 +583,11 @@ impl Newc {
 /// trailer, which also ends its hard-link table. [`Self::concat`] is
 /// therefore the initramfs a machine boots. Each segment is a whole archive,
 /// no hard link crosses two, and each names the directories its entries need.
-// Split by what each part depends on, so machines of one image share the
-// image segment byte for byte, and those that also need the same formatter
-// share the runtime segment.
+// Split by what each part depends on, so machines of one image and engine
+// share the image segment byte for byte, and those that also need the same
+// formatter share the runtime segment. Sharing is by identical bytes only:
+// callers store and look up segments by content digest, never by the inputs
+// they were rendered from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BootSegments {
     /// One per machine: the bootstrap's base archive, if any, then the guest
@@ -595,7 +597,10 @@ pub struct BootSegments {
     /// when named volumes need it, and a protected runtime tree at
     /// `/seedbox/progress`.
     pub runtime: Vec<u8>,
-    /// One per filesystem view: everything under `/rootfs`.
+    /// Everything under `/rootfs`: the filesystem view's tree, plus the
+    /// runtime's own `/seedbox` directory when the view has none. That entry
+    /// (its mode and owner, or its absence) depends on the runtime, so the
+    /// segment is one per view and runtime, not per view alone.
     pub image: Vec<u8>,
 }
 impl BootSegments {
