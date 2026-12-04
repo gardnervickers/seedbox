@@ -4,38 +4,11 @@
 use seedbox_api::*;
 use seedbox_application::{
     definition,
-    execution::{CancellationToken, PreparedInputs},
     store::{ContentDigest, ContentStore},
 };
 use seedbox_artifacts::archive::Options;
-use seedbox_server::{
-    catalogue::Catalogue,
-    execution::{BackendProvider, Backends, ExecutionService},
-    manager::Manager,
-    test_support,
-};
+use seedbox_server::{execution::ExecutionService, manager::Manager, test_support};
 use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
-
-struct NeverExecute;
-impl BackendProvider for NeverExecute {
-    fn project(
-        &self,
-        _: &seedbox_application::config::Simulation,
-        _: seedbox_spec::backend::CpuBackend,
-        _: &ContentStore,
-        _: &CancellationToken,
-    ) -> seedbox_application::Result<Backends> {
-        panic!("reclamation tests never prepare images")
-    }
-    fn retained(
-        &self,
-        _: &PreparedInputs,
-        _: &ContentStore,
-    ) -> seedbox_application::Result<Box<dyn seedbox_application::execution::ExecutionBackend>>
-    {
-        panic!("reclamation tests never execute")
-    }
-}
 
 const RAM: &[u8] = b"captured checkpoint RAM";
 
@@ -55,90 +28,7 @@ fn markers(root: &Path) -> usize {
 
 /// A server whose completed `source` captured checkpoint `capture` natively.
 fn server(root: &Path) -> (Arc<Manager>, ExecutionService, ContentStore, SimulationId) {
-    let store = ContentStore::with_ephemeral_evidence(root.join("cache"), root.join("evidence"))
-        .with_owned_objects();
-    // Inputs the cache already holds are never reclaimed.
-    store.put(b"catalogue-only-binary").unwrap();
-    let mut catalogue = Catalogue::in_memory();
-    let mut simulation = catalogue
-        .submit(test_support::resolved_request("source"))
-        .unwrap()
-        .0;
-    let id = simulation.metadata.id.clone();
-    for phase in [Phase::Preparing, Phase::Running] {
-        simulation.status.phase = phase;
-        simulation = catalogue.update(simulation).unwrap();
-    }
-    let request = ControlRequest {
-        request_id: "capture".into(),
-        command: ControlCommand::Checkpoint,
-    };
-    catalogue.accept_control(&id, request).unwrap();
-    let state = ControlState::Acknowledged {
-        status: PlaybackStatus {
-            position: Default::default(),
-            rate: PlaybackRate::Paused,
-            achieved_rate: None,
-            stepping: false,
-            before_next_fault: false,
-            terminal: false,
-            application_ready: true,
-        },
-        error: None,
-        intervention: None,
-        detail: None,
-        checkpoint: Some(CheckpointStatus {
-            request_id: "capture".into(),
-            position: Default::default(),
-            state: CheckpointState::Captured,
-        }),
-    };
-    catalogue
-        .acknowledge_control(&id, "capture", state)
-        .unwrap();
-    simulation.status.phase = Phase::Completed;
-    catalogue.update(simulation).unwrap();
-    let manager = Arc::new(Manager::new(catalogue));
-    let execution = ExecutionService::new(
-        manager.clone(),
-        root.into(),
-        store.clone(),
-        Arc::new(NeverExecute),
-    )
-    .unwrap();
-    let attempt = root.join("runs").join(id.as_str()).join("attempt");
-    fs::create_dir_all(attempt.join("output/machines")).unwrap();
-    let memory = std::path::absolute(attempt.join("ram.bin")).unwrap();
-    fs::write(&memory, RAM).unwrap();
-    let native = serde_json::json!({
-        "state": {"world": {"input_program": {"inputs": [], "next": 0, "admissions": [], "rejections": []}}},
-        "ram": {"path": memory, "sha256": ContentDigest::of(RAM).hex()},
-    });
-    fs::write(
-        attempt.join("output/machines/checkpoint-capture.json"),
-        serde_json::to_vec(&native).unwrap(),
-    )
-    .unwrap();
-    seedbox_artifacts::interventions::Journal::initialize(&attempt.join("interventions.json"))
-        .unwrap();
-    let InputSource::Resolved {
-        definition: resolved,
-    } = &manager.describe(&id).unwrap().spec.inputs
-    else {
-        unreachable!()
-    };
-    let prepared = definition::prepared(resolved, &store).unwrap();
-    fs::write(
-        root.join("inputs").join(format!("{id}.json")),
-        serde_json::to_vec(&serde_json::json!({
-            "checkpoint": null,
-            "prepared": prepared,
-            "attempt": std::path::absolute(&attempt).unwrap(),
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    (manager, execution, store, id)
+    test_support::checkpoint::captured_source(root, RAM)
 }
 
 /// Submit and complete `spec` without executing it.
@@ -233,7 +123,7 @@ fn a_checkpoint_file_keeps_its_state_until_the_branch_submitted_from_it_is_delet
     let ram = ContentDigest::of(RAM);
     let mut bytes = Vec::new();
     execution
-        .export_checkpoint_bundle(&source, "capture", &mut bytes, &Options::default())
+        .export_checkpoint_bundle(&source, "capture", &Options::default(), |_| Ok(&mut bytes))
         .unwrap();
     execution.delete(&source).unwrap();
     assert_eq!(cache(root.path()), baseline);
@@ -262,7 +152,7 @@ fn deleting_the_only_branch_submitted_from_an_upload_reclaims_its_state() {
     let baseline = cache(root.path());
     let mut bytes = Vec::new();
     execution
-        .export_checkpoint_bundle(&source, "capture", &mut bytes, &Options::default())
+        .export_checkpoint_bundle(&source, "capture", &Options::default(), |_| Ok(&mut bytes))
         .unwrap();
     execution.delete(&source).unwrap();
     let definition = execution
@@ -289,7 +179,7 @@ fn deleting_the_only_branch_submitted_from_an_upload_reclaims_its_state() {
 fn checkpoint_file(execution: &ExecutionService, source: &SimulationId) -> Vec<u8> {
     let mut bytes = Vec::new();
     execution
-        .export_checkpoint_bundle(source, "capture", &mut bytes, &Options::default())
+        .export_checkpoint_bundle(source, "capture", &Options::default(), |_| Ok(&mut bytes))
         .unwrap();
     execution.delete(source).unwrap();
     bytes
@@ -420,7 +310,7 @@ fn a_branch_whose_state_was_reclaimed_is_refused_before_admission_until_its_file
     let fetched = execution.checkpoint_definition(&source, "capture").unwrap();
     let mut bytes = Vec::new();
     execution
-        .export_checkpoint_bundle(&source, "capture", &mut bytes, &Options::default())
+        .export_checkpoint_bundle(&source, "capture", &Options::default(), |_| Ok(&mut bytes))
         .unwrap();
     let branched = complete(&manager, &execution, "branch", Some(fetched.spec.clone()));
     execution.delete(&source).unwrap();

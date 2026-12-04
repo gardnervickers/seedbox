@@ -418,7 +418,9 @@ The [service envelope](../crates/seedbox-driver-execution/src/driver_world/check
 
 Checkpoint capture and imports create *owned* cache objects; the running server remembers each new one in memory.
 An ordinary put of the same bytes makes an owned object a reusable input.
-Deletion removes owned objects that no resource, retained input, export of a remaining source or unreleased checkpoint upload names; creators hold a reference lock until one does, and admission holds it too.
+Deletion removes owned objects that no resource, retained input, export of a remaining source, unreleased checkpoint upload or checkpoint file still streaming names; creators hold a reference lock until one does, and admission holds it too.
+A file streaming while its source is deleted keeps its objects until it ends; the next reclamation after that removes them and records its own deletion, or nothing if it is the one at shutdown.
+A file's writer can outlive its request once the client goes away, so `serve` refuses new exports and waits for every streaming file to drop its pin before returning, and the shutdown reclamation after it sees them all ended.
 Any resource created after an upload that names all its content releases it, even the one being deleted, so an upload of the same file that was not yet submitted may be reclaimed with it.
 Deletion holds the lock for writing from removing the catalogue entry until it records what it reclaimed, so concurrent imports and submissions see the catalogue either before or after.
 Ownership ends with the server: after graceful shutdown, a crash or a failed reclamation, remaining objects stay as ordinary cache content, so an uncertain path leaks rather than deletes.
