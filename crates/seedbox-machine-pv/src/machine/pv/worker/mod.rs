@@ -983,10 +983,7 @@ impl<B: Backend> Machine<B> {
     }
     fn disk_digest(&self, torn: bool) -> Result<String> {
         let block = self.block.as_ref().ok_or("PV disk digest without a disk")?;
-        block
-            .store()
-            .state_digest(torn)
-            .map_err(|e| format!("PV disk evidence: {e:?}"))
+        super::evidence::disk_digest(block.store(), torn)
     }
 }
 /// Write a new snapshot file: the header, the PV page and RAM segments in

@@ -96,7 +96,7 @@ where
             .input_program
             .validate_at(playback.position.at.as_nanos())
             .map_err(integrity)?;
-        // Cheap refusal and immutable factory-authority checks precede draining.
+        // Cheap refusals, including the factory reference format, precede draining.
         // The manifest is the ONLY publication marker. Each attempt owns a unique
         // bodies directory, so abandoned attempts cannot block this request ID or
         // be replaced by an exists-then-rename race. Session reclamation owns orphans.
@@ -107,7 +107,7 @@ where
             return Err(integrity("Driver checkpoint identity already published"));
         }
         let staging = tempfile::Builder::new()
-            .prefix(&format!("checkpoint-{request_id}-bodies-"))
+            .prefix(&seedbox_artifacts::checkpoint::bodies_prefix(request_id))
             .tempdir_in(&output)?;
         let final_dir = staging.path().to_path_buf();
         // Publish exactly once before native capture. A failed publisher has lost
@@ -147,8 +147,10 @@ where
         let envelope = wire::Checkpoint {
             contract: wire::CONTRACT.into(),
             version: wire::ENVELOPE_VERSION,
-            // Factory inputs are store objects: the envelope names them by
-            // digest and length at this run's own paths, and does not copy them.
+            // The envelope names factory inputs by digest and length at this
+            // run's own paths, and does not copy them: fetch references the
+            // cache objects almost all of them are, and retains the rest (a
+            // spawned machine's configs) from the run.
             inventory: capture.inventory.clone(),
             driver: metadata,
             machines: artifacts,
