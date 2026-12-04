@@ -22,6 +22,16 @@ const ZSTD: u8 = 1;
 /// a frame that asks for more; zstd skips that check only when it decodes a
 /// whole frame of declared size in one pass, straight into the output.
 pub const WINDOW_LOG_MAX: u32 = 27;
+/// What decoding one body allocates besides its output and its window, which
+/// are charged on their own, rounded up: the zstd crate's input buffer
+/// (128 KiB and 3 bytes), zstd's own input buffer (one block, at most
+/// 128 KiB), the two blocks and 64 bytes its output buffer holds beyond the
+/// window, and its context.
+pub const DECODER_SCRATCH: u64 = 1 << 20;
+/// A zstd frame's magic number, and the content checksum flag in the frame
+/// header descriptor byte after it.
+const ZSTD_MAGIC: [u8; 4] = 0xFD2F_B528u32.to_le_bytes();
+const CONTENT_CHECKSUM: u8 = 1 << 2;
 
 /// How a body's zstd frame is made. Changing one changes the bytes of every
 /// new capture, so each is one fixed parameter set.
@@ -76,16 +86,19 @@ impl Encoded {
     /// made on one thread, so the bytes do not depend on scheduling.
     pub fn all<const N: usize>(bodies: [(&[u8], Frame); N]) -> io::Result<[Self; N]> {
         std::thread::scope(|scope| {
-            let encoders =
-                bodies.map(|(bytes, frame)| scope.spawn(move || Self::new(bytes, frame)));
+            // A thread the host refuses is an error, not a panic; the threads
+            // already started are joined all the same.
+            let encoders = bodies.map(|(bytes, frame)| {
+                std::thread::Builder::new().spawn_scoped(scope, move || Self::new(bytes, frame))
+            });
             let mut failure = None;
-            let encoded = encoders.map(|encoder| match encoder.join() {
-                Ok(Ok(encoded)) => Some(encoded),
-                Ok(Err(error)) => {
+            let encoded = encoders.map(|encoder| match encoder.map(|e| e.join()) {
+                Ok(Ok(Ok(encoded))) => Some(encoded),
+                Ok(Ok(Err(error))) | Err(error) => {
                     failure.get_or_insert(error);
                     None
                 }
-                Err(_) => {
+                Ok(Err(_)) => {
                     failure.get_or_insert(io::Error::other("snapshot body encoder panicked"));
                     None
                 }
@@ -164,13 +177,17 @@ impl<R: Read> Reader<'_, R> {
         if decoded > self.limits.blob_bytes {
             return Err(CodecError::Limit("blob bytes"));
         }
-        // The decoded body, and the decoder's window. The frames written here
-        // declare their content size, so zstd's buffer is never larger than
-        // the body. A frame without one (only a crafted file has it) makes
-        // zstd allocate its header's window, up to 128 MiB, however small the
-        // body; bodies decode one at a time, so that is one window at most.
+        // The decoded body, the decoder's window and its other buffers. The
+        // frames written here declare their content size, so zstd's window
+        // buffer is never larger than the body. A frame without one (only a
+        // crafted file has it) makes zstd allocate its header's window, up to
+        // 128 MiB, however small the body; bodies decode one at a time, so
+        // that is one window at most.
         self.charge(decoded)?;
-        self.charge(decoded.min(1 << WINDOW_LOG_MAX))?;
+        if zstd {
+            self.charge(decoded.min(1 << WINDOW_LOG_MAX))?;
+            self.charge(DECODER_SCRATCH)?;
+        }
         let encoded = self.u64()?;
         if zstd != (encoded != 0) {
             return Err(CodecError::Invalid("empty body length"));
@@ -209,7 +226,17 @@ impl<R: Read> Reader<'_, R> {
     }
 }
 fn inflate<R: Read>(source: &mut Source<'_, '_, R>, out: &mut [u8]) -> Result<()> {
-    let mut decoder = zstd::stream::read::Decoder::new(&mut *source)?.single_frame();
+    // The format requires the frame's content checksum; zstd would decode a
+    // frame without one.
+    let mut header = [0u8; 5];
+    source
+        .read_exact(&mut header)
+        .map_err(|_| CodecError::Invalid("compressed body"))?;
+    if header[..4] != ZSTD_MAGIC || header[4] & CONTENT_CHECKSUM == 0 {
+        return Err(CodecError::Invalid("compressed body without a checksum"));
+    }
+    let input = (&header[..]).chain(&mut *source);
+    let mut decoder = zstd::stream::read::Decoder::new(input)?.single_frame();
     decoder.window_log_max(WINDOW_LOG_MAX)?;
     decoder
         .read_exact(out)
@@ -233,7 +260,7 @@ fn inflate<R: Read>(source: &mut Source<'_, '_, R>, out: &mut [u8]) -> Result<()
         return Err(CodecError::Invalid("compressed body longer than declared"));
     }
     let rest = decoder.finish();
-    if !rest.buffer().is_empty() || rest.get_ref().left != 0 {
+    if !rest.buffer().is_empty() || rest.get_ref().get_ref().1.left != 0 {
         return Err(CodecError::Invalid("bytes after compressed body"));
     }
     Ok(())
