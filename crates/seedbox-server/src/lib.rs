@@ -69,13 +69,16 @@ pub async fn serve(
     let http_shutdown = shutdown.clone();
     let http_finished = shutdown.clone();
     let http = async move {
-        let result = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                while !http_shutdown.is_cancelled() {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-            })
-            .await;
+        let result = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<http::Connection>(),
+        )
+        .with_graceful_shutdown(async move {
+            while !http_shutdown.is_cancelled() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
         http_finished.cancel();
         result
     };
