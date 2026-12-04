@@ -1635,9 +1635,13 @@ fn a_failed_promotion_at_stop_is_reported_by_server_stop() {
     assert_eq!(
         stderr(&stopped),
         format!(
-            "error: server stopped but session cleanup is incomplete: {}; the next startup will retry\n",
+            "error: server stopped but session cleanup is incomplete: {}; the next startup removes it, with any checkpoint state and imported binaries it still holds\n",
             session.display()
         )
+    );
+    println!(
+        "BEGIN TEST CAPTURE failed-promotion-stop\n$ seedbox server stop\n{}[exit 2]\nEND TEST CAPTURE failed-promotion-stop",
+        stderr(&stopped)
     );
     assert!(session
         .join("owned/sha256")
