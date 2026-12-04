@@ -405,6 +405,45 @@ impl ContentStore {
         Ok(())
     }
 
+    /// `put_file_observed` for a file the caller already opened, hashed and
+    /// copied from its start through this descriptor, so a caller can check
+    /// the file it hashed kept its identity.
+    pub fn put_open_file_observed(
+        &self,
+        file: &mut fs::File,
+        progress: &mut impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<ContentDigest> {
+        progress(0)?;
+        file.seek(io::SeekFrom::Start(0))?;
+        self.put_opened(file, None, progress)
+    }
+
+    /// Reuse the cache object `digest` as an ordinary put of the same bytes
+    /// would, without reading those bytes from their source. If the cache
+    /// holds it (a session evidence copy does not count), it stops being
+    /// owned, is verified, and this returns true; a corrupt object is an
+    /// integrity error. If the cache lacks it, this returns false and the
+    /// caller puts the bytes.
+    pub fn reuse_cached(&self, digest: &ContentDigest) -> Result<bool> {
+        let existing = {
+            // Looking the object up and adopting it are one step against
+            // owned publication and reclamation.
+            let mut objects = self.owned_lock();
+            let existing = fs::File::open(self.path(digest));
+            if existing.is_ok() {
+                Self::adopt(objects.as_mut(), digest);
+            }
+            existing
+        };
+        let Ok(existing) = existing else {
+            return Ok(false);
+        };
+        if self.trusted(digest, &existing)?.is_none() {
+            self.verify(digest)?;
+        }
+        Ok(true)
+    }
+
     /// A named file (`expected`) becomes an owned object.
     fn put_file_with(
         &self,
@@ -412,7 +451,6 @@ impl ContentStore {
         expected: Option<(&ContentDigest, Option<u64>)>,
         progress: &mut impl FnMut(u64) -> io::Result<()>,
     ) -> Result<ContentDigest> {
-        let owned = expected.is_some();
         progress(0)?;
         let mut file = fs::File::open(path)?;
         if let Some((_, Some(length))) = expected {
@@ -423,11 +461,25 @@ impl ContentStore {
                 )));
             }
         }
+        let named = expected.map(|(expected, _)| (path, expected));
+        self.put_opened(&mut file, named, progress)
+    }
+
+    /// Put `file` from its current position. A named file (`named`, its path
+    /// and recorded digest) becomes an owned object and must hash to that
+    /// digest, both when it is read and when it is copied.
+    fn put_opened(
+        &self,
+        file: &mut fs::File,
+        named: Option<(&Path, &ContentDigest)>,
+        progress: &mut impl FnMut(u64) -> io::Result<()>,
+    ) -> Result<ContentDigest> {
+        let owned = named.is_some();
         // External files can be rewritten or have their inode reused without
         // changing a coarse filesystem timestamp. Read their bytes each time.
-        let digest = transfer_observed(&mut file, &mut io::sink(), progress)?;
+        let digest = transfer_observed(file, &mut io::sink(), progress)?;
         progress(0)?;
-        if expected.is_some_and(|(expected, _)| *expected != digest) {
+        if let Some((path, _)) = named.filter(|(_, expected)| **expected != digest) {
             return Err(Error::Integrity(format!(
                 "{}: content differs from its recorded digest",
                 path.display()
@@ -448,10 +500,10 @@ impl ContentStore {
             return Ok(digest);
         }
         file.seek(io::SeekFrom::Start(0))?;
-        let staged = self.stage_observed(&mut file, true, owned, progress)?;
+        let staged = self.stage_observed(file, true, owned, progress)?;
         // The file can change between its hash and its copy: a named file is
         // refused, not published under another digest.
-        if let Some((expected, _)) = expected.filter(|(expected, _)| staged.digest != **expected) {
+        if let Some((path, expected)) = named.filter(|(_, expected)| staged.digest != **expected) {
             return Err(Error::Integrity(format!(
                 "{}: content changed from its recorded digest {} while it was copied",
                 path.display(),

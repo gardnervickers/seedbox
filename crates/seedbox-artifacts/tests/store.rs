@@ -366,3 +366,35 @@ fn an_executable_is_copied_once_into_a_directory_while_unchanged() {
         (bytes.to_vec(), 0o500)
     );
 }
+
+#[test]
+fn reusing_a_cached_object_adopts_it_and_ignores_session_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let store = ContentStore::with_ephemeral_evidence(&cache, directory.path().join("session"))
+        .with_owned_objects();
+    // Absent, and present only as session evidence: the caller must put it.
+    assert!(!store.reuse_cached(&ContentDigest::of(b"absent")).unwrap());
+    let evidence = store.put_unsynced(b"evidence bytes").unwrap();
+    assert!(!store.reuse_cached(&evidence).unwrap());
+    // An owned cache object becomes an ordinary input that reclaiming keeps.
+    let owned = store.put_reader_owned(&b"owned bytes"[..]).unwrap();
+    assert!(store.reuse_cached(&owned).unwrap());
+    assert!(store.owned_objects().is_empty());
+    assert!(store.reclaim_owned(&Default::default()).unwrap().is_empty());
+    store.verify(&owned).unwrap();
+    // A corrupt cache object is an integrity error, never repaired.
+    fs::write(cache.join("sha256").join(owned.hex()), b"corrupt").unwrap();
+    assert!(ContentStore::new(&cache).reuse_cached(&owned).is_err());
+    // Putting an open file hashes it through that descriptor from its start.
+    let path = directory.path().join("input");
+    fs::write(&path, b"opened input").unwrap();
+    let mut file = fs::File::open(&path).unwrap();
+    std::io::Read::read_exact(&mut file, &mut [0; 3]).unwrap();
+    assert_eq!(
+        store
+            .put_open_file_observed(&mut file, &mut |_| Ok(()))
+            .unwrap(),
+        ContentDigest::of(b"opened input")
+    );
+}
