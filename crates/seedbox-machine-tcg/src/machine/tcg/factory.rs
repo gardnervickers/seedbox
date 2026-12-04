@@ -130,13 +130,22 @@ impl Factory {
         environment
             .check_attachments(definition.disk.is_some(), self.formatter.is_some())
             .map_err(|e| Error(e.into()))?;
+        self.assemble_configured(&definition.application, &self.bootstrap, environment)
+            .map_err(|error| Error(error.to_string()))
+    }
+    /// The configured segments, once attachments are checked.
+    fn assemble_configured(
+        &self,
+        application: &seedbox_machine::definition::PreparedApplication,
+        bootstrap: &GuestBootstrap,
+        environment: &GuestEnvironment,
+    ) -> Result<BootSegments, seedbox_machine::definition::DefinitionError> {
         seedbox_machine::application::boot_archive_configured(
-            &definition.application,
-            &self.bootstrap,
+            application,
+            bootstrap,
             environment,
             self.formatter.as_deref(),
         )
-        .map_err(|error| Error(error.to_string()))
     }
     fn assemble_selected(
         &self,
@@ -145,13 +154,9 @@ impl Factory {
         environment: Option<&GuestEnvironment>,
     ) -> Result<Vec<u8>, seedbox_machine::definition::DefinitionError> {
         match environment {
-            Some(environment) => seedbox_machine::application::boot_archive_configured(
-                application,
-                bootstrap,
-                environment,
-                self.formatter.as_deref(),
-            )
-            .map(|segments| segments.concat()),
+            Some(environment) => self
+                .assemble_configured(application, bootstrap, environment)
+                .map(|segments| segments.concat()),
             None => seedbox_machine::application::boot_archive(application, bootstrap),
         }
     }

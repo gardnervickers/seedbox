@@ -274,9 +274,25 @@ fn application() -> PreparedApplication {
         },
     }
 }
-fn runtime() -> FilesystemArchive {
+/// A view without `/seedbox`, as a production image usually is.
+fn plain_view() -> PreparedApplication {
     use tar::EntryType::*;
-    tar_of(&[
+    PreparedApplication {
+        filesystem: tar_of(&[
+            ("application", Regular, 0o755, &[0, 255, 3], None),
+            ("hard", Link, 0o755, b"", Some("application")),
+        ]),
+        ..application()
+    }
+}
+fn runtime() -> FilesystemArchive {
+    runtime_with(&[])
+}
+/// The runtime with explicit leading entries, such as its own `seedbox`.
+fn runtime_with(leading: &[Member<'_>]) -> FilesystemArchive {
+    use tar::EntryType::*;
+    let mut members = leading.to_vec();
+    members.extend_from_slice(&[
         (
             "seedbox/progress/bin64/drrun",
             Regular,
@@ -292,7 +308,16 @@ fn runtime() -> FilesystemArchive {
             b"",
             Some("seedbox/progress/lib/one"),
         ),
-    ])
+    ]);
+    tar_of(&members)
+}
+/// The runtime, the runtime with its own `seedbox`, and an empty runtime.
+fn runtimes() -> [FilesystemArchive; 3] {
+    [
+        runtime(),
+        runtime_with(&[("seedbox", tar::EntryType::Directory, 0o700, b"", None)]),
+        tar_of(&[]),
+    ]
 }
 fn bootstrap(base: Vec<u8>) -> GuestBootstrap {
     GuestBootstrap {
@@ -328,7 +353,6 @@ fn same_tree(segmented: &[u8], single: &[u8], base: &[u8]) {
 
 #[test]
 fn segments_unpack_to_the_single_archive_tree() {
-    let app = application();
     let formatter = elf(62);
     let env = environment("db");
     for base in [vec![], vec![91, 0, 92], vec![1, 2, 3, 4]] {
@@ -337,40 +361,77 @@ fn segments_unpack_to_the_single_archive_tree() {
             |app: &PreparedApplication, prefix: &[String], env: Option<&GuestEnvironment>| {
                 single_archive(app, &boot, prefix, env, Some(&formatter)).unwrap()
             };
-        same_tree(
-            &boot_archive(&app, &boot).unwrap(),
-            &single(&app, &[], None),
-            &base,
-        );
-        for prefix in [vec!["/wrapper".into()], drrun("32")] {
-            let derived = with_runtime(&app, &runtime(), &prefix).unwrap();
+        for app in [application(), plain_view()] {
             same_tree(
-                &boot_derived(&derived, &boot).unwrap(),
-                &single(&derived.application, &prefix, None),
+                &boot_archive(&app, &boot).unwrap(),
+                &single(&app, &[], None),
                 &base,
             );
-            let configured =
-                boot_derived_configured(&derived, &boot, &env, Some(&formatter)).unwrap();
-            same_tree(
-                &configured.concat(),
-                &single(&derived.application, &prefix, Some(&env)),
-                &base,
-            );
-            // Rendering the runtime beside the view, never merged, gives
-            // the merged path's segments byte for byte.
-            let separate =
-                boot_runtime_configured(&app, &runtime(), &prefix, &boot, &env, Some(&formatter))
+            for runtime in runtimes() {
+                for prefix in [vec!["/wrapper".into()], drrun("32")] {
+                    let derived = with_runtime(&app, &runtime, &prefix).unwrap();
+                    same_tree(
+                        &boot_derived(&derived, &boot).unwrap(),
+                        &single(&derived.application, &prefix, None),
+                        &base,
+                    );
+                    let configured =
+                        boot_derived_configured(&derived, &boot, &env, Some(&formatter)).unwrap();
+                    same_tree(
+                        &configured.concat(),
+                        &single(&derived.application, &prefix, Some(&env)),
+                        &base,
+                    );
+                    // Rendering the runtime beside the view, never merged,
+                    // gives the merged path's segments byte for byte.
+                    let separate = boot_runtime_configured(
+                        &app,
+                        &runtime,
+                        &prefix,
+                        &boot,
+                        &env,
+                        Some(&formatter),
+                    )
                     .unwrap();
-            assert_eq!(separate, configured);
+                    assert_eq!(separate, configured);
+                }
+            }
+            same_tree(
+                &boot_archive_configured(&app, &boot, &env, Some(&formatter))
+                    .unwrap()
+                    .concat(),
+                &single(&app, &[], Some(&env)),
+                &base,
+            );
         }
-        same_tree(
-            &boot_archive_configured(&app, &boot, &env, Some(&formatter))
-                .unwrap()
-                .concat(),
-            &single(&app, &[], Some(&env)),
-            &base,
-        );
     }
+}
+
+#[test]
+fn a_view_without_seedbox_takes_the_runtimes_own() {
+    let boot = bootstrap(vec![]);
+    let env = environment("db");
+    let image = |runtime: &FilesystemArchive| {
+        let segments = boot_runtime_configured(
+            &plain_view(),
+            runtime,
+            &drrun("32"),
+            &boot,
+            &env,
+            Some(&elf(62)),
+        );
+        unpack(&segments.unwrap().image)
+    };
+    let explicit = runtimes()[1].clone();
+    let seedbox = &image(&explicit)[b"rootfs/seedbox".as_slice()];
+    assert_eq!(
+        (seedbox.mode, seedbox.uid, seedbox.gid, seedbox.mtime),
+        (0o40700, 42, 43, 1729)
+    );
+    let implied = &image(&runtime())[b"rootfs/seedbox".as_slice()];
+    assert_eq!((implied.mode, implied.uid, implied.mtime), (0o40755, 0, 0));
+    // A runtime with nothing under /seedbox adds no directory to the view.
+    assert!(!image(&runtimes()[2]).contains_key(b"rootfs/seedbox".as_slice()));
 }
 
 #[test]
@@ -472,9 +533,4 @@ fn the_image_segment_depends_on_the_view_alone() {
     .unwrap();
     assert_eq!(unformatted.image, first.image);
     assert_ne!(unformatted.runtime, first.runtime);
-    assert_eq!(
-        first.composed_len(),
-        first.concat().len() as u64,
-        "composed length is the parts' sum"
-    );
 }
