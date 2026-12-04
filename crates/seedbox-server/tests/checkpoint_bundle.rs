@@ -375,7 +375,9 @@ fn a_deletion_during_an_export_neither_waits_for_it_nor_shortens_it() {
     let digest = ContentDigest::of(&ram);
     target.verify(&digest).unwrap();
     store.verify(&digest).unwrap();
-    assert_eq!(execution.reclaim_content().unwrap(), vec![digest.clone()]);
+    // Nothing names it once the stream ends: a graceful stop reclaims it
+    // rather than promoting it.
+    assert!(execution.promote_named_content().unwrap().is_empty());
     assert!(store.verify(&digest).is_err());
 }
 

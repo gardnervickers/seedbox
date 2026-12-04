@@ -422,7 +422,8 @@ An ordinary put of the same bytes promotes an owned object into the cache as a r
 Deletion removes owned objects that no resource, retained input, export of a remaining source or unreleased checkpoint upload names; creators hold a reference lock until one does, and admission holds it too.
 Any resource created after an upload that names all its content releases it, even the one being deleted, so an upload of the same file that was not yet submitted may be reclaimed with it.
 Deletion holds the lock for writing from removing the catalogue entry until it records what it reclaimed, so concurrent imports and submissions see the catalogue either before or after.
-A graceful stop reclaims, then promotes what a remaining resource still names, so a saved definition resubmits in a later session; anything still owned after that, or after a crash or kill, goes with the session, which the next start removes behind its lease barriers.
+A graceful stop reclaims, then promotes what a remaining resource still names, so a saved definition resubmits in a later session; after a crash or kill, owned objects go with the session, which the next start removes behind its lease barriers.
+A promotion that fails keeps the session instead of removing it, so `server stop` reports its cleanup as incomplete; the next start removes it, owned objects included, as after a crash.
 The exclusive server lock means only one process writes the cache, and each reclaims only its own session's objects.
 The catalogue remembers which deletion reclaimed each object, so submitting a definition that names one fails before admission with that checkpoint and deletion; an upload or export that puts the object back clears the record, which also ends with the server.
 The [reclamation](../crates/seedbox-server/src/execution/content.rs) over-approximates roots: any digest-shaped string counts.

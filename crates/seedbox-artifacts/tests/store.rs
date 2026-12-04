@@ -347,6 +347,98 @@ fn promotion_makes_owned_objects_cache_content() {
         ContentStore::new(&cache).read(&stuck).unwrap(),
         b"cannot move"
     );
+
+    // One object that cannot move does not keep the others owned.
+    let blocked = next.put_reader_owned(&b"blocked"[..]).unwrap();
+    let movable = next.put_reader_owned(&b"movable"[..]).unwrap();
+    fs::create_dir(objects_directory.join(blocked.hex())).unwrap();
+    let error = next.promote_owned().unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("promoting owned object {}", blocked.hex())),
+        "{error}"
+    );
+    assert_eq!(next.owned_objects().unwrap(), [blocked].into());
+    assert_eq!(
+        ContentStore::new(&cache).read(&movable).unwrap(),
+        b"movable"
+    );
+}
+
+/// Runs `hook` before the first write it is given.
+struct BeforeFirstWrite<F: FnOnce()> {
+    written: Vec<u8>,
+    hook: Option<F>,
+}
+
+impl<F: FnOnce()> std::io::Write for BeforeFirstWrite<F> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Some(hook) = self.hook.take() {
+            hook();
+        }
+        self.written.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A promotion links and unlinks an object a copy is reading, which changes
+/// only its ctime: the copy stands. A changed modification time still fails
+/// it.
+#[test]
+fn a_copy_survives_a_promotion_of_its_object() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let store = ContentStore::new(&cache).with_owned_objects(directory.path().join("owned"));
+    let bytes = vec![7u8; 256 * 1024];
+    let digest = store.put_reader_owned(bytes.as_slice()).unwrap();
+    store.verify(&digest).unwrap();
+    let mut output = BeforeFirstWrite {
+        written: Vec::new(),
+        hook: Some(|| assert_eq!(store.put(&bytes).unwrap(), digest)),
+    };
+    store.copy_to(&digest, &mut output).unwrap();
+    assert_eq!(output.written, bytes);
+    assert!(store.owned_objects().unwrap().is_empty());
+
+    let changed = store.put(b"changed while copied").unwrap();
+    let path = cache.join("sha256").join(changed.hex());
+    let mut output = BeforeFirstWrite {
+        written: Vec::new(),
+        hook: Some(|| {
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap()
+        }),
+    };
+    let error = store
+        .copy_to(&changed, &mut output)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("changed while it was copied"), "{error}");
+}
+
+/// An owned put and an ordinary put of the same new bytes, at once: the
+/// ordinary put may promote the owned object as soon as it is named, and
+/// both still succeed.
+#[test]
+fn an_owned_put_racing_a_promotion_of_its_bytes_succeeds() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ContentStore::new(directory.path().join("cache"))
+        .with_owned_objects(directory.path().join("owned"));
+    for round in 0..200u32 {
+        let bytes = format!("promoted object {round}").into_bytes();
+        let digest = std::thread::scope(|scope| {
+            let owned = scope.spawn(|| store.put_reader_owned(bytes.as_slice()).unwrap());
+            let input = store.put(&bytes).unwrap();
+            assert_eq!(owned.join().unwrap(), input);
+            input
+        });
+        store.verify(&digest).unwrap();
+        assert!(!store.owns(&digest).unwrap());
+    }
 }
 
 #[test]
