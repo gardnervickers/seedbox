@@ -570,14 +570,9 @@ fn retain_logs(
     let entries = fs::read_dir(directory)?
         .map(|entry| entry.map(|e| e.path()))
         .collect::<std::io::Result<BTreeSet<_>>>()?;
+    let machines = directory == base.join(MACHINE_OUTPUT_DIR);
     for path in entries {
-        // A checkpoint's bodies are not logs: a fetch retains them as owned
-        // objects and then removes them, possibly while this walk runs.
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(seedbox_artifacts::checkpoint::is_bodies_directory)
-        {
+        if machines && is_bodies_directory(&path)? {
             continue;
         }
         let kind = fs::symlink_metadata(&path)?.file_type();
@@ -618,6 +613,27 @@ fn retain_logs(
         }
     }
     Ok(())
+}
+
+/// Whether `path`, an entry of the output's machine directory, is a
+/// checkpoint's bodies directory. Those are not logs: a fetch retains them as
+/// owned objects and then removes them, possibly while the log walk runs, so
+/// one that is gone by the time it is examined is skipped too. A file with the
+/// same shape of name, such as the manifest of a checkpoint whose ID contains
+/// `-bodies-`, is a log.
+fn is_bodies_directory(path: &Path) -> Result<bool> {
+    if !path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(seedbox_artifacts::checkpoint::is_bodies_directory)
+    {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.file_type().is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
 }
 
 // Keep the fallible elapsed read lazy: an explicit error or cancellation must
@@ -663,6 +679,21 @@ mod tests {
     use super::*;
     use seedbox_test_time::ControlledClock;
     use std::time::Duration;
+
+    #[test]
+    fn a_bodies_directory_that_a_fetch_removed_is_still_skipped() {
+        let machines = tempfile::tempdir().unwrap();
+        let bodies = machines.path().join("checkpoint-saved-bodies-x");
+        fs::create_dir(&bodies).unwrap();
+        assert!(is_bodies_directory(&bodies).unwrap());
+        // Listed by the walk, then removed by a fetch before it is examined.
+        fs::remove_dir(&bodies).unwrap();
+        assert!(is_bodies_directory(&bodies).unwrap());
+        let manifest = machines.path().join("checkpoint-save-bodies-now.json");
+        fs::write(&manifest, b"{}").unwrap();
+        assert!(!is_bodies_directory(&manifest).unwrap());
+        assert!(!is_bodies_directory(&machines.path().join("vmm.stderr")).unwrap());
+    }
 
     #[test]
     fn final_deadline_excludes_accounted_wait_and_keeps_the_exact_boundary() {
