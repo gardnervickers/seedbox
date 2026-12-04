@@ -355,7 +355,7 @@ fn rewrite_ram(
     let header = &image[..image.len() - body.len()];
     let layout = boot::RamLayout::native(capture.memory_bytes).unwrap();
     let units = (16384 + capture.memory_bytes) / UNIT as u64;
-    let runs = Runs::read(&mut &body[..], body.len() as u64, units).unwrap();
+    let runs = Runs::read_list(&mut &body[..], body.len() as u64, units).unwrap();
     let form = (runs.encoded_len() + runs.stored() * UNIT as u64) as usize;
     let mut raw = vec![0u8; units as usize * UNIT];
     runs.expand(&mut &body[runs.encoded_len() as usize..form], &mut raw)

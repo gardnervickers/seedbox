@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(any(
+    all(target_arch = "x86_64", target_os = "linux"),
+    all(target_arch = "aarch64", target_os = "macos")
+))]
 use seedbox_machine::test_support::pages::run_form;
 use std::io;
 const INITRD_LEN: u64 = b"exact-initramfs".len() as u64;
