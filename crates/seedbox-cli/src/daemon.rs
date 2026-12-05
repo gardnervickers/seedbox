@@ -294,6 +294,17 @@ fn serve_inner(
     let scratch = session_directory(&root)?;
     let session = scratch.path().to_path_buf();
     let store = session_store(&root, &session)?;
+    // Beside the binary cache, so the engine stays one file across sessions.
+    // No execution runs yet; copies of objects the cache no longer holds go.
+    let executables = root.join("cache").join("executables");
+    store
+        .remove_unheld_executables(&executables)
+        .map_err(|error| {
+            Error::Setup(format!(
+                "executable cache {}: {error}",
+                executables.display()
+            ))
+        })?;
     let manager = Arc::new(Manager::new(catalogue));
     let execution = Arc::new(
         ExecutionService::new(
@@ -308,7 +319,8 @@ fn serve_inner(
                 runtimes: Default::default(),
             }),
         )
-        .map_err(setup)?,
+        .map_err(setup)?
+        .with_executables(executables),
     );
     let shutdown = CancellationToken::default();
     let _signals = Signals::register(&shutdown)?;

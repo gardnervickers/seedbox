@@ -705,9 +705,15 @@ impl ContentStore {
     /// already materialized into `directory` is not copied again: while that
     /// file is the same file, unchanged since, the call returns it. Executions
     /// only read and execute it, so callers may share one directory between
-    /// them. macOS assesses an executable on the first launch through each new
-    /// path, so a stable path also keeps later launches fast, where a fresh
-    /// copy or link per execution would not.
+    /// them. macOS assesses an executable on the first launch of each new
+    /// file, which takes over a second for the engine, so a stable file also
+    /// keeps later launches fast, where a fresh copy or link per execution
+    /// would not.
+    ///
+    /// A file this process did not materialize, such as one an earlier
+    /// server left in a directory that outlives it, is kept when it is a
+    /// regular file with mode 0o500, as published here, and its bytes hash
+    /// to `digest`; otherwise a fresh copy replaces it.
     pub fn materialize_executable(
         &self,
         digest: &ContentDigest,
@@ -722,6 +728,9 @@ impl ContentStore {
             if unchanged {
                 return Ok(path);
             }
+        } else if let Some(stamp) = Self::intact_executable(digest, &path) {
+            materialized.insert(path.clone(), stamp);
+            return Ok(path);
         }
         // A changed, removed or unknown file is replaced in one rename by a
         // copy already executable, so an execution that holds the path finds
@@ -736,6 +745,51 @@ impl ContentStore {
         }
         materialized.insert(path.clone(), Stamp::of_metadata(&fs::metadata(&path)?));
         Ok(path)
+    }
+
+    /// The stamp of the file at `path`, if it is a regular file with exactly
+    /// the mode `materialize_executable` publishes (0o500) and its bytes hash
+    /// to `digest` without changing while they were hashed. Any other mode
+    /// is replaced: `materialize` publishes the same name unexecutable
+    /// (0o600) in a directory it shares with this, and a writable copy is
+    /// not one this wrote.
+    fn intact_executable(digest: &ContentDigest, path: &Path) -> Option<Stamp> {
+        let mut file = fs::File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o500 {
+            return None;
+        }
+        let before = Stamp::of_metadata(&metadata);
+        let hashed = transfer(&mut file, &mut io::sink()).ok()?;
+        (hashed == *digest && Stamp::of(&file).ok()? == before).then_some(before)
+    }
+
+    /// Remove each file in `directory`, a directory given to
+    /// `materialize_executable`, that is not the copy of an object the cache
+    /// holds (session evidence does not count): the copy of a reclaimed
+    /// object, or a temporary copy a killed process left. Call it only while no execution can use `directory`.
+    pub fn remove_unheld_executables(&self, directory: &Path) -> Result<()> {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut materialized = self.executables.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in entries {
+            let path = entry?.path();
+            let digest = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| ContentDigest::try_from(name.to_owned()).ok());
+            if let Some(digest) = digest {
+                if self.cached_length(&digest)?.is_some() {
+                    continue;
+                }
+            }
+            materialized.remove(&path);
+            remove_if_present(&path).context(Error::Setup, path.display())?;
+        }
+        Ok(())
     }
 }
 

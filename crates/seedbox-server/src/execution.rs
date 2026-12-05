@@ -87,6 +87,7 @@ pub enum Error {
 pub struct ExecutionService {
     manager: Arc<Manager>,
     root: PathBuf,
+    executables: PathBuf,
     store: ContentStore,
     backends: Arc<dyn BackendProvider>,
     preparation_limit: Duration,
@@ -134,6 +135,7 @@ impl ExecutionService {
         fs::create_dir_all(root.join("runs"))?;
         Ok(Self {
             manager,
+            executables: root.join("executables"),
             root,
             store,
             backends,
@@ -144,6 +146,20 @@ impl ExecutionService {
             transfer_ended: std::sync::Condvar::new(),
             admission: Mutex::new((0, BTreeMap::new())),
         })
+    }
+
+    /// Materialize the engine into `directory` instead of this service's
+    /// root, which a session removes. A directory that outlives the session
+    /// (beside the content store) keeps the engine the same file from one
+    /// server to the next, so macOS assesses it once, not on every server's
+    /// first run. Monitors hold the session lease, so session cleanup never
+    /// removes the default directory under a running execution. The caller
+    /// prunes a directory it supplies (`ContentStore::remove_unheld_executables`)
+    /// while no execution runs; a new process hashes a file it finds there
+    /// before reusing it.
+    pub fn with_executables(mut self, directory: PathBuf) -> Self {
+        self.executables = directory;
+        self
     }
 
     /// Reservations cover preparation, paused RAM and final worker cleanup.
@@ -688,11 +704,10 @@ impl ExecutionService {
             .map_err(|e| seedbox_application::Error::Execution(e.to_string()))?;
         let mut observations =
             crate::observations::Receiver::start(self.manager.clone(), id.clone())?;
-        // The session's runs share one engine copy (see
-        // `Orchestrator::with_executables`). Monitors hold the session lease,
-        // so session cleanup never removes it under a running execution.
+        // The runs share one engine copy (see `Orchestrator::with_executables`
+        // and `ExecutionService::with_executables`).
         let mut orchestrator = Orchestrator::new(self.store.clone(), directory.join("attempts"))
-            .with_executables(self.root.join("executables"));
+            .with_executables(self.executables.clone());
         if let Some(checkpoint) = checkpoint {
             orchestrator = orchestrator.with_checkpoint(checkpoint);
         }

@@ -294,19 +294,80 @@ impl HostService {
         }
     }
     async fn completed(&self, id: &seedbox_api::SimulationId) -> seedbox_api::Simulation {
-        let mut stream = self.client.watch(id).await.unwrap();
-        while let Some(resource) = stream.next().await {
-            let resource = resource.unwrap();
-            if resource.status.phase == Phase::Completed {
-                return resource;
-            }
-        }
-        panic!("watch closed before completion")
+        completed(&self.client, id).await
     }
     async fn shutdown(self) {
         self.cancellation.cancel();
         self.server.await.unwrap().unwrap();
     }
+}
+
+async fn completed(client: &Client, id: &seedbox_api::SimulationId) -> seedbox_api::Simulation {
+    let mut stream = client.watch(id).await.unwrap();
+    while let Some(resource) = stream.next().await {
+        let resource = resource.unwrap();
+        if resource.status.phase == Phase::Completed {
+            return resource;
+        }
+    }
+    panic!("watch closed before completion")
+}
+
+/// A service given an executables directory materializes the engine there,
+/// not under its own root, and a later service over the same directory (the
+/// next server session, with a store that has no memory of the copy) runs
+/// the same file.
+#[tokio::test]
+async fn services_given_one_executables_directory_run_one_engine_file() {
+    use std::os::unix::fs::MetadataExt;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let directory = tempfile::tempdir().unwrap();
+        let executables = directory.path().join("executables");
+        let engine = executables.join(ContentDigest::of(b"catalogue-only-binary").hex());
+        let mut inodes = Vec::new();
+        for session in ["first", "second"] {
+            let store = ContentStore::new(directory.path().join("store"));
+            store.put(b"catalogue-only-binary").unwrap();
+            let manager = Arc::new(Manager::new(Catalogue::in_memory()));
+            let root = directory.path().join(session);
+            let service = Arc::new(
+                ExecutionService::new(
+                    manager.clone(),
+                    root.clone(),
+                    store,
+                    Arc::new(FixtureProvider {
+                        calls: Arc::default(),
+                        entered: Arc::new(Notify::new()),
+                        behavior: Behavior::WithWitness,
+                    }),
+                )
+                .unwrap()
+                .with_executables(executables.clone()),
+            );
+            let cancellation = CancellationToken::default();
+            let _cancel_on_drop = CancelOnDrop(cancellation.clone());
+            let socket = root.join("api.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let server = tokio::spawn(seedbox_server::serve(
+                listener,
+                manager,
+                service,
+                NonZeroUsize::new(1).unwrap(),
+                cancellation.clone(),
+            ));
+            let client = Client::connect_to(&socket).unwrap();
+            let accepted = client.submit(&driver_world_request(session)).await.unwrap();
+            let run = completed(&client, &accepted.metadata.id).await;
+            assert_eq!(run.status.verdict(), TestVerdict::Passed);
+            assert!(!root.join("executables").exists());
+            inodes.push(std::fs::metadata(&engine).unwrap().ino());
+            cancellation.cancel();
+            server.await.unwrap().unwrap();
+        }
+        assert_eq!(inodes[0], inodes[1]);
+    })
+    .await
+    .expect("host executables run exceeded its hang guard");
 }
 
 #[test]

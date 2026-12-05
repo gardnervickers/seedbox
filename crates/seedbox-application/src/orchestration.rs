@@ -111,8 +111,8 @@ impl Orchestrator {
     /// Materialize the retained engine into `directory`, shared by the runs
     /// of this orchestrator and its clones, instead of into each attempt's
     /// inputs. The engine is then copied once and keeps one path, so macOS
-    /// assesses it on its first launch only. The caller owns the directory
-    /// and removes it once no execution can use it.
+    /// assesses it on its first launch only. The caller owns the directory:
+    /// it removes or prunes it only while no execution can use it.
     pub fn with_executables(mut self, directory: PathBuf) -> Self {
         self.executables = Some(directory);
         self
