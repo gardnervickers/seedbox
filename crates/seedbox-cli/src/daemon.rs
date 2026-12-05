@@ -324,31 +324,42 @@ fn serve_inner(
             .await
             .map_err(setup)
     });
-    // Remove what no remaining resource names. Whatever this keeps, also
-    // after a failure, stays in the cache as ordinary content for saved
-    // definitions: ownership ends with this process.
-    let reclaimed = execution
-        .reclaim_content()
+    // Remove what no remaining resource names and promote the rest into the
+    // cache, where saved definitions still find it until eviction. A failure
+    // keeps the session, and with it what is still owned, so `server stop`
+    // reports the cleanup as incomplete instead of a clean stop; the next
+    // start removes it, as after a crash.
+    let promoted = execution
+        .promote_named_content()
         .map(drop)
-        .map_err(|error| Error::Setup(format!("content reclamation: {error}")));
-    let cleanup = scratch
-        .close()
-        .map_err(|error| Error::Setup(format!("session cleanup {}: {error}", session.display())));
+        .map_err(|error| Error::Setup(format!("content promotion: {error}")));
+    let cleanup = if promoted.is_ok() {
+        scratch.close().map_err(|error| {
+            Error::Setup(format!("session cleanup {}: {error}", session.display()))
+        })
+    } else {
+        scratch.keep();
+        Ok(())
+    };
     result?;
-    reclaimed?;
+    promoted?;
     cleanup?;
     // The socket lock and temporary execution files live through worker shutdown.
     // Leave the socket inode for the next owner's stale-socket check.
     Ok(0)
 }
 
-/// Binary inputs outlive the server; observations and run evidence do not.
-/// This server may reclaim the cache objects its own resources created; the
-/// exclusive server lock means no other process reclaims meanwhile.
+/// Binary inputs outlive the server; observations, run evidence and the
+/// objects its resources own (captured state, imported binaries) live in its
+/// session. The exclusive server lock means no other process writes the cache
+/// meanwhile.
 fn session_store(root: &Path, session: &Path) -> Result<ContentStore> {
     let cache = root.join("cache");
     prepare_directory(&cache)?;
-    Ok(ContentStore::with_ephemeral_evidence(cache, session.join("store")).with_owned_objects())
+    Ok(
+        ContentStore::with_ephemeral_evidence(cache, session.join("store"))
+            .with_owned_objects(session.join("owned")),
+    )
 }
 
 mod session;
@@ -451,7 +462,7 @@ pub(super) fn shutdown(state: Option<PathBuf>) -> Result<u8> {
             let entry = entry?;
             if entry.file_name().to_string_lossy().starts_with("session-") {
                 return Err(Error::Setup(format!(
-                    "server stopped but session cleanup is incomplete: {}; the next startup will retry",
+                    "server stopped but session cleanup is incomplete: {}; the next startup removes it, with any checkpoint state and imported binaries it still holds",
                     entry.path().display()
                 )));
             }
@@ -520,11 +531,11 @@ mod session_tests {
         }
     }
 
-    /// A crashed or abandoned session's objects stay in the cache: the next
-    /// server neither knows nor reclaims them, and putting them again keeps
-    /// them ordinary content.
+    /// Owned objects live in the session: a crashed or abandoned server's
+    /// go with its session at the next start, and a graceful stop keeps
+    /// only what it promotes into the cache.
     #[test]
-    fn owned_objects_of_an_ended_session_stay_as_cache_content() {
+    fn owned_objects_go_with_their_session_unless_promoted() {
         let _scope = session::test_scope();
         let root = tempfile::tempdir().unwrap();
         let state = b"checkpoint state".as_slice();
@@ -532,25 +543,33 @@ mod session_tests {
         let store = session_store(root.path(), abandoned.path()).unwrap();
         let input = store.put(b"kernel").unwrap();
         let owned = store.put_reader_owned(state).unwrap();
+        assert!(abandoned
+            .path()
+            .join("owned/sha256")
+            .join(owned.hex())
+            .is_file());
         drop(store);
         let _ = abandoned.keep();
         let next = session_directory(root.path()).unwrap();
         let restarted = session_store(root.path(), next.path()).unwrap();
         assert_eq!(restarted.read(&input).unwrap(), b"kernel");
-        assert_eq!(restarted.read(&owned).unwrap(), state);
+        assert!(restarted.read(&owned).is_err());
+        // Promoted at a graceful stop, it outlives the session.
         assert_eq!(restarted.put_reader_owned(state).unwrap(), owned);
+        let dropped = restarted
+            .put_reader_owned(b"not promoted".as_slice())
+            .unwrap();
         assert!(restarted
-            .reclaim_owned(&Default::default())
+            .reclaim_owned(&[owned.clone()].into())
             .unwrap()
-            .is_empty());
-        // A graceful close without reclamation keeps them too.
-        let created = restarted.put_reader_owned(b"new state".as_slice()).unwrap();
+            .contains(&dropped));
+        assert_eq!(restarted.promote_owned().unwrap(), vec![owned.clone()]);
         drop(restarted);
         next.close().unwrap();
         let last = session_directory(root.path()).unwrap();
         let store = session_store(root.path(), last.path()).unwrap();
-        assert_eq!(store.read(&created).unwrap(), b"new state");
         assert_eq!(store.read(&owned).unwrap(), state);
+        assert!(store.read(&dropped).is_err());
         last.close().unwrap();
     }
 }

@@ -1,7 +1,9 @@
-//! Reclaim the cache objects that only deleted resources referenced.
+//! Reclaim the owned objects that only deleted resources referenced.
 //!
-//! Captured checkpoint state and imported binaries are owned cache objects
-//! (`ContentStore::put_*_owned`). After a deletion, every owned object that no
+//! Captured checkpoint state and imported binaries are owned objects
+//! (`ContentStore::put_*_owned`), kept in the server's session rather than the
+//! cache, so a server that crashes or is killed leaves none behind: the next
+//! start removes its session. After a deletion, every owned object that no
 //! remaining resource, retained input file, checkpoint exported from a remaining
 //! source, unreleased checkpoint upload or checkpoint file still streaming
 //! names is removed. Reusable inputs
@@ -101,16 +103,19 @@ fn digests_of(value: &impl serde::Serialize) -> Result<BTreeSet<ContentDigest>, 
 }
 
 impl ExecutionService {
-    /// Remove owned content that no remaining resource references. Deletion
-    /// does this itself; the server also calls it before a graceful shutdown,
-    /// after which still referenced objects remain as ordinary cache content.
-    pub fn reclaim_content(&self) -> Result<Vec<ContentDigest>, Error> {
+    /// For a graceful stop: reclaim what no remaining resource names, then
+    /// make what remains cache content, so a saved definition naming it still
+    /// resubmits in a later session until eviction removes it. Returns the
+    /// promoted digests. Without this call, removing the session removes
+    /// every owned object, as it does after a crash.
+    pub fn promote_named_content(&self) -> Result<Vec<ContentDigest>, Error> {
         let _evidence = self
             .evidence
             .lock()
             .map_err(|_| catalogue::Error::StorageFailed)?;
         let references = self.write_references()?;
-        self.reclaim_unreferenced(&references, None)
+        self.reclaim_unreferenced(&references, None)?;
+        Ok(self.store.promote_owned()?)
     }
 
     /// Exclude imports, exports, admissions and completions from reclamation.

@@ -416,18 +416,19 @@ The [service envelope](../crates/seedbox-driver-execution/src/driver_world/check
 Each nonempty native snapshot body is one zstd frame ([framing](../crates/seedbox-machine/src/snapshot/body.rs)), except PV RAM: a [page run](../crates/seedbox-machine/src/snapshot/pages.rs) list, then one frame of the stored units. Frames are made on one thread with fixed parameters (a page frame's window is a function of the body's length) by the zstd that `Cargo.lock` pins, so equal body bytes encoded with the same frame kind give equal bytes on either architecture.
 A zstd upgrade changes the digests of new captures; a test checks a fixed input's encoded digest so that the change shows in review.
 
-## Owned cache objects
+## Owned objects
 
-Checkpoint capture and imports create *owned* cache objects; the running server remembers each new one in memory.
+Checkpoint capture and imports create *owned* objects, kept in the server's session (`sessions/session-*/owned/sha256`) rather than the cache.
 Once a fetch has pinned its checkpoint, it removes that checkpoint's body files from the attempt, so `checkpoint-<name>.json` then names files that are gone and every later fetch reads the objects, pinned while the source remains; run log retention skips bodies directories.
-An ordinary put of the same bytes makes an owned object a reusable input.
+An ordinary put of the same bytes promotes an owned object into the cache as a reusable input: a link into the cache, then an unlink, so a reader always finds one of the two.
 Deletion removes owned objects that no resource, retained input, export of a remaining source, unreleased checkpoint upload or checkpoint file still streaming names; creators hold a reference lock until one does, and admission holds it too.
 A file streaming while its source is deleted keeps its objects until it ends; the next reclamation after that removes them and records its own deletion, or nothing if it is the one at shutdown.
 A file's writer can outlive its request once the client goes away, so `serve` refuses new exports and waits for every streaming file to drop its pin before returning, and the shutdown reclamation after it sees them all ended.
 Any resource created after an upload that names all its content releases it, even the one being deleted, so an upload of the same file that was not yet submitted may be reclaimed with it.
 Deletion holds the lock for writing from removing the catalogue entry until it records what it reclaimed, so concurrent imports and submissions see the catalogue either before or after.
-Ownership ends with the server: after graceful shutdown, a crash or a failed reclamation, remaining objects stay as ordinary cache content, so an uncertain path leaks rather than deletes.
-The exclusive server lock means only one process reclaims, and only objects it created.
+A graceful stop reclaims, then promotes what a remaining resource still names, so a saved definition resubmits in a later session; after a crash or kill, owned objects go with the session, which the next start removes behind its lease barriers.
+A promotion that fails keeps the session instead of removing it, so `server stop` reports its cleanup as incomplete; the next start removes it, owned objects included, as after a crash.
+The exclusive server lock means only one process writes the cache, and each reclaims only its own session's objects.
 The catalogue remembers which deletion reclaimed each object, so submitting a definition that names one fails before admission with that checkpoint and deletion; an upload or export that puts the object back clears the record, which also ends with the server.
 The [reclamation](../crates/seedbox-server/src/execution/content.rs) over-approximates roots: any digest-shaped string counts.
 

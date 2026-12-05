@@ -1427,51 +1427,13 @@ lost: property sequence 5 where 3 was next (n1 session 2 seq 5)
 
 #[test]
 fn a_definition_whose_checkpoint_state_was_reclaimed_fails_at_submission() {
-    use seedbox_api::{InputSource, Simulation};
+    use seedbox_api::Simulation;
     // A short state path keeps the server socket within the platform limit.
     let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let root = root.path();
     let state = root.join("state");
-    let cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_seedbox"))
-            .args(args)
-            .current_dir(root)
-            .env_clear()
-            .env("HOME", root)
-            .env("TMPDIR", root)
-            .env("SEEDBOX_STATE", &state)
-            .env("SEEDBOX_ASSET_DIR", root.join("assets"))
-            .env("PATH", "")
-            .guarded_output()
-            .unwrap()
-    };
-    // A checkpoint file, written without hardware.
-    let source = seedbox_application::store::ContentStore::new(root.join("source-cache"));
-    source.put(b"catalogue-only-binary").unwrap();
-    let InputSource::Resolved { definition } =
-        seedbox_server::test_support::resolved_request("file")
-            .spec
-            .inputs
-    else {
-        unreachable!()
-    };
-    let mut definition = *definition;
-    let ram = source.put(b"captured checkpoint RAM").unwrap();
-    definition.start = seedbox_spec::definition::Start::Checkpoint {
-        manifest: serde_json::json!({"state":{"world":{"input_program":{"inputs":[],"next":0,"admissions":[],"rejections":[]}}}, "ram":{"path":"asset:ram", "sha256":ram.hex()}}),
-        assets: std::collections::BTreeMap::from([(
-            "ram".into(),
-            seedbox_spec::definition::Asset(format!("sha256:{}", ram.hex())),
-        )]),
-    };
-    let file = root.join("capture.seedbox");
-    seedbox_artifacts::archive::export_checkpoint(
-        &definition,
-        &source,
-        &mut fs::File::create(&file).unwrap(),
-        &Default::default(),
-    )
-    .unwrap();
+    let cli = isolated_cli(root, &state);
+    let file = checkpoint_file(root);
 
     let started = cli(&["server", "start"]);
     assert!(started.status.success(), "{}", stderr(&started));
@@ -1516,4 +1478,179 @@ fn a_definition_whose_checkpoint_state_was_reclaimed_fails_at_submission() {
         serde_json::from_slice::<serde_json::Value>(&listed.stdout).unwrap(),
         serde_json::json!([])
     );
+}
+
+/// Runs the CLI in `root` alone, with its server state in `state`.
+fn isolated_cli<'a>(root: &'a Path, state: &'a Path) -> impl Fn(&[&str]) -> Output + 'a {
+    move |args| {
+        Command::new(env!("CARGO_BIN_EXE_seedbox"))
+            .args(args)
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .env("SEEDBOX_STATE", state)
+            .env("SEEDBOX_ASSET_DIR", root.join("assets"))
+            .env("PATH", "")
+            .guarded_output()
+            .unwrap()
+    }
+}
+
+/// A checkpoint file of a resolved definition, written without hardware.
+fn checkpoint_file(root: &Path) -> std::path::PathBuf {
+    use seedbox_api::InputSource;
+    let source = seedbox_application::store::ContentStore::new(root.join("source-cache"));
+    source.put(b"catalogue-only-binary").unwrap();
+    let InputSource::Resolved { definition } =
+        seedbox_server::test_support::resolved_request("file")
+            .spec
+            .inputs
+    else {
+        unreachable!()
+    };
+    let mut definition = *definition;
+    let ram = source.put(b"captured checkpoint RAM").unwrap();
+    definition.start = seedbox_spec::definition::Start::Checkpoint {
+        manifest: serde_json::json!({"state":{"world":{"input_program":{"inputs":[],"next":0,"admissions":[],"rejections":[]}}}, "ram":{"path":"asset:ram", "sha256":ram.hex()}}),
+        assets: std::collections::BTreeMap::from([(
+            "ram".into(),
+            seedbox_spec::definition::Asset(format!("sha256:{}", ram.hex())),
+        )]),
+    };
+    let file = root.join("capture.seedbox");
+    seedbox_artifacts::archive::export_checkpoint(
+        &definition,
+        &source,
+        &mut fs::File::create(&file).unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    file
+}
+
+/// Checkpoint state a run imported is owned by the server's session: a
+/// killed server leaves it there, and the next start removes it with the
+/// session, so nothing it owned reaches the cache.
+#[test]
+fn a_killed_servers_imported_state_goes_with_its_session() {
+    use seedbox_api::Simulation;
+    use seedbox_application::store::ContentDigest;
+    use std::os::fd::AsRawFd;
+    // A short state path keeps the server socket within the platform limit.
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    let state = root.join("state");
+    let cli = isolated_cli(root, &state);
+    let owned = |ram: &ContentDigest| -> Vec<std::path::PathBuf> {
+        fs::read_dir(state.join("sessions"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("owned/sha256").join(ram.hex()))
+            .filter(|path| path.exists())
+            .collect()
+    };
+    let file = checkpoint_file(root);
+    let ram = ContentDigest::of(b"captured checkpoint RAM");
+    let cached = state.join("cache/sha256").join(ram.hex());
+    let started = cli(&["server", "start"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    let socket = state.join("server.sock");
+    let _server = ServerCleanup(socket.clone());
+    let run = cli(&["run", file.to_str().unwrap(), "--json"]);
+    let _: Simulation =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|e| panic!("{e}: {}", stderr(&run)));
+    assert_eq!(owned(&ram).len(), 1);
+    assert!(!cached.exists());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = seedbox_client::Client::connect_to(&socket).unwrap();
+    let pid = runtime.block_on(client.info()).unwrap().process_id as i32;
+    // SAFETY: this server answered on the socket inside this test's private HOME.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    // The next start removes the session only once its lease is free too.
+    let mut leases = vec![fs::File::open(state.join("server.lock")).unwrap()];
+    for session in owned(&ram) {
+        let session = session.ancestors().nth(3).unwrap();
+        leases.push(fs::File::open(session.join("session.lease")).unwrap());
+    }
+    seedbox_test_time::HangGuard::new(
+        "a killed server releases its state lock and session lease",
+        std::time::Duration::from_secs(30),
+    )
+    .wait_for(|| {
+        leases
+            .iter()
+            // SAFETY: the descriptor is open for the call.
+            .all(|lease| unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0)
+            .then_some(())
+    })
+    .unwrap();
+    drop(leases);
+    assert_eq!(owned(&ram).len(), 1, "killed, the server removed nothing");
+
+    let started = cli(&["server", "start"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert!(owned(&ram).is_empty());
+    assert!(!cached.exists());
+}
+
+/// A promotion that fails at a graceful stop keeps the session, so a
+/// background server's `server stop` reports its cleanup as incomplete
+/// rather than a clean stop; the next start removes the session, as after a
+/// crash.
+#[test]
+fn a_failed_promotion_at_stop_is_reported_by_server_stop() {
+    use seedbox_api::Simulation;
+    use std::os::unix::fs::PermissionsExt;
+    // A short state path keeps the server socket within the platform limit.
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    let state = root.join("state");
+    let cli = isolated_cli(root, &state);
+    let sessions = || -> Vec<std::path::PathBuf> {
+        fs::read_dir(state.join("sessions"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    let file = checkpoint_file(root);
+    let started = cli(&["server", "start"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    let _server = ServerCleanup(state.join("server.sock"));
+    // The simulation still names its imported state at the stop.
+    let run = cli(&["run", file.to_str().unwrap(), "--json"]);
+    let _: Simulation =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|e| panic!("{e}: {}", stderr(&run)));
+    let [session] = sessions().try_into().unwrap();
+    // The server cannot link anything into the cache.
+    let objects = state.join("cache/sha256");
+    fs::create_dir_all(&objects).unwrap();
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o500)).unwrap();
+    let stopped = cli(&["server", "stop"]);
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(stopped.status.code(), Some(2), "{}", stderr(&stopped));
+    assert_eq!(
+        stderr(&stopped),
+        format!(
+            "error: server stopped but session cleanup is incomplete: {}; the next startup removes it, with any checkpoint state and imported binaries it still holds\n",
+            session.display()
+        )
+    );
+    println!(
+        "BEGIN TEST CAPTURE failed-promotion-stop\n$ seedbox server stop\n{}[exit 2]\nEND TEST CAPTURE failed-promotion-stop",
+        stderr(&stopped)
+    );
+    assert!(session
+        .join("owned/sha256")
+        .read_dir()
+        .unwrap()
+        .next()
+        .is_some());
+
+    let started = cli(&["server", "start"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert!(!sessions().contains(&session));
 }

@@ -1,5 +1,5 @@
-//! Deleting a resource removes its files and reclaims the cache objects only it
-//! referenced.
+//! Deleting a resource removes its files and reclaims the owned objects only
+//! it referenced.
 #![cfg(unix)]
 use seedbox_api::*;
 use seedbox_application::{
@@ -17,9 +17,9 @@ use std::{
 
 const RAM: &[u8] = b"captured checkpoint RAM";
 
-/// The cache objects on disk, by name.
-fn cache(root: &Path) -> BTreeSet<String> {
-    match fs::read_dir(root.join("cache/sha256")) {
+/// The files in `directory`, by name.
+fn files(directory: &Path) -> BTreeSet<String> {
+    match fs::read_dir(directory) {
         Ok(entries) => entries
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect(),
@@ -27,8 +27,14 @@ fn cache(root: &Path) -> BTreeSet<String> {
     }
 }
 
-fn markers(root: &Path) -> usize {
-    fs::read_dir(root.join("owned")).map_or(0, |entries| entries.count())
+/// The cache objects on disk, by name.
+fn cache(root: &Path) -> BTreeSet<String> {
+    files(&root.join("cache/sha256"))
+}
+
+/// Files in the owned store: objects, and staged files a failure left.
+fn owned(root: &Path) -> usize {
+    files(&root.join("owned/sha256")).len()
 }
 
 /// A server whose completed `source` captured checkpoint `capture` natively.
@@ -73,15 +79,19 @@ fn deleting_a_branch_and_its_source_returns_the_cache_to_its_baseline() {
     let baseline = cache(root.path());
     let ram = ContentDigest::of(RAM);
     let branched = branch(&manager, &execution, &source, "branch");
-    assert!(cache(root.path()).contains(ram.hex()));
-    assert_eq!(store.owned_objects(), BTreeSet::from([ram.clone()]));
+    // Captured state is owned, never cache content.
+    assert_eq!(cache(root.path()), baseline);
+    assert_eq!(
+        store.owned_objects().unwrap(),
+        BTreeSet::from([ram.clone()])
+    );
     execution.delete(&branched).unwrap();
     // The source can still be branched: its exported capture stays.
-    assert!(cache(root.path()).contains(ram.hex()));
+    store.verify(&ram).unwrap();
     execution.delete(&source).unwrap();
     assert_eq!(cache(root.path()), baseline);
-    assert!(store.owned_objects().is_empty());
-    assert_eq!(markers(root.path()), 0);
+    assert!(store.owned_objects().unwrap().is_empty());
+    assert_eq!(owned(root.path()), 0);
 }
 
 #[test]
@@ -137,7 +147,10 @@ fn a_checkpoint_file_keeps_its_state_until_the_branch_submitted_from_it_is_delet
     let definition = execution
         .import_checkpoint_bundle(bytes.as_slice(), &Options::default())
         .unwrap();
-    assert_eq!(store.owned_objects(), BTreeSet::from([ram.clone()]));
+    assert_eq!(
+        store.owned_objects().unwrap(),
+        BTreeSet::from([ram.clone()])
+    );
     execution.delete(&unrelated).unwrap();
     store.verify(&ram).unwrap();
     let spec = SimulationSpec::resolved(definition).unwrap();
@@ -147,7 +160,7 @@ fn a_checkpoint_file_keeps_its_state_until_the_branch_submitted_from_it_is_delet
     store.verify(&ram).unwrap();
     execution.delete(&branched).unwrap();
     assert_eq!(cache(root.path()), baseline);
-    assert_eq!(markers(root.path()), 0);
+    assert_eq!(owned(root.path()), 0);
 }
 
 #[test]
@@ -167,8 +180,8 @@ fn deleting_the_only_branch_submitted_from_an_upload_reclaims_its_state() {
     let branched = complete(&manager, &execution, "branch", Some(spec.clone()));
     execution.delete(&branched).unwrap();
     assert_eq!(cache(root.path()), baseline);
-    assert!(store.owned_objects().is_empty());
-    assert_eq!(markers(root.path()), 0);
+    assert!(store.owned_objects().unwrap().is_empty());
+    assert_eq!(owned(root.path()), 0);
     let mut request = test_support::resolved_request("resubmitted");
     request.spec = spec;
     assert_eq!(
@@ -213,7 +226,7 @@ fn an_upload_made_while_a_branch_exists_keeps_its_state_when_that_branch_is_dele
     let again = complete(&manager, &execution, "again", Some(second));
     execution.delete(&again).unwrap();
     assert_eq!(cache(root.path()), baseline);
-    assert_eq!(markers(root.path()), 0);
+    assert_eq!(owned(root.path()), 0);
 }
 
 #[test]
@@ -226,7 +239,7 @@ fn a_branch_releases_every_earlier_upload_of_its_checkpoint_file() {
     let branched = complete(&manager, &execution, "branch", Some(first));
     execution.delete(&branched).unwrap();
     assert_eq!(cache(root.path()), baseline);
-    assert!(store.owned_objects().is_empty());
+    assert!(store.owned_objects().unwrap().is_empty());
     let mut request = test_support::resolved_request("again");
     request.spec = second;
     assert_eq!(
@@ -241,7 +254,7 @@ fn a_branch_releases_every_earlier_upload_of_its_checkpoint_file() {
     let again = complete(&manager, &execution, "again", Some(third));
     execution.delete(&again).unwrap();
     assert_eq!(cache(root.path()), baseline);
-    assert_eq!(markers(root.path()), 0);
+    assert_eq!(owned(root.path()), 0);
 }
 
 #[test]
@@ -300,9 +313,9 @@ fn cache_inputs_with_the_same_bytes_are_never_reclaimed() {
     let root = tempfile::tempdir().unwrap();
     let (manager, execution, store, source) = server(root.path());
     let branched = branch(&manager, &execution, &source, "branch");
-    // A cache input with the same bytes adopts the owned object.
+    // A cache input with the same bytes promotes the owned object.
     let ram = store.put(RAM).unwrap();
-    assert!(store.owned_objects().is_empty());
+    assert!(store.owned_objects().unwrap().is_empty());
     execution.delete(&branched).unwrap();
     execution.delete(&source).unwrap();
     store.verify(&ram).unwrap();
@@ -415,7 +428,34 @@ fn a_fetch_removes_only_its_bodies_and_only_after_pinning_them() {
     for id in [branched, replayed, source] {
         execution.delete(&id).unwrap();
     }
-    assert!(store.owned_objects().is_empty());
+    assert!(store.owned_objects().unwrap().is_empty());
+}
+
+/// A graceful stop reclaims what nothing names and promotes what a remaining
+/// resource names into the cache, where the next session finds it.
+#[test]
+fn a_graceful_stop_promotes_only_what_a_remaining_resource_names() {
+    let root = tempfile::tempdir().unwrap();
+    let (manager, execution, store, source) = server(root.path());
+    let baseline = cache(root.path());
+    let ram = ContentDigest::of(RAM);
+    let branched = branch(&manager, &execution, &source, "branch");
+    execution.delete(&source).unwrap();
+    let unnamed = store.put_reader_owned(&b"named by nothing"[..]).unwrap();
+    assert_eq!(
+        execution.promote_named_content().unwrap(),
+        vec![ram.clone()]
+    );
+    assert_eq!(owned(root.path()), 0);
+    let mut expected = baseline.clone();
+    expected.insert(ram.hex().to_owned());
+    assert_eq!(cache(root.path()), expected);
+    let next = ContentStore::new(root.path().join("cache"));
+    next.verify(&ram).unwrap();
+    assert!(next.verify(&unnamed).is_err());
+    // Promoted, it is a cache input now: deleting the branch keeps it.
+    execution.delete(&branched).unwrap();
+    store.verify(&ram).unwrap();
 }
 
 /// A body whose object the cache already holds, copied by a failed fetch or
@@ -451,5 +491,5 @@ fn a_retried_fetch_removes_bodies_already_in_the_cache() {
     for id in [branched, source] {
         execution.delete(&id).unwrap();
     }
-    assert!(store.owned_objects().is_empty());
+    assert!(store.owned_objects().unwrap().is_empty());
 }

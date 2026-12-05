@@ -800,7 +800,8 @@ fn a_held_input_must_match_its_recorded_length_and_its_stored_digest() {
 fn an_unheld_input_inside_the_run_is_retained_from_it() {
     let root = tempfile::tempdir().unwrap();
     let mut inventory = fixture_inventory(&root.path().join("authority"));
-    let store = crate::store::ContentStore::new(root.path().join("store")).with_owned_objects();
+    let store = crate::store::ContentStore::new(root.path().join("store"))
+        .with_owned_objects(root.path().join("owned"));
     retain_inventory(&store, &inventory);
     // Like a spawned machine's config, which the run retains only at its end.
     let config = root.path().join("source-run/machines/spawn/m/config-0");
@@ -833,7 +834,7 @@ fn an_unheld_input_inside_the_run_is_retained_from_it() {
     assert!(assets
         .values()
         .any(|asset| asset.0 == format!("sha256:{}", digest.hex())));
-    assert!(store.owned_objects().contains(&digest));
+    assert!(store.owned_objects().unwrap().contains(&digest));
     fs::remove_dir_all(output).unwrap();
     assert_eq!(store.read(&digest).unwrap(), b"spawned machine config");
 }

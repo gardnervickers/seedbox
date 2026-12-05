@@ -135,7 +135,8 @@ fn a_stored_file_is_reused_only_while_its_object_is_intact() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("engine");
     fs::write(&path, b"engine bytes").unwrap();
-    let store = ContentStore::new(root.path().join("store")).with_owned_objects();
+    let store =
+        ContentStore::new(root.path().join("store")).with_owned_objects(root.path().join("owned"));
     let object = root.path().join("store/sha256");
     let (digest, bytes) = stored(&store, &path).unwrap();
     assert_eq!(digest, ContentDigest::of(b"engine bytes"));
@@ -151,15 +152,16 @@ fn a_stored_file_is_reused_only_while_its_object_is_intact() {
     // A corrupt object is refused, never repaired.
     fs::write(object.join(digest.hex()), b"corrupt bytes").unwrap();
     assert!(matches!(stored(&store, &path), Err(Error::Integrity(_))));
-    // An owned object is adopted as a reusable input, as a put would.
+    // An owned object is promoted to a reusable input, as a put would.
     fs::remove_file(object.join(digest.hex())).unwrap();
     assert_eq!(
         store.put_reader_owned(&b"engine bytes"[..]).unwrap(),
         digest
     );
-    assert!(store.owned_objects().contains(&digest));
+    assert!(store.owns(&digest).unwrap());
     assert_eq!(stored(&store, &path).unwrap(), (digest.clone(), 0));
-    assert!(store.owned_objects().is_empty());
+    assert!(!store.owns(&digest).unwrap());
+    assert!(object.join(digest.hex()).is_file());
     assert!(store.reclaim_owned(&Default::default()).unwrap().is_empty());
     store.verify(&digest).unwrap();
 }
