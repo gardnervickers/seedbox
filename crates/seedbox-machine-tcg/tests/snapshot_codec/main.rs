@@ -328,7 +328,7 @@ impl Fixture {
             mark!(key);
             b.extend_from_slice(&body.1);
         }
-        b[..8].copy_from_slice(b"SBXTCG02");
+        b[..8].copy_from_slice(b"SBXTCG01");
         b[8..12].copy_from_slice(&1u32.to_le_bytes());
         b[12] = 1;
         b[13] = u8::from(self.image.is_some());

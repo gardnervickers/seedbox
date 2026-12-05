@@ -5,8 +5,9 @@
 //! native overlays, client overlays, base, each empty or one zstd frame; the
 //! PV page and RAM are page runs. A snapshot holds them in run form, as the
 //! worker writes them, so no full-size RAM image is ever made.
-//! All decoded lengths precede the bodies; the retained body is reserved
-//! exactly, RAM's run form once its run list is read.
+//! All decoded lengths precede the bodies. The retained body is reserved in
+//! two steps: everything but RAM first, then RAM's run form once its run list
+//! is read. Only the final capacity equals the body's length.
 use super::*;
 use seedbox_machine::snapshot::{
     body::{Descriptor, Encoded, Frame},
@@ -14,7 +15,7 @@ use seedbox_machine::snapshot::{
     reserve, CodecError, DecodeLimits, Reader, Record, Result, Writer,
 };
 use std::io::{Read, Write};
-const MAGIC: &[u8; 8] = b"SBXPVS02";
+const MAGIC: &[u8; 8] = b"SBXPVS01";
 const HEADER_BYTES: u64 = 24;
 const VERSION: u32 = 1;
 #[cfg(target_arch = "x86_64")]
@@ -382,6 +383,11 @@ impl Snapshot {
         let bodies = r.descriptors::<6>()?;
         let [kernel_len, initrd_len, ram_len, native_overlay_len, client_len, base_len] =
             bodies.map(|body| body.decoded());
+        // The boot loads both into guest RAM, so together they cannot exceed
+        // it. Refuse before reserving their bytes.
+        if sum(&[kernel_len as u64, initrd_len as u64])? > capture.memory_bytes {
+            return Err(invalid("kernel and initrd exceed guest memory"));
+        }
         let expected_ram = if capture.live {
             sum(&[PAGE, capture.memory_bytes])?
         } else {
@@ -408,8 +414,10 @@ impl Snapshot {
                 return Err(invalid("overlay length exceeds disk geometry"));
             }
         }
-        // Exact sizing of the retained body but RAM, whose run form is sized
-        // once its run list is read. No staging buffer holds a RAM image.
+        // The first of two reservations: the retained body but RAM, whose run
+        // form is reserved once its run list is read, so only the final
+        // capacity equals the body's length. No staging buffer holds a RAM
+        // image.
         let outer_json = json_len(&capture)?;
         let native_json = header
             .as_ref()
