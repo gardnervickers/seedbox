@@ -95,7 +95,7 @@ fn ready() -> Exit {
         address: 0x0a01_0020,
         width: 8,
         write: true,
-        value: 3,
+        value: 4,
     }
 }
 fn idle() -> Exit {
@@ -387,7 +387,7 @@ fn psci_system_off_and_reset_end_the_boot_only_after_handshake() {
             8,
             0,
             super::super::EVENT_MMIO + 32,
-            3,
+            4,
         );
         assert_eq!(vm.state.witness, chain::record(&h, b'k', 0, 0, function, 0));
         assert_eq!(vm.native.entries, 2);
