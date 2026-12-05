@@ -75,11 +75,16 @@ impl Store {
 
     /// Replace both overlays with a validated encoding for this capacity.
     pub fn replace_overlays(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
-        let mut layers: [BTreeMap<u64, Sector>; 2] = [BTreeMap::new(), BTreeMap::new()];
+        // `walk` admits a layer only in strictly increasing sector order, so
+        // each map is built in bulk from its validated entries. A machine
+        // with a large written disk decodes every sector at each boot and
+        // boot end; one tree insertion per sector was most of that time.
+        // Nothing is replaced unless the whole encoding is valid.
+        let mut layers: [Vec<(u64, Sector)>; 2] = [Vec::new(), Vec::new()];
         walk(bytes, self.capacity, |layer, sector, data| {
-            layers[layer].insert(sector, Arc::new(*data));
+            layers[layer].push((sector, Arc::new(*data)));
         })?;
-        let [durable, unflushed] = layers;
+        let [durable, unflushed] = layers.map(BTreeMap::from_iter);
         (self.durable, self.unflushed) = (durable, unflushed);
         Ok(())
     }
