@@ -1017,7 +1017,7 @@ struct BootInputs {
     witness: protocol::BootWitness,
     memory_bytes: u64,
     kernel: Vec<u8>,
-    initrd: Vec<u8>,
+    initrd: memory::Mapped,
     seed: u64,
     command_line: String,
     /// The disk base with empty overlays.
@@ -1194,7 +1194,12 @@ pub(crate) fn serve() -> Result<()> {
                 }
                 boot::RamLayout::native(memory_bytes)?;
                 let kernel = std::fs::read(kernel).map_err(|e| format!("PV kernel read: {e}"))?;
-                let initrd = std::fs::read(initrd).map_err(|e| format!("PV initrd read: {e}"))?;
+                // The boot archive is hundreds of MB that only guest RAM needs:
+                // map it, so loading copies it once instead of reading it first.
+                // SAFETY: the client writes the archive once, into this
+                // machine's own directory, before its first worker starts.
+                let initrd = unsafe { memory::Mapped::open(&initrd) }
+                    .map_err(|e| format!("PV initrd map: {e}"))?;
                 let (store, base) = disk.as_ref().map(open_disk).transpose()?.unzip();
                 let inputs = BootInputs {
                     witness: (*witness).clone(),
