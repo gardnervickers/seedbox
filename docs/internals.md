@@ -51,6 +51,11 @@ DynamoRIO's own syscalls are charged, so the instrumentation keeps the same
 length (a NOP replaces the skipped reload), which keeps code-cache growth the
 same, and it marks instructions with notes rather than allocating labels,
 which keeps DynamoRIO's heap growth the same.
+On ARM the charge goes in as raw words, encoded once per scratch register by
+DynamoRIO's encoder: process start-up is mostly block building, and a dozen
+instructions created, scanned and encoded per block was a fifth of it. The
+pinned fork keeps such raw meta instructions' notes and NULL translations if it
+ever decodes them, and its flags scan stops at them rather than decoding.
 
 Exhaustion branches to one shared routine instead of emitting a context-save
 sequence in every block. The routine first puts the scratch register's saved
