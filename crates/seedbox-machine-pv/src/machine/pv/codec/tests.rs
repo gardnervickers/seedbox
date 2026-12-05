@@ -519,13 +519,14 @@ fn live_ram_is_compressed_and_decodes_into_the_exact_retained_body() {
         wire.len()
     );
     // Round trip and size only: this does not show where the frame was
-    // decoded, just that the retained body was reserved at its exact length.
+    // decoded, just that the retained body's final capacity equals its
+    // length. It is reserved in two steps, so the peak is not shown either.
     let restored = decode(&wire).unwrap();
     let whole = restored.bytes();
     assert_eq!(
         whole.len(),
         whole.capacity(),
-        "retained body reserved exactly"
+        "retained body's final capacity equals its length"
     );
     assert_eq!(whole, s.bytes());
 }
@@ -706,6 +707,26 @@ fn public_live_codec_accepts_actual_mmio_backlog_without_driver_ok() {
     };
     drop(source);
     closure(&s);
+}
+#[test]
+fn kernel_and_initrd_larger_than_guest_memory_are_refused_before_any_body_read() {
+    let mut m = machine(2 << 20, None);
+    let c = metadata(&m.capture().unwrap());
+    // Decoded lengths only: the bodies themselves are absent.
+    let lengths = [c.memory_bytes, INITRD_LEN, 0, 0, 0, 0];
+    let wire = unchecked(&c, None, None, lengths, &[], lengths.iter().sum());
+    let mut reader = BeforeBodies {
+        input: io::Cursor::new(wire),
+    };
+    let result = Snapshot::read_from(&mut reader, &limits());
+    assert!(
+        matches!(
+            &result,
+            Err(CodecError::Invalid("kernel and initrd exceed guest memory"))
+        ),
+        "{:?}",
+        result.err()
+    );
 }
 #[cfg(any(
     all(target_arch = "x86_64", target_os = "linux"),
