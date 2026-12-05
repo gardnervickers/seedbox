@@ -22,7 +22,8 @@ fn tcg_guest_terminal_paths_exit_and_reboot() {
         let definition = definition(&binary, path.mode, "terminal", 256 << 20);
         let archive = factory
             .boot_archive_configured(&definition, &environment)
-            .unwrap();
+            .unwrap()
+            .concat();
         let retained = tempfile::NamedTempFile::new().unwrap();
         fs::write(retained.path(), &archive).unwrap();
         let machine = factory

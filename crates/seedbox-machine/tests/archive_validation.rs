@@ -185,8 +185,8 @@ fn bounded_validation_does_not_discard_payload_when_packaging_later() {
             assert_eq!(&bytes[data..data + size], payload);
             break;
         }
-        assert_ne!(name, b"TRAILER!!!");
         at = (data + size + 3) & !3;
+        assert!(at < bytes.len(), "no segment holds rootfs/app");
     }
 }
 #[test]

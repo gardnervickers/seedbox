@@ -30,7 +30,8 @@ fn supplied_complete_boot_wins_over_stale_workload_fields_without_repackaging() 
         .insert("/etc/input.bin".into(), vec![0xa5; 65_537]);
     let archive = factory
         .boot_archive_configured(&replacement, &environment)
-        .unwrap();
+        .unwrap()
+        .concat();
     std::fs::remove_dir_all(root).unwrap();
     let retained = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(retained.path(), &archive).unwrap();

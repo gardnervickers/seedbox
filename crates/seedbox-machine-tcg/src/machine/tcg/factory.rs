@@ -1,5 +1,5 @@
 use super::{Error, Initramfs, TcgMachine};
-use seedbox_machine::application::{GuestBootstrap, GuestEnvironment, Kernel};
+use seedbox_machine::application::{BootSegments, GuestBootstrap, GuestEnvironment, Kernel};
 use seedbox_machine::definition::{BackendPolicy, MachineDefinition};
 use std::path::{Path, PathBuf};
 /// ELF machine of the guest `init`.
@@ -114,7 +114,8 @@ impl Factory {
     ) -> Result<TcgMachine, Error> {
         self.create_selected(definition, Some(environment))
     }
-    /// Assemble the complete configured Linux boot archive that creation uses.
+    /// Assemble the segments of the configured Linux boot archive that creation
+    /// uses (their concatenation).
     /// This consumes no clock/RNG, starts no process and creates no private
     /// files. It adds no PV instrumentation. Named-volume prerequisites are
     /// checked, but native RAM constraints are not: callers may size these
@@ -125,12 +126,26 @@ impl Factory {
         &self,
         definition: &MachineDefinition,
         environment: &GuestEnvironment,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<BootSegments, Error> {
         environment
             .check_attachments(definition.disk.is_some(), self.formatter.is_some())
             .map_err(|e| Error(e.into()))?;
-        self.assemble_selected(&definition.application, &self.bootstrap, Some(environment))
+        self.assemble_configured(&definition.application, &self.bootstrap, environment)
             .map_err(|error| Error(error.to_string()))
+    }
+    /// The configured segments, once attachments are checked.
+    fn assemble_configured(
+        &self,
+        application: &seedbox_machine::definition::PreparedApplication,
+        bootstrap: &GuestBootstrap,
+        environment: &GuestEnvironment,
+    ) -> Result<BootSegments, seedbox_machine::definition::DefinitionError> {
+        seedbox_machine::application::boot_archive_configured(
+            application,
+            bootstrap,
+            environment,
+            self.formatter.as_deref(),
+        )
     }
     fn assemble_selected(
         &self,
@@ -139,12 +154,9 @@ impl Factory {
         environment: Option<&GuestEnvironment>,
     ) -> Result<Vec<u8>, seedbox_machine::definition::DefinitionError> {
         match environment {
-            Some(environment) => seedbox_machine::application::boot_archive_configured(
-                application,
-                bootstrap,
-                environment,
-                self.formatter.as_deref(),
-            ),
+            Some(environment) => self
+                .assemble_configured(application, bootstrap, environment)
+                .map(|segments| segments.concat()),
             None => seedbox_machine::application::boot_archive(application, bootstrap),
         }
     }

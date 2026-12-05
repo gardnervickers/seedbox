@@ -17,13 +17,15 @@ use std::{
     process::{Command, Stdio},
     sync::OnceLock,
 };
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Entry {
     mode: u32,
     uid: u32,
     gid: u32,
     bytes: Vec<u8>,
 }
+// Parse every segment of a boot archive. A later segment may name a
+// directory an earlier one made, with the same metadata; nothing else repeats.
 fn entries(bytes: &[u8]) -> BTreeMap<String, Entry> {
     let mut out = BTreeMap::new();
     let mut at = 0;
@@ -45,23 +47,23 @@ fn entries(bytes: &[u8]) -> BTreeMap<String, Entry> {
         let size = number(6) as usize;
         let end = data.checked_add(size).unwrap();
         assert!(end <= bytes.len());
-        assert!(out
-            .insert(
-                name.clone(),
-                Entry {
-                    mode: number(1),
-                    uid: number(2),
-                    gid: number(3),
-                    bytes: bytes[data..end].to_vec()
-                }
-            )
-            .is_none());
+        let entry = Entry {
+            mode: number(1),
+            uid: number(2),
+            gid: number(3),
+            bytes: bytes[data..end].to_vec(),
+        };
         at = (end + 3) & !3;
         if name == "TRAILER!!!" {
-            assert_eq!(at, bytes.len());
-            break;
+            continue;
         }
+        if let Some(previous) = out.get(&name) {
+            assert_eq!(previous, &entry, "{name} repeated with other metadata");
+            assert_eq!(entry.mode & 0o170000, 0o040000, "{name} repeated");
+        }
+        out.insert(name, entry);
     }
+    assert_eq!(at, bytes.len());
     out
 }
 fn elf(machine: u16) -> Vec<u8> {
@@ -142,18 +144,32 @@ fn archive(e: &GuestEnvironment, runtime: bool) -> Vec<u8> {
     let b = bootstrap();
     let formatter = elf(62);
     if runtime {
-        application::boot_derived_configured(
-            &DerivedApplication {
-                application: a,
-                execution_prefix: vec!["/seedbox/progress/bin64/drrun".into()],
-            },
+        // As PV prepares it: the runtime beside the view, which it shadows.
+        let mut tar = tar::Builder::new(vec![]);
+        let data = b"private-runtime-data";
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o755);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(0);
+        h.set_size(data.len() as u64);
+        tar.append_data(&mut h, "seedbox/progress/runtime", &data[..])
+            .unwrap();
+        let runtime = FilesystemArchive::new(tar.into_inner().unwrap()).unwrap();
+        application::boot_runtime_configured(
+            &a,
+            &runtime,
+            &["/seedbox/progress/bin64/drrun".into()],
             &b,
             e,
             Some(&formatter),
         )
         .unwrap()
+        .concat()
     } else {
-        application::boot_archive_configured(&a, &b, e, Some(&formatter)).unwrap()
+        application::boot_archive_configured(&a, &b, e, Some(&formatter))
+            .unwrap()
+            .concat()
     }
 }
 fn record(e: &GuestEnvironment, runtime: bool) -> Vec<u8> {
@@ -189,7 +205,9 @@ fn configured_archive_exact_ownership_binary_closure_and_unchanged_default() {
     let p = entries(&plain);
     assert!(!p.contains_key("seedbox/environment.bin"));
     assert!(!p.contains_key("seedbox/mke2fs"));
-    let packed = application::boot_archive_configured(&app, &boot, &env, Some(&fmt)).unwrap();
+    let packed = application::boot_archive_configured(&app, &boot, &env, Some(&fmt))
+        .unwrap()
+        .concat();
     assert_eq!((app, boot, env, fmt), before);
     drop(before);
     drop(derived);
@@ -262,7 +280,8 @@ fn configured_runtime_is_bootstrap_owned_and_preserves_the_application_fd_limit(
     no_volume.limits = GuestLimits::default();
     let p = entries(
         &application::boot_archive_configured(&application(), &bootstrap(), &no_volume, None)
-            .unwrap(),
+            .unwrap()
+            .concat(),
     );
     assert!(!p.contains_key("seedbox/mke2fs"));
 }
@@ -693,7 +712,9 @@ fn bounded_large_setup_lists_and_two_maximum_config_fields_remain_functional() {
         .iter()
         .map(|(path, bytes)| (path.clone(), bytes.len(), digest(bytes)))
         .collect();
-    let packed = application::boot_archive_configured(&app, &boot, &env, None).unwrap();
+    let packed = application::boot_archive_configured(&app, &boot, &env, None)
+        .unwrap()
+        .concat();
     let mut parsed = entries(&packed);
     let record = parsed.remove("seedbox/environment.bin").unwrap();
     assert_eq!((record.mode, record.uid, record.gid), (0o100400, 0, 0));

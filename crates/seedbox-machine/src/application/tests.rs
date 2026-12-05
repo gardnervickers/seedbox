@@ -60,6 +60,7 @@ struct Cpio {
     fields: [u32; 13],
     data: Vec<u8>,
 }
+/// Every entry of a boot archive's segments, trailers included, in order.
 fn cpio(bytes: &[u8]) -> Vec<Cpio> {
     let mut out = vec![];
     let mut at = 0;
@@ -77,11 +78,8 @@ fn cpio(bytes: &[u8]) -> Vec<Cpio> {
         at = (at + 110 + fields[11] as usize + 3) & !3;
         let data = bytes[at..at + fields[6] as usize].to_vec();
         at = (at + fields[6] as usize + 3) & !3;
-        let done = name == b"TRAILER!!!";
+        // Every segment ends in its own trailer; read them all.
         out.push(Cpio { name, fields, data });
-        if done {
-            break;
-        }
     }
     out
 }

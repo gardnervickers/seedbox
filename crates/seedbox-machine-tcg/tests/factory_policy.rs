@@ -43,7 +43,8 @@ fn every_fresh_funnel_closes_exact_selected_policy_before_any_native_start() {
             _ => {
                 let archive = factory
                     .boot_archive_configured(&definition, &environment)
-                    .unwrap();
+                    .unwrap()
+                    .concat();
                 factory.create_boot_archive(&definition, archive).unwrap()
             }
         };

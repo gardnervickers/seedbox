@@ -27,7 +27,8 @@ fn pure_configured_assembly_is_exact_creation_input_including_the_pv_budget() {
         definition.resources.memory_bytes = 1;
         let expected = factory
             .boot_archive_configured(&definition, &environment)
-            .unwrap();
+            .unwrap()
+            .concat();
         assert!(expected.len() > 65_537);
         assert!(factory
             .create_configured(&definition, &environment)
@@ -36,7 +37,8 @@ fn pure_configured_assembly_is_exact_creation_input_including_the_pv_budget() {
         assert_eq!(
             factory
                 .boot_archive_configured(&definition, &environment)
-                .unwrap(),
+                .unwrap()
+                .concat(),
             expected
         );
         let machine = factory

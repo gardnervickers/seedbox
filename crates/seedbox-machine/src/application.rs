@@ -522,6 +522,7 @@ fn recipe(launch: &Launch, prefix: &[String]) -> Result<Vec<u8>, DefinitionError
     text(&mut out, &launch.user)?;
     Ok(out)
 }
+#[derive(Default)]
 struct Newc {
     output: Vec<u8>,
     next: u32,
@@ -577,6 +578,41 @@ impl Newc {
         )
     }
 }
+/// A boot archive as ordered newc segments. Linux unpacks concatenated newc
+/// archives in order: each starts 4-byte aligned and ends with its own
+/// trailer, which also ends its hard-link table. [`Self::concat`] is
+/// therefore the initramfs a machine boots. Each segment is a whole archive,
+/// no hard link crosses two, and each names the directories its entries need.
+// Split by what each part depends on, so machines of one image and engine
+// share the image segment byte for byte, and those that also need the same
+// formatter share the runtime segment. Sharing is by identical bytes only:
+// callers store and look up segments by content digest, never by the inputs
+// they were rendered from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootSegments {
+    /// One per machine: the bootstrap's base archive, if any, then the guest
+    /// directories and console, the launch recipe, setup and clock.
+    pub machine: Vec<u8>,
+    /// One per backend build and need for a formatter, so it varies by
+    /// backend: the backend's init, its formatter when named volumes need
+    /// it, and on PV the protected runtime tree at `/seedbox/progress`.
+    pub runtime: Vec<u8>,
+    /// Everything under `/rootfs`: the filesystem view's tree, plus the
+    /// runtime's own `/seedbox` directory when the view has none. That entry
+    /// (its mode and owner, or its absence) depends on the runtime, so the
+    /// segment is one per view and runtime, not per view alone.
+    pub image: Vec<u8>,
+}
+impl BootSegments {
+    /// The segments in boot order.
+    pub fn parts(&self) -> [&[u8]; 3] {
+        [&self.machine, &self.runtime, &self.image]
+    }
+    /// The archive a machine boots: the segments one after another.
+    pub fn concat(&self) -> Vec<u8> {
+        self.parts().concat()
+    }
+}
 /// Build an owned newc boot archive from the supplied prepared workload and bootstrap.
 /// Inputs remain unchanged; guest paths are packaged as bytes, never extracted on
 /// the host. An empty init, invalid archive/launch recipe, or unrepresentable
@@ -586,7 +622,7 @@ pub fn boot_archive(
     application: &PreparedApplication,
     bootstrap: &GuestBootstrap,
 ) -> Result<Vec<u8>, DefinitionError> {
-    package(application, bootstrap, &[], None, None)
+    package(application, bootstrap, &[], None, None, None).map(|segments| segments.concat())
 }
 /// Owned workload/runtime tree and execution prefix derived for boot packaging.
 /// The original prepared application remains independent and reusable. The
@@ -609,7 +645,9 @@ pub fn boot_derived(
         &application.execution_prefix,
         None,
         None,
+        None,
     )
+    .map(|segments| segments.concat())
 }
 /// Package explicit configured setup alongside the unchanged launch recipe.
 /// Named volumes require a separate static formatter matching the bootstrap
@@ -623,8 +661,15 @@ pub fn boot_archive_configured(
     bootstrap: &GuestBootstrap,
     environment: &GuestEnvironment,
     formatter: Option<&[u8]>,
-) -> Result<Vec<u8>, DefinitionError> {
-    package(application, bootstrap, &[], Some(environment), formatter)
+) -> Result<BootSegments, DefinitionError> {
+    package(
+        application,
+        bootstrap,
+        &[],
+        Some(environment),
+        formatter,
+        None,
+    )
 }
 /// Package a derived runtime and explicit setup, without mutating either.
 /// The canonical private DynamoRIO prefix reserves 96 descriptors in addition
@@ -638,91 +683,75 @@ pub fn boot_derived_configured(
     bootstrap: &GuestBootstrap,
     environment: &GuestEnvironment,
     formatter: Option<&[u8]>,
-) -> Result<Vec<u8>, DefinitionError> {
+) -> Result<BootSegments, DefinitionError> {
     package(
         &application.application,
         bootstrap,
         &application.execution_prefix,
         Some(environment),
         formatter,
+        None,
     )
 }
-fn package(
+/// Package a workload, a separately supplied runtime tree and explicit setup.
+/// With the canonical private DynamoRIO prefix the two are never merged: the
+/// runtime is rendered into the runtime segment and the image segment depends
+/// on the workload's filesystem and, through the `/seedbox` directory a view
+/// without one takes from it, on the runtime (see [`BootSegments::image`]),
+/// with the bytes and tree [`boot_derived_configured`] gives for
+/// [`with_runtime`]'s merge. Other prefixes merge the runtime into the
+/// workload first. Rules are otherwise those of boot_derived_configured.
+// Each machine still renders its image segment, but from the view as it is:
+// no merged copy of the rootfs is re-tarred and parsed per machine.
+pub fn boot_runtime_configured(
     application: &PreparedApplication,
-    bootstrap: &GuestBootstrap,
+    runtime: &FilesystemArchive,
     prefix: &[String],
-    environment: Option<&GuestEnvironment>,
+    bootstrap: &GuestBootstrap,
+    environment: &GuestEnvironment,
     formatter: Option<&[u8]>,
-) -> Result<Vec<u8>, DefinitionError> {
-    let setup = environment
-        .map(|e| environment::recipe(e, prefix))
-        .transpose()?;
-    let protected_runtime = environment.is_some()
-        && prefix
-            .first()
-            .is_some_and(|p| p == "/seedbox/progress/bin64/drrun");
-    let formatter = if environment.is_some_and(|e| !e.named_volumes.is_empty()) {
-        let bytes = formatter.ok_or_else(|| {
-            invalid("named guest volumes require the guest mke2fs bootstrap asset")
-        })?;
-        let machine = bootstrap
-            .init
-            .get(18..20)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .filter(|m| matches!(m, 62 | 183))
-            .ok_or_else(|| invalid("guest formatter requires a supported static ELF init"))?;
-        crate::machine::assets::elf(&bootstrap.init, machine, true)
-            .map_err(|e| invalid(format!("guest init: {e}")))?;
-        crate::machine::assets::elf(bytes, machine, true)
-            .map_err(|e| invalid(format!("guest formatter: {e}")))?;
-        Some(bytes)
-    } else {
-        None
-    };
-    if bootstrap.init.is_empty() {
-        return Err(invalid("guest bootstrap init is empty"));
+) -> Result<BootSegments, DefinitionError> {
+    if !protects_runtime(prefix) {
+        let derived = with_runtime(application, runtime, prefix)?;
+        return boot_derived_configured(&derived, bootstrap, environment, formatter);
     }
-    let nodes = filesystem(&application.filesystem.bytes)?;
-    let recipe = recipe(&application.launch, prefix)?;
-    let mut archive = Newc {
-        output: vec![],
-        next: 0,
-    };
-    for name in [b"dev".as_slice(), b"proc", b"sys", b"seedbox"] {
-        archive.owned(name, 0o40755, &[])?;
+    package(
+        application,
+        bootstrap,
+        prefix,
+        Some(environment),
+        formatter,
+        Some(runtime),
+    )
+}
+const PROTECTED: &[u8] = b"seedbox/progress";
+fn protected(name: &[u8]) -> bool {
+    name == PROTECTED || (name.starts_with(PROTECTED) && name.get(PROTECTED.len()) == Some(&b'/'))
+}
+fn protects_runtime(prefix: &[String]) -> bool {
+    prefix
+        .first()
+        .is_some_and(|p| p == "/seedbox/progress/bin64/drrun")
+}
+fn rootfs(name: &[u8]) -> Vec<u8> {
+    let mut path = b"rootfs".to_vec();
+    if !name.is_empty() {
+        path.push(b'/');
+        path.extend(name);
     }
-    // Device identity is Linux console 5:1, not a normal empty file.
-    let console_inode = archive.inode()?;
-    archive.entry(
-        b"dev/console",
-        console_inode,
-        &Node {
-            mode: 0o20600,
-            uid: 0,
-            gid: 0,
-            mtime: 0,
-            kind: Kind::Character(5, 1),
-        },
-        1,
-        &[],
-    )?;
-    archive.owned(b"init", 0o100755, &bootstrap.init)?;
-    archive.owned(b"seedbox/application.bin", 0o100400, &recipe)?;
-    if let Some(setup) = setup {
-        archive.owned(b"seedbox/environment.bin", 0o100400, &setup)?;
-    }
-    if let Some(bytes) = formatter {
-        archive.owned(b"seedbox/mke2fs", 0o100755, bytes)?;
-    }
-    // Realtime epoch for every boot; the shared PID 1 sets CLOCK_REALTIME
-    // to epoch plus the machine counter plus the boot's offset kernel
-    // argument before Ready. The offset is per boot, so not archived here.
-    let mut clock = b"SBXCLK1\0".to_vec();
-    clock.extend(bootstrap.epoch_seconds.to_le_bytes());
-    archive.owned(b"seedbox/clock.bin", 0o100400, &clock)?;
+    path
+}
+/// Write the names of `nodes` that `place` maps to an archive path, in name
+/// order. Hard-link groups count and carry data among those names only, so a
+/// group never spans two segments.
+fn tree(
+    archive: &mut Newc,
+    nodes: &BTreeMap<Vec<u8>, Node>,
+    place: impl Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Result<(), DefinitionError> {
     let mut groups: BTreeMap<Vec<u8>, (u32, u32)> = BTreeMap::new();
-    for name in nodes.keys() {
-        let (key, node) = resolve(&nodes, name)?;
+    for name in nodes.keys().filter(|name| place(name).is_some()) {
+        let (key, node) = resolve(nodes, name)?;
         if matches!(node.kind, Kind::File(_)) {
             let group = groups.entry(key.to_vec()).or_insert((0, 0));
             group.1 = group
@@ -733,25 +762,15 @@ fn package(
     }
     let mut written = BTreeSet::new();
     for name in nodes.keys() {
-        let (key, node) = resolve(&nodes, name)?;
-        // Configured PV keeps its protected runtime outside the application
-        // tree until the guest bind-mounts it read-only, after named volumes.
-        // Otherwise a /seedbox volume could hide the instrumented bootstrap.
-        let path = if protected_runtime
-            && (name == b"seedbox/progress" || name.starts_with(b"seedbox/progress/"))
-        {
-            name.clone()
-        } else {
-            let mut path = b"rootfs".to_vec();
-            if !name.is_empty() {
-                path.push(b'/');
-                path.extend(name);
-            }
-            path
+        let Some(path) = place(name) else {
+            continue;
         };
+        let (key, node) = resolve(nodes, name)?;
         let (inode, nlink, data) = match &node.kind {
             Kind::File(data) => {
-                let group = groups.get_mut(key).unwrap();
+                let group = groups
+                    .get_mut(key)
+                    .ok_or_else(|| invalid("newc hardlink group missing"))?;
                 if group.0 == 0 {
                     group.0 = archive.inode()?;
                 }
@@ -778,6 +797,134 @@ fn package(
         };
         archive.entry(&path, inode, node, nlink, data)?;
     }
+    Ok(())
+}
+fn package(
+    application: &PreparedApplication,
+    bootstrap: &GuestBootstrap,
+    prefix: &[String],
+    environment: Option<&GuestEnvironment>,
+    formatter: Option<&[u8]>,
+    runtime: Option<&FilesystemArchive>,
+) -> Result<BootSegments, DefinitionError> {
+    let setup = environment
+        .map(|e| environment::recipe(e, prefix))
+        .transpose()?;
+    // Configured PV keeps its protected runtime outside the application
+    // tree until the guest bind-mounts it read-only, after named volumes.
+    // Otherwise a /seedbox volume could hide the instrumented bootstrap.
+    let protected_runtime = environment.is_some() && protects_runtime(prefix);
+    let formatter = if environment.is_some_and(|e| !e.named_volumes.is_empty()) {
+        let bytes = formatter.ok_or_else(|| {
+            invalid("named guest volumes require the guest mke2fs bootstrap asset")
+        })?;
+        let machine = bootstrap
+            .init
+            .get(18..20)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .filter(|m| matches!(m, 62 | 183))
+            .ok_or_else(|| invalid("guest formatter requires a supported static ELF init"))?;
+        crate::machine::assets::elf(&bootstrap.init, machine, true)
+            .map_err(|e| invalid(format!("guest init: {e}")))?;
+        crate::machine::assets::elf(bytes, machine, true)
+            .map_err(|e| invalid(format!("guest formatter: {e}")))?;
+        Some(bytes)
+    } else {
+        None
+    };
+    if bootstrap.init.is_empty() {
+        return Err(invalid("guest bootstrap init is empty"));
+    }
+    let mut nodes = filesystem(&application.filesystem.bytes)?;
+    let overlay = runtime.map(|runtime| overlay(&runtime.bytes)).transpose()?;
+    // As with_runtime's merge: the view keeps its own /seedbox, and a view
+    // without one gets the runtime's (as written, or the directory its
+    // entries imply). A runtime with no /seedbox adds nothing.
+    if let Some(overlay) = &overlay {
+        let seedbox = b"seedbox".as_slice();
+        match (nodes.get(seedbox), overlay.get(seedbox)) {
+            (Some(view), _)
+                if !matches!(view.kind, Kind::Directory)
+                    && overlay.keys().any(|n| protected(n)) =>
+            {
+                return Err(invalid("filesystem entry traverses a non-directory"));
+            }
+            (None, Some(runtime)) => {
+                nodes.insert(seedbox.to_vec(), runtime.clone());
+            }
+            _ => {}
+        }
+    }
+    let recipe = recipe(&application.launch, prefix)?;
+    Ok(BootSegments {
+        machine: machine_segment(bootstrap, &recipe, setup.as_deref())?,
+        runtime: runtime_segment(
+            &bootstrap.init,
+            formatter,
+            match (&overlay, protected_runtime) {
+                (Some(overlay), _) => Some(overlay),
+                (None, true) => Some(&nodes),
+                (None, false) => None,
+            },
+        )?,
+        image: {
+            let mut archive = Newc::default();
+            tree(&mut archive, &nodes, |name| {
+                (!protected_runtime || !protected(name)).then(|| rootfs(name))
+            })?;
+            archive.owned(b"TRAILER!!!", 0, &[])?;
+            archive.output
+        },
+    })
+}
+/// A runtime tree, merged by with_runtime or kept in its own segment by
+/// package: protected names only, under a plain `seedbox` directory.
+fn overlay(bytes: &[u8]) -> Result<BTreeMap<Vec<u8>, Node>, DefinitionError> {
+    let nodes = filesystem(bytes)?;
+    for (path, node) in &nodes {
+        let directory = matches!(node.kind, Kind::Directory);
+        if !(path.is_empty() || (path == b"seedbox" && directory) || protected(path)) {
+            return Err(invalid(
+                "runtime overlay escapes protected helper namespace",
+            ));
+        }
+    }
+    Ok(nodes)
+}
+fn machine_segment(
+    bootstrap: &GuestBootstrap,
+    recipe: &[u8],
+    setup: Option<&[u8]>,
+) -> Result<Vec<u8>, DefinitionError> {
+    let mut archive = Newc::default();
+    for name in [b"dev".as_slice(), b"proc", b"sys", b"seedbox"] {
+        archive.owned(name, 0o40755, &[])?;
+    }
+    // Device identity is Linux console 5:1, not a normal empty file.
+    let console_inode = archive.inode()?;
+    archive.entry(
+        b"dev/console",
+        console_inode,
+        &Node {
+            mode: 0o20600,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            kind: Kind::Character(5, 1),
+        },
+        1,
+        &[],
+    )?;
+    archive.owned(b"seedbox/application.bin", 0o100400, recipe)?;
+    if let Some(setup) = setup {
+        archive.owned(b"seedbox/environment.bin", 0o100400, setup)?;
+    }
+    // Realtime epoch for every boot; the shared PID 1 sets CLOCK_REALTIME
+    // to epoch plus the machine counter plus the boot's offset kernel
+    // argument before Ready. The offset is per boot, so not archived here.
+    let mut clock = b"SBXCLK1\0".to_vec();
+    clock.extend(bootstrap.epoch_seconds.to_le_bytes());
+    archive.owned(b"seedbox/clock.bin", 0o100400, &clock)?;
     archive.owned(b"TRAILER!!!", 0, &[])?;
     let mut out = bootstrap.base_initramfs.clone();
     while !out.len().is_multiple_of(4) {
@@ -785,6 +932,30 @@ fn package(
     }
     out.extend(archive.output);
     Ok(out)
+}
+fn runtime_segment(
+    init: &[u8],
+    formatter: Option<&[u8]>,
+    protected_tree: Option<&BTreeMap<Vec<u8>, Node>>,
+) -> Result<Vec<u8>, DefinitionError> {
+    let mut archive = Newc::default();
+    // The machine segment made /seedbox already; naming it again when this
+    // segment puts files beneath it keeps the segment whole. Linux keeps an
+    // existing directory and applies the entry's (identical) owner and mode.
+    if formatter.is_some() || protected_tree.is_some() {
+        archive.owned(b"seedbox", 0o40755, &[])?;
+    }
+    archive.owned(b"init", 0o100755, init)?;
+    if let Some(bytes) = formatter {
+        archive.owned(b"seedbox/mke2fs", 0o100755, bytes)?;
+    }
+    if let Some(nodes) = protected_tree {
+        tree(&mut archive, nodes, |name| {
+            protected(name).then(|| name.to_vec())
+        })?;
+    }
+    archive.owned(b"TRAILER!!!", 0, &[])?;
+    Ok(archive.output)
 }
 /// Derive a complete runtime tree and argv wrapper in a protected namespace.
 /// The caller supplies every runtime file (loader/libraries/client), not just a
@@ -796,14 +967,13 @@ pub fn with_runtime(
     prefix: &[String],
 ) -> Result<DerivedApplication, DefinitionError> {
     let mut nodes = filesystem(&application.filesystem.bytes)?;
-    let overlay = filesystem(&runtime.bytes)?;
-    let protected = b"seedbox/progress";
+    let overlay = overlay(&runtime.bytes)?;
     // Preserve links between surviving workload names even when the original
     // inode's first tar name is shadowed by the protected runtime tree.
     let original = nodes.clone();
     let mut surviving: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     for (name, node) in &mut nodes {
-        if name == protected || name.starts_with(b"seedbox/progress/") {
+        if protected(name) {
             continue;
         }
         let (key, target) = resolve(&original, name)?;
@@ -819,19 +989,14 @@ pub fn with_runtime(
         }
     }
 
-    nodes.retain(|path, _| !(path == protected || path.starts_with(b"seedbox/progress/")));
+    nodes.retain(|path, _| !protected(path));
     for (path, node) in overlay {
         if path.is_empty() {
             continue;
         }
-        if path == b"seedbox" && matches!(node.kind, Kind::Directory) {
+        if path == b"seedbox" {
             nodes.entry(path).or_insert(node);
             continue;
-        }
-        if path != protected && !path.starts_with(b"seedbox/progress/") {
-            return Err(invalid(
-                "runtime overlay escapes protected helper namespace",
-            ));
         }
         nodes.insert(path, node);
     }
@@ -891,7 +1056,7 @@ pub fn with_runtime(
     })
 }
 #[cfg(test)]
-mod environment_parity_tests;
+mod segment_tests;
 
 #[cfg(test)]
 mod tests;

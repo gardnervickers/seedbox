@@ -480,7 +480,8 @@ impl Factory {
                             definition,
                             environment.as_ref().ok_or_else(missing)?,
                         )
-                        .map_err(|error| error.to_string())?,
+                        .map_err(|error| error.to_string())?
+                        .concat(),
                 };
                 check_boot_memory(definition, bytes.len() as u64)?;
                 factory
@@ -510,7 +511,8 @@ impl Factory {
                             definition,
                             environment.as_ref().ok_or_else(missing)?,
                         )
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| error.to_string())?
+                        .concat();
                     check_boot_memory(definition, bytes.len() as u64)?;
                     factory.create_boot_archive(definition, bytes)
                 }
