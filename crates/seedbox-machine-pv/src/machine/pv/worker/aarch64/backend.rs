@@ -56,6 +56,12 @@ pub(in super::super) trait Backend: Sized {
         Err("native pending IO observation unavailable".into())
     }
     fn irq(&mut self, number: u32, level: bool) -> Result<()>;
+    /// Let the guest read `page` at `address`, one whole host page, without
+    /// leaving it; its writes there still arrive as MMIO. `false` when the
+    /// backend cannot: the guest's reads there then arrive as MMIO too.
+    fn view(&mut self, _address: u64, _page: Rc<Memory>) -> Result<bool> {
+        Ok(false)
+    }
     fn capture(&self) -> Result<Architecture>;
     /// Never substitute the opaque GIC snapshot blob for actual register state.
     fn stopped_parts(&mut self) -> Result<Vec<(String, String)>> {

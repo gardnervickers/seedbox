@@ -15,7 +15,7 @@ use super::{
 };
 pub(super) use backend::{Architecture, Backend, Exit, Native};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, rc::Rc};
 /// Guest-advanced exclusive-reservation epoch in the shared PV page.
 const EXCLUSIVE_EPOCH: usize = 40;
 pub(super) const TIMER: u32 = 40;
@@ -157,7 +157,58 @@ impl<B: Backend> Machine<B> {
         Ok(())
     }
     /// ARM asserts lines at rendezvous; nothing is injected at guest entry.
+    /// The devices' register views are brought up to date for the guest's reads.
     pub(super) fn prepare(&mut self) -> Result<()> {
+        // The registers a write to the device, a completed request, a
+        // received frame or a restored state can change. The others never
+        // change in a boot.
+        use super::virtio::{
+            DEVICE_FEATURES, INTERRUPT_STATUS, QUEUE_NUM_MAX, QUEUE_READY, STATUS,
+        };
+        const CHANGING: [u64; 5] = [
+            DEVICE_FEATURES,
+            QUEUE_NUM_MAX,
+            QUEUE_READY,
+            INTERRUPT_STATUS,
+            STATUS,
+        ];
+        if let (Some(view), Some(net)) = (&self.net_view, &self.state.net) {
+            for offset in CHANGING {
+                view.set_register(offset as usize, net.read(offset, 4)?);
+            }
+        }
+        if let (Some(view), Some(block)) = (&self.disk_view, &self.block) {
+            for offset in CHANGING {
+                view.set_register(offset as usize, block.read(offset)?);
+            }
+        }
+        Ok(())
+    }
+    /// Give the guest a page to read the NIC's registers from, and one for
+    /// the disk's, when the backend can map them: an interrupt's status read
+    /// then costs no exit. Writes still arrive as MMIO, and so does every
+    /// read where the backend cannot. A register a device refuses to read is
+    /// zero there.
+    pub(super) fn map_views(&mut self) -> Result<()> {
+        fn filled(read: impl Fn(u64) -> Result<u32>) -> Result<Rc<Memory>> {
+            let view = Rc::new(Memory::new(memory::GRANULE)?);
+            for offset in (0..0x200u64).step_by(4) {
+                view.set_register(offset as usize, read(offset).unwrap_or(0));
+            }
+            Ok(view)
+        }
+        if let Some(net) = &self.state.net {
+            let view = filled(|offset| net.read(offset, 4))?;
+            if self.native.view(super::NET_MMIO, view.clone())? {
+                self.net_view = Some(view);
+            }
+        }
+        if let Some(block) = &self.block {
+            let view = filled(|offset| block.read(offset))?;
+            if self.native.view(super::DISK_MMIO, view.clone())? {
+                self.disk_view = Some(view);
+            }
+        }
         Ok(())
     }
     pub(super) fn lower(&mut self, number: u32) -> Result<()> {

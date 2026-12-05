@@ -143,6 +143,13 @@ struct Machine<B: Backend = Native> {
     resume: bool,
     /// The retained snapshots of this machine.
     versions: versions::Versions,
+    /// The page the guest reads the NIC's registers from, if the backend
+    /// maps one (`Machine::map_views`).
+    #[cfg(target_arch = "aarch64")]
+    net_view: Option<Rc<Memory>>,
+    /// The same for the disk's registers.
+    #[cfg(target_arch = "aarch64")]
+    disk_view: Option<Rc<Memory>>,
 }
 impl<B: Backend> Machine<B> {
     #[cfg(test)]
@@ -193,7 +200,8 @@ impl<B: Backend> Machine<B> {
         let ram = Rc::new(ram);
         let mut native = B::create(ram.clone(), page.clone())?;
         arch::reset(&mut native, &entry)?;
-        Ok(Self {
+        #[allow(unused_mut)]
+        let mut machine = Self {
             native,
             entry,
             ram,
@@ -209,7 +217,14 @@ impl<B: Backend> Machine<B> {
             ended: false,
             resume: false,
             versions: versions::Versions::new(),
-        })
+            #[cfg(target_arch = "aarch64")]
+            net_view: None,
+            #[cfg(target_arch = "aarch64")]
+            disk_view: None,
+        };
+        #[cfg(target_arch = "aarch64")]
+        machine.map_views()?;
+        Ok(machine)
     }
     /// When the machine next has work of its own: its timer, or a pending
     /// disk completion. The guest stops there and an idle guest wakes there.
