@@ -37,6 +37,21 @@ impl Store {
             self.base_chunks(&mut all, next, chunk);
             let start = chunk * CHUNK;
             let end = start + CHUNK.min(self.capacity() - start);
+            // A chunk whose durable writes are all the shared zero sector,
+            // over a zero base, is a zero chunk: its digest is the constant
+            // one, without hashing a megabyte of zeros to find that out. A
+            // preallocated file is hundreds of such chunks.
+            if matches!(self.base, Base::Zero)
+                && self
+                    .durable
+                    .range(start..end)
+                    .all(|(_, bytes)| super::shared_zero(bytes))
+            {
+                while durable.next_if(|&(&index, _)| index < end).is_some() {}
+                self.base_chunks(&mut all, chunk, chunk + 1);
+                next = chunk + 1;
+                continue;
+            }
             let mut digest = Sha256::new();
             let mut at = start;
             while let Some((&index, bytes)) = durable.next_if(|&(&index, _)| index < end) {
@@ -98,8 +113,21 @@ impl Store {
     /// it, each unflushed sector in ascending order survives with probability
     /// one half, drawn from the dedicated `disk-loss/<name>/<boot>` stream.
     pub fn crash(&self, torn: Option<(u64, &str)>, boot: u64) -> Result<(Self, u64), &'static str> {
+        self.crash_survivors(torn, boot)
+            .map(|(next, lost, _)| (next, lost))
+    }
+
+    /// [`Store::crash`], also returning the unflushed sectors that survived,
+    /// ascending: with the store they select the same loss again
+    /// ([`Store::crashed_keeping`]) without the policy.
+    pub fn crash_survivors(
+        &self,
+        torn: Option<(u64, &str)>,
+        boot: u64,
+    ) -> Result<(Self, u64, Vec<u64>), &'static str> {
         let Some((seed, name)) = torn else {
-            return Ok(self.crashed_keeping(|_, _| false));
+            let (next, lost) = self.crashed_keeping(|_, _| false);
+            return Ok((next, lost, Vec::new()));
         };
         let mut key = Sha256::new();
         key.update(b"seedbox-v1");
@@ -108,7 +136,8 @@ impl Store {
         let key = key.finalize();
         let mut counter = 0u64;
         let mut overflow = false;
-        let result = self.crashed_keeping(|_, _| {
+        let mut survivors = Vec::new();
+        let (next, lost) = self.crashed_keeping(|sector, _| {
             let Some(next) = counter.checked_add(1) else {
                 overflow = true;
                 return false;
@@ -121,12 +150,16 @@ impl Store {
             let draw = u64::from_le_bytes(bytes[..8].try_into().expect("eight digest bytes"));
             // An f64 fraction compared with 0.5; its rounding near 0.5 is part
             // of the defined stream, so do not replace it with a bit test.
-            (draw as f64 / (u64::MAX as f64 + 1.0)) < 0.5
+            let survives = (draw as f64 / (u64::MAX as f64 + 1.0)) < 0.5;
+            if survives {
+                survivors.push(sector);
+            }
+            survives
         });
         if overflow {
             return Err("disk-loss counter overflow");
         }
-        Ok(result)
+        Ok((next, lost, survivors))
     }
 }
 

@@ -225,3 +225,38 @@ fn a_store_digests_like_its_overlays_rebuilt_over_its_base() {
         check(&store);
     }
 }
+
+#[test]
+fn chunks_of_durable_zero_writes_digest_as_untouched_zero_chunks() {
+    // Three whole chunks and a partial last one.
+    let capacity = 3 * CHUNK + 5;
+    let untouched = Store::zeroed(capacity).unwrap();
+    let mut zeroed = Store::zeroed(capacity).unwrap();
+    // Every sector of chunk 0, a few of chunk 1, and the partial chunk.
+    zeroed.write(0, &vec![0; CHUNK as usize * SECTOR]).unwrap();
+    zeroed.write(CHUNK + 7, &[0; 3 * SECTOR]).unwrap();
+    zeroed.write(3 * CHUNK + 1, &[0; 2 * SECTOR]).unwrap();
+    zeroed.flush();
+    check(&zeroed);
+    for torn in [false, true] {
+        assert_eq!(
+            zeroed.state_digest(torn).unwrap(),
+            untouched.state_digest(torn).unwrap()
+        );
+    }
+    // A chunk with real data among its zero writes is still hashed.
+    let mut data = Store::zeroed(capacity).unwrap();
+    data.write(CHUNK + 8, &[5; SECTOR]).unwrap();
+    data.flush();
+    zeroed.write(CHUNK + 8, &[5; SECTOR]).unwrap();
+    zeroed.flush();
+    check(&zeroed);
+    assert_eq!(
+        zeroed.state_digest(false).unwrap(),
+        data.state_digest(false).unwrap()
+    );
+    assert_ne!(
+        zeroed.state_digest(false).unwrap(),
+        untouched.state_digest(false).unwrap()
+    );
+}
