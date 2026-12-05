@@ -713,11 +713,12 @@ fn driver_limits(encoded: u64) -> Result<seedbox_driver::driver::DecodeLimits> {
     })
 }
 /// The most one native snapshot's bodies may decode to. Bodies are
-/// compressed, so their encoded length bounds nothing. The codecs hold RAM to
-/// the machine's memory and overlays and base to its disk; kernel, initrd,
-/// firmware and the TCG migration image have no tighter bound than this one,
-/// which refuses only absurd metadata before anything that large is
-/// allocated. Bodies are digest-checked before they are decoded.
+/// compressed, so their encoded length bounds nothing. The codecs hold PV RAM,
+/// PV kernel plus initrd, and the TCG initramfs to the machine's memory, and
+/// overlays and base to its disk; the TCG kernel, firmware and migration image
+/// have no tighter bound than this one, which refuses only absurd metadata
+/// before anything that large is allocated. Bodies are digest-checked before
+/// they are decoded.
 const NATIVE_DECODED_BYTES: u64 = 1 << 40;
 fn native_limits(encoded: u64) -> Result<seedbox_machine::snapshot::DecodeLimits> {
     Ok(seedbox_machine::snapshot::DecodeLimits {

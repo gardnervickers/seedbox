@@ -118,3 +118,32 @@ fn partial_units_are_refused() {
     let runs = Runs::read_list(&mut &list(&[(ZERO, 1)])[..], 13, 1).unwrap();
     assert!(runs.expand(&mut &[][..], &mut [0; UNIT + 1]).is_err());
 }
+
+#[test]
+fn a_truncated_run_list_is_invalid_and_other_read_errors_stay_io() {
+    let whole = list(&[(STORED, 1), (ZERO, 1)]);
+    // Cut inside the count, at a run boundary and inside a run.
+    for cut in [3, 8, 13, 15] {
+        assert!(
+            matches!(
+                Runs::read_list(&mut &whole[..cut], whole.len() as u64, 2),
+                Err(CodecError::Invalid("truncated page run list"))
+            ),
+            "cut at {cut}"
+        );
+    }
+    struct Failing;
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk"))
+        }
+    }
+    assert!(matches!(
+        Runs::count(&mut Failing, whole.len() as u64, 2),
+        Err(CodecError::Io(_))
+    ));
+    assert!(matches!(
+        Runs::read(&mut Failing, 1, 2),
+        Err(CodecError::Io(_))
+    ));
+}
