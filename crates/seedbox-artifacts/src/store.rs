@@ -685,6 +685,62 @@ impl ContentStore {
         Ok(fs::File::open(self.path(digest)))
     }
 
+    /// Remove the files a dead writer left in the store's object and record
+    /// directories: a put or record write that never reached its rename
+    /// leaves a `.tmp*` file. Only digest-named objects, records and those
+    /// temporary files are written there, and nothing else is touched.
+    /// Callers own the store exclusively, as a server does under its lock, so
+    /// no live write can be removed. A file that cannot be removed does not
+    /// keep the others; the first failure, naming its path, is returned at
+    /// the end.
+    pub fn remove_unfinished_writes(&self) -> Result<()> {
+        let mut failed = None;
+        let mut fail = |path: &Path, error: io::Error| {
+            failed.get_or_insert_with(|| {
+                Error::Io(io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", path.display()),
+                ))
+            });
+        };
+        for directory in [self.root.join("sha256"), self.root.join("records")] {
+            let entries = match fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    fail(&directory, e);
+                    continue;
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        fail(&directory, e);
+                        break;
+                    }
+                };
+                // Named first, so the cache's objects are never stat'ed.
+                if !entry.file_name().as_encoded_bytes().starts_with(b".tmp") {
+                    continue;
+                }
+                let path = entry.path();
+                match entry.file_type() {
+                    Ok(kind) if kind.is_file() => {}
+                    Ok(_) => continue,
+                    Err(e) => {
+                        fail(&path, e);
+                        continue;
+                    }
+                }
+                if let Err(e) = remove_if_present(&path) {
+                    fail(&path, e);
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
     /// The object a named record points at, if the record exists and is
     /// well formed. Records name slow derivations, such as an exported image
     /// filesystem; the object they point at is verified when it is read.

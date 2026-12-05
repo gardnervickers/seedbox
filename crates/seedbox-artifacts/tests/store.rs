@@ -581,6 +581,78 @@ fn an_executable_is_copied_once_into_a_directory_while_unchanged() {
     );
 }
 
+/// A put or record write that died before its rename leaves a `.tmp*` file;
+/// the store's next exclusive owner removes those and nothing else.
+#[test]
+fn unfinished_writes_are_removed_and_everything_else_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("cache");
+    let store = ContentStore::new(&root);
+    let object = store.put(b"an object").unwrap();
+    let name = ContentDigest::of(b"a record");
+    store.set_record(&name, &object).unwrap();
+    let mut dead = Vec::new();
+    for sub in ["sha256", "records"] {
+        // As a writer killed between writing and renaming leaves it.
+        let mut temp = tempfile::NamedTempFile::new_in(root.join(sub)).unwrap();
+        std::io::Write::write_all(&mut temp, b"half written").unwrap();
+        let (_, path) = temp.keep().unwrap();
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".tmp"));
+        dead.push(path);
+    }
+    let foreign = root.join("sha256/notes.txt");
+    fs::write(&foreign, b"not the store's").unwrap();
+    let directory_named_like_a_temp = root.join("records/.tmp-directory");
+    fs::create_dir(&directory_named_like_a_temp).unwrap();
+    let elsewhere = root.join(".tmp-at-the-root");
+    fs::write(&elsewhere, b"outside the object directories").unwrap();
+    store.remove_unfinished_writes().unwrap();
+    for path in &dead {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    for kept in [&foreign, &directory_named_like_a_temp, &elsewhere] {
+        assert!(kept.exists(), "{}", kept.display());
+    }
+    assert_eq!(store.read(&object).unwrap(), b"an object");
+    assert_eq!(store.record(&name), Some(object));
+    store.remove_unfinished_writes().unwrap();
+    // A store that never wrote anything has nothing to remove.
+    let empty = ContentStore::new(directory.path().join("empty"));
+    empty.remove_unfinished_writes().unwrap();
+}
+
+/// A file that cannot be removed fails the pass with its path, but the
+/// others still go.
+#[test]
+fn an_unfinished_write_that_cannot_be_removed_keeps_no_other() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("cache");
+    let store = ContentStore::new(&root);
+    let object = store.put(b"an object").unwrap();
+    store
+        .set_record(&ContentDigest::of(b"a record"), &object)
+        .unwrap();
+    let stuck = root.join("sha256/.tmpStuck");
+    let removable = root.join("records/.tmpGone");
+    fs::write(&stuck, b"half written").unwrap();
+    fs::write(&removable, b"half written").unwrap();
+    let objects = root.join("sha256");
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = store.remove_unfinished_writes();
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(&stuck.display().to_string()), "{error}");
+    assert!(stuck.exists());
+    assert!(!removable.exists());
+    store.remove_unfinished_writes().unwrap();
+    assert!(!stuck.exists());
+}
+
 #[test]
 fn reusing_a_cached_object_promotes_it_and_ignores_session_evidence() {
     let directory = tempfile::tempdir().unwrap();

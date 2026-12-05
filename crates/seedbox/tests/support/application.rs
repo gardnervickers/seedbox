@@ -290,7 +290,8 @@ fn log_definition_differences(failure: &Path, name: &str) {
 
 /// Run `check` against a fresh owned server in a short state path (macOS
 /// limits Unix socket paths to 104 bytes), with its own report directory.
-/// A failure keeps the server state for diagnosis.
+/// A failure keeps the server state for diagnosis only when the stopped
+/// server left a session behind, and never keeps the binary cache.
 pub fn with_server(
     group: &str,
     name: &str,
@@ -316,6 +317,16 @@ pub fn with_server(
     let result = check(&cli, &directory, state);
     drop(server);
     if let Err(error) = result {
+        // The server has stopped. Unless it was killed or its cleanup failed,
+        // it removed its session, and what is left is mostly the binary cache
+        // (about 0.4 GB). That rarely explains a failure (a store integrity
+        // failure is the exception), so it is not kept: a trade for disk.
+        let _ = fs::remove_dir_all(state.join("cache"));
+        let session_left =
+            fs::read_dir(state.join("sessions")).is_ok_and(|mut entries| entries.next().is_some());
+        if !session_left {
+            panic!("{name}: {error}");
+        }
         let retained = state_directory.keep();
         panic!(
             "{name}: {error}\nretained server state: {}",

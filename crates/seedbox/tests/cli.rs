@@ -1480,6 +1480,93 @@ fn a_definition_whose_checkpoint_state_was_reclaimed_fails_at_submission() {
     );
 }
 
+/// Starting a server removes the unfinished cache writes a dead server left,
+/// and nothing else in its state directory.
+#[test]
+fn server_start_removes_a_dead_servers_unfinished_cache_writes() {
+    // A short state path keeps the server socket within the platform limit.
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    let state = root.join("state");
+    let cache = state.join("cache");
+    use seedbox_application::store::ContentDigest;
+    use std::os::unix::fs::DirBuilderExt;
+    let object = ContentDigest::of(b"an object");
+    for directory in ["sha256", "records"] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(cache.join(directory))
+            .unwrap();
+    }
+    fs::write(cache.join("sha256").join(object.hex()), b"an object").unwrap();
+    let dead = [
+        cache.join("sha256/.tmpA1b2C3"),
+        cache.join("records/.tmpD4e5F6"),
+    ];
+    for path in &dead {
+        fs::write(path, b"half written").unwrap();
+    }
+    let kept = [
+        cache.join("sha256").join(object.hex()),
+        cache.join("sha256/notes"),
+        state.join("findings.seedbox"),
+    ];
+    for path in &kept[1..] {
+        fs::write(path, b"not the cache's").unwrap();
+    }
+    let started = isolated_cli(root, &state)(&["server", "start"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    let _server = ServerCleanup(state.join("server.sock"));
+    for path in &dead {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    for path in &kept {
+        assert!(path.exists(), "{}", path.display());
+    }
+}
+
+/// A cache cleanup that fails does not stop the server, and a background
+/// `server start` prints the server's diagnostic, which its discarded stderr
+/// would otherwise lose.
+#[test]
+fn server_start_reports_a_failed_cache_cleanup() {
+    // A short state path keeps the server socket within the platform limit.
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    let state = root.join("state");
+    let cache = state.join("cache");
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(cache.join("sha256"))
+        .unwrap();
+    let dead = cache.join("sha256/.tmpA1b2C3");
+    fs::write(&dead, b"half written").unwrap();
+    // Not a directory, so listing it fails.
+    let records = cache.join("records");
+    fs::write(&records, b"not a directory").unwrap();
+    let cli = isolated_cli(root, &state);
+    let started = cli(&["server", "start"]);
+    let _server = ServerCleanup(state.join("server.sock"));
+    assert!(started.status.success(), "{}", stderr(&started));
+    let text = stderr(&started);
+    assert_eq!(
+        text,
+        format!(
+            "cache cleanup {}: {}: Not a directory (os error 20); unfinished writes kept\n",
+            cache.display(),
+            records.display()
+        )
+    );
+    println!("BEGIN TEST CAPTURE failed-cache-cleanup\n$ seedbox server start\n{}{text}END TEST CAPTURE failed-cache-cleanup", String::from_utf8_lossy(&started.stdout));
+    // The other directory was still cleaned.
+    assert!(!dead.exists());
+    let status = cli(&["server", "status"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+}
+
 /// Runs the CLI in `root` alone, with its server state in `state`.
 fn isolated_cli<'a>(root: &'a Path, state: &'a Path) -> impl Fn(&[&str]) -> Output + 'a {
     move |args| {
