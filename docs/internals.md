@@ -113,7 +113,8 @@ The [projection](../crates/seedbox-driver/src/clock/projection.rs) belongs to th
 
 ## Wall time across reboots
 
-Fresh execution derives its epoch from image creation times, not the host clock, with an 86400-second floor.
+Fresh execution derives its epoch from the newest image creation time, not the host clock, with an 86400-second floor,
+so rebuilding an image moves simulated time; replay keeps the epoch.
 Every boot adds the machine counter and its own offset to that epoch; kernel monotonic time alone would restart at reboot.
 The offset, within ±5 ms, [derives](../crates/seedbox-machine/src/clock.rs) from the boot seed and reaches the guest as `seedbox.clock_offset_ns`;
 machines sharing one wall clock would seed clock-based randomness identically.
@@ -259,6 +260,16 @@ DynamoRIO's AArch64 default instead write-protects code pages and sandboxes self
 That mode grew a Kafka broker to about 2 GB until it was killed, against about 250 MB with `IC IVAU`.
 HotSpot null checks in inline-cache code (the fork's `suite/tests/jvm` IcNull) also crashed there at pc 0.
 The [options](../crates/seedbox-machine-pv/src/machine/pv/factory.rs) apply to every application.
+
+## Translator code layout
+
+A guest page fault returns through the guest kernel like any other exception, so it reaches simulated time.
+A process faults the first time it runs each page of DynamoRIO's own code, at points set by where each
+function lands: an unused function added to the translator moved NATS simulated time by one or two faults
+per process. Start-up therefore reads every page of the library's executable segments
+(`find_dynamo_library_vm_areas` in `core/unix/os.c`), which puts those faults at one fixed point.
+First touches of DynamoRIO's stacks and heap, and the syscalls it makes for itself, still reach simulated
+time, so a translator change that alters them moves it.
 
 ## Editing DynamoRIO
 
