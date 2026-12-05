@@ -30,6 +30,9 @@ stubs put a fixed mark in x7, which arm64 syscalls leave unused, and the kernel
 charges a marked syscall a tenth of a syscall. A JVM makes millions of these while
 it starts, and at full price they dominated simulated startup time. x86 has no such
 mark yet and charges translator syscalls in full, as system time.
+The fork asks a freshly exec'd process's thread id once, at early injection,
+instead of once per lock DynamoRIO takes before the thread's TLS exists: that
+was about 7,600 `gettid` calls in every process start (0.76 ms simulated on ARM).
 
 Guest time advances only inside the kernel, so every timer tick interrupts kernel
 mode and tick accounting would charge all translated compute as system time
