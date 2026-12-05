@@ -43,8 +43,11 @@ pub(super) fn visit(
             boot_archives,
         ),
     };
-    for artifact in boots.values_mut() {
-        apply(artifact)?;
+    for boot in boots.values_mut() {
+        apply(&mut boot.manifest)?;
+        for segment in &mut boot.segments {
+            apply(segment)?;
+        }
     }
     for artifact in artifacts {
         apply(artifact)?;

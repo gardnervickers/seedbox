@@ -292,9 +292,15 @@ fn cold_driver_factory(backend: seedbox_spec::backend::CpuBackend) {
         ContentDigest::of(&fs::read(selected.guest_assets.join("kernel")).unwrap()).hex()
     );
     assert_eq!(
-        boot_archives["oracle"].sha256,
+        boot_archives["oracle"].manifest.sha256,
         inputs.guests["oracle"].hex()
     );
+    // Both machines run one image, so they share its image segment. Only the
+    // oracle has a named volume, so only its runtime segment holds the formatter.
+    let (oracle, side) = (&boot_archives["oracle"], &boot_archives["side"]);
+    assert_eq!(oracle.segments.len(), 3);
+    assert_eq!(oracle.segments[2], side.segments[2]);
+    assert!(oracle.segments[1].length > side.segments[1].length);
     assert_eq!(environments["oracle"].named_volumes[0].name, "data");
     assert_eq!(environments["oracle"].anonymous_volumes, vec!["/scratch"]);
     assert_eq!(

@@ -86,7 +86,9 @@ pub struct Machine {
     pub image: Option<Image>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Complete boot archive, including runtime helpers and the resolved launch recipe.
+    /// The machine's boot archive, including runtime helpers and the resolved
+    /// launch recipe: as prepared, a manifest of its stored segments; or a
+    /// complete newc archive supplied in its place.
     pub boot_archive: Asset,
     pub memory_bytes: u64,
     pub process: Process,
