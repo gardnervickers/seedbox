@@ -38,7 +38,8 @@ fn overlays_round_trip_without_promoting() {
     let before = view(&source);
     let bytes = source.encode_overlays();
     assert_eq!(view(&source), before, "encoding changes nothing");
-    assert_eq!(bytes.len(), 8 + 8 + 2 * 8 + 4 * ENTRY);
+    // Each layer: two counts, one zero sector's index and one entry.
+    assert_eq!(bytes.len(), 8 + 8 + 2 * (16 + 8 + ENTRY));
     let mut restored = base();
     restored.replace_overlays(&bytes).unwrap();
     assert_eq!(view(&restored), before);
@@ -58,6 +59,7 @@ fn every_malformed_encoding_is_rejected_without_change() {
     let entry = |sector: u64| [sector.to_le_bytes().to_vec(), fill(5)].concat();
     let layer = |sectors: &[u64]| {
         let mut bytes = (sectors.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(0u64.to_le_bytes());
         for &sector in sectors {
             bytes.extend(entry(sector));
         }
@@ -74,7 +76,7 @@ fn every_malformed_encoding_is_rejected_without_change() {
     };
     let mut cases = vec![
         (
-            b"SBXSTOR2"
+            b"SBXSTOR1"
                 .iter()
                 .copied()
                 .chain(valid[8..].iter().copied())
@@ -122,7 +124,7 @@ fn every_malformed_encoding_is_rejected_without_change() {
 #[test]
 fn layers_may_share_sectors_and_empty_overlays_are_minimal() {
     let mut store = Store::zeroed(2).unwrap();
-    assert_eq!(store.encode_overlays().len(), 32);
+    assert_eq!(store.encode_overlays().len(), 48);
     store.write(1, &fill(4)).unwrap();
     store.flush();
     store.write(1, &fill(6)).unwrap();
@@ -171,4 +173,97 @@ fn the_unflushed_layer_alone_decides_the_same_loss() {
     assert!(base()
         .unflushed_layer(&mut std::io::Cursor::new(&trailing))
         .is_err());
+}
+
+/// One layer of a hand-built encoding: how many sectors it claims,
+/// its zero sectors and its data sectors (each filled with one byte).
+type CompactLayer<'a> = (u64, &'a [u64], &'a [(u64, u8)]);
+
+/// A hand-built encoding of two such layers.
+fn compact(capacity: u64, layers: [CompactLayer<'_>; 2]) -> Vec<u8> {
+    let mut bytes = MAGIC.to_vec();
+    bytes.extend_from_slice(&capacity.to_le_bytes());
+    for (count, zeros, data) in layers {
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.extend_from_slice(&(zeros.len() as u64).to_le_bytes());
+        for sector in zeros {
+            bytes.extend_from_slice(&sector.to_le_bytes());
+        }
+        for (sector, value) in data {
+            bytes.extend_from_slice(&sector.to_le_bytes());
+            bytes.extend_from_slice(&fill(*value));
+        }
+    }
+    bytes
+}
+
+#[test]
+fn zero_sectors_are_their_indices_alone() {
+    // Sample's zero writes are sector 2 (durable) and sector 3 (unflushed).
+    let source = sample();
+    let mut bytes = Vec::new();
+    source.write_overlays(&mut bytes).unwrap();
+    assert_eq!(
+        bytes,
+        compact(4, [(2, &[2], &[(0, 1)]), (2, &[3], &[(0, 3)])])
+    );
+    validate_overlays(&bytes, 4).unwrap();
+    let mut restored = base();
+    restored.replace_overlays(&bytes).unwrap();
+    assert_eq!(view(&restored), view(&source));
+    assert!(restored.encode_overlays() == source.encode_overlays());
+    // A zero sector that is not the shared allocation encodes the same.
+    let mut copy = base();
+    copy.replace_overlays(&bytes).unwrap();
+    copy.durable.insert(2, std::sync::Arc::new([0; SECTOR]));
+    assert_eq!(copy.encode_overlays(), bytes);
+}
+
+#[test]
+fn zero_and_data_sectors_interleave_in_sector_order() {
+    let bytes = compact(8, [(5, &[1, 4, 7], &[(0, 6), (5, 8)]), (0, &[], &[])]);
+    let mut store = Store::zeroed(8).unwrap();
+    store.replace_overlays(&bytes).unwrap();
+    let first: Vec<u8> = (0..8).map(|s| store.sector(s)[0]).collect();
+    assert_eq!(first, [6, 0, 0, 0, 0, 8, 0, 0]);
+    assert_eq!(store.overlay_sectors(), 5);
+    let mut again = Vec::new();
+    store.write_overlays(&mut again).unwrap();
+    assert_eq!(again, bytes);
+}
+
+#[test]
+fn invalid_zero_sector_lists_are_refused_whole() {
+    let empty: CompactLayer<'_> = (0, &[], &[]);
+    let cases: [(Vec<u8>, CodecError); 8] = [
+        // A zero sector out of range, out of order, and repeated.
+        (compact(4, [(1, &[4], &[]), empty]), CodecError::Range),
+        (compact(4, [(2, &[2, 1], &[]), empty]), CodecError::Order),
+        (compact(4, [(2, &[1, 1], &[]), empty]), CodecError::Order),
+        // A sector that is both a zero sector and a data sector.
+        (compact(4, [(2, &[1], &[(1, 5)]), empty]), CodecError::Order),
+        // Data sectors out of order.
+        (compact(4, [(2, &[], &[(2, 5), (1, 5)]), empty]), CodecError::Order),
+        // More zero sectors than sectors, and more sectors than the input holds.
+        (compact(4, [(1, &[1, 2], &[]), empty]), CodecError::Count),
+        (compact(4, [(3, &[1], &[(2, 5)]), empty]), CodecError::Count),
+        // More sectors than the capacity.
+        (compact(1, [(2, &[0], &[(0, 5)]), empty]), CodecError::Count),
+    ];
+    for (bytes, error) in cases {
+        let capacity = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let mut store = Store::zeroed(capacity).unwrap();
+        store.write(0, &fill(9)).unwrap();
+        let before = store.encode_overlays();
+        assert_eq!(store.replace_overlays(&bytes), Err(error));
+        assert_eq!(validate_overlays(&bytes, capacity), Err(error));
+        assert!(store.encode_overlays() == before);
+    }
+    let mut trailing = compact(4, [(1, &[1], &[]), empty]);
+    trailing.push(0);
+    assert_eq!(validate_overlays(&trailing, 4), Err(CodecError::Trailing));
+    assert_eq!(
+        validate_overlays(&compact(4, [(1, &[1], &[]), empty]), 5),
+        Err(CodecError::Capacity)
+    );
 }

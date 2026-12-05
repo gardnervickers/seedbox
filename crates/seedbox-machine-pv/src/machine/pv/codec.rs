@@ -399,7 +399,7 @@ impl Snapshot {
             } else {
                 client_len
             };
-            if overlays < 32
+            if overlays < seedbox_machine::machine::disk::codec::ENCODED_EMPTY
                 || overlays as u128 > seedbox_machine::machine::disk::codec::encoded_limit(sectors)
             {
                 return Err(invalid("overlay length exceeds disk geometry"));
