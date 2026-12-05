@@ -38,8 +38,9 @@ static reg_id_t budget_segment;
  * on a reload.
  *
  * Every block's instrumentation keeps the same length whichever register it
- * uses: fragment sizes decide how the code cache grows, and DynamoRIO's own
- * syscalls for that growth are charged to the guest. */
+ * uses: fragment sizes decide how the code cache grows. On AArch64 the guest
+ * kernel does not charge DynamoRIO's memory syscalls for that growth, but one
+ * more committed page can still move multi-threaded runs. */
 enum {
     BUDGET,
     SPILL,
@@ -56,11 +57,13 @@ enum {
 static uint budget_offset;
 static int segment_field;
 /* Notes mark the instructions during which SCRATCH's application value is only
- * in SPILL, without allocating labels: DynamoRIO's own heap growth is charged
- * to the guest, so instrumentation must not change it. Each kind has one note
- * per register index (scratch_index). Charge instructions carry HELD, or SPANS
- * when the window continues through application instructions to the one that
- * overwrites a dead scratch register, which carries LAST. */
+ * in SPILL, without allocating labels, so instrumentation does not change
+ * DynamoRIO's heap growth: x86-64 charges DynamoRIO's syscalls for it, and on
+ * AArch64, where they are free, the pages it commits can still move
+ * multi-threaded runs. Each kind has one note per register index
+ * (scratch_index). Charge instructions carry HELD, or SPANS when the window
+ * continues through application instructions to the one that overwrites a
+ * dead scratch register, which carries LAST. */
 enum { HELD, SPANS, LAST, NOTE_KINDS, NOTE_REGISTERS = 32 };
 static ptr_uint_t scratch_notes;
 static byte *dispatch_routine;
@@ -186,7 +189,8 @@ static void emit_dispatch(void *context)
 #ifdef AARCH64
     /* Build each entry only after the shared call's list is destroyed, one at
      * a time, so its instructions reuse that list's freed memory: DynamoRIO's
-     * heap growth is charged to the guest and must not depend on them. */
+     * heap growth must not depend on them. Its memory syscalls are free, but
+     * the pages it commits can still move multi-threaded runs. */
     for (size_t i = 0; i < candidate_count; i++) {
         instrlist_t *entry = instrlist_create(context);
         instr_t *branch = INSTR_CREATE_b(context, opnd_create_pc(shared));

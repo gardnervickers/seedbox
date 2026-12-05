@@ -28,8 +28,17 @@ The translator also makes syscalls for itself: suspending threads to flush rewri
 code, returning from its signal handler and waiting on futexes. On ARM its syscall
 stubs put a fixed mark in x7, which arm64 syscalls leave unused, and the kernel
 charges a marked syscall a tenth of a syscall. A JVM makes millions of these while
-it starts, and at full price they dominated simulated startup time. x86 has no such
-mark yet and charges translator syscalls in full, as system time.
+it starts, and at full price they dominated simulated startup time. Marked `mmap`,
+`munmap`, `mprotect` and `gettid` cost nothing: they commit the translator's heap
+and code-cache pages and look up its thread id before TLS exists, so their count
+follows the translator's own layout. The translator also emulates the
+application's `brk`. It grows the break with a marked `mremap`, which keeps the
+tenth, and shrinks it with a marked `munmap`, which the kernel cannot tell from the
+translator's own, so a shrink is free and never a preemption point. Futex, yield
+and signal syscalls keep the tenth, since the translator waits in loops of them.
+No marked syscall takes a preempt fault draw. The progress call is recognised first,
+whatever x7 holds. x86 has no such mark yet and charges translator syscalls in
+full, as system time.
 
 Guest time advances only inside the kernel, so every timer tick interrupts kernel
 mode and tick accounting would charge all translated compute as system time
@@ -46,11 +55,12 @@ always uses RCX and restores it before application execution. ARM picks a
 register per block: one the block overwrites before reading it is never
 restored, which keeps a reload off the block's first instructions; otherwise it
 restores a register the block names last or not at all. Every block still
-charges once. The choice must not change simulated time in other ways either:
-DynamoRIO's own syscalls are charged, so the instrumentation keeps the same
-length (a NOP replaces the skipped reload), which keeps code-cache growth the
-same, and it marks instructions with notes rather than allocating labels,
-which keeps DynamoRIO's heap growth the same.
+charges once. The choice must not change simulated time in other ways either,
+so the instrumentation keeps the same length (a NOP replaces the skipped
+reload), which keeps code-cache growth the same, and it marks instructions with
+notes rather than allocating labels, which keeps DynamoRIO's heap growth the
+same. ARM does not charge DynamoRIO's memory syscalls for that growth, but one
+more committed page can still move multi-threaded runs.
 
 Exhaustion branches to one shared routine instead of emitting a context-save
 sequence in every block. The routine first puts the scratch register's saved
@@ -85,8 +95,8 @@ pass it. Syscalls DynamoRIO must see (signal masks and waits, memory maps,
 descriptors, process control), and those whose number the block does not set,
 still go through the dispatcher. The option is part of execution semantics: a
 thread that builds no private syscall block does not commit its private code
-cache or that cache's heap pages, and DynamoRIO's own syscalls for them are
-charged.
+cache or that cache's heap pages. DynamoRIO's memory syscalls for those pages
+are free, but the option still moves multi-threaded runs.
 
 ## Reference TCG machine
 

@@ -149,8 +149,9 @@ int main(void)
 	assert(user_ticks == 0 && system_ticks == 3);
 	assert(yields == 0);
 
-	/* A certain preempt hit yields once per charged syscall, progress calls
-	 * included, after the charge; time syscalls charge nothing and draw none. */
+	/* A certain preempt hit yields once per charged application syscall,
+	 * progress calls included, after the charge; time syscalls charge nothing
+	 * and draw none. */
 	reset(1000, 300, 300);
 	storage.preempt_ppm = 1000000;
 	storage.preempt_seed = 1;
@@ -159,6 +160,51 @@ int main(void)
 	seedbox_syscall_progress(&(struct pt_regs){ { 0 } }, 63);
 	seedbox_syscall_progress(&regs, SEEDBOX_CLOCK_GETTIME_NR);
 	assert(yields == 2 && storage.last == 2000);
+
+	/* The translator's memory and thread-id syscalls cost nothing, not even a
+	 * read, and no marked translator syscall draws, charged or not: the stream
+	 * is where it was. An application brk shrink, which the translator
+	 * emulates with a marked munmap, is free in the same way. */
+	reset(1000, 300, 300);
+	storage.preempt_ppm = 1000000;
+	storage.preempt_seed = 1;
+	u64 stream = preempt_state;
+	regs.regs[7] = SEEDBOX_TRANSLATOR_MARK;
+	seedbox_syscall_progress(&regs, SEEDBOX_MPROTECT_NR);
+	seedbox_syscall_progress(&regs, SEEDBOX_MMAP_NR);
+	seedbox_syscall_progress(&regs, SEEDBOX_MUNMAP_NR);
+	seedbox_syscall_progress(&regs, SEEDBOX_GETTID_NR);
+	assert(storage.last == 0 && writes == 0 && yields == 0);
+	/* Any other marked syscall costs a tenth without a draw: a futex wait,
+	 * the mremap with which the translator grows an emulated application
+	 * brk, and madvise, which the translator never makes for itself. */
+	seedbox_syscall_progress(&regs, 98);
+	assert(storage.last == 100 && yields == 0);
+	seedbox_syscall_progress(&regs, 216);
+	assert(storage.last == 200 && yields == 0);
+	seedbox_syscall_progress(&regs, 233);
+	assert(storage.last == 300 && yields == 0);
+	/* So is the translator's own getpid, which lacks the progress mark. */
+	seedbox_syscall_progress(&regs, SEEDBOX_PROGRESS_NR);
+	assert(storage.last == 400 && yields == 0 && user_ticks == 0);
+	assert(preempt_state == stream);
+	/* The same syscalls without the mark are application work. */
+	regs.regs[7] = 0;
+	seedbox_syscall_progress(&regs, SEEDBOX_MPROTECT_NR);
+	assert(storage.last == 1400 && yields == 1);
+	seedbox_syscall_progress(&regs, SEEDBOX_GETTID_NR);
+	assert(storage.last == 2400 && yields == 2);
+
+	/* The progress client does not set x7, so a stale mark can reach its
+	 * getpid: it keeps the full charge, user ticks and the draw. */
+	reset(1000, 300, 300);
+	storage.preempt_ppm = 1000000;
+	storage.preempt_seed = 1;
+	regs.regs[0] = SEEDBOX_PROGRESS_MARK;
+	regs.regs[7] = SEEDBOX_TRANSLATOR_MARK;
+	seedbox_syscall_progress(&regs, SEEDBOX_PROGRESS_NR);
+	assert(storage.last == 1000 && user_ticks == 3 && system_ticks == 0);
+	assert(yields == 1);
 
 	/* Reads before the page was mapped are charged at clock setup within
 	 * each published bound, interrupts masked: runs of 3 ns from a boot at
