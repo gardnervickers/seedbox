@@ -266,11 +266,18 @@ mod guest {
     /// DIC, so applications cannot legally omit that `IC IVAU`. A block that
     /// runs a syscall inside the code cache is shared like any other block,
     /// so it links with its neighbours instead of leaving the cache twice.
+    /// The translator commits its heap and code cache 64 KiB at a time rather
+    /// than a page at a time: each commit is an mprotect, and a process start
+    /// made about 900 of them.
     pub(super) const TRANSLATOR_OPTIONS: &[&str] = &[
         "-ldstex2cas",
         "-no_hw_cache_consistency",
         "-fake_ctr_dic",
         "-shared_ignorable_syscall_bbs",
+        "-heap_commit_increment",
+        "64K",
+        "-cache_commit_increment",
+        "64K",
     ];
     pub(super) fn kernel(bytes: &[u8]) -> std::io::Result<()> {
         seedbox_machine::machine::assets::kernel(bytes)
