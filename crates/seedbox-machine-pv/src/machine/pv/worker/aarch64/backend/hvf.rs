@@ -51,6 +51,7 @@ unsafe extern "C" {
 // Stage-2 access: read, write and execute are bits 0, 1 and 2.
 const ALL: u64 = 7;
 const NO_WRITE: u64 = 5;
+const READ: u64 = 1;
 fn checked(operation: &str, status: i32) -> Result<()> {
     if status == 0 {
         Ok(())
@@ -109,6 +110,8 @@ pub(crate) struct Native {
     // The VM is destroyed in Drop before the last RAM mapping references die.
     ram: Rc<Memory>,
     page: Rc<Memory>,
+    /// Pages the guest reads device registers from, and where.
+    views: Vec<(u64, Rc<Memory>)>,
 }
 impl Native {
     /// Create the VM, its GIC, both mappings and the vCPU.
@@ -129,6 +132,12 @@ impl Native {
             "HVF map PV page",
             hv_vm_map(self.page.ptr().cast(), 0x0a00_0000, self.page.len(), ALL),
         )?;
+        for (address, view) in &self.views {
+            checked(
+                "HVF map device view",
+                hv_vm_map(view.ptr().cast(), *address, view.len(), READ),
+            )?;
+        }
         let mut cpu = 0;
         checked(
             "HVF vCPU create",
@@ -337,6 +346,7 @@ impl Backend for Native {
             writable: None,
             ram,
             page,
+            views: Vec::new(),
         };
         unsafe { native.build()? };
         Ok(native)
@@ -511,6 +521,22 @@ impl Backend for Native {
             .as_ref()
             .map_err(Clone::clone)?;
         unsafe { checked("HVF SPI", set(number, level)) }
+    }
+    // Stage 2 maps the page to read only: a read is an ordinary load, and a
+    // write faults with the same syndrome an unmapped address gives, so it
+    // arrives as the MMIO write it was before.
+    fn view(&mut self, address: u64, page: Rc<Memory>) -> Result<bool> {
+        if !self.created || self.entered {
+            return Err("HVF device view needs a new VM".into());
+        }
+        unsafe {
+            checked(
+                "HVF map device view",
+                hv_vm_map(page.ptr().cast(), address, page.len(), READ),
+            )?;
+        }
+        self.views.push((address, page));
+        Ok(true)
     }
     fn stopped_parts(&mut self) -> Result<Vec<(String, String)>> {
         if self.held.is_some() || self.poisoned {
