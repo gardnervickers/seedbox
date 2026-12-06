@@ -41,12 +41,12 @@ mod resource_tests;
 mod timed_tests;
 
 type Result<T> = std::result::Result<T, String>;
-// Seedbox PV v3 shared-page ABI. Guest advances LAST while executing; a stopped
+// Seedbox PV v4 shared-page ABI (v4: an ARM deadline write also deasserts the timer). Guest advances LAST while executing; a stopped
 // forward adoption aligns it to canonical time without consuming pending work.
 // Guest may also advance the exclusive epoch on exception return; all other
 // publication words are host-owned. x86 word 56 is a pending PIC transaction;
 // words 64/72/80 publish virtio status (low u32) and guest ACKs (high u32).
-const ABI: u64 = 3;
+const ABI: u64 = 4;
 const PAGE_BYTES: usize = 16384;
 const NOW: usize = 0;
 const LAST: usize = 8;
@@ -829,6 +829,14 @@ impl<B: Backend> Machine<B> {
         let mut effect = Effect::default();
         match offset {
             0 => {
+                // The ARM guest's deadline write stands for its deassert too
+                // (guest/kernel/arm64/seedbox.c): the pending tick is the one
+                // being rearmed, or one a cancelled timer no longer needs.
+                #[cfg(target_arch = "aarch64")]
+                if self.state.timer {
+                    self.state.timer = false;
+                    self.lower(arch::TIMER)?;
+                }
                 self.state.deadline = match &mut self.state.policy {
                     Some(policy) => policy.arm(value)?,
                     None => {

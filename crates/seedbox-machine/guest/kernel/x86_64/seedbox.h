@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #ifndef _ASM_X86_SEEDBOX_H
 #define _ASM_X86_SEEDBOX_H
-/* Single-CPU PV ABI 3, shared with the seedbox-machine stopped x86 worker. */
+/* Single-CPU PV ABI 4, shared with the seedbox-machine stopped x86 worker. */
 #define SEEDBOX_TIME_PHYS	0x0a000000UL
 #define SEEDBOX_EVENT_PHYS	0x0a010000UL
 #define SEEDBOX_ACK_PORT	0x500
@@ -10,7 +10,7 @@
 #define SEEDBOX_LIFECYCLE_PHYS	0x0b010000UL
 #define SEEDBOX_LIFECYCLE_BYTES	0x4000UL
 #define SEEDBOX_LIFECYCLE_IRQ	5
-#define SEEDBOX_ABI		3
+#define SEEDBOX_ABI		4
 #define SEEDBOX_TSC_KHZ		1000000UL
 
 #ifndef __ASSEMBLY__
