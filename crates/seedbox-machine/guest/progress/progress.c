@@ -24,7 +24,6 @@
  * Each draw is one guest syscall and is charged like any other.
  */
 #include "dr_api.h"
-#include "drmgr.h"
 
 #include "budget.h"
 
@@ -54,7 +53,9 @@ enum {
 #endif
 };
 static uint budget_offset;
-static int segment_field;
+/* The client's own note values: DynamoRIO reserves only the top of the range
+ * (DR_NOTE_FIRST_RESERVED), and nothing else in the process inserts notes. */
+enum { NOTE_BASE = 0x5eed0000 };
 /* Notes mark the instructions during which SCRATCH's application value is only
  * in SPILL, without allocating labels: DynamoRIO's own heap growth is charged
  * to the guest, so instrumentation must not change it. Each kind has one note
@@ -221,7 +222,7 @@ static void thread_init(void *context)
     if (dispatch_routine == NULL)
         emit_dispatch(context);
     byte *base = dr_get_dr_segment_base(budget_segment);
-    drmgr_set_tls_field(context, segment_field, base);
+    dr_set_tls_field(context, base);
     *budget() = block_budget;
 #ifdef AARCH64
     for (size_t i = 0; i < candidate_count; i++)
@@ -293,7 +294,7 @@ static bool restore_scratch(void *context, bool restore_memory,
         }
         if (pc == info->raw_mcontext->pc) {
             if (inside) {
-                byte *base = drmgr_get_tls_field(context, segment_field);
+                byte *base = dr_get_tls_field(context);
                 reg_set_value(held, info->mcontext, *(reg_t *)(base + slot(SPILL)));
             }
             break;
@@ -548,22 +549,39 @@ static dr_emit_flags_t rewrite(void *context, void *tag, instrlist_t *block,
     return DR_EMIT_DEFAULT;
 }
 
-static dr_emit_flags_t instrument(void *context, void *tag, instrlist_t *block,
-                                 instr_t *instruction, bool trace,
-                                 bool translating, void *user)
+/* One block event in place of drmgr's phases, with the same effect: the
+ * rewrite, then the charge before the list's first instruction, predicated
+ * like it (drmgr's auto-predication), then the entropy calls. drmgr's last
+ * pass, which makes an application CTI with an instruction target meta, finds
+ * none here: the rewrite's branches target PCs. Per block drmgr took a lock,
+ * copied its callback lists and called back for every instruction, a few
+ * percent of block building. */
+static dr_emit_flags_t block_event(void *context, void *tag, instrlist_t *block,
+                                   bool trace, bool translating)
 {
-    if (drmgr_is_first_instr(context, instruction))
-        charge_before(context, block, instruction);
+    dr_emit_flags_t flags = rewrite(context, tag, block, trace, translating);
+    instr_t *first = instrlist_first(block);
+    if (first == NULL)
+        return flags;
+    instrlist_set_auto_predicate(block, instr_get_predicate(first));
+    charge_before(context, block, first);
+    instrlist_set_auto_predicate(block, DR_PRED_NONE);
 #ifdef X86_64
-    if (instr_is_label(instruction) && instr_get_note(instruction) == (void *)entropy_note) {
-        /* The budget scratch is already restored before this call. */
-        dr_instr_label_data_t *data = instr_get_label_data_area(instruction);
-        dr_insert_clean_call(context, block, instruction, (void *)entropy, false, 2,
-                             OPND_CREATE_INT32((int)data->data[0]),
-                             OPND_CREATE_INT32((int)data->data[1]));
+    for (instr_t *instruction = first, *next; instruction != NULL; instruction = next) {
+        next = instr_get_next(instruction);
+        if (instr_is_label(instruction) &&
+            instr_get_note(instruction) == (void *)entropy_note) {
+            /* The budget scratch is already restored before this call. */
+            dr_instr_label_data_t *data = instr_get_label_data_area(instruction);
+            instrlist_set_auto_predicate(block, instr_get_predicate(instruction));
+            dr_insert_clean_call(context, block, instruction, (void *)entropy, false, 2,
+                                 OPND_CREATE_INT32((int)data->data[0]),
+                                 OPND_CREATE_INT32((int)data->data[1]));
+            instrlist_set_auto_predicate(block, DR_PRED_NONE);
+        }
     }
 #endif
-    return DR_EMIT_DEFAULT;
+    return flags;
 }
 
 static void finished(void)
@@ -572,8 +590,6 @@ static void finished(void)
     if (dispatch_routine != NULL)
         dr_nonheap_free(dispatch_routine, dispatch_size);
     dispatch_routine = NULL;
-    DR_ASSERT(drmgr_unregister_tls_field(segment_field));
-    drmgr_exit();
 }
 
 DR_EXPORT void dr_client_main(client_id_t id, int argc, const char *argv[])
@@ -587,19 +603,13 @@ DR_EXPORT void dr_client_main(client_id_t id, int argc, const char *argv[])
     /* Both supported ISAs use a 64-bit raw TLS word. Never encode the budget
      * as an instruction immediate: the entire u32 range fits in reg_t. */
     block_budget = (reg_t)parsed_budget;
-    DR_ASSERT(drmgr_init());
     DR_ASSERT(dr_raw_tls_calloc(&budget_segment, &budget_offset, TLS_WORDS, 0));
-    segment_field = drmgr_register_tls_field();
-    DR_ASSERT(segment_field != -1);
-    scratch_notes = drmgr_reserve_note_range(NOTE_KINDS * NOTE_REGISTERS);
-    DR_ASSERT(scratch_notes != DRMGR_NOTE_NONE);
-    DR_ASSERT(drmgr_register_restore_state_ex_event(restore_scratch));
-    drmgr_register_thread_init_event(thread_init);
+    scratch_notes = NOTE_BASE;
+    dr_register_restore_state_ex_event(restore_scratch);
+    dr_register_thread_init_event(thread_init);
 #ifdef X86_64
-    entropy_note = drmgr_reserve_note_range(1);
-    DR_ASSERT(entropy_note != DRMGR_NOTE_NONE);
+    entropy_note = NOTE_BASE + NOTE_KINDS * NOTE_REGISTERS;
 #endif
-    drmgr_register_bb_app2app_event(rewrite, NULL);
-    drmgr_register_bb_instrumentation_event(NULL, instrument, NULL);
+    dr_register_bb_event(block_event);
     dr_register_exit_event(finished);
 }
