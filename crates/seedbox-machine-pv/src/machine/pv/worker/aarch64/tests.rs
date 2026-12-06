@@ -354,7 +354,7 @@ fn submit_delayed_write(vm: &mut Machine<Scripted>, latency: u64) -> u64 {
             ram[at(available) + 2..at(available) + 4].copy_from_slice(&1u16.to_le_bytes());
         })
     };
-    let mut write = |block: &mut super::super::block::Block, offset, value| unsafe {
+    let write = |block: &mut super::super::block::Block, offset, value| unsafe {
         ram.guest(|ram| block.write_traced(ram, offset, value, 0, &mut |_, _, _| {}))
             .unwrap()
     };
