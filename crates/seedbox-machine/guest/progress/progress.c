@@ -23,6 +23,9 @@
  * width (a 32-bit write zero-extends, a 16-bit write keeps the upper bits).
  * Each draw is one guest syscall and is charged like any other.
  */
+/* Inline instruction and operand accessors: block building runs this client
+ * on every new block, and process start-up is mostly block building. */
+#define DR_FAST_IR
 #include "dr_api.h"
 #include "drmgr.h"
 
@@ -94,6 +97,10 @@ static const reg_id_t candidates[] = {
     DR_REG_X29, DR_REG_X30,
 };
 static const size_t candidate_count = sizeof(candidates) / sizeof(candidates[0]);
+/* DR's stolen register, and the candidates other than it as gpr_bit() bits;
+ * both fixed at initialization. */
+static reg_id_t stolen_register;
+static uint candidate_bits;
 #endif
 
 static void checkpoint_and_dispatch(void)
@@ -309,10 +316,11 @@ static bool restore_scratch(void *context, bool restore_memory,
 /* Bit n stands for Xn (or Wn). Other registers have no bit. */
 static uint gpr_bit(reg_id_t reg)
 {
-    if (reg == DR_REG_NULL)
-        return 0;
-    reg = reg_to_pointer_sized(reg);
-    return reg >= DR_REG_X0 && reg <= DR_REG_X30 ? 1u << (reg - DR_REG_X0) : 0;
+    if (reg >= DR_REG_X0 && reg <= DR_REG_X30)
+        return 1u << (reg - DR_REG_X0);
+    if (reg >= DR_REG_W0 && reg <= DR_REG_W30)
+        return 1u << (reg - DR_REG_W0);
+    return 0;
 }
 
 /* The X registers an instruction reads and writes. Address registers of a
@@ -322,8 +330,12 @@ static void gpr_uses(instr_t *instruction, uint *reads, uint *writes)
     *reads = *writes = 0;
     for (int i = 0; i < instr_num_srcs(instruction); i++) {
         opnd_t operand = instr_get_src(instruction, i);
-        for (int j = 0; j < opnd_num_regs_used(operand); j++)
-            *reads |= gpr_bit(opnd_get_reg_used(operand, j));
+        if (opnd_is_reg(operand))
+            *reads |= gpr_bit(opnd_get_reg(operand));
+        else if (!opnd_is_immed(operand)) {
+            for (int j = 0; j < opnd_num_regs_used(operand); j++)
+                *reads |= gpr_bit(opnd_get_reg_used(operand, j));
+        }
     }
     for (int i = 0; i < instr_num_dsts(instruction); i++) {
         opnd_t operand = instr_get_dst(instruction, i);
@@ -348,7 +360,7 @@ static bool plain_write(instr_t *instruction)
         !instr_has_rel_addr_reference(instruction) &&
         !instr_is_interrupt(instruction) && !instr_is_exclusive_load(instruction) &&
         !instr_is_exclusive_store(instruction) &&
-        !instr_uses_reg(instruction, dr_get_stolen_reg()) && opcode != OP_mrs &&
+        !instr_uses_reg(instruction, stolen_register) && opcode != OP_mrs &&
         opcode != OP_msr && opcode != OP_sys && opcode != OP_sysl && opcode != OP_ld64b;
 }
 
@@ -382,23 +394,27 @@ static reg_id_t choose_scratch(instrlist_t *block, instr_t **overwrite)
             first_use[index] = position;
             write[index] = instruction;
         }
-        if (plain_write(instruction))
-            dead |= fresh & writes & ~reads;
+        /* Only a candidate's first use decides anything, so the (costlier)
+         * plain-write test runs only when it could make one dead. */
+        uint written = fresh & writes & ~reads & candidate_bits;
+        if (written != 0 && plain_write(instruction))
+            dead |= written;
         seen |= fresh;
-        if (reads == ~0u)
+        /* Later instructions name no candidate for the first time. */
+        if (reads == ~0u || (seen & candidate_bits) == candidate_bits)
             break;
     }
     *overwrite = NULL;
     for (size_t i = 0; i < candidate_count; i++) {
         int index = candidates[i] - DR_REG_X0;
-        if (candidates[i] != dr_get_stolen_reg() && (dead & (1u << index))) {
+        if (dead & (1u << index)) {
             *overwrite = write[index];
             return candidates[i];
         }
     }
     reg_id_t latest = DR_REG_NULL;
     for (size_t i = 0; i < candidate_count; i++) {
-        if (candidates[i] == dr_get_stolen_reg())
+        if (candidates[i] == stolen_register)
             continue;
         if (latest == DR_REG_NULL ||
             first_use[candidates[i] - DR_REG_X0] > first_use[latest - DR_REG_X0])
@@ -410,6 +426,113 @@ static reg_id_t choose_scratch(instrlist_t *block, instr_t **overwrite)
 }
 #endif
 
+#ifdef AARCH64
+/* The charge sequence's instructions as words, per scratch register: what
+ * DynamoRIO's encoder makes of the instruction-form sequence, which the
+ * client used to insert. Inserting them as raw single instructions spares
+ * every new block the creation, mangling scan and encoding of a dozen
+ * instructions; the code is the same bytes. Each register's words are encoded
+ * once, by the first block that uses it. Threads may race to fill an entry:
+ * they write the same words, and `encoded` is published after them. */
+enum {
+    WORD_SPILL,
+    WORD_LOAD,
+    WORD_SUB,
+    WORD_STORE,
+    /* CBNZ over the exhaustion branch, for 1 to 4 MOVZ/MOVK instructions. */
+    WORD_SKIP,
+    WORD_RESUME = WORD_SKIP + 4,
+    WORD_DISPATCH,
+    WORD_BR,
+    WORD_RESTORE,
+    WORD_NOP,
+    WORD_COUNT
+};
+static uint charge_words[31][WORD_COUNT];
+static bool charge_encoded[31];
+
+static uint encode_one(void *context, instr_t *instruction, byte *pc)
+{
+    uint word = 0;
+    DR_ASSERT(instr_encode_to_copy(context, instruction, (byte *)&word, pc) ==
+              (byte *)&word + sizeof(word));
+    instr_destroy(context, instruction);
+    return word;
+}
+
+/* MOVZ for the low halfword, then MOVK for each other nonzero halfword: the
+ * sequence instrlist_insert_mov_immed_ptrsz() inserts for an X register. */
+static uint mov_words(ptr_uint_t value, uint index, uint *words)
+{
+    uint count = 0;
+    words[count++] = 0xd2800000u | (uint)(value & 0xffff) << 5 | index;
+    for (uint half = 1; half < 4; half++) {
+        uint bits = (uint)(value >> (16 * half) & 0xffff);
+        if (bits != 0)
+            words[count++] = 0xf2800000u | half << 21 | bits << 5 | index;
+    }
+    return count;
+}
+
+static void encode_charge(void *context, reg_id_t scratch)
+{
+    uint index = scratch - DR_REG_X0;
+    uint *words = charge_words[index];
+    byte *pc = (byte *)words; /* Any address: none of these is PC-relative but CBNZ. */
+    instrlist_t *list = instrlist_create(context);
+    dr_insert_write_raw_tls(context, list, NULL, budget_segment, slot(SPILL), scratch);
+    dr_insert_read_raw_tls(context, list, NULL, budget_segment, slot(BUDGET), scratch);
+    instrlist_meta_append(list, INSTR_CREATE_sub(context, opnd_create_reg(scratch),
+                                                 opnd_create_reg(scratch), OPND_CREATE_INT(1)));
+    dr_insert_write_raw_tls(context, list, NULL, budget_segment, slot(BUDGET), scratch);
+    dr_insert_write_raw_tls(context, list, NULL, budget_segment, slot(RESUME), scratch);
+    dr_insert_read_raw_tls(context, list, NULL, budget_segment,
+                           slot(DISPATCH + index), scratch);
+    instrlist_meta_append(list, INSTR_CREATE_br(context, opnd_create_reg(scratch)));
+    dr_insert_read_raw_tls(context, list, NULL, budget_segment, slot(SPILL), scratch);
+    instrlist_meta_append(list, INSTR_CREATE_nop(context));
+    static const int order[] = { WORD_SPILL, WORD_LOAD, WORD_SUB, WORD_STORE, WORD_RESUME,
+                                 WORD_DISPATCH, WORD_BR, WORD_RESTORE, WORD_NOP };
+    uint at = 0;
+    for (instr_t *instruction = instrlist_first(list), *next; instruction != NULL;
+         instruction = next) {
+        next = instr_get_next(instruction);
+        instrlist_remove(list, instruction);
+        words[order[at++]] = encode_one(context, instruction, pc);
+    }
+    DR_ASSERT(at == sizeof(order) / sizeof(order[0]));
+    instrlist_destroy(context, list);
+    /* The CBNZ skips the MOVs and the store, load and branch after them. */
+    for (uint movs = 1; movs <= 4; movs++) {
+        words[WORD_SKIP + movs - 1] = encode_one(context,
+            INSTR_CREATE_cbnz(context, opnd_create_pc(pc + (movs + 4) * 4),
+                              opnd_create_reg(scratch)), pc);
+    }
+    /* Check the MOV encodings against the encoder's, all four halfwords set. */
+    ptr_uint_t sample = 0x0000ffffa5a5c3c3ull | (ptr_uint_t)0x1234 << 48;
+    uint movs[4];
+    DR_ASSERT(mov_words(sample, index, movs) == 4);
+    for (uint half = 0; half < 4; half++) {
+        instr_t *mov = half == 0
+            ? INSTR_CREATE_movz(context, opnd_create_reg(scratch),
+                                OPND_CREATE_INT16(sample & 0xffff), OPND_CREATE_INT8(0))
+            : INSTR_CREATE_movk(context, opnd_create_reg(scratch),
+                                OPND_CREATE_INT16(sample >> (16 * half) & 0xffff),
+                                OPND_CREATE_INT8(16 * half));
+        DR_ASSERT(encode_one(context, mov, pc) == movs[half]);
+    }
+    __atomic_store_n(&charge_encoded[index], true, __ATOMIC_RELEASE);
+}
+
+static instr_t *insert_word(void *context, instrlist_t *block, instr_t *where, uint word)
+{
+    instr_t *instruction = instr_build_bits(context, OP_UNDECODED, 4);
+    instr_set_raw_word(instruction, 0, word);
+    instrlist_meta_preinsert(block, where, instruction);
+    return instruction;
+}
+#endif
+
 /* Insert the budget decrement and checkpoint call before `where`. */
 static void charge_before(void *context, instrlist_t *block, instr_t *where)
 {
@@ -418,12 +541,44 @@ static void charge_before(void *context, instrlist_t *block, instr_t *where)
     const reg_id_t SCRATCH = DR_REG_RCX;
 #else
     const reg_id_t SCRATCH = choose_scratch(block, &overwrite);
+    uint index = SCRATCH - DR_REG_X0;
+    if (!__atomic_load_n(&charge_encoded[index], __ATOMIC_ACQUIRE))
+        encode_charge(context, SCRATCH);
+    const uint *words = charge_words[index];
+    /* The first instruction may be an entropy label, which carries the
+     * application PC of the instruction it precedes. */
+    app_pc start = instr_get_app_pc(instrlist_first_app(block));
+    DR_ASSERT(start != NULL);
+    uint movs[4];
+    uint mov_count = mov_words((ptr_uint_t)start, index, movs);
+    instr_t *first = insert_word(context, block, where, words[WORD_SPILL]);
+    insert_word(context, block, where, words[WORD_LOAD]);
+    /* Non-flag-setting arithmetic and CBNZ preserve application NZCV. */
+    insert_word(context, block, where, words[WORD_SUB]);
+    insert_word(context, block, where, words[WORD_STORE]);
+    insert_word(context, block, where, words[WORD_SKIP + mov_count - 1]);
+    for (uint i = 0; i < mov_count; i++)
+        insert_word(context, block, where, movs[i]);
+    insert_word(context, block, where, words[WORD_RESUME]);
+    /* Branch to SCRATCH's own entry of the exhaustion routine. */
+    insert_word(context, block, where, words[WORD_DISPATCH]);
+    insert_word(context, block, where, words[WORD_BR]);
+    /* A dead register needs no restore: the application overwrites it. A NOP
+     * keeps the instrumentation's length. */
+    if (overwrite != NULL) {
+        insert_word(context, block, where, words[WORD_NOP]);
+        instr_set_note(overwrite, scratch_note(LAST, SCRATCH));
+    } else
+        insert_word(context, block, where, words[WORD_RESTORE]);
+    void *note = scratch_note(overwrite != NULL ? SPANS : HELD, SCRATCH);
+    for (instr_t *held = instr_get_next(first); held != where; held = instr_get_next(held))
+        instr_set_note(held, note);
 #endif
+#ifdef X86_64
     instr_t *skip = INSTR_CREATE_label(context);
     dr_insert_write_raw_tls(context, block, where, budget_segment, slot(SPILL), SCRATCH);
     instr_t *saved = instr_get_prev(where);
     dr_insert_read_raw_tls(context, block, where, budget_segment, slot(BUDGET), SCRATCH);
-#ifdef X86_64
     /* LEA and JRCXZ leave every application flag untouched, including OF/DF. */
     instrlist_meta_preinsert(block, where, INSTR_CREATE_lea(context,
         opnd_create_reg(SCRATCH),
@@ -436,14 +591,6 @@ static void charge_before(void *context, instrlist_t *block, instr_t *where)
     instrlist_meta_preinsert(block, where,
         INSTR_CREATE_jmp(context, opnd_create_instr(skip)));
     instrlist_meta_preinsert(block, where, slow);
-#elif defined(AARCH64)
-    /* Non-flag-setting arithmetic and CBNZ preserve application NZCV. */
-    instrlist_meta_preinsert(block, where, INSTR_CREATE_sub(context,
-        opnd_create_reg(SCRATCH), opnd_create_reg(SCRATCH), OPND_CREATE_INT(1)));
-    dr_insert_write_raw_tls(context, block, where, budget_segment, slot(BUDGET), SCRATCH);
-    instrlist_meta_preinsert(block, where, INSTR_CREATE_cbnz(context,
-        opnd_create_instr(skip), opnd_create_reg(SCRATCH)));
-#endif
     /* The first instruction may be an entropy label, which carries the
      * application PC of the instruction it precedes. */
     app_pc resume = instr_get_app_pc(instrlist_first_app(block));
@@ -451,26 +598,15 @@ static void charge_before(void *context, instrlist_t *block, instr_t *where)
     instrlist_insert_mov_immed_ptrsz(context, (ptr_int_t)resume, opnd_create_reg(SCRATCH),
                                      block, where, NULL, NULL);
     dr_insert_write_raw_tls(context, block, where, budget_segment, slot(RESUME), SCRATCH);
-#ifdef X86_64
     instrlist_meta_preinsert(block, where, INSTR_CREATE_jmp_ind(context,
         dr_raw_tls_opnd(context, budget_segment, slot(DISPATCH))));
-#else
-    /* Branch to SCRATCH's own entry of the exhaustion routine. */
-    dr_insert_read_raw_tls(context, block, where, budget_segment,
-                           slot(DISPATCH + SCRATCH - DR_REG_X0), SCRATCH);
-    instrlist_meta_preinsert(block, where, INSTR_CREATE_br(context, opnd_create_reg(SCRATCH)));
-#endif
     instrlist_meta_preinsert(block, where, skip);
-    /* A dead register needs no restore: the application overwrites it. A NOP
-     * keeps the instrumentation's length. */
-    if (overwrite != NULL) {
-        instrlist_meta_preinsert(block, where, INSTR_CREATE_nop(context));
-        instr_set_note(overwrite, scratch_note(LAST, SCRATCH));
-    } else
-        dr_insert_read_raw_tls(context, block, where, budget_segment, slot(SPILL), SCRATCH);
-    void *note = scratch_note(overwrite != NULL ? SPANS : HELD, SCRATCH);
+    (void)overwrite;
+    dr_insert_read_raw_tls(context, block, where, budget_segment, slot(SPILL), SCRATCH);
+    void *note = scratch_note(HELD, SCRATCH);
     for (instr_t *held = instr_get_next(saved); held != where; held = instr_get_next(held))
         instr_set_note(held, note);
+#endif
 }
 
 #ifdef X86_64
@@ -587,6 +723,13 @@ DR_EXPORT void dr_client_main(client_id_t id, int argc, const char *argv[])
     /* Both supported ISAs use a 64-bit raw TLS word. Never encode the budget
      * as an instruction immediate: the entire u32 range fits in reg_t. */
     block_budget = (reg_t)parsed_budget;
+#ifdef AARCH64
+    stolen_register = dr_get_stolen_reg();
+    for (size_t i = 0; i < candidate_count; i++) {
+        if (candidates[i] != stolen_register)
+            candidate_bits |= 1u << (candidates[i] - DR_REG_X0);
+    }
+#endif
     DR_ASSERT(drmgr_init());
     DR_ASSERT(dr_raw_tls_calloc(&budget_segment, &budget_offset, TLS_WORDS, 0));
     segment_field = drmgr_register_tls_field();
