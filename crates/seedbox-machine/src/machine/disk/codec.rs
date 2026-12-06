@@ -16,7 +16,7 @@
 // base; a private versioned encoding with exact validation is the narrowest.
 
 use super::{Sector, Store, SECTOR};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 const MAGIC: &[u8; 8] = b"SBXSTOR1";
 const ENTRY: usize = 8 + SECTOR;
@@ -61,16 +61,64 @@ impl Store {
     pub fn encode_overlays(&self) -> Vec<u8> {
         let entries = self.durable.len() + self.unflushed.len();
         let mut bytes = Vec::with_capacity(32 + entries * ENTRY);
-        bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&self.capacity.to_le_bytes());
+        self.write_overlays(&mut bytes)
+            .expect("a vector takes every write");
+        bytes
+    }
+
+    /// Write the encoding [`Store::encode_overlays`] returns. A written disk
+    /// encodes to hundreds of MB; a buffered file takes them without the
+    /// whole encoding in memory first.
+    pub fn write_overlays(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        out.write_all(MAGIC)?;
+        out.write_all(&self.capacity.to_le_bytes())?;
         for layer in [&self.durable, &self.unflushed] {
-            bytes.extend_from_slice(&(layer.len() as u64).to_le_bytes());
+            out.write_all(&(layer.len() as u64).to_le_bytes())?;
             for (sector, data) in layer {
-                bytes.extend_from_slice(&sector.to_le_bytes());
-                bytes.extend_from_slice(&data[..]);
+                out.write_all(&sector.to_le_bytes())?;
+                out.write_all(&data[..])?;
             }
         }
-        bytes
+        Ok(())
+    }
+
+    /// A copy of this store whose overlays are the unflushed layer of the
+    /// encoding in `file` and nothing else: what a boot-end loss draws on
+    /// ([`Store::crash_survivors`]). The durable entries are skipped unread,
+    /// so a disk of hundreds of MB costs its unflushed sectors only; whoever
+    /// decodes the whole encoding validates the rest.
+    pub fn unflushed_layer(
+        &self,
+        file: &mut (impl std::io::Read + std::io::Seek),
+    ) -> std::io::Result<Self> {
+        let invalid = |error: CodecError| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{error:?}"))
+        };
+        let mut head = [0; 24];
+        file.read_exact(&mut head)?;
+        let word = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("a word"));
+        if &head[..8] != MAGIC {
+            return Err(invalid(CodecError::Magic));
+        }
+        if word(8) != self.capacity {
+            return Err(invalid(CodecError::Capacity));
+        }
+        let durable = word(16);
+        if durable > self.capacity {
+            return Err(invalid(CodecError::Count));
+        }
+        let skip = i64::try_from(u128::from(durable) * ENTRY as u128)
+            .map_err(|_| invalid(CodecError::Count))?;
+        file.seek(std::io::SeekFrom::Current(skip))?;
+        // The unflushed layer, re-framed as an encoding with no durable one.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&self.capacity.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        file.read_to_end(&mut bytes)?;
+        let mut store = self.clone();
+        store.replace_overlays(&bytes).map_err(invalid)?;
+        Ok(store)
     }
 
     /// Replace both overlays with a validated encoding for this capacity.
@@ -82,7 +130,7 @@ impl Store {
         // Nothing is replaced unless the whole encoding is valid.
         let mut layers: [Vec<(u64, Sector)>; 2] = [Vec::new(), Vec::new()];
         walk(bytes, self.capacity, |layer, sector, data| {
-            layers[layer].push((sector, Arc::new(*data)));
+            layers[layer].push((sector, super::shared(data)));
         })?;
         let [durable, unflushed] = layers.map(BTreeMap::from_iter);
         (self.durable, self.unflushed) = (durable, unflushed);

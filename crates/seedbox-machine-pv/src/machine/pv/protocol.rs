@@ -174,6 +174,18 @@ pub(super) struct BootDisk {
     pub(super) base: Option<PathBuf>,
     /// Encoded overlays over that base; `None` is empty layers.
     pub(super) overlay: Option<PathBuf>,
+    /// The overlays are an ended boot's export, from before its boot-end
+    /// loss: apply this loss to them first.
+    pub(super) loss: Option<DiskLoss>,
+}
+/// A boot-end loss the client decided, for the next boot's worker to apply to
+/// the ended boot's exported overlays.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct DiskLoss {
+    /// The unflushed sectors that survived, ascending; the others were lost.
+    pub(super) survivors: Vec<u64>,
+    /// How many unflushed sectors were lost, which the worker checks.
+    pub(super) lost: u64,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Response {

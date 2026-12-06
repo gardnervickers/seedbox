@@ -238,9 +238,26 @@ struct Disk {
     base: DiskImage,
     /// A store over the base with empty overlays; clones share its base.
     empty: Store,
-    /// `Some` exactly when no worker owns the disk.
+    /// The disk between boots, once something here has needed it; `None`
+    /// while a worker owns the disk, and also while `handoff` stands for it.
     store: Option<Store>,
+    /// The ended boot's export and the loss that turns it into the disk
+    /// between boots, for the next boot's worker. `None` whenever that disk
+    /// came about otherwise.
+    handoff: Option<Handoff>,
+    /// What `handoff` stands for, once something here has asked for it.
+    decoded: std::sync::OnceLock<Store>,
 }
+/// What the next boot's worker needs to rebuild the stopped disk from the
+/// ended boot's export, so the client does not encode and write it again.
+struct Handoff {
+    /// The ended boot's overlays as its worker exported them, before the loss.
+    export: PathBuf,
+    loss: protocol::DiskLoss,
+}
+/// A loss with more survivors than this goes to the next worker as a newly
+/// encoded store instead: the list travels in the boot request.
+const HANDOFF_SURVIVORS: usize = 1 << 16;
 impl Disk {
     fn new(base: DiskImage) -> Self {
         let empty = match base.image() {
@@ -252,7 +269,42 @@ impl Disk {
             base,
             store: Some(empty.clone()),
             empty,
+            handoff: None,
+            decoded: Default::default(),
         }
+    }
+    /// The disk between boots, or `None` while a worker owns it. After a
+    /// boot end it is the ended boot's export less the loss, decoded here
+    /// only when something asks: the next boot's worker takes the export
+    /// itself, and a disk written to hundreds of MB is mostly never read here.
+    fn stopped(&self) -> Result<Option<&Store>, String> {
+        if let Some(store) = &self.store {
+            return Ok(Some(store));
+        }
+        let Some(Handoff { export, loss }) = &self.handoff else {
+            return Ok(None);
+        };
+        if self.decoded.get().is_none() {
+            let bytes = fs::read(export).map_err(|e| format!("PV disk export: {e}"))?;
+            let mut store = self.empty.clone();
+            store
+                .replace_overlays(&bytes)
+                .map_err(|e| format!("PV disk export overlays: {e:?}"))?;
+            let lost =
+                store.crash_keeping(|sector, _| loss.survivors.binary_search(&sector).is_ok());
+            if lost != loss.lost {
+                return Err("PV disk export differs from the ended boot's disk".into());
+            }
+            // Only this thread decodes: a set that lost a race keeps the other.
+            let _ = self.decoded.set(store);
+        }
+        Ok(self.decoded.get())
+    }
+    /// Forget the ended boot's export: a worker owns the disk again, or the
+    /// store was decoded to stand in its place.
+    fn forget_handoff(&mut self) -> Option<Store> {
+        self.handoff = None;
+        self.decoded.take()
     }
 }
 
@@ -701,15 +753,25 @@ impl PVMachine {
         restore: Option<PathBuf>,
     ) -> Result<(), String> {
         self.stage()?;
-        let disk = match &self.disk {
+        let disk = match &mut self.disk {
             Some(disk) => {
-                let store = disk
-                    .store
-                    .as_ref()
-                    .ok_or("PV disk still owned by a worker")?;
-                let overlay = self.directory.path().join("disk-overlay");
-                fs::write(&overlay, store.encode_overlays())
-                    .map_err(|e| format!("PV disk overlay input: {e}"))?;
+                // After a boot end the ended worker's export is on disk
+                // already: the next worker applies the loss to it. A written
+                // disk is hundreds of MB, and encoding and writing it again
+                // held every machine for that long at each reboot.
+                let (overlay, loss) = match &disk.handoff {
+                    Some(Handoff { export, loss }) => (export.clone(), Some(loss.clone())),
+                    None => {
+                        let store = disk
+                            .store
+                            .as_ref()
+                            .ok_or("PV disk still owned by a worker")?;
+                        let overlay = self.directory.path().join("disk-overlay");
+                        fs::write(&overlay, store.encode_overlays())
+                            .map_err(|e| format!("PV disk overlay input: {e}"))?;
+                        (overlay, None)
+                    }
+                };
                 Some(BootDisk {
                     sectors: disk.base.sectors(),
                     base: disk
@@ -717,6 +779,7 @@ impl PVMachine {
                         .image()
                         .map(|_| self.directory.path().join("disk-base")),
                     overlay: Some(overlay),
+                    loss,
                 })
             }
             None => None,
@@ -757,6 +820,7 @@ impl PVMachine {
         self.aux.active = Some(owner);
         self.seed = seed;
         if let Some(disk) = &mut self.disk {
+            discard(disk.forget_handoff());
             discard(disk.store.take());
         }
         Ok(())
@@ -787,7 +851,26 @@ impl PVMachine {
                 at,
             });
         }
-        let store = self.stopped_store()?;
+        let export = self.directory.path().join("disk-export");
+        let (full_state, report) = self.aux.policy.as_ref().map_or((false, false), |p| {
+            (p.settings.full_state, p.settings.boot_end_evidence)
+        });
+        // Nothing here reads the ended boot's disk unless its evidence is
+        // asked for: the loss draws on the unflushed sectors alone, and the
+        // next boot's worker takes the export. So the export stays undecoded.
+        let undecoded = native
+            && !full_state
+            && !report
+            && self
+                .disk
+                .as_ref()
+                .is_some_and(|d| d.store.is_none() && d.handoff.is_none());
+        let (store, exported) = if undecoded {
+            self.export_disk(&export)?;
+            (None, true)
+        } else {
+            self.exported_store(Some(&export))?
+        };
         if native && self.aux.faults.live() {
             // The ending boot's counts and hold progress carry to the next.
             let report = self.fault_call(protocol::FaultChange::Report)?;
@@ -798,27 +881,41 @@ impl PVMachine {
         } else {
             EvidenceDisposition::Crashed
         };
-        let capture = if native
-            && self
-                .aux
-                .policy
-                .as_ref()
-                .is_some_and(|p| p.settings.full_state)
-        {
+        let capture = if native && full_state {
             Some(self.capture_evidence(boot, disposition, store.as_ref())?)
         } else {
             None
         };
-        let report = self
-            .aux
-            .policy
-            .as_ref()
-            .is_some_and(|p| p.settings.boot_end_evidence);
         let mut lost = 0;
         let mut surviving = None;
-        if let Some(store) = store {
-            let (next, n) = evidence::lose(&store, self.aux.policy.as_ref(), boot)?;
+        if undecoded {
+            let disk = self.disk.as_mut().expect("export has disk");
+            let unflushed = fs::File::open(&export)
+                .and_then(|mut file| disk.empty.unflushed_layer(&mut file))
+                .map_err(|e| format!("PV disk export: {e}"))?;
+            let (_, n, survivors) = evidence::lose(&unflushed, self.aux.policy.as_ref(), boot)?;
             lost = n;
+            let decode = survivors.len() > HANDOFF_SURVIVORS;
+            discard(disk.forget_handoff());
+            disk.handoff = Some(Handoff {
+                export,
+                loss: protocol::DiskLoss { survivors, lost },
+            });
+            if decode {
+                // Too many survivors to send: the next boot gets the store
+                // encoded anew, as after any other boot end.
+                disk.stopped()?;
+                disk.store = disk.forget_handoff();
+            }
+        } else if let Some(store) = store {
+            let (next, n, survivors) = evidence::lose(&store, self.aux.policy.as_ref(), boot)?;
+            lost = n;
+            let handoff = (exported && survivors.len() <= HANDOFF_SURVIVORS).then_some(Handoff {
+                export,
+                loss: protocol::DiskLoss { survivors, lost },
+            });
+            // The store before the loss is as large as the disk written so far.
+            discard(Some(store));
             if report {
                 surviving = Some(evidence::disk_digest(
                     &next,
@@ -828,7 +925,10 @@ impl PVMachine {
                         .is_some_and(|p| p.settings.torn_writes),
                 )?);
             }
-            self.disk.as_mut().expect("store has disk").store = Some(next);
+            let disk = self.disk.as_mut().expect("store has disk");
+            discard(disk.forget_handoff());
+            disk.store = Some(next);
+            disk.handoff = handoff;
         }
         if let Some(worker) = self.worker.take() {
             worker.leave()?;
@@ -1205,9 +1305,9 @@ impl PVMachine {
             )?))
         } else {
             // Between boots the machine owns its disk's store.
-            let overlays = match &self.disk {
+            let overlays = match &mut self.disk {
                 Some(disk) => {
-                    let store = disk.store.as_ref().ok_or("PV disk has no owner")?;
+                    let store = disk.stopped()?.ok_or("PV disk has no owner")?;
                     Some(store.encode_overlays())
                 }
                 None => None,
@@ -1268,7 +1368,7 @@ impl PVMachine {
     /// The durable disk between boots; `None` while a worker owns it.
     #[cfg(test)]
     fn disk_store(&self) -> Option<&Store> {
-        self.disk.as_ref()?.store.as_ref()
+        self.disk.as_ref()?.stopped().expect("stopped disk")
     }
     /// Reconstruct a stopped machine from an independently owned capture.
     /// The explicit executable must implement this worker protocol on a supported

@@ -36,6 +36,8 @@ use std::{
     rc::Rc,
 };
 #[cfg(test)]
+mod disk_tests;
+#[cfg(test)]
 mod resource_tests;
 #[cfg(test)]
 mod timed_tests;
@@ -688,7 +690,11 @@ impl<B: Backend> Machine<B> {
                 self.consume_irq_update()?;
                 self.record_exit(&exit)?;
             }
-            self.complete_disk()?;
+            // A yield completes what is due itself, once it has chosen the
+            // time it advances to (`clock_event`).
+            if !yielded {
+                self.complete_disk()?;
+            }
             // Any other yield happens on every schedule; its record does not
             // hold the bound.
             if yielded && !bound {
@@ -852,13 +858,19 @@ impl<B: Backend> Machine<B> {
             }
             24 => {
                 // The run loop recorded the yield unless it was a bound yield.
+                // The guest yielded for its wake: advance to it, or to the
+                // run's horizon, before completing anything. A disk request
+                // due now is that wake, so time stays here and the guest takes
+                // its interrupt now. Completing it first would make the next
+                // wake the target, and the interrupt would come at that wake
+                // or at the horizon, wherever the run happens to end (C3).
                 if !self.state.devices.deferred() {
                     self.state.now = self
                         .wake()
                         .map_or(upto, |d| d.min(upto))
                         .max(self.state.now);
-                    self.complete_disk()?;
                 }
+                self.complete_disk()?;
             }
             32 => {
                 if value != ABI || self.state.ready {
@@ -944,7 +956,11 @@ impl<B: Backend> Machine<B> {
             .write(true)
             .create_new(true)
             .open(path)
-            .and_then(|mut file| file.write_all(&block.store().encode_overlays()))
+            .and_then(|file| {
+                let mut file = std::io::BufWriter::with_capacity(1 << 20, file);
+                block.store().write_overlays(&mut file)?;
+                file.flush()
+            })
             .map_err(|e| format!("PV disk export: {e}"))
     }
     fn disk_digest(&self, torn: bool) -> Result<String> {
@@ -998,10 +1014,23 @@ fn open_disk(disk: &BootDisk) -> Result<(Store, Store)> {
     .map_err(|e| format!("PV disk base: {e:?}"))?;
     let mut store = base.clone();
     if let Some(path) = &disk.overlay {
-        let bytes = std::fs::read(path).map_err(|e| format!("PV disk overlay read: {e}"))?;
+        // SAFETY: the client writes this file, or keeps the ended boot's
+        // export there, before it sends this boot and leaves it alone until
+        // the worker answers; the mapping ends with this function.
+        let bytes = unsafe { memory::Mapped::open(path) }
+            .map_err(|e| format!("PV disk overlay map: {e}"))?;
         store
             .replace_overlays(&bytes)
             .map_err(|e| format!("PV disk overlay: {e:?}"))?;
+        if let Some(loss) = &disk.loss {
+            // The file is the ended boot's export. The client decided what
+            // that boot's end lost; a different result is not its disk.
+            let lost =
+                store.crash_keeping(|sector, _| loss.survivors.binary_search(&sector).is_ok());
+            if lost != loss.lost {
+                return Err("PV disk overlay differs from the ended boot's disk".into());
+            }
+        }
     }
     Ok((store, base))
 }
