@@ -690,7 +690,11 @@ impl<B: Backend> Machine<B> {
                 self.consume_irq_update()?;
                 self.record_exit(&exit)?;
             }
-            self.complete_disk()?;
+            // A yield completes what is due itself, once it has chosen the
+            // time it advances to (`clock_event`).
+            if !yielded {
+                self.complete_disk()?;
+            }
             // Any other yield happens on every schedule; its record does not
             // hold the bound.
             if yielded && !bound {
@@ -854,13 +858,19 @@ impl<B: Backend> Machine<B> {
             }
             24 => {
                 // The run loop recorded the yield unless it was a bound yield.
+                // The guest yielded for its wake: advance to it, or to the
+                // run's horizon, before completing anything. A disk request
+                // due now is that wake, so time stays here and the guest takes
+                // its interrupt now. Completing it first would make the next
+                // wake the target, and the interrupt would come at that wake
+                // or at the horizon, wherever the run happens to end (C3).
                 if !self.state.devices.deferred() {
                     self.state.now = self
                         .wake()
                         .map_or(upto, |d| d.min(upto))
                         .max(self.state.now);
-                    self.complete_disk()?;
                 }
+                self.complete_disk()?;
             }
             32 => {
                 if value != ABI || self.state.ready {
