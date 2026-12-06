@@ -9,6 +9,9 @@ in pkgs.runCommand "seedbox-progress.tar" {
   passthru = { sdk = runtime; glibcSource = pkgs.glibc.src; };
   nativeBuildInputs = [ pkgs.stdenv.cc ] ++ (with pkgs.buildPackages; [ cmake ninja patchelf python3 ]);
 } ''
+  # The client's debug information would record a random build directory
+  # outside a Nix sandbox (the Mac builder).
+  export NIX_CFLAGS_COMPILE="''${NIX_CFLAGS_COMPILE-} -ffile-prefix-map=$NIX_BUILD_TOP=/build"
   mkdir bundle
   cmake -G Ninja -S ${./guest/progress} -B build \
     -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=${pkgs.stdenv.hostPlatform.parsed.cpu.name} \
