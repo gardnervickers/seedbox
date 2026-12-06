@@ -172,9 +172,9 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
             "seedbox-disk-export" => {
                 let path = PathBuf::from(arguments["path"].as_str().unwrap());
                 assert!(path.starts_with(&boot));
-                let mut body = b"SBXSTOR1".to_vec();
+                let mut body = b"SBXSTOR2".to_vec();
                 body.extend_from_slice(&sectors.unwrap().to_le_bytes());
-                body.extend_from_slice(&[0; 16]);
+                body.extend_from_slice(&[0; 32]);
                 fs::write(path, body)?;
                 json!({})
             }

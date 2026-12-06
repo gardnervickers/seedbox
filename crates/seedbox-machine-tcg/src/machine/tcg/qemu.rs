@@ -37,7 +37,7 @@ pub(super) struct DiskInput {
     pub(super) sectors: u64,
     /// Base image file; absent for a zeroed disk.
     pub(super) base: Option<PathBuf>,
-    /// SBXSTOR1 overlays for a new boot; absent when migration restores them.
+    /// SBXSTOR2 overlays for a new boot; absent when migration restores them.
     pub(super) overlay: Option<PathBuf>,
 }
 

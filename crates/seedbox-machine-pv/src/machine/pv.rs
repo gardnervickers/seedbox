@@ -767,7 +767,11 @@ impl PVMachine {
                             .as_ref()
                             .ok_or("PV disk still owned by a worker")?;
                         let overlay = self.directory.path().join("disk-overlay");
-                        fs::write(&overlay, store.encode_overlays())
+                        let mut bytes = Vec::new();
+                        store
+                            .write_overlays(&mut bytes)
+                            .expect("a vector takes every write");
+                        fs::write(&overlay, bytes)
                             .map_err(|e| format!("PV disk overlay input: {e}"))?;
                         (overlay, None)
                     }

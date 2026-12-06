@@ -56,7 +56,6 @@ static ZERO: std::sync::LazyLock<Sector> = std::sync::LazyLock::new(|| Arc::new(
 
 /// Whether `sector` is the shared all-zero sector. A zero sector some other
 /// way is not, so this only ever spares work.
-#[cfg(not(seedbox_disk_abi))]
 fn shared_zero(sector: &Sector) -> bool {
     Arc::ptr_eq(sector, &ZERO)
 }

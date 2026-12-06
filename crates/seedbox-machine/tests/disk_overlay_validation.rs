@@ -63,10 +63,11 @@ fn counted<T>(f: impl FnOnce() -> T) -> (T, [usize; 4]) {
 }
 const ENTRY: usize = 8 + SECTOR;
 fn wire(capacity: u64, durable: &[u64], unflushed: &[u64]) -> Vec<u8> {
-    let mut bytes = b"SBXSTOR1".to_vec();
+    let mut bytes = b"SBXSTOR2".to_vec();
     bytes.extend(capacity.to_le_bytes());
     for layer in [durable, unflushed] {
         bytes.extend((layer.len() as u64).to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
         for sector in layer {
             bytes.extend(sector.to_le_bytes());
             bytes.extend([5; SECTOR]);
@@ -121,7 +122,7 @@ fn malformed_matrix_and_every_prefix_have_exact_error_parity_without_allocations
     let valid = fixture().encode_overlays();
     check(&valid, 4, Some(Ok(())));
     let mut magic = valid.clone();
-    magic[..8].copy_from_slice(b"SBXSTOR2");
+    magic[..8].copy_from_slice(b"SBXSTOR9");
     let mut trailing = valid.clone();
     trailing.push(0);
     let mut cases = vec![
@@ -144,7 +145,7 @@ fn malformed_matrix_and_every_prefix_have_exact_error_parity_without_allocations
         bytes[16..24].copy_from_slice(&count.to_le_bytes());
         cases.push((bytes, Count));
         let mut bytes = wire(4, &[], &[0]);
-        bytes[24..32].copy_from_slice(&count.to_le_bytes());
+        bytes[32..40].copy_from_slice(&count.to_le_bytes());
         cases.push((bytes, Count));
     }
     let mut mismatched = wire(5, &[u64::MAX], &[]);
@@ -153,10 +154,12 @@ fn malformed_matrix_and_every_prefix_have_exact_error_parity_without_allocations
     for (bytes, error) in cases {
         check(&bytes, 4, Some(Err(error)));
     }
-    // The frozen codec checks count against remaining/520 before reading data.
-    let durable_end = 24 + 2 * ENTRY;
+    // The codec checks a layer's counts against the remaining input before
+    // reading its sectors. The fixture's durable layer is one zero sector and
+    // one entry.
+    let durable_end = 32 + 8 + ENTRY;
     for end in 0..valid.len() {
-        let error = if (24..durable_end).contains(&end) || end >= durable_end + 8 {
+        let error = if (32..durable_end).contains(&end) || end >= durable_end + 16 {
             Count
         } else {
             Truncated
@@ -216,7 +219,7 @@ fn shared_sectors_zero_data_base_ownership_and_huge_capacities() {
     assert_eq!(data, [1; SECTOR], "shared sector retains its durable value");
     for capacity in [1, u64::MAX / SECTOR as u64 + 1, u64::MAX] {
         let empty = Store::zeroed(capacity).unwrap().encode_overlays();
-        assert_eq!(empty.len(), 32);
+        assert_eq!(empty.len(), 48);
         check(&empty, capacity, Some(Ok(())));
         for end in 0..empty.len() {
             check(&empty[..end], capacity, Some(Err(CodecError::Truncated)));
