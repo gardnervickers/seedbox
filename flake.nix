@@ -81,6 +81,8 @@
           machinePv = rec {
             arm = pkgs.stdenv.hostPlatform.isAarch64;
             kernel = import ./crates/seedbox-machine/pv-kernel.nix { inherit pkgs; };
+            # Host-side inspection only: never part of the guest assets.
+            kernelDebug = import ./crates/seedbox-machine/pv-kernel.nix { inherit pkgs; debug = true; };
             progress = import ./crates/seedbox-machine/progress.nix { inherit pkgs; };
             guest = (import ./crates/seedbox-machine/guest.nix {
               inherit pkgs;
@@ -115,6 +117,9 @@
           # seedbox-machine's own native PV guest inputs, for this host's architecture.
           machinePvAssets = machinePv.assets;
           machinePvTestFixtures = machinePv.testFixtures;
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isAarch64 {
+          # The shipped PV kernel's vmlinux with DWARF, for tools/guest-inspect.
+          machinePvKernelDebug = machinePv.kernelDebug;
         }
         );
     };
