@@ -11,6 +11,9 @@ pub struct Bench {
     pub program: &'static str,
     pub args: &'static [&'static str],
     pub env: &'static [(&'static str, &'static str)],
+    /// Operations in the work window (start-up benches), so a report can
+    /// give time per operation; 0 when the bench has no unit.
+    pub ops: u64,
 }
 
 use Tier::{C, J, P};
@@ -18,7 +21,20 @@ const CP: &[Tier] = &[C, P];
 
 macro_rules! bench {
     ($name:literal, $tiers:expr, $program:literal, [$($arg:literal),*] $(, $k:literal = $v:literal)*) => {
-        Bench { name: $name, tiers: $tiers, program: $program, args: &[$($arg),*], env: &[$(($k, $v)),*] }
+        Bench { name: $name, tiers: $tiers, program: $program, args: &[$($arg),*], env: &[$(($k, $v)),*], ops: 0 }
+    };
+}
+/// A start-up bench: `gpb MODE N` runs 10 N operations.
+macro_rules! startup {
+    ($name:literal, $mode:literal, $n:literal $(, $k:literal = $v:literal)*) => {
+        Bench {
+            name: $name,
+            tiers: CP,
+            program: "gpb",
+            args: &[$mode, stringify!($n)],
+            env: &[$(($k, $v)),*],
+            ops: $n * 10,
+        }
     };
 }
 
@@ -32,16 +48,30 @@ pub const BENCHES: &[Bench] = &[
     bench!("ret-walk", CP, "ret", ["walk", "300000"]),
     // Indirect calls through one dispatch site (row 2).
     bench!("indirect", CP, "gpb", ["indirect", "400"]),
-    // Start-up (row 9): 300 spawns of a static C no-op and of a static Go hello.
-    bench!("exec", CP, "gpb", ["exec", "30"], "GPB_TRUE" = "/bench/nop"),
-    bench!(
+    // Start-up (row 9): spawns of a static C no-op, a static Go hello, a
+    // glibc-linked no-op (the loader under DR) and `sh -c true` (dash, the
+    // usual entrypoint shape); fork + exit + wait from a small parent and from
+    // one with 256 MiB touched (page-table copy). `native` gives each one's
+    // time without DR.
+    startup!("exec", "exec", 30, "GPB_TRUE" = "/bench/nop"),
+    startup!(
         "exec-go",
-        CP,
-        "gpb",
-        ["exec", "30"],
+        "exec",
+        30,
         "GPB_TRUE" = "/bench/go-work",
         "GPB_ARG" = "0"
     ),
+    startup!("exec-dyn", "exec", 30, "GPB_TRUE" = "/bench/nop-dyn"),
+    startup!(
+        "exec-sh",
+        "exec",
+        10,
+        "GPB_TRUE" = "/bench/sh",
+        "GPB_ARG" = "-c",
+        "GPB_ARG2" = "true"
+    ),
+    startup!("fork", "fork", 100),
+    startup!("fork-rss", "fork", 10, "GPB_RSS_MB" = "256"),
     // Flush (row 7): one IC IVAU flush, empty or live, with peers parked in futex waits.
     bench!(
         "flush-empty-0",
@@ -129,6 +159,14 @@ mod tests {
         assert_eq!(names.len(), BENCHES.len());
         assert!(BENCHES.iter().all(|b| !b.tiers.is_empty()));
         assert!(find("fib").is_ok() && find("nope").is_err());
+    }
+
+    #[test]
+    fn startup_benches_count_ten_operations_per_unit() {
+        let exec = find("exec-sh").unwrap();
+        assert_eq!((exec.args, exec.ops), (&["exec", "10"][..], 100));
+        assert_eq!(find("fork").unwrap().ops, 1000);
+        assert_eq!(find("fib").unwrap().ops, 0);
     }
 
     #[test]

@@ -2,8 +2,10 @@
  *
  * seedbox-bench fixture, imported from the sv-perf-loop campaign's gpb (the
  * fixture behind the per-site IBL result: fib, indirect). Changes on import:
- * the work-window markers of window.h around each mode's work, and GPB_ARG,
- * one argument for the program `exec` spawns (`exec-go` spawns `go-work 0`).
+ * the work-window markers of window.h around each mode's work, GPB_ARG and
+ * GPB_ARG2, up to two arguments for the program `exec` spawns (`exec-go`
+ * spawns `go-work 0`, `exec-sh` spawns `sh -c true`), and GPB_RSS_MB, memory
+ * the process touches before the window (`fork-rss` forks a large parent).
  *
  * Usage: gpb MODE N [MODE N ...]
  * Each MODE runs N units of fixed work and prints one line:
@@ -318,7 +320,8 @@ static uint64_t m_malloc(uint64_t n) {
 /* --- process spawn: posix_spawn /bin/true and wait --- */
 static uint64_t m_exec(uint64_t n) {
     const char *prog = getenv("GPB_TRUE") ? getenv("GPB_TRUE") : "/bin/true";
-    char *argv[] = {(char *)prog, getenv("GPB_ARG"), NULL};
+    char *arg = getenv("GPB_ARG");
+    char *argv[] = {(char *)prog, arg, arg ? getenv("GPB_ARG2") : NULL, NULL};
     uint64_t acc = 0;
     for (uint64_t i = 0; i < n * 10ull; i++) {
         pid_t pid;
@@ -358,6 +361,14 @@ int main(int argc, char **argv) {
         return 2;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
+    /* Resident memory for every mode, touched before any window (fork-rss). */
+    if (getenv("GPB_RSS_MB")) {
+        size_t bytes = strtoull(getenv("GPB_RSS_MB"), NULL, 10) << 20;
+        char *rss = malloc(bytes);
+        if (!rss) { perror("malloc"); return 1; }
+        for (size_t i = 0; i < bytes; i += 4096) rss[i] = (char)i;
+        sink = (uint64_t)(uintptr_t)rss;
+    }
     for (int a = 1; a + 1 < argc; a += 2) {
         const struct mode *m = NULL;
         for (size_t i = 0; i < sizeof modes / sizeof *modes; i++)

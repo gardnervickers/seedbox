@@ -19,6 +19,8 @@ pub struct Colima {
     options: Vec<String>,
     fixtures: PathBuf,
     pub cpu: String,
+    /// Run the fixture without drrun (the `native` command's baseline).
+    pub native: bool,
 }
 
 impl Colima {
@@ -50,6 +52,7 @@ impl Colima {
             options,
             fixtures: fixtures.to_owned(),
             cpu: "1".into(),
+            native: false,
         })
     }
 
@@ -73,6 +76,12 @@ impl Colima {
         .arg(format!("{}:/bench:ro", self.fixtures.display()));
         for (k, v) in bench.env {
             c.arg("-e").arg(format!("{k}={v}"));
+        }
+        if self.native {
+            let program = format!("/bench/{}", bench.program);
+            c.args(["--entrypoint", &program, &self.image])
+                .args(bench.args);
+            return c;
         }
         c.args(["--entrypoint", "/seedbox/progress/bin64/drrun", &self.image])
             .args(["-opt_speed", "-disable_traces"])

@@ -419,7 +419,10 @@ J hold `~/seedbox-campaigns/locks/macsuite` for one block of one bench at a
 time. Timing never enters tests: fixtures are measurement-only programs in
 `bench/fixtures` (flake output `benchFixtures`), and the crate's tests check
 statistics, scheduling and the gate. `seedbox-bench guard g1` runs the budget-1
-exclusive-update guard at budgets 1, 97 and 10,000.
+exclusive-update guard at budgets 1, 97 and 10,000. `seedbox-bench native`
+alternates launches with and without the translator (C: the fixture as the
+container entrypoint; P: the same boot archive with no prefix) and reports
+time per operation of the start-up benches and their ratio to native.
 
 ```sh
 seedbox-bench ab --tier p --a A.json --b B.json --subject progress.tar \

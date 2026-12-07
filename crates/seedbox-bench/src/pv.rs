@@ -97,13 +97,28 @@ impl Pv {
     /// `extra` are the variant's translator options plus any attribution
     /// options (an attribution launch is never part of a timed pair).
     pub fn new(variant: &Variant, extra: &[String], fixtures: &Path) -> Result<Self, String> {
+        Self::with_mode(variant, extra, fixtures, false)
+    }
+
+    /// The same machine with the application run natively: no translator
+    /// prefix, the runtime still in the filesystem, so boot is unchanged.
+    pub fn native(variant: &Variant, fixtures: &Path) -> Result<Self, String> {
+        Self::with_mode(variant, &[], fixtures, true)
+    }
+
+    fn with_mode(
+        variant: &Variant,
+        extra: &[String],
+        fixtures: &Path,
+        native: bool,
+    ) -> Result<Self, String> {
         let worker = variant.require(&variant.worker, "worker")?;
         let dir = variant.require(&variant.pv_assets, "pv-assets")?;
         let budget = std::num::NonZeroU32::new(variant.budget).ok_or("budget must be positive")?;
         let factory = Factory::new(worker, dir, variant.epoch)
             .map_err(|e| format!("variant {}: {e}", variant.name))?
             .with_progress_budget(budget);
-        let custom = if extra.is_empty() {
+        let custom = if extra.is_empty() && !native {
             None
         } else {
             let read = |name| assets::read(dir, name).map_err(|e| e.to_string());
@@ -121,8 +136,13 @@ impl Pv {
                 },
                 runtime,
                 formatter: std::fs::read(dir.join("mke2fs")).ok(),
-                prefix: prefix(variant.budget, extra),
-                checked: false,
+                prefix: if native {
+                    Vec::new()
+                } else {
+                    prefix(variant.budget, extra)
+                },
+                // A native launch has no prefix to compare with Factory's.
+                checked: native,
             })
         };
         Ok(Self {

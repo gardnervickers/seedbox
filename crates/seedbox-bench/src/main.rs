@@ -121,6 +121,25 @@ enum Command {
         #[command(flatten)]
         inputs: Inputs,
     },
+    /// Each bench with and without the translator, alternating launches:
+    /// medians per operation and the ratio to native (C and P).
+    Native {
+        #[arg(long)]
+        a: PathBuf,
+        #[arg(long, value_enum)]
+        tier: TierArg,
+        #[arg(long, value_delimiter = ',', required = true)]
+        bench: Vec<String>,
+        /// Launch pairs per bench, after one discarded warm-up pair.
+        #[arg(long, default_value_t = 5)]
+        pairs: usize,
+        /// Output directory: `launches.jsonl` (appended, one line per
+        /// launch) and the C runtime cache, which Colima must be able to mount.
+        #[arg(long)]
+        out: PathBuf,
+        #[command(flatten)]
+        inputs: Inputs,
+    },
     /// Correctness guards. g1: an exclusive update succeeds at budget 1 with threads.
     Guard {
         name: String,
@@ -146,12 +165,26 @@ impl Adapter {
         inputs: &Inputs,
         scratch: &std::path::Path,
     ) -> Result<Self, String> {
+        Self::with_mode(tier, v, extra, inputs, scratch, false)
+    }
+    fn with_mode(
+        tier: Tier,
+        v: &Variant,
+        extra: &[String],
+        inputs: &Inputs,
+        scratch: &std::path::Path,
+        native: bool,
+    ) -> Result<Self, String> {
         Ok(match tier {
             Tier::C => {
                 let mut c = colima::Colima::new(v, extra, &abs(&inputs.fixtures)?, scratch)?;
                 c.cpu = inputs.cpu.clone();
+                c.native = native;
                 Adapter::C(c)
             }
+            #[cfg(seedbox_bench_pv)]
+            Tier::P if native => Adapter::P(Box::new(pv::Pv::native(v, &abs(&inputs.fixtures)?)?)),
+            Tier::J if native => return Err("the J tier has no native run".into()),
             #[cfg(seedbox_bench_pv)]
             Tier::P => {
                 let mut options = v.translator_options.clone();
@@ -313,7 +346,120 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Guard { name, a, inputs } => guard(&name, &Variant::load(&a)?, &inputs),
+        Command::Native {
+            a,
+            tier,
+            bench,
+            pairs,
+            out,
+            inputs,
+        } => native(
+            &Variant::load(&a)?,
+            tier.into(),
+            &bench,
+            pairs,
+            out,
+            &inputs,
+        ),
     }
+}
+
+/// `native`: per bench, a warm-up pair and then `pairs` pairs of one native
+/// and one translated launch (order alternating), with the lock held per pair.
+/// Prints one Markdown row per bench: medians per operation and the ratio.
+fn native(
+    v: &Variant,
+    tier: Tier,
+    benches: &[String],
+    pairs: usize,
+    out: PathBuf,
+    inputs: &Inputs,
+) -> Result<ExitCode, String> {
+    use std::io::Write;
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let scratch = abs(&out)?;
+    let path = scratch.join("launches.jsonl");
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut native = Adapter::with_mode(tier, v, &[], inputs, &scratch, true)?;
+    let mut translated = Adapter::new(tier, v, &[], inputs, &scratch)?;
+    println!(
+        "| {} ({:?}) | ops | native µs/op | DR µs/op | × native | DR sim µs/op | pairs |",
+        v.name, tier
+    );
+    println!("|---|---|---|---|---|---|---|");
+    for name in benches {
+        let b = bench::find(name)?;
+        let ops = b.ops.max(1) as f64;
+        let (mut n, mut d, mut sim) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..=pairs {
+            let lock = Lock::take(&inputs.lock, tier);
+            let mut run = |native_first: bool| -> Result<_, String> {
+                let first = if native_first {
+                    &mut native
+                } else {
+                    &mut translated
+                };
+                let a = first.launch(b)?.0;
+                let second = if native_first {
+                    &mut translated
+                } else {
+                    &mut native
+                };
+                let c = second.launch(b)?.0;
+                Ok(if native_first { (a, c) } else { (c, a) })
+            };
+            let (mn, md) = run(i % 2 == 0)?;
+            drop(lock);
+            if mn.check != md.check {
+                return Err(format!(
+                    "{name}: native check {} differs from translated {}",
+                    mn.check, md.check
+                ));
+            }
+            for (mode, m) in [("native", &mn), ("dr", &md)] {
+                let line = serde_json::json!({
+                    "variant": v.name, "tier": format!("{tier:?}"), "bench": name,
+                    "mode": mode, "warmup": i == 0, "ops": b.ops, "measure": m,
+                });
+                writeln!(log, "{line}").map_err(|e| e.to_string())?;
+            }
+            if i > 0 {
+                n.push(mn.value_ns as f64 / ops / 1e3);
+                d.push(md.value_ns as f64 / ops / 1e3);
+                if let Some(s) = md.sim_ns.or(md.fixture_ns.filter(|_| tier == Tier::P)) {
+                    sim.push(s as f64 / ops / 1e3);
+                }
+            }
+        }
+        let median = |v: &mut Vec<f64>| -> f64 {
+            if v.is_empty() {
+                return f64::NAN;
+            }
+            v.sort_by(|a, b| a.total_cmp(b));
+            let k = v.len();
+            if k % 2 == 1 {
+                v[k / 2]
+            } else {
+                (v[k / 2 - 1] + v[k / 2]) / 2.0
+            }
+        };
+        let (mn, md, ms) = (median(&mut n), median(&mut d), median(&mut sim));
+        println!(
+            "| {name} | {} | {mn:.1} | {md:.1} | {:.1} | {} | {pairs} |",
+            b.ops,
+            md / mn,
+            if ms.is_nan() {
+                "–".into()
+            } else {
+                format!("{ms:.1}")
+            }
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn identity(v: &Variant, tier: Tier) -> Result<std::collections::BTreeMap<String, String>, String> {
@@ -355,6 +501,7 @@ fn guard(name: &str, v: &Variant, inputs: &Inputs) -> Result<ExitCode, String> {
             program: "g1-exclusive",
             args: &[],
             env: &[],
+            ops: 0,
         };
         let mut failed = false;
         for budget in [1, 97, 10_000] {
