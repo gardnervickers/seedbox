@@ -64,6 +64,14 @@ impl Header {
             .map(|_| ())
             .map_err(|_| CodecError::Invalid("native header layout, architecture or devices"))
     }
+    /// The guest physical RAM segments, `(base, length)` in the order the
+    /// image stores them, and the vCPU's registers.
+    #[cfg(target_arch = "aarch64")]
+    pub(in crate::machine::pv) fn guest(
+        &self,
+    ) -> Result<(&[(u64, u64)], crate::machine::pv::vmcore::Cpu)> {
+        Ok((&self.0.segments, self.0.architecture.cpu()?))
+    }
     pub(in crate::machine::pv) fn json_len(&self) -> std::result::Result<usize, CodecError> {
         json_len(&self.0)
     }

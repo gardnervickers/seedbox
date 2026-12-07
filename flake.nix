@@ -109,6 +109,8 @@
           machineTcgTestFixtures = machineTcg.testFixtures;
           # These executables run INSIDE the configured Linux guest. TCG always
           # needs x86-64, including when its QEMU host is AArch64.
+          # Host-side guest kernel analyzer for tools/guest-inspect.
+          drgn = import ./tools/guest-inspect/drgn.nix { inherit pkgs; };
           machineGuestFormatter = (import ./nix/filesystem-tools.nix { inherit pkgs; }).filesystemTools.bin;
           machineGuestFormatterX86 = (import ./nix/filesystem-tools.nix {
             pkgs = if pkgs.stdenv.hostPlatform.isx86_64 then pkgs else pkgs.pkgsCross.gnu64;

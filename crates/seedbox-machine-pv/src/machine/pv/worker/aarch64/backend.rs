@@ -123,6 +123,28 @@ impl seedbox_machine::snapshot::Record for Architecture {
 }
 
 impl Architecture {
+    /// The captured registers as a core file records them. The HVF core
+    /// inventory is x0..x30, PC, FPCR, FPSR, CPSR; SP_EL0 and SP_EL1 are
+    /// system registers.
+    pub(in crate::machine::pv) fn cpu(&self) -> Result<crate::machine::pv::vmcore::Cpu> {
+        let system = |register: u16| {
+            self.system
+                .get(&register)
+                .copied()
+                .ok_or_else(|| format!("PV snapshot lacks system register {register:#x}"))
+        };
+        if self.core.len() != 35 {
+            return Err("PV snapshot HVF register shape".into());
+        }
+        Ok(crate::machine::pv::vmcore::Cpu {
+            x: self.core[..31].try_into().expect("31 general registers"),
+            pc: self.core[31],
+            pstate: self.core[34],
+            sp_el0: system(0xc208)?,
+            sp_el1: system(0xe208)?,
+            tcr_el1: system(0xc102)?,
+        })
+    }
     pub(in super::super) fn validate_snapshot(&self) -> Result<()> {
         if self.core.len() != 35
             || self.simd.len() != 32
