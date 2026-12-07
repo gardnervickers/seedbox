@@ -82,6 +82,8 @@ if [ -x "$F/bin/unix-exit_during_clone" ]; then
         done >> "$h/proc.txt"
         sudo timeout -s KILL 120 gdb -p $q -batch -ex 'info threads' -ex 'thread apply all bt 30' > "$h/gdb-$q.txt" 2>&1
         sudo cat /proc/$q/task/*/stack > "$h/kstack-$q.txt" 2>&1
+        sudo cat /proc/$q/maps > "$h/maps-$q.txt" 2>&1
+        sudo timeout -s KILL 180 gcore -o "$h/core" $q > /dev/null 2>&1 && sudo chmod a+r "$h"/core.* 2>/dev/null
       done
       pkill -KILL -P $p 2>/dev/null; kill -KILL $p 2>/dev/null; wait $p 2>/dev/null
       echo hang >> "$OUT/edc.results"
