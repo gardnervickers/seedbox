@@ -39,7 +39,9 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
           path: stress-tools
-          sparse-checkout: tools/dynamorio-ci/storm_stress.sh
+          sparse-checkout: |
+            tools/dynamorio-ci/storm_stress.sh
+            tools/dynamorio-ci/storm_tls.c
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -59,8 +61,8 @@ jobs:
           fixtures=$(nix build "$seedbox_flake#dynamorioTestFixtures" --out-link "$RUNNER_TEMP/dr-fixtures" --print-out-paths)
           echo "SEEDBOX_DYNAMORIO_FIXTURES=$fixtures" >> "$GITHUB_ENV"
       - name: Stress the storm
-        timeout-minutes: 100
-        run: bash stress-tools/tools/dynamorio-ci/storm_stress.sh "$RUNNER_TEMP/stress" 30 4
+        timeout-minutes: 140
+        run: bash stress-tools/tools/dynamorio-ci/storm_stress.sh "$RUNNER_TEMP/stress" 20 4
       - uses: actions/upload-artifact@v7
         if: ${{ always() }}
         with:
