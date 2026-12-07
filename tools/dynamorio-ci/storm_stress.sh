@@ -77,7 +77,7 @@ done
 # 0 in 200 in 47768746811.  Repeat it for EDC_MINUTES on LANES lanes; on a hang
 # (alive after 120 s) record every thread's state, backtraces, maps and (for the
 # first 3) a core.
-EDC_MINUTES=${EDC_MINUTES:-10}
+EDC_MINUTES=${EDC_MINUTES:-5}
 if [ -x "$F/bin/unix-exit_during_clone" ]; then
   command -v gdb >/dev/null || sudo apt-get install -y -qq gdb >/dev/null 2>&1 || true
   edc_end=$(( $(date +%s) + EDC_MINUTES * 60 ))
@@ -117,6 +117,35 @@ if [ -x "$F/bin/unix-exit_during_clone" ]; then
 fi
 run_option plain
 run_option disable_traces -disable_traces
+# The ARM64 storm_tls hang: a signal at an exit stub's "br x1" after its "ldr x1"
+# left the IBL hit to run the next fragment's blocking inline read with the signal
+# queued.  stub_branch_signal returns into a read over and over while another
+# thread interrupts every read; a held signal blocks it (alive after 30 s).
+SBS_MINUTES=${SBS_MINUTES:-10}
+if gcc -O2 -g -o "$OUT/stub_branch_signal" stress-tools/tools/dynamorio-ci/stub_branch_signal.c -lpthread; then
+  for opt in "" -disable_traces; do
+    tag=sbs${opt:+-dt}; end=$(( $(date +%s) + SBS_MINUTES * 60 ))
+    sbs_lane() {
+      while [ "$(date +%s)" -lt "$end" ]; do
+        local d; d=$(mktemp -d)
+        ( cd "$d" && exec env -i DYNAMORIO_CONFIGDIR="$d" "$F/runtime/bin64/drrun" \
+            -use_dll "$F/runtime/lib64/release/libdynamorio.so" $opt -- "$OUT/stub_branch_signal" 200000 ) \
+          > /dev/null 2>&1 &
+        local p=$! t=0
+        while kill -0 $p 2>/dev/null && [ $t -lt 300 ]; do sleep 0.1; t=$((t+1)); done
+        if kill -0 $p 2>/dev/null; then
+          kill -KILL $p 2>/dev/null; wait $p 2>/dev/null; echo hang >> "$OUT/$tag.results"
+        else
+          wait $p; echo "rc=$?" >> "$OUT/$tag.results"
+        fi
+        rm -rf "$d"
+      done
+    }
+    for l in $(seq 1 "$LANES"); do sbs_lane & done
+    wait
+    echo "$tag: $(sort "$OUT/$tag.results" | uniq -c | tr '\n' ' ')" | tee -a "$OUT/summary.txt"
+  done
+fi
 # The x86-64 "lost N000" (a whole round's h_t1 sees my_waiter < 0): the same storm
 # with diagnostics (storm_tls.c), built here against this checkout's headers.
 S=src/vendor/dynamorio/seedbox-tests/dynamorio/unix/signal_models

@@ -1,9 +1,8 @@
 name: DynamoRIO integration
 
-# TEMPORARY branch-only workflow: storm and exit_during_clone stress for the
-# storm-lost investigation.  base = 10ebb1de (previous pin, which hung
-# exit_during_clone on x86-64), fix = the os_vfork_post pin; both
-# architectures; plain-release storm options [] and [-disable_traces].
+# TEMPORARY branch-only workflow (storm-lost): base = 94666ee6 (os_vfork_post
+# pin), fix = the AArch64 exit-stub branch pin; both architectures.  Storm,
+# storm_tls (the ARM64 reproducer), stub_branch_signal and exit_during_clone.
 on:
   workflow_dispatch:
 
@@ -28,9 +27,9 @@ jobs:
           - arch: ARM64
             runner: ubuntu-24.04-arm
           - dr: base
-            ref: 10ebb1de11ace3955d0e60be27a3bdfe3a637595
-          - dr: fix
             ref: 94666ee65e7b55357b09bb9baf58b30f6e7447c4
+          - dr: fix
+            ref: b3fcab2cd33eb6d25e223bf96fdaf5dd1e21f07a
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 200
     steps:
@@ -42,6 +41,7 @@ jobs:
           sparse-checkout: |
             tools/dynamorio-ci/storm_stress.sh
             tools/dynamorio-ci/storm_tls.c
+            tools/dynamorio-ci/stub_branch_signal.c
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -61,7 +61,7 @@ jobs:
           fixtures=$(nix build "$seedbox_flake#dynamorioTestFixtures" --out-link "$RUNNER_TEMP/dr-fixtures" --print-out-paths)
           echo "SEEDBOX_DYNAMORIO_FIXTURES=$fixtures" >> "$GITHUB_ENV"
       - name: Stress the storm
-        timeout-minutes: 140
+        timeout-minutes: 150
         run: bash stress-tools/tools/dynamorio-ci/storm_stress.sh "$RUNNER_TEMP/stress" 20 4
       - uses: actions/upload-artifact@v7
         if: ${{ always() }}
