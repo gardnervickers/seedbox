@@ -49,6 +49,10 @@ mod retained;
 mod shm;
 #[cfg(feature = "transport-bench")]
 pub use shm::bench::run as benchmark_transport;
+#[cfg(target_arch = "aarch64")]
+mod vmcore;
+#[cfg(target_arch = "aarch64")]
+pub use vmcore::{CoreInfo, Kernel};
 mod wire;
 mod worker;
 use client::Occupant;

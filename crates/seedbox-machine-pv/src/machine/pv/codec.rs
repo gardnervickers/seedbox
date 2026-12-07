@@ -250,6 +250,40 @@ impl<'a> Parts<'a> {
         Ok(())
     }
 }
+#[cfg(target_arch = "aarch64")]
+impl Snapshot {
+    /// Give `inspect` the live boot's kernel Image, RAM and vCPU registers,
+    /// borrowed from one whole capture.
+    pub(super) fn with_guest<T>(
+        &self,
+        inspect: impl FnOnce(vmcore::Guest<'_>) -> std::result::Result<T, String>,
+    ) -> std::result::Result<T, String> {
+        let whole = self.image()?;
+        let parts = Parts::new(self, &whole).map_err(|e| format!("PV snapshot: {e}"))?;
+        let header = parts
+            .native
+            .as_ref()
+            .ok_or("PV snapshot is between boots: no guest to inspect")?;
+        let (segments, cpu) = header.guest()?;
+        // The image holds the PV page, then each RAM segment in order.
+        let mut rest = &parts.ram[PAGE as usize..];
+        let mut ram = Vec::new();
+        for &(base, length) in segments {
+            let length = usize::try_from(length).map_err(|_| "PV RAM segment length")?;
+            if rest.len() < length {
+                return Err("PV snapshot RAM is shorter than its segments".into());
+            }
+            let (bytes, tail) = rest.split_at(length);
+            ram.push((base, bytes));
+            rest = tail;
+        }
+        inspect(vmcore::Guest {
+            kernel: parts.kernel,
+            ram,
+            cpu,
+        })
+    }
+}
 impl Snapshot {
     /// Stream a complete, versioned, source-independent PV capture, including
     /// exact boot inputs, native state, immutable disk base and both disk layers.

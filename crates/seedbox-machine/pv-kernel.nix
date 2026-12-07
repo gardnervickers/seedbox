@@ -1,6 +1,12 @@
 # Import with native Linux packages for the guest architecture (aarch64 or
 # x86_64), or aarch64 pkgsCross on Linux. The recipe follows the target platform.
-{ pkgs }:
+#
+# With `debug = true` (aarch64 only) the result is instead a vmlinux with DWARF
+# for host-side inspection of the shipped kernel. It compiles the same source
+# and config with -g and then checks, before it is accepted, that its loaded
+# image is the shipped Image byte for byte; see guest/kernel/debug/identity.py.
+# The shipped derivation is unchanged by this option.
+{ pkgs, debug ? false }:
 let
   source = builtins.fromJSON (builtins.readFile ./guest/kernel/source.json);
   archive = pkgs.fetchurl {
@@ -13,17 +19,41 @@ let
     if platform.isAarch64 then ./guest/kernel/arm64
     else if platform.isx86_64 then ./guest/kernel/x86_64
     else throw "seedbox-machine PV kernel supports aarch64 and x86_64 guests";
-in pkgs.runCommand "seedbox-machine-pv-kernel-${source.version}" {
-  nativeBuildInputs = [ pkgs.stdenv.cc ] ++ (with pkgs.buildPackages; [
-    python3 gnumake bc bison flex perl xz util-linux
-  ]) ++ pkgs.lib.optionals platform.isx86_64 (with pkgs.buildPackages; [
-    # objtool links libelf on x86.
-    pkg-config elfutils.dev openssl.dev
-  ]);
-  CROSS_COMPILE = prefix;
-  HOST_CC = "${pkgs.buildPackages.stdenv.cc}/bin/cc";
-  HOST_CXX = "${pkgs.buildPackages.stdenv.cc}/bin/c++";
-  TARGET_OBJDUMP = "${pkgs.stdenv.cc.bintools}/bin/${prefix}objdump";
-} ''
-  bash ${inputs}/build.sh ${archive} ${inputs} "$out"
+  attributes = {
+    nativeBuildInputs = [ pkgs.stdenv.cc ] ++ (with pkgs.buildPackages; [
+      python3 gnumake bc bison flex perl xz util-linux
+    ]) ++ pkgs.lib.optionals platform.isx86_64 (with pkgs.buildPackages; [
+      # objtool links libelf on x86.
+      pkg-config elfutils.dev openssl.dev
+    ]);
+    CROSS_COMPILE = prefix;
+    HOST_CC = "${pkgs.buildPackages.stdenv.cc}/bin/cc";
+    HOST_CXX = "${pkgs.buildPackages.stdenv.cc}/bin/c++";
+    TARGET_OBJDUMP = "${pkgs.stdenv.cc.bintools}/bin/${prefix}objdump";
+  };
+  kernel = pkgs.runCommand "seedbox-machine-pv-kernel-${source.version}" attributes ''
+    bash ${inputs}/build.sh ${archive} ${inputs} "$out"
+  '';
+in
+if !debug then kernel
+else if !platform.isAarch64 then throw "the debug PV kernel is built for aarch64 guests only"
+else pkgs.runCommand "seedbox-machine-pv-kernel-debug-${source.version}" (attributes // {
+  TARGET_OBJCOPY = "${pkgs.stdenv.cc.bintools}/bin/${prefix}objcopy";
+}) ''
+  # stdenv links with -rpath $out/lib, which the vDSO (embedded in the
+  # kernel) records, so link with the shipped derivation's output path.
+  for flags in ''${!NIX_LDFLAGS@}; do export "$flags=''${!flags//$out/${kernel}}"; done
+  # Kbuild appends KCFLAGS to every C compilation. GCC's -g does not change
+  # generated code; the identity check below holds it to that. Source paths
+  # in the debug information start at /build, not the random build directory.
+  export KCFLAGS="-g -fdebug-prefix-map=$PWD=/build"
+  bash ${inputs}/build.sh ${archive} ${inputs} image
+  mkdir "$out"
+  python3 ${./guest/kernel/debug/identity.py} \
+    --shipped ${kernel}/kernel --shipped-map ${kernel}/System.map \
+    --built image/kernel --built-map image/System.map \
+    --vmlinux build/vmlinux --objcopy "$TARGET_OBJCOPY" \
+    --output "$out/vmlinux" | tee "$out/identity.txt"
+  cp ${kernel}/System.map ${kernel}/kernel.config "$out/"
+  cp ${kernel}/kernel "$out/Image"
 ''

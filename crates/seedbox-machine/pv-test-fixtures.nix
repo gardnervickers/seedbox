@@ -8,6 +8,7 @@
 #   bin/clock-faults                 SEEDBOX_PV_CLOCK_APPLICATION
 #   bin/kernel-terminal              SEEDBOX_PV_TERMINAL_APPLICATION
 #   bin/network-probe                SEEDBOX_PV_NETWORK_APPLICATION
+#   bin/task-census                  SEEDBOX_PV_TASK_CENSUS
 #   bin/disk-probe                   SEEDBOX_PV_DISK_PROBE
 #   disk/ext4.img                    SEEDBOX_PV_DISK_IMAGE
 #   oom-initrd                       SEEDBOX_PV_OOM_INITRD
@@ -30,6 +31,7 @@ let
       ./tests/fixtures/clock-faults.c
       ./tests/fixtures/kernel-terminal.c
       ./tests/fixtures/network-probe.c
+      ./tests/fixtures/task-census.c
     ];
   };
   programs = pkgs.stdenvNoCC.mkDerivation {
@@ -51,10 +53,11 @@ let
       build tests/fixtures/clock-faults.c clock-faults
       build tests/fixtures/kernel-terminal.c kernel-terminal
       build tests/fixtures/network-probe.c network-probe
+      build tests/fixtures/task-census.c task-census
     '';
     installPhase = ''
       mkdir -p "$out/bin"
-      cp cpu-loop oom-fixture prepared-fixture simulation-control driver-simulation-control clock-faults kernel-terminal network-probe "$out/bin/"
+      cp cpu-loop oom-fixture prepared-fixture simulation-control driver-simulation-control clock-faults kernel-terminal network-probe task-census "$out/bin/"
     '';
   };
   disk = import ./disk-test-fixtures.nix { inherit pkgs triple; };

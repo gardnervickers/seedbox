@@ -32,6 +32,7 @@ seedbox-test-time.workspace = true
 seedbox-machine = { workspace = true, features = ["test-support"] }
 seedbox-test.workspace = true
 hex.workspace = true
+gimli.workspace = true
 
 [[bin]]
 name = "seedbox-pv-scratch-fixture"
@@ -51,6 +52,10 @@ kvm-ioctls = "0.24"
 [[test]]
 name = "native_machine"
 path = "tests/native_machine/mod.rs"
+
+[[test]]
+name = "guest_core"
+path = "tests/guest_core/mod.rs"
 
 [[bench]]
 name = "pv_transport"
