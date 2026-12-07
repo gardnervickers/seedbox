@@ -53,6 +53,10 @@ kvm-ioctls = "0.24"
 name = "native_machine"
 path = "tests/native_machine/mod.rs"
 
+[[test]]
+name = "guest_core"
+path = "tests/guest_core/mod.rs"
+
 [[bench]]
 name = "pv_transport"
 harness = false

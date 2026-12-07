@@ -425,8 +425,11 @@ cargo run --release -p seedbox-machine-pv --example vmcore -- run.seedbox KERNEL
 tools/guest-inspect/drgn.sh KERNEL_DIR cores/n1.core tasks.py --stacks
 ```
 
-`KERNEL_DIR` is `machinePvKernelDebug`: the shipped kernel's source and config
+`KERNEL_DIR` is `machinePvKernelDebug`, an `aarch64-linux` package (on a Mac,
+build it in the Linux container `cargo xtask build-assets` uses and copy it
+out). It holds the shipped Image, and the shipped kernel's source and config
 built with `-g`, accepted only if it loads as the shipped Image byte for byte.
+A snapshot that booted another Image is refused.
 Its System.map and `.text` must match, and only the kernel's and the vDSO's
 GNU build IDs may differ, since the linker hashes debug sections too; the
 shipped IDs are written into the vmlinux. stdenv links with `-rpath $out/lib`,

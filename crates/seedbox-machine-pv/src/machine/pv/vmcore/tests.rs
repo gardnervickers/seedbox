@@ -83,7 +83,7 @@ impl Fixture {
             ram: vec![(BASE, &self.ram[..])],
             cpu: self.cpu.clone(),
         };
-        let kernel = Kernel::parse(&system_map(), &self.config)?;
+        let kernel = Kernel::new(&self.kernel, &system_map(), &self.config)?;
         let mut core = Vec::new();
         let info = write(&guest, &kernel, &mut core)?;
         Ok((info, core))
@@ -282,12 +282,26 @@ fn early_boot_and_foreign_kernels_are_refused() {
 }
 
 #[test]
+fn a_snapshot_of_another_kernel_is_refused() {
+    let fixture = Fixture::booted();
+    let kernel = Kernel::new(b"another Image", &system_map(), &fixture.config).unwrap();
+    let guest = Guest {
+        kernel: &fixture.kernel,
+        ram: vec![(BASE, &fixture.ram[..])],
+        cpu: fixture.cpu.clone(),
+    };
+    assert!(write(&guest, &kernel, &mut Vec::new())
+        .unwrap_err()
+        .contains("different kernel Image"));
+}
+
+#[test]
 fn kernel_needs_every_symbol_and_its_address_bits() {
     let map = system_map();
     let config = "CONFIG_ARM64_VA_BITS=48\n";
-    assert!(Kernel::parse(&map, config).is_ok());
+    assert!(Kernel::new(&[], &map, config).is_ok());
     assert_eq!(
-        Kernel::parse(&map, "CONFIG_ARM64_VA_BITS_48=y\n").unwrap_err(),
+        Kernel::new(&[], &map, "CONFIG_ARM64_VA_BITS_48=y\n").unwrap_err(),
         "kernel config lacks CONFIG_ARM64_VA_BITS"
     );
     let without: String = map
@@ -296,8 +310,8 @@ fn kernel_needs_every_symbol_and_its_address_bits() {
         .map(|line| format!("{line}\n"))
         .collect();
     assert_eq!(
-        Kernel::parse(&without, config).unwrap_err(),
+        Kernel::new(&[], &without, config).unwrap_err(),
         "System.map lacks swapper_pg_dir"
     );
-    assert!(Kernel::parse("ffff800080000000 T\n", config).is_err());
+    assert!(Kernel::new(&[], "ffff800080000000 T\n", config).is_err());
 }

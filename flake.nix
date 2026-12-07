@@ -119,7 +119,7 @@
           # seedbox-machine's own native PV guest inputs, for this host's architecture.
           machinePvAssets = machinePv.assets;
           machinePvTestFixtures = machinePv.testFixtures;
-        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isAarch64 {
+        } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isAarch64) {
           # The shipped PV kernel's vmlinux with DWARF, for tools/guest-inspect.
           machinePvKernelDebug = machinePv.kernelDebug;
         }

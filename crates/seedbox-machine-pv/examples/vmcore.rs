@@ -7,15 +7,18 @@
 //! ```
 //!
 //! CHECKPOINT is a `seedbox checkpoint` file, or one machine's encoded PV
-//! snapshot (a checkpoint body). KERNEL_DIR holds the guest kernel's
-//! System.map and kernel.config, as `machinePvKernelDebug` does. Each selected machine (all by default) is
-//! written to `OUTPUT_DIR/MACHINE.core`. Nothing is written to the
-//! checkpoint. See tools/guest-inspect for the analyzer scripts.
+//! snapshot (a checkpoint body). KERNEL_DIR is the `machinePvKernelDebug`
+//! output: the guest kernel's Image, System.map and kernel.config. Each
+//! selected machine (all by default) is written to `OUTPUT_DIR/MACHINE.core`;
+//! a core is published only once complete and never replaces a file. Any
+//! machine that cannot be written fails the command. Nothing is written to
+//! the checkpoint. See tools/guest-inspect for the analyzer scripts.
 
 #[cfg(all(seedbox_pv, target_arch = "aarch64"))]
 mod export {
     use seedbox_machine::snapshot::DecodeLimits;
     use seedbox_machine_pv::machine::pv::{Kernel, Snapshot};
+    use sha2::{Digest, Sha256};
     use std::{
         fs::File,
         io::{BufReader, BufWriter, Read},
@@ -36,10 +39,15 @@ mod export {
         }
     }
 
-    fn write(name: &str, snapshot: Snapshot, kernel: &Kernel, output: &Path) -> Result<(), Error> {
+    /// Write `name`'s core beside its final path, then publish it there.
+    fn write(name: &str, snapshot: &Snapshot, kernel: &Kernel, output: &Path) -> Result<(), Error> {
         let path = output.join(format!("{name}.core"));
-        let mut out = BufWriter::new(File::create_new(&path)?);
-        let info = snapshot.write_vmcore(kernel, &mut out)?;
+        let mut staged = tempfile::Builder::new()
+            .prefix(&format!(".{name}.core."))
+            .tempfile_in(output)?;
+        let info = snapshot.write_vmcore(kernel, &mut BufWriter::new(staged.as_file_mut()))?;
+        staged.as_file().sync_all()?;
+        staged.persist_noclobber(&path).map_err(|e| e.error)?;
         println!(
             "{}: {} {} pc {:#x}, PHYS_OFFSET {:#x}, {} MiB",
             path.display(),
@@ -52,8 +60,22 @@ mod export {
         Ok(())
     }
 
-    /// `(name, sha256)` of each machine body a checkpoint manifest names.
-    fn machines(manifest: &serde_json::Value) -> Result<Vec<(String, String)>, Error> {
+    /// A machine name as a file name: one plain path component.
+    fn file_name(name: &str) -> Result<&str, Error> {
+        let plain = !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.starts_with('.')
+            && !name.contains(['/', '\\', '\0']);
+        if plain {
+            Ok(name)
+        } else {
+            Err(format!("machine name {name:?} is not a plain file name").into())
+        }
+    }
+
+    /// `(name, sha256, length)` of each machine body a checkpoint manifest names.
+    fn machines(manifest: &serde_json::Value) -> Result<Vec<(String, String, u64)>, Error> {
         let start = &manifest["definition"]["start"]["manifest"];
         let names = start["state"]["world"]["machine_names"]
             .as_array()
@@ -61,19 +83,38 @@ mod export {
         let bodies = start["machines"]
             .as_array()
             .ok_or("checkpoint lacks machine bodies")?;
+        if names.len() != bodies.len() {
+            return Err("checkpoint names and bodies differ in number".into());
+        }
         names
             .iter()
             .zip(bodies)
             .map(|(name, body)| {
                 Ok((
-                    name.as_str().ok_or("machine name")?.to_owned(),
+                    file_name(name.as_str().ok_or("machine name")?)?.to_owned(),
                     body["sha256"]
                         .as_str()
                         .ok_or("machine body digest")?
                         .to_owned(),
+                    body["length"].as_u64().ok_or("machine body length")?,
                 ))
             })
             .collect()
+    }
+
+    /// Hashes what it reads, so a body is checked against its digest.
+    struct Hashing<R> {
+        inner: R,
+        hash: Sha256,
+        count: u64,
+    }
+    impl<R: Read> Read for Hashing<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buffer)?;
+            self.hash.update(&buffer[..n]);
+            self.count += n as u64;
+            Ok(n)
+        }
     }
 
     pub fn main() -> Result<(), Error> {
@@ -82,7 +123,8 @@ mod export {
             return Err("usage: vmcore CHECKPOINT KERNEL_DIR OUTPUT_DIR [MACHINE...]".into());
         };
         let kernel = Path::new(kernel);
-        let kernel = Kernel::parse(
+        let kernel = Kernel::new(
+            &std::fs::read(kernel.join("Image"))?,
             &std::fs::read_to_string(kernel.join("System.map"))?,
             &std::fs::read_to_string(kernel.join("kernel.config"))?,
         )?;
@@ -102,46 +144,69 @@ mod export {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("machine");
-            return write(name, snapshot, &kernel, &output);
+            return write(file_name(name)?, &snapshot, &kernel, &output);
         }
         // A checkpoint file: simulation.json, then objects/<sha256> in order.
         let mut archive = tar::Archive::new(BufReader::new(File::open(checkpoint)?));
-        let mut wanted: Vec<(String, String)> = Vec::new();
+        let mut wanted: Vec<(String, String, u64)> = Vec::new();
+        let mut failed = 0;
+        let mut manifest = false;
         for entry in archive.entries()? {
             let mut entry = entry?;
             let path = entry.path()?.to_string_lossy().into_owned();
             if path == "simulation.json" {
                 let mut text = String::new();
                 entry.read_to_string(&mut text)?;
-                wanted = machines(&serde_json::from_str(&text)?)?
-                    .into_iter()
-                    .filter(|(name, _)| selected.is_empty() || selected.contains(name))
-                    .collect();
-                if wanted.is_empty() {
-                    return Err("no such machine in the checkpoint".into());
+                manifest = true;
+                wanted = machines(&serde_json::from_str(&text)?)?;
+                if let Some(missing) = selected
+                    .iter()
+                    .find(|name| !wanted.iter().any(|(known, _, _)| known == *name))
+                {
+                    return Err(format!("no machine {missing:?} in the checkpoint").into());
                 }
+                wanted.retain(|(name, _, _)| selected.is_empty() || selected.contains(name));
                 continue;
             }
             let Some(digest) = path.strip_prefix("objects/") else {
                 continue;
             };
             // Machines in identical states share one body.
-            let names: Vec<&String> = wanted
+            let names: Vec<String> = wanted
                 .iter()
-                .filter(|(_, sha)| sha == digest)
-                .map(|(name, _)| name)
+                .filter(|(_, sha, _)| sha == digest)
+                .map(|(name, _, _)| name.clone())
                 .collect();
             if names.is_empty() {
                 continue;
             }
             let size = entry.size();
-            let snapshot = Snapshot::read_from(&mut entry, &limits(size))?;
-            for name in names {
-                // A machine between boots has no guest to show.
-                if let Err(error) = write(name, snapshot.clone(), &kernel, &output) {
+            let mut body = Hashing {
+                inner: &mut entry,
+                hash: Sha256::new(),
+                count: 0,
+            };
+            let snapshot = Snapshot::read_from(&mut body, &limits(size))?;
+            let actual = hex::encode(body.hash.finalize());
+            if actual != digest || body.count != size {
+                return Err(format!("checkpoint body {digest} is corrupt").into());
+            }
+            for name in &names {
+                if let Err(error) = write(name, &snapshot, &kernel, &output) {
                     eprintln!("{name}: {error}");
+                    failed += 1;
                 }
             }
+            wanted.retain(|(name, _, _)| !names.contains(name));
+        }
+        if !manifest {
+            return Err("not a checkpoint: no simulation.json".into());
+        }
+        if !wanted.is_empty() {
+            return Err("checkpoint lacks a machine body it names".into());
+        }
+        if failed > 0 {
+            return Err(format!("{failed} machine cores could not be written").into());
         }
         Ok(())
     }

@@ -24,7 +24,7 @@ rev=$(sed -n '/"nixpkgs": {/,/}/s/.*"rev": "\([0-9a-f]*\)".*/\1/p' "$root/flake.
 build='nix build --no-link --print-out-paths --impure --extra-experimental-features "nix-command flakes" --expr "import '"$here"'/drgn.nix { pkgs = (builtins.getFlake \"github:NixOS/nixpkgs/'"$rev"'\").legacyPackages.\${builtins.currentSystem}; }"'
 run='drgn=$('"$build"')/bin/drgn; exec "$drgn" -q -c "$0" -s "$1/vmlinux" "${@:2}"'
 if [ "$(uname -s)" = Linux ]; then
-  exec bash -c "$run" "$core" "$kernel" "${script[@]}" "$@"
+  exec bash -c "$run" "$core" "$kernel" ${script[@]+"${script[@]}"} "$@"
 fi
 client=${SEEDBOX_ASSET_BUILDER:-}
 if [ -z "$client" ]; then
@@ -37,6 +37,7 @@ image=docker.io/nixos/nix:latest
 "$client" image inspect "$image" >/dev/null 2>&1 || "$client" pull --platform linux/arm64 "$image" >/dev/null
 id=$("$client" image inspect "$image" --format '{{.Id}}'); id=${id#sha256:}
 tty=(); [ -t 0 ] && [ ${#script[@]} -eq 0 ] && tty=(-t)
-exec "$client" run --rm -i "${tty[@]}" --platform linux/arm64 \
+# macOS's bash 3.2 treats an empty array as unset under set -u.
+exec "$client" run --rm -i ${tty[@]+"${tty[@]}"} --platform linux/arm64 \
   --mount "type=volume,source=seedbox-nix-${id:0:24},destination=/nix" \
-  -v "$HOME:$HOME:ro" "$image" bash -c "$run" "$core" "$kernel" "${script[@]}" "$@"
+  -v "$HOME:$HOME:ro" "$image" bash -c "$run" "$core" "$kernel" ${script[@]+"${script[@]}"} "$@"

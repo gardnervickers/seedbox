@@ -55,4 +55,5 @@ else pkgs.runCommand "seedbox-machine-pv-kernel-debug-${source.version}" (attrib
     --vmlinux build/vmlinux --objcopy "$TARGET_OBJCOPY" \
     --output "$out/vmlinux" | tee "$out/identity.txt"
   cp ${kernel}/System.map ${kernel}/kernel.config "$out/"
+  cp ${kernel}/kernel "$out/Image"
 ''

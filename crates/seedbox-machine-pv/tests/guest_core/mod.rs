@@ -1,6 +1,7 @@
 //! An ELF core of a stopped PV guest describes the kernel the guest runs:
 //! read without drgn, it lists the processes the guest itself reports.
-#![cfg(all(seedbox_pv, target_arch = "aarch64"))]
+// HVF only: Linux ARM64 KVM has no architectural capture.
+#![cfg(all(seedbox_pv, target_arch = "aarch64", target_os = "macos"))]
 mod reader;
 
 use seedbox_machine::{
@@ -112,7 +113,8 @@ fn core_of_a_stopped_guest_lists_the_processes_it_reports() {
     let snapshot = machine.snapshot().unwrap();
     let kernel_dir = input("SEEDBOX_PV_KERNEL_DEBUG");
     let map = fs::read_to_string(kernel_dir.join("System.map")).unwrap();
-    let kernel = Kernel::parse(
+    let kernel = Kernel::new(
+        &fs::read(kernel_dir.join("Image")).unwrap(),
         &map,
         &fs::read_to_string(kernel_dir.join("kernel.config")).unwrap(),
     )

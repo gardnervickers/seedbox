@@ -12,6 +12,7 @@
 //! Writing a core reads a snapshot only. A snapshot taken before the kernel
 //! set up its mappings has nothing to describe, and is refused.
 use super::Snapshot;
+use sha2::Digest;
 use std::io::Write;
 
 const NT_PRSTATUS: u32 = 1;
@@ -24,10 +25,12 @@ const PRSTATUS_REGISTERS: usize = 112;
 /// RAM starts at a 64 KiB file offset: page aligned for any granule.
 const DATA_ALIGN: u64 = 1 << 16;
 
-/// What a core needs to know about the guest kernel: symbols from its
-/// System.map and its configured virtual address bits.
+/// What a core needs to know about the guest kernel: its Image, symbols
+/// from its System.map and its configured virtual address bits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kernel {
+    /// SHA-256 of the Image: a snapshot of another kernel is refused.
+    image: [u8; 32],
     /// CONFIG_ARM64_VA_BITS, which places the linear map. A 52-bit kernel
     /// running with 48 bits keeps it there by offsetting PHYS_OFFSET.
     va_bits: u32,
@@ -43,8 +46,9 @@ pub struct Kernel {
 }
 
 impl Kernel {
-    /// Read a kernel's System.map (`address type name` per line) and .config.
-    pub fn parse(system_map: &str, config: &str) -> Result<Self, String> {
+    /// Describe a kernel by its Image, System.map (`address type name` per
+    /// line) and .config.
+    pub fn new(image: &[u8], system_map: &str, config: &str) -> Result<Self, String> {
         let va_bits = config
             .lines()
             .find_map(|line| line.strip_prefix("CONFIG_ARM64_VA_BITS="))
@@ -69,10 +73,15 @@ impl Kernel {
                 .copied()
                 .ok_or_else(|| format!("System.map lacks {name}"))
         };
+        let (text, end) = (symbol("_text")?, symbol("_end")?);
+        if end <= text {
+            return Err("System.map has _end before _text".into());
+        }
         Ok(Self {
+            image: sha2::Sha256::digest(image).into(),
             va_bits,
-            text: symbol("_text")?,
-            end: symbol("_end")?,
+            text,
+            end,
             stext: symbol("_stext")?,
             swapper_pg_dir: symbol("swapper_pg_dir")?,
             init_uts_ns: symbol("init_uts_ns")?,
@@ -167,6 +176,9 @@ fn word(bytes: &[u8]) -> u64 {
 }
 
 fn layout(guest: &Guest<'_>, kernel: &Kernel) -> Result<Layout, String> {
+    if <[u8; 32]>::from(sha2::Sha256::digest(guest.kernel)) != kernel.image {
+        return Err("the snapshot booted a different kernel Image than the one described".into());
+    }
     let header = guest.kernel.get(..64).ok_or("kernel Image header")?;
     let base = guest.ram.first().ok_or("snapshot has no RAM")?.0;
     // The PV loader places the Image at RAM base plus its text offset.
