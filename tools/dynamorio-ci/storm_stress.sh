@@ -49,6 +49,19 @@ if [ -x "$F/bin/unix-pending_restart_order" ]; then
     echo "pro dr run $k rc=$?" | tee -a "$OUT/summary.txt"; rm -rf "$d"
   done
 fi
+# The storm-lost regression cases, natively once and under plain-release DR.
+for c in "timer_thread_directed 2000" "exit_during_clone 50"; do
+  set -- $c
+  [ -x "$F/bin/unix-$1" ] || continue
+  "$F/bin/unix-$1" "$2" > "$OUT/$1-native.txt" 2>&1; echo "$1 native rc=$?" | tee -a "$OUT/summary.txt"
+  for k in 1 2 3 4 5; do
+    d=$(mktemp -d)
+    ( cd "$d" && exec env -i DYNAMORIO_CONFIGDIR="$d" timeout -s KILL 300 "$F/runtime/bin64/drrun" \
+        -use_dll "$F/runtime/lib64/release/libdynamorio.so" -- "$F/bin/unix-$1" "$2" ) \
+      >> "$OUT/$1-dr.txt" 2>&1
+    echo "$1 dr run $k rc=$?" | tee -a "$OUT/summary.txt"; rm -rf "$d"
+  done
+done
 run_option plain
 run_option disable_traces -disable_traces
 cat "$OUT/summary.txt" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"

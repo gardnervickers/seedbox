@@ -2,8 +2,9 @@ name: DynamoRIO integration
 
 # TEMPORARY branch-only workflow: signal storm stress for the storm-flake
 # investigation.  Repeats only original_signal_storm_state_population's storm
-# (plain-release, options [] and [-disable_traces]) on main's DynamoRIO pin
-# (base) and on the fix pin, on both architectures, in one dispatch.
+# (plain-release, options [] and [-disable_traces]) on PR #532's first pin
+# (base, 9ded1eb9) and on the storm-lost pin (fix), on both architectures, in
+# one dispatch, plus the timer_thread_directed and exit_during_clone cases.
 on:
   workflow_dispatch:
 
@@ -28,9 +29,9 @@ jobs:
           - arch: ARM64
             runner: ubuntu-24.04-arm
           - dr: base
-            ref: c7ed12fa8b54642491af05739c9e07878a1701e4
-          - dr: fix
             ref: 9ded1eb999746c24deefdae64ec44e5b56bd521d
+          - dr: fix
+            ref: 10ebb1de11ace3955d0e60be27a3bdfe3a637595
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 200
     steps:
