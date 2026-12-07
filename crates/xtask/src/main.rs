@@ -189,7 +189,7 @@ fn build(root: &Path) -> Result<PathBuf> {
                 }
             ),
         )?;
-        runtime::archive(root, &driver, &output.join("driver-runtime.tar.gz"))?;
+        runtime::archive(&driver, &output.join("driver-runtime.tar.gz"))?;
         fs::remove_dir_all(driver)?;
         Ok(())
     })
