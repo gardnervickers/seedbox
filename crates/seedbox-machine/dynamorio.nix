@@ -13,6 +13,11 @@ pkgs.stdenv.mkDerivation {
     filter = path: type:
       path != toString (source + "/seedbox-tests") && pkgs.lib.cleanSourceFilter path type;
   };
+  # Builds outside a Nix sandbox (the Mac builder) run in a random directory,
+  # which DR's __FILE__ strings and debug information would otherwise record.
+  preConfigure = ''
+    export NIX_CFLAGS_COMPILE="''${NIX_CFLAGS_COMPILE-} -ffile-prefix-map=$NIX_BUILD_TOP=/build"
+  '';
   # Export the public SDK and runtime from one configuration. drsyms needs
   # optional elfutils sources and is not used by the packaged clients.
   postPatch = ''
