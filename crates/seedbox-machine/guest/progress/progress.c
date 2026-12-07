@@ -4,8 +4,9 @@
  *
  * On AArch64 the patched translator implements software exclusive reservations.
  * Host-only retries stay inside one mangled store instruction, below this
- * client's block accounting. Guest boundaries may invalidate a reservation,
- * including a progress syscall between the application's load and store.
+ * client's block accounting. Guest boundaries invalidate a reservation. A
+ * progress syscall between the application's load and store keeps it unless
+ * something else returned to user mode meanwhile (checkpoint_and_dispatch).
  *
  * The exclusive monitor is not the only state a host interruption touches: a
  * host exception also wakes WFE/WFI, so a spin loop that waits would iterate,
@@ -108,7 +109,16 @@ static void checkpoint_and_dispatch(void)
 #elif defined(AARCH64)
     register long number __asm__("x8") = 172;
     register long result __asm__("x0") = SEEDBOX_PROGRESS_MARK;
-    __asm__ volatile("svc #0" : "+r"(result) : "r"(number) : "memory", "cc");
+    /* The guest kernel advances TPIDRRO_EL0 on each return to user mode, and a
+     * load-exclusive's software reservation lapses with it. This call stands
+     * for the application's own compute: unless something else ran meanwhile,
+     * the application keeps its reservation. Otherwise, at a budget of one
+     * block, a retry loop with a block boundary between its exclusives (musl's
+     * a_cas) would run out before every store-exclusive and never finish. */
+    ptr_uint_t epoch_before, epoch_after;
+    __asm__ volatile("mrs %1, tpidrro_el0\n\tsvc #0\n\tmrs %2, tpidrro_el0"
+                     : "+r"(result), "=&r"(epoch_before), "=r"(epoch_after)
+                     : "r"(number) : "memory", "cc");
 #else
 #error Unsupported progress architecture
 #endif
@@ -118,6 +128,7 @@ static void checkpoint_and_dispatch(void)
     ++*budget();
     void *context = dr_get_current_drcontext();
 #ifdef AARCH64
+    dr_keep_exclusive_reservation(context, epoch_before, epoch_after);
     /* A pending signal or JIT synchronization must complete at this safe point,
      * which the dispatcher provides. When it has nothing to do, entering the
      * block's fragment directly has the same effect, for a fraction of the cost:
