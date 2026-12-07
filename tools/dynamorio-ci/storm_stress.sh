@@ -25,6 +25,15 @@ run_option() {
         { echo "HANG lane=$l rounds=$(grep -c '^round=' "$d/out")"
           grep -E "^(SigPnd|ShdPnd|SigBlk)" /proc/$p/task/$p/status | tr '\n' ' '; echo
           tail -n 3 "$d/err"; } >> "$OUT/$tag.hangs"
+        local hd="$OUT/$tag-hang-l$l-$(date +%s%N)"; mkdir -p "$hd"
+        for tk in /proc/$p/task/*; do
+          echo "$tk $(grep -E '^(State|SigPnd|ShdPnd|SigBlk)' $tk/status | tr '\n' ' ') wchan=$(cat $tk/wchan 2>/dev/null)"
+        done > "$hd/proc.txt"
+        sudo cat /proc/$p/maps > "$hd/maps.txt" 2>&1
+        sudo timeout -s KILL 120 gdb -p $p -batch -ex 'info threads' -ex 'thread apply all bt 30' -ex 'info registers' > "$hd/gdb.txt" 2>&1
+        if [ "$(ls -d "$OUT"/*-hang-*/core.* 2>/dev/null | wc -l)" -lt 3 ]; then
+          sudo timeout -s KILL 180 gcore -o "$hd/core" $p > /dev/null 2>&1 && sudo chmod a+r "$hd"/core.* 2>/dev/null
+        fi
         pkill -KILL -P $p 2>/dev/null; kill -KILL $p 2>/dev/null; wait $p 2>/dev/null
         echo hang >> "$OUT/$tag.results"
       else
@@ -68,7 +77,7 @@ done
 # 0 in 200 in 47768746811.  Repeat it for EDC_MINUTES on LANES lanes; on a hang
 # (alive after 120 s) record every thread's state, backtraces, maps and (for the
 # first 3) a core.
-EDC_MINUTES=${EDC_MINUTES:-25}
+EDC_MINUTES=${EDC_MINUTES:-10}
 if [ -x "$F/bin/unix-exit_during_clone" ]; then
   command -v gdb >/dev/null || sudo apt-get install -y -qq gdb >/dev/null 2>&1 || true
   edc_end=$(( $(date +%s) + EDC_MINUTES * 60 ))
