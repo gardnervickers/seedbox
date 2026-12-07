@@ -60,7 +60,7 @@ jobs:
           fixtures=$(nix build "$seedbox_flake#dynamorioTestFixtures" --out-link "$RUNNER_TEMP/dr-fixtures" --print-out-paths)
           echo "SEEDBOX_DYNAMORIO_FIXTURES=$fixtures" >> "$GITHUB_ENV"
       - name: Stress the storm
-        timeout-minutes: 75
+        timeout-minutes: 100
         run: bash stress-tools/tools/dynamorio-ci/storm_stress.sh "$RUNNER_TEMP/stress" 30 4
       - uses: actions/upload-artifact@v7
         if: ${{ always() }}

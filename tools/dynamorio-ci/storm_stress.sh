@@ -62,6 +62,36 @@ for c in "timer_thread_directed 2000" "exit_during_clone 50"; do
     echo "$1 dr run $k rc=$?" | tee -a "$OUT/summary.txt"; rm -rf "$d"
   done
 done
+# exit_during_clone hung once in 5 runs on x86-64 (run 47740172938): repeat it,
+# and on a hang (alive after 120 s) record every thread's state and backtrace.
+edc_runs=${EDC_RUNS:-200}
+if [ -x "$F/bin/unix-exit_during_clone" ]; then
+  command -v gdb >/dev/null || sudo apt-get install -y -qq gdb >/dev/null 2>&1 || true
+  for k in $(seq 1 "$edc_runs"); do
+    d=$(mktemp -d)
+    ( cd "$d" && exec env -i DYNAMORIO_CONFIGDIR="$d" "$F/runtime/bin64/drrun" \
+        -use_dll "$F/runtime/lib64/release/libdynamorio.so" -- "$F/bin/unix-exit_during_clone" 50 ) \
+      > "$d/out" 2>&1 &
+    p=$! t=0
+    while kill -0 $p 2>/dev/null && [ $t -lt 1200 ]; do sleep 0.1; t=$((t+1)); done
+    if kill -0 $p 2>/dev/null; then
+      h="$OUT/edc-hang-$k"; mkdir -p "$h"
+      for q in $p $(pgrep -P $p); do
+        for tk in /proc/$q/task/*; do
+          echo "$tk $(grep -E '^(State|SigPnd|ShdPnd|SigBlk)' $tk/status | tr '\n' ' ') wchan=$(cat $tk/wchan 2>/dev/null) syscall=$(cat $tk/syscall 2>/dev/null)"
+        done >> "$h/proc.txt"
+        sudo timeout -s KILL 120 gdb -p $q -batch -ex 'info threads' -ex 'thread apply all bt 30' > "$h/gdb-$q.txt" 2>&1
+        sudo cat /proc/$q/task/*/stack > "$h/kstack-$q.txt" 2>&1
+      done
+      pkill -KILL -P $p 2>/dev/null; kill -KILL $p 2>/dev/null; wait $p 2>/dev/null
+      echo hang >> "$OUT/edc.results"
+    else
+      wait $p; echo "rc=$?" >> "$OUT/edc.results"
+    fi
+    rm -rf "$d"
+  done
+  echo "exit_during_clone x$edc_runs: $(sort "$OUT/edc.results" | uniq -c | tr '\n' ' ')" | tee -a "$OUT/summary.txt"
+fi
 run_option plain
 run_option disable_traces -disable_traces
 cat "$OUT/summary.txt" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
