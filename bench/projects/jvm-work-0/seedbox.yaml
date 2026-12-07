@@ -1,0 +1,6 @@
+# seedbox-bench J project (measurement only): W0 of jvm-work-200: JVM start-up and exit
+name: bench-jvm-work-0
+oracle:
+  image: localhost/levers/jvm:pin
+  command: ["jvm-work", "0"]
+  memoryMiB: 2048

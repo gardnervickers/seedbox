@@ -1,0 +1,6 @@
+# seedbox-bench J project (measurement only): W0 of go-start-300: the same image, no starts
+name: bench-go-start-0
+oracle:
+  image: localhost/prbreakout/go-start-oracle:pin
+  command: ["go-start", "0"]
+  memoryMiB: 2048

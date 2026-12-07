@@ -1,0 +1,6 @@
+# seedbox-bench J project (measurement only): 300 starts of a static Go program (container-bench rt image, pinned sha256:05b5e06f)
+name: bench-go-start-300
+oracle:
+  image: localhost/prbreakout/go-start-oracle:pin
+  command: ["go-start", "300"]
+  memoryMiB: 2048

@@ -1,0 +1,6 @@
+# seedbox-bench J project (measurement only): one JVM, 200 iterations of JSON + regex + file I/O (container-bench jvm image, pinned sha256:ff55c823)
+name: bench-jvm-work-200
+oracle:
+  image: localhost/levers/jvm:pin
+  command: ["jvm-work", "200"]
+  memoryMiB: 2048
