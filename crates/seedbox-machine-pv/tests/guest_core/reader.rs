@@ -177,7 +177,10 @@ pub fn processes(core: &Core<'_>, layout: &TaskLayout, init_task: u64) -> Vec<(i
         let task = next - layout.tasks;
         let pid = u32_at(core.read(task + layout.pid, 4), 0) as i32;
         out.push((pid, core.comm(task + layout.comm)));
-        assert!(out.len() < 1 << 16, "task list does not return to init_task");
+        assert!(
+            out.len() < 1 << 16,
+            "task list does not return to init_task"
+        );
         next = core.word(next);
     }
     out

@@ -36,12 +36,7 @@ mod export {
         }
     }
 
-    fn write(
-        name: &str,
-        snapshot: Snapshot,
-        kernel: &Kernel,
-        output: &Path,
-    ) -> Result<(), Error> {
+    fn write(name: &str, snapshot: Snapshot, kernel: &Kernel, output: &Path) -> Result<(), Error> {
         let path = output.join(format!("{name}.core"));
         let mut out = BufWriter::new(File::create_new(&path)?);
         let info = snapshot.write_vmcore(kernel, &mut out)?;
@@ -72,7 +67,10 @@ mod export {
             .map(|(name, body)| {
                 Ok((
                     name.as_str().ok_or("machine name")?.to_owned(),
-                    body["sha256"].as_str().ok_or("machine body digest")?.to_owned(),
+                    body["sha256"]
+                        .as_str()
+                        .ok_or("machine body digest")?
+                        .to_owned(),
                 ))
             })
             .collect()
@@ -96,8 +94,10 @@ mod export {
         file.read_exact(&mut magic)?;
         drop(file);
         if magic == MAGIC {
-            let snapshot =
-                Snapshot::read_from(&mut BufReader::new(File::open(checkpoint)?), &limits(length))?;
+            let snapshot = Snapshot::read_from(
+                &mut BufReader::new(File::open(checkpoint)?),
+                &limits(length),
+            )?;
             let name = Path::new(checkpoint)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -125,14 +125,22 @@ mod export {
             let Some(digest) = path.strip_prefix("objects/") else {
                 continue;
             };
-            for (name, _) in wanted.iter().filter(|(_, sha)| sha == digest) {
-                let size = entry.size();
-                let snapshot = Snapshot::read_from(&mut entry, &limits(size))?;
+            // Machines in identical states share one body.
+            let names: Vec<&String> = wanted
+                .iter()
+                .filter(|(_, sha)| sha == digest)
+                .map(|(name, _)| name)
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            let size = entry.size();
+            let snapshot = Snapshot::read_from(&mut entry, &limits(size))?;
+            for name in names {
                 // A machine between boots has no guest to show.
-                if let Err(error) = write(name, snapshot, &kernel, &output) {
+                if let Err(error) = write(name, snapshot.clone(), &kernel, &output) {
                     eprintln!("{name}: {error}");
                 }
-                break;
             }
         }
         Ok(())

@@ -10,7 +10,7 @@ use seedbox_machine::{
     rng::RngStream,
     test_support::{prepared_image, TEST_EPOCH_SECONDS},
 };
-use seedbox_machine_pv::machine::pv::{Factory, Kernel};
+use seedbox_machine_pv::machine::pv::{Factory, Kernel, Retention};
 use seedbox_test_time::{GuestProgress, HangGuard};
 use std::{collections::VecDeque, fs, path::PathBuf, time::Duration};
 
@@ -120,6 +120,16 @@ fn core_of_a_stopped_guest_lists_the_processes_it_reports() {
     let mut core = Vec::new();
     let info = snapshot.write_vmcore(&kernel, &mut core).unwrap();
     assert!(info.release.starts_with("6.12."), "{info:?}");
+    // A snapshot kept in the worker is copied out for its core: the same one.
+    machine.retain_snapshots(Retention {
+        limit_bytes: u64::MAX,
+        verify: false,
+    });
+    let retained = machine.snapshot().unwrap();
+    assert!(retained.copied_pages().is_some(), "retained in the worker");
+    let mut again = Vec::new();
+    assert_eq!(retained.write_vmcore(&kernel, &mut again).unwrap(), info);
+    assert!(again == core, "the retained snapshot's core differs");
 
     let init_task = map
         .lines()

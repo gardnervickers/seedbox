@@ -56,7 +56,10 @@ impl Fixture {
         fixture.cpu.x[30] = TEXT + 0x2000;
         fixture.kernel_word(0x8_0000, TEXT - (BASE + TEXT_OFFSET));
         fixture.kernel_word(0x8_0008, BASE);
-        fixture.kernel_bytes(0x9_0000, b"Linux version 6.12.112-test (seedbox@seedbox) #1\n\0");
+        fixture.kernel_bytes(
+            0x9_0000,
+            b"Linux version 6.12.112-test (seedbox@seedbox) #1\n\0",
+        );
         let mut note = Vec::new();
         for field in [4u32, BUILD_ID.len() as u32, NT_GNU_BUILD_ID] {
             note.extend_from_slice(&field.to_le_bytes());
@@ -190,7 +193,10 @@ fn a_52_bit_kernel_on_48_bits_keeps_its_linear_map() {
     assert_eq!(phdrs[1].vaddr, 0xffff_0000_0000_0000);
     let info = String::from_utf8(notes(&core, &phdrs[0])[1].2.clone()).unwrap();
     assert!(info.contains("NUMBER(VA_BITS)=52\n"), "{info}");
-    assert!(info.contains("NUMBER(PHYS_OFFSET)=0xfff1000040000000\n"), "{info}");
+    assert!(
+        info.contains("NUMBER(PHYS_OFFSET)=0xfff1000040000000\n"),
+        "{info}"
+    );
     assert!(info.contains("NUMBER(TCR_EL1_T1SZ)=0x10\n"), "{info}");
 
     // Unlowered, the same memstart_addr is above RAM: not yet set up.
@@ -205,7 +211,10 @@ fn notes_carry_registers_and_vmcoreinfo() {
     let notes = notes(&core, &phdrs[0]);
     assert_eq!(notes.len(), 2);
     let (name, kind, prstatus) = &notes[0];
-    assert_eq!((name.as_str(), *kind, prstatus.len()), ("CORE", NT_PRSTATUS, PRSTATUS_BYTES));
+    assert_eq!(
+        (name.as_str(), *kind, prstatus.len()),
+        ("CORE", NT_PRSTATUS, PRSTATUS_BYTES)
+    );
     assert_eq!(u32_at(prstatus, PRSTATUS_PID), 1, "CPU 0 plus one");
     let register = |index: usize| u64_at(prstatus, PRSTATUS_REGISTERS + index * 8);
     assert_eq!(register(0), 7);
@@ -230,7 +239,10 @@ fn notes_carry_registers_and_vmcoreinfo() {
         "KERNELOFFSET=0",
         "NUMBER(TCR_EL1_T1SZ)=0x10",
     ] {
-        assert!(info.lines().any(|l| l == line), "{line} missing from {info}");
+        assert!(
+            info.lines().any(|l| l == line),
+            "{line} missing from {info}"
+        );
     }
 }
 
@@ -242,14 +254,20 @@ fn user_mode_stops_record_the_user_stack() {
     assert_eq!(info.mode, "EL0t");
     let phdrs = phdrs(&core);
     let prstatus = &notes(&core, &phdrs[0])[0].2;
-    assert_eq!(u64_at(prstatus, PRSTATUS_REGISTERS + 31 * 8), fixture.cpu.sp_el0);
+    assert_eq!(
+        u64_at(prstatus, PRSTATUS_REGISTERS + 31 * 8),
+        fixture.cpu.sp_el0
+    );
 }
 
 #[test]
 fn early_boot_and_foreign_kernels_are_refused() {
     let mut fixture = Fixture::booted();
     fixture.kernel_word(0x8_0000, 0);
-    assert!(fixture.write().unwrap_err().contains("not set up its mappings"));
+    assert!(fixture
+        .write()
+        .unwrap_err()
+        .contains("not set up its mappings"));
 
     let mut fixture = Fixture::booted();
     fixture.kernel_word(0x8_0008, u64::MAX);

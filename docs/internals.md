@@ -414,6 +414,35 @@ Capture needs paused, application-ready execution at a committed boundary with n
 It consumes the required commit handoff before optional publication, without waiting for observers or releasing held effects.
 The [service envelope](../crates/seedbox-driver-execution/src/driver_world/checkpoint.rs) retains input authority, not observation history.
 
+## Guest kernel cores
+
+An ARM64 PV snapshot (a checkpoint body, or `Barrier::snapshot` in a host
+program) can be written as an ELF core for drgn, crash or gdb. In-guest
+tools would add guest instructions; reading a snapshot changes nothing.
+
+```sh
+cargo run --release -p seedbox-machine-pv --example vmcore -- run.seedbox KERNEL_DIR cores/
+tools/guest-inspect/drgn.sh KERNEL_DIR cores/n1.core tasks.py --stacks
+```
+
+`KERNEL_DIR` is `machinePvKernelDebug`: the shipped kernel's source and config
+built with `-g`, accepted only if it loads as the shipped Image byte for byte.
+Its System.map and `.text` must match, and only the kernel's and the vDSO's
+GNU build IDs may differ, since the linker hashes debug sections too; the
+shipped IDs are written into the vmlinux. stdenv links with `-rpath $out/lib`,
+which the embedded vDSO records, so the debug build links with the shipped
+kernel's output path.
+
+The kernel has no crash support, so the [exporter](../crates/seedbox-machine-pv/src/machine/pv/vmcore.rs)
+writes the VMCOREINFO itself. The kernel is built for 52-bit addresses (LPA2)
+and runs with the 48 that TCR_EL1 enables, so its linear map stays at the
+52-bit PAGE_OFFSET with a lowered `memstart_addr`; the core reports that as
+PHYS_OFFSET, as the kernel's own vmcoreinfo would. The kernel's
+`kimage_voffset` must match where the PV loader put the Image, and a snapshot
+before the kernel set up its mappings is refused. The vCPU's NT_PRSTATUS
+note has the pid CPU + 1, which drgn expects of a hypervisor's core.
+[drgn.nix](../tools/guest-inspect/drgn.nix) packages drgn, which nixpkgs lacks.
+
 ## Owned cache objects
 
 Checkpoint capture and imports create *owned* cache objects; the running server remembers each new one in memory.

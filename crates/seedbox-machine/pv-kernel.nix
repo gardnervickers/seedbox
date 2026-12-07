@@ -38,14 +38,15 @@ in
 if !debug then kernel
 else if !platform.isAarch64 then throw "the debug PV kernel is built for aarch64 guests only"
 else pkgs.runCommand "seedbox-machine-pv-kernel-debug-${source.version}" (attributes // {
-  # Kbuild appends KCFLAGS to every C compilation. GCC's -g does not change
-  # generated code; the identity check below holds it to that.
-  KCFLAGS = "-g";
   TARGET_OBJCOPY = "${pkgs.stdenv.cc.bintools}/bin/${prefix}objcopy";
 }) ''
   # stdenv links with -rpath $out/lib, which the vDSO (embedded in the
   # kernel) records, so link with the shipped derivation's output path.
   for flags in ''${!NIX_LDFLAGS@}; do export "$flags=''${!flags//$out/${kernel}}"; done
+  # Kbuild appends KCFLAGS to every C compilation. GCC's -g does not change
+  # generated code; the identity check below holds it to that. Source paths
+  # in the debug information start at /build, not the random build directory.
+  export KCFLAGS="-g -fdebug-prefix-map=$PWD=/build"
   bash ${inputs}/build.sh ${archive} ${inputs} image
   mkdir "$out"
   python3 ${./guest/kernel/debug/identity.py} \

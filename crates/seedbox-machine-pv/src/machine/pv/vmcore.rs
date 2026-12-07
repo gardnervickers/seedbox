@@ -131,11 +131,7 @@ impl Snapshot {
     /// kernel that `kernel` describes. Reads the snapshot only; a retained
     /// snapshot is copied out of its worker first. Fails for a snapshot
     /// between boots or before the kernel set up its mappings.
-    pub fn write_vmcore(
-        &self,
-        kernel: &Kernel,
-        out: &mut impl Write,
-    ) -> Result<CoreInfo, String> {
+    pub fn write_vmcore(&self, kernel: &Kernel, out: &mut impl Write) -> Result<CoreInfo, String> {
         self.with_guest(|guest| write(&guest, kernel, out))
     }
 }
@@ -197,7 +193,11 @@ fn layout(guest: &Guest<'_>, kernel: &Kernel) -> Result<Layout, String> {
         1 => 16 << 10,
         2 => 4 << 10,
         3 => 64 << 10,
-        _ => return Err(format!("TCR_EL1 {tcr:#x} has no kernel translation granule")),
+        _ => {
+            return Err(format!(
+                "TCR_EL1 {tcr:#x} has no kernel translation granule"
+            ))
+        }
     };
     if !(36..=kernel.va_bits).contains(&va_bits_actual) || kernel.va_bits > 52 {
         return Err(format!(
@@ -422,7 +422,10 @@ fn write(guest: &Guest<'_>, kernel: &Kernel, out: &mut impl Write) -> Result<Cor
         ));
         at += length.next_multiple_of(DATA_ALIGN);
     }
-    phdrs.push((1, kimage.ok_or("the kernel image is not inside one RAM segment")?));
+    phdrs.push((
+        1,
+        kimage.ok_or("the kernel image is not inside one RAM segment")?,
+    ));
 
     let io = |e: std::io::Error| format!("core write: {e}");
     let mut head = header(&phdrs, layout.page_size);
@@ -431,7 +434,8 @@ fn write(guest: &Guest<'_>, kernel: &Kernel, out: &mut impl Write) -> Result<Cor
     out.write_all(&head).map_err(io)?;
     for (index, &(_, bytes)) in guest.ram.iter().enumerate() {
         let start = phdrs[index + 1].1.offset;
-        out.write_all(&vec![0; (start - written) as usize]).map_err(io)?;
+        out.write_all(&vec![0; (start - written) as usize])
+            .map_err(io)?;
         out.write_all(bytes).map_err(io)?;
         written = start + bytes.len() as u64;
     }
