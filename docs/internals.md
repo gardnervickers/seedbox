@@ -387,6 +387,48 @@ parent that has not already delegated `pids` is a setup failure; the helper neve
 changes shared controllers, global sysctls or unrelated process membership.
 Ordinary `dynamorio` remains accessible without these isolated-fixture prerequisites.
 
+## Performance A/B runner
+
+`seedbox-bench` (crates/seedbox-bench) is an internal runner, not a user
+interface. It compares two *variants* (JSON files naming a worker, a PV asset
+directory, a progress.tar, a `seedbox` binary with its `SEEDBOX_ASSET_DIR`, the
+budget, extra translator options and the epoch) on fixed-work benches at three
+tiers: C runs a fixture under `drrun` and the progress client in Colima, P runs
+it in one PV machine through `Factory` (no server or images), and J runs a
+pinned project (`bench/projects`) through the CLI with one server per variant.
+
+Before any launch the runner hashes every input the tier reads, including each
+member of a driver runtime, and refuses a pair that differs outside the
+declared `--subject` (for example `progress.tar,options`). Guest assets from
+two checkouts of one commit can differ, so P and J pairs share one kernel and
+init and differ in what is under test.
+
+The guest clock is simulated, so P times a window on the host: a fixture
+writes `bench.start` and `bench.end` to `/dev/seedbox/break`, the machine holds
+at each write, and the runner resumes it. The window includes the transport.
+The same fixtures time themselves with `CLOCK_MONOTONIC` in Colima, where the
+device does not exist. On macOS the worker's `proc_pid_rusage` counters count
+guest execution, including the guest kernel, so the report carries window
+instructions and cycles as attribution, never as the verdict.
+
+A session is fixed N: one discarded warm-up per variant, then blocks of four
+launches (ABBA or BAAB at random) with A/A blocks interleaved, and the block
+datum `½ Σ ln(B/A)`. The verdict is equivalent, benefit, harm or inconclusive
+against a margin, and on a shared host the A/A interval must support it. P and
+J hold `~/seedbox-campaigns/locks/macsuite` for one block of one bench at a
+time. Timing never enters tests: fixtures are measurement-only programs in
+`bench/fixtures` (flake output `benchFixtures`), and the crate's tests check
+statistics, scheduling and the gate. `seedbox-bench guard g1` runs the budget-1
+exclusive-update guard at budgets 1, 97 and 10,000. `seedbox-bench native`
+alternates launches with and without the translator (C: the fixture as the
+container entrypoint; P: the same boot archive with no prefix) and reports
+time per operation of the start-up benches and their ratio to native.
+
+```sh
+seedbox-bench ab --tier p --a A.json --b B.json --subject progress.tar \
+  --bench fib,exec,flush-empty-1 --fixtures <benchFixtures> --out <dir>
+```
+
 ## ARM idle rendezvous
 
 Making an interrupt pending while idle has interrupts masked can slide delivery past a later unmask.

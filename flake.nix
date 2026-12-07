@@ -115,6 +115,8 @@
           # seedbox-machine's own native PV guest inputs, for this host's architecture.
           machinePvAssets = machinePv.assets;
           machinePvTestFixtures = machinePv.testFixtures;
+          # seedbox-bench's measurement-only guest programs (bench/fixtures).
+          benchFixtures = import ./bench/fixtures.nix { inherit pkgs; };
         }
         );
     };
