@@ -74,9 +74,28 @@ mod export {
         }
     }
 
-    /// `(name, sha256, length)` of each machine body a checkpoint manifest names.
-    fn machines(manifest: &serde_json::Value) -> Result<Vec<(String, String, u64)>, Error> {
-        let start = &manifest["definition"]["start"]["manifest"];
+    /// A checkpoint file's `simulation.json`.
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        format: String,
+        sha256: String,
+        definition: seedbox_spec::definition::Definition,
+    }
+
+    /// `(name, sha256, length)` of each machine body a checkpoint manifest
+    /// names, once the manifest matches its own checksum.
+    fn machines(text: &str) -> Result<Vec<(String, String, u64)>, Error> {
+        let manifest: Manifest = serde_json::from_str(text)?;
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(&manifest.definition)?));
+        if manifest.format != "seedbox-checkpoint-v1" || digest != manifest.sha256 {
+            return Err("unsupported checkpoint format or manifest checksum mismatch".into());
+        }
+        let seedbox_spec::definition::Start::Checkpoint {
+            manifest: start, ..
+        } = &manifest.definition.start
+        else {
+            return Err("not a checkpoint definition".into());
+        };
         let names = start["state"]["world"]["machine_names"]
             .as_array()
             .ok_or("checkpoint lacks machine names")?;
@@ -136,6 +155,9 @@ mod export {
         file.read_exact(&mut magic)?;
         drop(file);
         if magic == MAGIC {
+            if !selected.is_empty() {
+                return Err("machine names select from a checkpoint file, not a snapshot".into());
+            }
             let snapshot = Snapshot::read_from(
                 &mut BufReader::new(File::open(checkpoint)?),
                 &limits(length),
@@ -158,7 +180,7 @@ mod export {
                 let mut text = String::new();
                 entry.read_to_string(&mut text)?;
                 manifest = true;
-                wanted = machines(&serde_json::from_str(&text)?)?;
+                wanted = machines(&text)?;
                 if let Some(missing) = selected
                     .iter()
                     .find(|name| !wanted.iter().any(|(known, _, _)| known == *name))
@@ -181,6 +203,14 @@ mod export {
                 continue;
             }
             let size = entry.size();
+            if wanted
+                .iter()
+                .any(|(_, sha, length)| sha == digest && *length != size)
+            {
+                return Err(
+                    format!("checkpoint body {digest} has another length than named").into(),
+                );
+            }
             let mut body = Hashing {
                 inner: &mut entry,
                 hash: Sha256::new(),
