@@ -24,6 +24,11 @@ pkgs.stdenv.mkDerivation {
     patchShebangs make core/ir/aarch64
   '';
   nativeBuildInputs = with pkgs.buildPackages; [ cmake ninja perl python3 ];
+  # Block building calls small exported IR queries for every instruction.
+  # GCC will not inline an exported function of a PIC library under its
+  # default semantic interposition, but the core links -Bsymbolic, so none
+  # of them can be interposed.
+  env.NIX_CFLAGS_COMPILE = "-fno-semantic-interposition";
   cmakeFlags = [
     "-DCMAKE_BUILD_TYPE=${if debug then "Debug" else "RelWithDebInfo"}"
     "-DREADELF_EXECUTABLE=${pkgs.stdenv.cc.bintools}/bin/${pkgs.stdenv.cc.targetPrefix}readelf"
