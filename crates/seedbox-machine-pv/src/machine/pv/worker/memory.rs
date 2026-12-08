@@ -227,6 +227,94 @@ impl Memory {
         sys_icache_invalidate(live.as_mut_ptr().cast(), GRANULE);
     }
 }
+/// A whole file mapped to read. The file is a boot input written once before
+/// its worker starts and never changed while the worker lives. Pages are read
+/// on first touch, so a read error then, or a file shortened from outside,
+/// ends the worker with SIGBUS, which the client reports as a dead worker.
+pub(super) struct Mapped {
+    /// `None` for an empty file, which cannot be mapped.
+    pointer: Option<NonNull<u8>>,
+    length: usize,
+    /// Bytes a test supplied in place of a file.
+    #[cfg(test)]
+    owned: Vec<u8>,
+}
+#[cfg(test)]
+impl From<Vec<u8>> for Mapped {
+    fn from(owned: Vec<u8>) -> Self {
+        Self {
+            pointer: None,
+            length: 0,
+            owned,
+        }
+    }
+}
+impl Mapped {
+    /// Map the file at `path`.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may write or shorten the file while the result lives: a
+    /// private mapping still shows later writes to pages not yet touched.
+    pub(super) unsafe fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path)?;
+        let length = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
+        if length == 0 {
+            return Ok(Self {
+                pointer: None,
+                length,
+                #[cfg(test)]
+                owned: Vec::new(),
+            });
+        }
+        // SAFETY: a new private read-only mapping of an open file; the
+        // mapping outlives the descriptor.
+        let pointer = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if pointer == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            pointer: NonNull::new(pointer.cast()),
+            length,
+            #[cfg(test)]
+            owned: Vec::new(),
+        })
+    }
+}
+impl std::ops::Deref for Mapped {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self.pointer {
+            // SAFETY: the mapping is `length` readable bytes until drop.
+            Some(pointer) => unsafe { std::slice::from_raw_parts(pointer.as_ptr(), self.length) },
+            #[cfg(test)]
+            None => &self.owned,
+            #[cfg(not(test))]
+            None => &[],
+        }
+    }
+}
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        if let Some(pointer) = self.pointer {
+            // SAFETY: the mapping `open` made, unmapped once; its result is
+            // ignored, as nothing could be done about a failure here.
+            unsafe {
+                libc::munmap(pointer.as_ptr().cast(), self.length);
+            }
+        }
+    }
+}
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 unsafe extern "C" {
     fn sys_icache_invalidate(start: *mut std::ffi::c_void, length: usize);
@@ -238,3 +326,6 @@ impl Drop for Memory {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
