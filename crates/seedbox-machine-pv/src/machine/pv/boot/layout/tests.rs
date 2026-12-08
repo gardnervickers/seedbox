@@ -5,7 +5,7 @@ fn arm_image_reservation_and_dynamic_dtb_are_checked_without_native_execution() 
     let mut image = vec![0; 64];
     image[16..24].copy_from_slice(&4096u64.to_le_bytes());
     image[56..60].copy_from_slice(b"ARM\x64");
-    let (entry, initrd) = super::super::arm_layout_for(&ram, &image, b"initrd").unwrap();
+    let (entry, initrd) = super::super::arm_layout_for(&ram, &image, 6).unwrap();
     assert_eq!(entry, 0x40000000);
     assert_eq!(initrd, 0x40004000);
     assert_eq!(ram.dtb().unwrap(), 0xbfff0000);
@@ -20,10 +20,10 @@ fn arm_image_reservation_and_dynamic_dtb_are_checked_without_native_execution() 
         assert!(tree.len() <= 65536);
     }
     image[16..24].copy_from_slice(&(3u64 << 30).to_le_bytes());
-    assert!(super::super::arm_layout_for(&ram, &image, b"initrd").is_err());
+    assert!(super::super::arm_layout_for(&ram, &image, 6).is_err());
     image[16..24].copy_from_slice(&4096u64.to_le_bytes());
     let small = RamLayout::arm_test(65536).unwrap();
-    assert!(super::super::arm_layout_for(&small, &image, b"initrd").is_err());
+    assert!(super::super::arm_layout_for(&small, &image, 6).is_err());
 }
 
 #[test]

@@ -175,7 +175,7 @@ impl<B: Backend> Machine<B> {
     ) -> Result<Self> {
         boot::arguments(command_line)?;
         let layout = boot::RamLayout::native(memory_bytes)?;
-        boot::layout_for(&layout, kernel, initrd)?;
+        boot::layout_for(&layout, kernel, initrd.len() as u64)?;
         let mut ram = Memory::ram(layout)?;
         let page = Rc::new(Memory::new(PAGE_BYTES)?);
         let entry = arch::load(

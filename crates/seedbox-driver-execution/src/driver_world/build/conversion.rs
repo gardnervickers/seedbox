@@ -4,6 +4,11 @@ use seedbox_driver::driver::SpawnDefinition;
 
 /// Convert every retained machine in order: the oracle, the initial machines,
 /// then the spawnable ones. The first invalid input fails the conversion.
+///
+/// An initial machine with a retained boot archive goes only to the factory,
+/// which boots that archive, so its filesystem is not read. A spawnable
+/// machine's definition stays in the Driver's state and evidence until it is
+/// spawned, so it is read whole.
 pub(super) fn definitions(
     prepared: &wire::Prepared,
 ) -> Result<(
@@ -11,10 +16,18 @@ pub(super) fn definitions(
     Vec<MachineDefinition>,
     Vec<SpawnDefinition>,
 )> {
-    let mut converted = std::iter::once(&prepared.oracle)
+    let (wire::Inventory::Pv { boot_archives, .. } | wire::Inventory::Tcg { boot_archives, .. }) =
+        &prepared.inventory;
+    let initial = std::iter::once(&prepared.oracle)
         .chain(&prepared.machines)
-        .chain(prepared.spawned.iter().map(|spawned| &spawned.machine))
-        .map(super::definition)
+        .map(|machine| (machine, boot_archives.contains_key(&machine.name)));
+    let spawnable = prepared
+        .spawned
+        .iter()
+        .map(|spawned| (&spawned.machine, false));
+    let mut converted = initial
+        .chain(spawnable)
+        .map(|(machine, retained_boot)| super::definition(machine, retained_boot))
         .collect::<Result<Vec<_>>>()?
         .into_iter();
     let oracle = converted.next().expect("converted oracle");

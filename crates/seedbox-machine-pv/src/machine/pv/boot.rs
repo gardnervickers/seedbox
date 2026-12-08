@@ -22,16 +22,16 @@ fn placement_error(ram: &RamLayout, part: &str, error: impl std::fmt::Display) -
 pub(super) fn layout_for(
     ram: &RamLayout,
     kernel: &[u8],
-    initrd: &[u8],
+    initrd_len: u64,
 ) -> Result<(u64, u64), String> {
-    arm_layout_for(ram, kernel, initrd)
+    arm_layout_for(ram, kernel, initrd_len)
 }
 
 #[cfg(any(target_arch = "aarch64", test))]
 pub(super) fn arm_layout_for(
     ram: &RamLayout,
     kernel: &[u8],
-    initrd: &[u8],
+    initrd_len: u64,
 ) -> Result<(u64, u64), String> {
     if kernel.len() < 64 || &kernel[56..60] != b"ARM\x64" {
         return Err("PV requires an arm64 Linux Image header".into());
@@ -57,9 +57,9 @@ pub(super) fn arm_layout_for(
         .checked_add(16383)
         .ok_or_else(|| placement_error(ram, "initrd", "alignment overflow"))?
         & !16383;
-    if initrd.is_empty()
+    if initrd_len == 0
         || address
-            .checked_add(initrd.len() as u64)
+            .checked_add(initrd_len)
             .is_none_or(|end| end > ram.dtb().unwrap_or(0))
     {
         return Err(placement_error(
@@ -68,7 +68,8 @@ pub(super) fn arm_layout_for(
             "empty or exceeds space before DTB",
         ));
     }
-    ram.offset(address, initrd.len())
+    let length = usize::try_from(initrd_len).map_err(|e| placement_error(ram, "initrd", e))?;
+    ram.offset(address, length)
         .map_err(|e| placement_error(ram, "initrd", e))?;
     Ok((entry, address))
 }
@@ -77,7 +78,7 @@ pub(super) fn arm_layout_for(
 pub(super) fn layout_for(
     ram: &RamLayout,
     kernel: &[u8],
-    initrd: &[u8],
+    initrd_len: u64,
 ) -> Result<(u64, u64), String> {
     if kernel.len() < 0x268 || &kernel[0x202..0x206] != b"HdrS" {
         return Err("PV requires an x86 bzImage boot header".into());
@@ -120,11 +121,11 @@ pub(super) fn layout_for(
     }
     let ceiling = (u64::from(word(0x22c)) + 1).min(1 << 32);
     let address = ram
-        .place(initrd.len() as u64, ceiling, end, 4096)
+        .place(initrd_len, ceiling, end, 4096)
         .map_err(|e| placement_error(ram, "initrd", e))?;
     // Both fields are currently the 32-bit Linux boot fields: never truncate.
     u32::try_from(address).map_err(|e| placement_error(ram, "initrd address", e))?;
-    u32::try_from(initrd.len()).map_err(|e| placement_error(ram, "initrd length", e))?;
+    u32::try_from(initrd_len).map_err(|e| placement_error(ram, "initrd length", e))?;
     Ok((setup as u64, address))
 }
 
