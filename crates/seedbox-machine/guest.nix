@@ -17,27 +17,33 @@ let
         pname = "seedbox-machine-guest-${target}";
         version = "0.1.0";
         src = sources;
-        nativeBuildInputs = [ pkgs.zig pkgs.binutils ];
+        # llvm-objcopy reads both guest architectures on either build host.
+        nativeBuildInputs = [ pkgs.zig pkgs.binutils pkgs.llvmPackages.llvm ];
         dontConfigure = true;
         dontStrip = true;
         buildPhase = ''
           runHook preBuild
           export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
           export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
-          zig cc -target ${triple} -std=c11 -O2 -Wall -Wextra -Werror -c guest_supervisor.c -o guest_supervisor.o
-          zig cc -target ${triple} -std=c11 -O2 -Wall -Wextra -Werror -c guest_service.c -o guest_service.o
-          zig cc -target ${triple} -std=c11 -O2 -Wall -Wextra -Werror -c guest_oracle.c -o guest_oracle.o
-          zig cc -target ${triple} -std=c11 -O2 -Wall -Wextra -Werror -c guest_properties.c -o guest_properties.o
-          zig cc -target ${triple} -std=c11 -O2 -Wall -Wextra -Werror -c guest_application.c -o guest_application.o
+          # Builds outside a Nix sandbox (the Mac builder) run in a random
+          # directory. Record the sandbox's /build instead.
+          flags="-target ${triple} -std=c11 -O2 -Wall -Wextra -Werror -ffile-prefix-map=$NIX_BUILD_TOP=/build"
+          zig cc $flags -c guest_supervisor.c -o guest_supervisor.o
+          zig cc $flags -c guest_service.c -o guest_service.o
+          zig cc $flags -c guest_oracle.c -o guest_oracle.o
+          zig cc $flags -c guest_properties.c -o guest_properties.o
+          zig cc $flags -c guest_application.c -o guest_application.o
           zig ar rcs libseedbox-guest.a guest_supervisor.o guest_service.o guest_oracle.o guest_properties.o guest_application.o
         '' + lib.optionalString withInit ''
-          zig cc -target ${triple} -std=c11 -O2 -Wall -Wextra -Werror -static \
-            guest_service_init.c libseedbox-guest.a -o init
+          zig cc $flags -static guest_service_init.c libseedbox-guest.a -o init.debug
+          # zig's own libc objects record the build directory in their debug
+          # information, which no prefix map reaches. Keep the symbols only.
+          llvm-objcopy --strip-debug init.debug init
           # Check the linked target and reject accidental dynamic libc inputs.
           bash ${./guest-static-elf.sh} init '${machine}'
         '' + lib.optionalString withFixture ''
-          zig cc -target ${triple} -std=c11 -O2 -Wall -Wextra -Werror -static \
-            guest_service_fixture.c -o application
+          zig cc $flags -static guest_service_fixture.c -o application.debug
+          llvm-objcopy --strip-debug application.debug application
           bash ${./guest-static-elf.sh} application '${machine}'
         '' + ''
           runHook postBuild
