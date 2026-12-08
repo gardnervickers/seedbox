@@ -712,8 +712,9 @@ __attribute__((noreturn)) void _start(void) {
     const EINVAL: i64 = -22;
     let mut traces = Vec::new();
     for filtered in [false, true] {
-        let initrd =
-            linux::initrd_source(SOURCE.replace("FILTERED_VALUE", if filtered { "1" } else { "0" }));
+        let initrd = linux::initrd_source(
+            SOURCE.replace("FILTERED_VALUE", if filtered { "1" } else { "0" }),
+        );
         for quantum in [1_000_000, 997] {
             let mut machine = PVMachine::from_boot_inputs(
                 &input("SEEDBOX_PV_WORKER"),
@@ -728,7 +729,9 @@ __attribute__((noreturn)) void _start(void) {
                 std::time::Duration::from_secs(120),
             );
             for tick in 1..=10_000_000_000 / quantum {
-                guard.remaining().expect("clock path fixture infrastructure hang");
+                guard
+                    .remaining()
+                    .expect("clock path fixture infrastructure hang");
                 if matches!(
                     run(&mut machine, &clock, &mut rng, 1000, tick * quantum, []),
                     StopReason::Exited { .. }
@@ -743,7 +746,10 @@ __attribute__((noreturn)) void _start(void) {
                 .windows(marker.len())
                 .position(|bytes| bytes == marker)
                 .unwrap_or_else(|| {
-                    panic!("no clock trace: {}", String::from_utf8_lossy(&machine.console))
+                    panic!(
+                        "no clock trace: {}",
+                        String::from_utf8_lossy(&machine.console)
+                    )
                 })
                 + marker.len();
             let words: Vec<i64> = machine.console[offset..offset + 12 * 8]
