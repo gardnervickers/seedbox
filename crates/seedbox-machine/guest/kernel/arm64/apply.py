@@ -98,6 +98,14 @@ def changes(root):
         s = replace(s, "#include <asm/paravirt.h>", "#include <asm/paravirt.h>\n#include <asm/seedbox.h>")
         return body(s, "time_init", "\tof_clk_init(NULL);\n\tseedbox_time_init();\n\ttick_setup_hrtimer_broadcast();\n\tlpj_fine = 1000000000UL / HZ;")
     edit("arch/arm64/kernel/time.c", time)
+    # The worker's virtio devices raise only used-ring interrupts, on
+    # edge-triggered lines, and the worker acknowledges each at the guest's
+    # next exit. The handler has no status to read and nothing to acknowledge:
+    # no trapped access per interrupt.
+    edit("drivers/virtio/virtio_mmio.c", lambda s: replace(s,
+        "\tstatus = readl(vm_dev->base + VIRTIO_MMIO_INTERRUPT_STATUS);\n"
+        "\twritel(status, vm_dev->base + VIRTIO_MMIO_INTERRUPT_ACK);\n",
+        "\tstatus = VIRTIO_MMIO_INT_VRING;\n"))
     edit("arch/arm64/kernel/process.c", lambda s: permanent_halt(counter_access(s)))
     edit("arch/arm64/include/asm/futex.h", futex_retries)
     # Guest time advances only in the kernel, so every tick interrupts EL1 and

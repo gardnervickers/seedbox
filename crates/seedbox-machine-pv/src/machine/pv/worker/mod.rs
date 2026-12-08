@@ -671,6 +671,10 @@ impl<B: Backend> Machine<B> {
             if self.maintenance(&exit)? {
                 continue;
             }
+            // The guest took the virtio interrupts pulsed before it ran; this
+            // exit stands where their handler's acknowledge write stood.
+            #[cfg(target_arch = "aarch64")]
+            self.acknowledge_pulsed();
             // Only a real semantic guest rendezvous invalidates reservations.
             // Maintenance exits above, host interruptions and a yield only
             // for this run's bound do not.
