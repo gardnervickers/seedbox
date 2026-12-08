@@ -215,7 +215,7 @@ pub(super) fn load(
     disk: bool,
     network: bool,
 ) -> Result<Entry> {
-    let (setup, initrd_address) = boot::layout_for(ram.layout()?, kernel, initrd)?;
+    let (setup, initrd_address) = boot::layout_for(ram.layout()?, kernel, initrd.len() as u64)?;
     let setup = usize::try_from(setup).map_err(|_| "PV setup offset overflow")?;
     let command_line = if disk || network {
         let mut arguments = command_line.to_owned();

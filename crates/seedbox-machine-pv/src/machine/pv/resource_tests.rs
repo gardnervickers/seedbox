@@ -60,22 +60,20 @@ fn deferred_capture_keeps_configured_memory_after_source_destruction() {
 fn initrd_ceiling_is_applied_before_sparse_placement_and_never_truncated() {
     let ram = boot::RamLayout::native(2048 << 20).unwrap();
     assert!(ram.span as u64 > 1 << 31);
-    let (_, address) = boot::layout_for(&ram, &kernel(), &[0; 4096]).unwrap();
+    let (_, address) = boot::layout_for(&ram, &kernel(), 4096).unwrap();
     assert_eq!(address, 0x7ffff000);
     let high_ram = boot::RamLayout::native(65536 << 20).unwrap();
     assert_eq!(
-        boot::layout_for(&high_ram, &kernel(), &[0; 4096])
-            .unwrap()
-            .1,
+        boot::layout_for(&high_ram, &kernel(), 4096).unwrap().1,
         address
     );
     let mut collision = kernel();
     collision[0x258..0x260].copy_from_slice(&0x09fff000u64.to_le_bytes());
     collision[0x260..0x264].copy_from_slice(&8192u32.to_le_bytes());
-    assert!(boot::layout_for(&ram, &collision, &[0; 4096]).is_err());
+    assert!(boot::layout_for(&ram, &collision, 4096).is_err());
     let mut overflow = kernel();
     overflow[0x258..0x260].copy_from_slice(&(u64::MAX - 4095).to_le_bytes());
-    assert!(boot::layout_for(&ram, &overflow, &[0; 4096]).is_err());
+    assert!(boot::layout_for(&ram, &overflow, 4096).is_err());
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -83,7 +81,7 @@ fn initrd_ceiling_is_applied_before_sparse_placement_and_never_truncated() {
 fn x86_boot_errors_name_the_asset_and_configured_memory() {
     let check = |bytes, image: &[u8], asset: &str| {
         let ram = boot::RamLayout::native(bytes).unwrap();
-        let error = boot::layout_for(&ram, image, b"initrd").unwrap_err();
+        let error = boot::layout_for(&ram, image, 6).unwrap_err();
         assert!(error.contains(asset), "{error}");
         assert!(
             error.contains(&format!("configured RAM ({bytes} bytes)")),
@@ -107,7 +105,7 @@ fn arm_boot_errors_name_image_or_initrd_and_configured_memory() {
     image[16..24].copy_from_slice(&(3u64 << 30).to_le_bytes());
     image[56..60].copy_from_slice(b"ARM\x64");
     let ram = boot::RamLayout::arm_test(2048 << 20).unwrap();
-    let error = boot::arm_layout_for(&ram, &image, b"initrd").unwrap_err();
+    let error = boot::arm_layout_for(&ram, &image, 6).unwrap_err();
     assert!(error.contains("Image placement"), "{error}");
     assert!(
         error.contains("configured RAM (2147483648 bytes)"),
@@ -115,7 +113,7 @@ fn arm_boot_errors_name_image_or_initrd_and_configured_memory() {
     );
     image[16..24].copy_from_slice(&4096u64.to_le_bytes());
     let ram = boot::RamLayout::arm_test(65536).unwrap();
-    let error = boot::arm_layout_for(&ram, &image, b"initrd").unwrap_err();
+    let error = boot::arm_layout_for(&ram, &image, 6).unwrap_err();
     assert!(error.contains("initrd placement"), "{error}");
     assert!(error.contains("configured RAM (65536 bytes)"), "{error}");
 }

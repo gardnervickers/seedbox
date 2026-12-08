@@ -61,7 +61,7 @@ pub(super) fn load(
     network: bool,
 ) -> Result<Entry> {
     let layout = ram.layout()?.clone();
-    let (entry, initrd_address) = boot::layout_for(&layout, kernel, initrd)?;
+    let (entry, initrd_address) = boot::layout_for(&layout, kernel, initrd.len() as u64)?;
     let dtb = layout.dtb()?;
     ram.write(layout.offset(entry, kernel.len())?, kernel)?;
     ram.write(layout.offset(initrd_address, initrd.len())?, initrd)?;

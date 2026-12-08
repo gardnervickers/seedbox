@@ -133,7 +133,56 @@ enum Body {
 struct Inputs {
     capture: Capture,
     kernel: Arc<Vec<u8>>,
-    initrd: Arc<Vec<u8>>,
+    initrd: Initrd,
+}
+/// A machine's initramfs. Boot archives can be hundreds of MB, so neither
+/// form is ever copied in memory.
+#[derive(Clone, Debug, PartialEq)]
+enum Initrd {
+    /// Bytes packaged here or decoded from a snapshot. The machine writes
+    /// them once beneath its scratch directory for its workers to read.
+    Bytes(Arc<Vec<u8>>),
+    /// A retained file of exactly `length` bytes that its owner keeps
+    /// unchanged while this machine or a snapshot of it exists. Workers read
+    /// it in place; only a whole capture reads it here.
+    File { path: Arc<Path>, length: u64 },
+}
+impl Initrd {
+    #[cfg(test)]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::File { .. } => panic!("initrd is a retained file"),
+        }
+    }
+    fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(bytes) => bytes.len() as u64,
+            Self::File { length, .. } => *length,
+        }
+    }
+    /// Append the bytes to a whole capture.
+    fn append_to(&self, bytes: &mut Vec<u8>) -> Result<(), String> {
+        match self {
+            Self::Bytes(initrd) => bytes.extend_from_slice(initrd),
+            Self::File { path, length } => {
+                let failed = |e: String| format!("PV initrd {}: {e}", path.display());
+                let start = bytes.len();
+                fs::File::open(path)
+                    .and_then(|file| file.take(length.saturating_add(1)).read_to_end(bytes))
+                    .map_err(|e| failed(e.to_string()))?;
+                if (bytes.len() - start) as u64 != *length {
+                    return Err(failed(format!("no longer {length} bytes")));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl From<Vec<u8>> for Initrd {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(Arc::new(bytes))
+    }
 }
 struct Retained {
     inputs: Inputs,
@@ -246,7 +295,7 @@ impl Disk {
 pub struct PVMachine {
     memory_bytes: u64,
     kernel: Arc<Vec<u8>>,
-    initrd: Arc<Vec<u8>>,
+    initrd: Initrd,
     command_line: String,
     seed: u64,
     reached: u64,
@@ -390,7 +439,7 @@ fn assemble(
     protocol::send(&mut bytes, &inputs.capture)?;
     let image_len = image.as_ref().map_or(0, |(_, length)| *length);
     let extra = (inputs.kernel.len() as u64)
-        .checked_add(inputs.initrd.len() as u64)
+        .checked_add(inputs.initrd.len())
         .and_then(|v| v.checked_add(image_len))
         .and_then(|v| v.checked_add(overlays.as_ref().map_or(0, |v| v.len()) as u64))
         .and_then(|v| v.checked_add(if overlays.is_some() { 32 } else { 24 }))
@@ -399,10 +448,10 @@ fn assemble(
     bytes
         .try_reserve_exact(extra)
         .map_err(|e| format!("PV snapshot allocation: {e}"))?;
-    for blob in [&inputs.kernel[..], &inputs.initrd[..]] {
-        bytes.extend_from_slice(&(blob.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(blob);
-    }
+    bytes.extend_from_slice(&(inputs.kernel.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&inputs.kernel);
+    bytes.extend_from_slice(&inputs.initrd.len().to_le_bytes());
+    inputs.initrd.append_to(&mut bytes)?;
     bytes.extend_from_slice(&image_len.to_le_bytes());
     if let Some((file, length)) = &mut image {
         let count = std::io::copy(&mut file.take(*length), &mut bytes)
@@ -570,7 +619,7 @@ impl PVMachine {
     fn construct_with_memory(
         executable: &Path,
         kernel: Vec<u8>,
-        initrd: Vec<u8>,
+        initrd: impl Into<Initrd>,
         command_line: String,
         disk: Option<DiskImage>,
         network: Option<[u8; 6]>,
@@ -592,7 +641,7 @@ impl PVMachine {
     fn construct_with_memory_in(
         executable: &Path,
         kernel: Vec<u8>,
-        initrd: Vec<u8>,
+        initrd: impl Into<Initrd>,
         command_line: String,
         disk: Option<DiskImage>,
         network: Option<[u8; 6]>,
@@ -618,7 +667,7 @@ impl PVMachine {
     fn unstaged(
         executable: &Path,
         kernel: impl Into<Arc<Vec<u8>>>,
-        initrd: impl Into<Arc<Vec<u8>>>,
+        initrd: impl Into<Initrd>,
         command_line: String,
         disk: Option<DiskImage>,
         network: Option<[u8; 6]>,
@@ -628,7 +677,7 @@ impl PVMachine {
         let (kernel, initrd) = (kernel.into(), initrd.into());
         boot::base_arguments(&command_line)?;
         let layout = boot::RamLayout::native(memory_bytes)?;
-        boot::layout_for(&layout, &kernel, &initrd)?;
+        boot::layout_for(&layout, &kernel, initrd.len())?;
         Ok(Self {
             memory_bytes: layout.capacity,
             kernel,
@@ -660,7 +709,8 @@ impl PVMachine {
             in_flight: None,
         })
     }
-    /// Write the boot inputs every worker of this machine reads, once.
+    /// Write the boot inputs every worker of this machine reads, once. A
+    /// retained initrd file is read where it is.
     fn stage(&mut self) -> Result<(), String> {
         if self.staged {
             return Ok(());
@@ -668,8 +718,10 @@ impl PVMachine {
         let directory = self.directory.path();
         fs::write(directory.join("kernel"), &self.kernel[..])
             .map_err(|e| format!("PV kernel input: {e}"))?;
-        fs::write(directory.join("initrd"), &self.initrd[..])
-            .map_err(|e| format!("PV initrd input: {e}"))?;
+        if let Initrd::Bytes(initrd) = &self.initrd {
+            fs::write(directory.join("initrd"), &initrd[..])
+                .map_err(|e| format!("PV initrd input: {e}"))?;
+        }
         if let Some(image) = self.disk.as_ref().and_then(|disk| disk.base.image()) {
             fs::write(directory.join("disk-base"), &image[..])
                 .map_err(|e| format!("PV disk base input: {e}"))?;
@@ -724,7 +776,10 @@ impl PVMachine {
                 layout_version: boot::LAYOUT_VERSION,
                 restore,
                 kernel: self.directory.path().join("kernel"),
-                initrd: self.directory.path().join("initrd"),
+                initrd: match &self.initrd {
+                    Initrd::Bytes(_) => self.directory.path().join("initrd"),
+                    Initrd::File { path, .. } => path.to_path_buf(),
+                },
                 seed,
                 now,
                 // The boot's realtime offset derives from its seed, like
