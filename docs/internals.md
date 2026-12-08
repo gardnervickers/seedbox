@@ -31,6 +31,19 @@ charges a marked syscall a tenth of a syscall. A JVM makes millions of these whi
 it starts, and at full price they dominated simulated startup time. x86 has no such
 mark yet and charges translator syscalls in full, as system time.
 
+On ARM the guest kernel serves `clock_gettime` and `gettimeofday` in its EL0
+synchronous vector, before the generic syscall entry
+([vector](../crates/seedbox-machine/guest/kernel/arm64/seedbox_vector.S),
+[fast path](../crates/seedbox-machine/guest/kernel/arm64/seedbox_fast.c)): the
+syscall's one clock read, the timekeeper readers' arithmetic and a store through
+the exception table. It declines without changing anything whenever the syscall
+could behave differently: a read that would yield (past the bound, or with a
+deferred interrupt), syscall work (seccomp, tracing, single-step), pending return
+work, another clock, a timezone or a faulting store. Values and charges are the
+syscall's, so simulated time does not change. Interrupted kernel PCs feed the guest
+RNG, so the code sits in the padding before the end of kernel text and its symbols
+are left out of kallsyms: no existing kernel address moves.
+
 Guest time advances only inside the kernel, so every timer tick interrupts kernel
 mode and tick accounting would charge all translated compute as system time
 (`utime` zero, `ITIMER_VIRTUAL` never firing). The progress client passes a fixed
