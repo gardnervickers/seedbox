@@ -104,3 +104,22 @@ fn a_short_file_or_one_outside_ram_is_refused() {
     // SAFETY: no other borrow of the mapping; nothing was placed.
     assert!(unsafe { ram.bytes() }.iter().all(|b| *b == 0));
 }
+
+#[test]
+fn a_privatized_page_keeps_its_bytes_and_leaves_the_file_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let (file, bytes) = archive(directory.path(), 2 * PAGE);
+    let mut ram = super::Memory::new(4 * PAGE).unwrap();
+    // SAFETY: nothing writes the file while it is mapped.
+    assert!(unsafe { ram.map_file(PAGE, &file, bytes.len()) }.unwrap());
+    ram.track();
+    ram.privatize(PAGE + 100);
+    ram.privatize(2 * PAGE + 5);
+    // SAFETY: no other borrow of the mapping.
+    assert_eq!(&unsafe { ram.bytes() }[PAGE..3 * PAGE], &bytes[..]);
+    // A write is recorded for each page, as the guest's would be.
+    assert_eq!(ram.take_dirty(), [1, 2]);
+    let mut on_disk = vec![0; bytes.len()];
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut on_disk, 0).unwrap();
+    assert_eq!(on_disk, bytes);
+}

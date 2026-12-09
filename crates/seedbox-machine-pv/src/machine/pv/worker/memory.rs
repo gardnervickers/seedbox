@@ -277,6 +277,20 @@ impl Memory {
         self.mark(offset, length);
         Ok(true)
     }
+    /// Make the host page holding `offset` private now, as the guest's first
+    /// write to it would (a page of a file mapping is copied), keeping its
+    /// bytes. Panics outside the mapping.
+    #[cfg(any(test, target_arch = "aarch64"))]
+    pub(super) fn privatize(&mut self, offset: usize) {
+        assert!(offset < self.length);
+        let page = offset / GRANULE * GRANULE;
+        // SAFETY: inside the mapping, no outstanding borrow (`&mut self`).
+        unsafe {
+            let byte = self.ptr().add(page);
+            byte.write_volatile(byte.read_volatile());
+        }
+        self.mark_page(page / GRANULE);
+    }
     /// Put back a page's retained contents (`None` is the zero page) without
     /// recording a write. The guest may have executed the old contents, so the
     /// instruction cache is invalidated: a VM that keeps its mapping of the
