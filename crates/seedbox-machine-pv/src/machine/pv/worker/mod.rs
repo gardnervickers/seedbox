@@ -1074,7 +1074,7 @@ impl Loaded {
         let layout = boot::RamLayout::native(memory_bytes)?;
         boot::layout_for(&layout, &kernel, length as u64)?;
         let mut ram = Memory::ram(layout)?;
-        let images = arch::map_images(&mut ram, &kernel, &file, length)?;
+        let images = arch::map_images(&mut ram, &kernel, initrd, &file, length)?;
         Ok(Self {
             memory_bytes,
             kernel,

@@ -71,24 +71,35 @@ pub(super) fn load_images(ram: &mut Memory, kernel: &[u8], initrd: &[u8]) -> Res
         initrd_length: initrd.len(),
     })
 }
-/// As `load_images`, with the initrd taken from `length` bytes of `file`
-/// and mapped over its place in RAM rather than copied there
-/// ([`Memory::place_file`]). The guest kernel takes most of the archive's
-/// pages in place as its root's file pages, so most are never touched.
+/// As `load_images`, with the initrd taken from `length` bytes of `file` (at
+/// `path`) and mapped over its place in RAM rather than copied there
+/// ([`Memory::map_file`]); copied where it cannot be mapped. The guest kernel
+/// takes most of the archive's pages in place as its root's file pages, so
+/// most are never touched.
 ///
 /// # Safety
 ///
-/// Nothing may write or shorten `file` while `ram` lives.
+/// Nothing may write or shorten the file while `ram` lives.
 pub(super) unsafe fn map_images(
     ram: &mut Memory,
     kernel: &[u8],
+    path: &std::path::Path,
     file: &std::fs::File,
     length: usize,
 ) -> Result<Images> {
     let layout = ram.layout()?.clone();
     let (entry, initrd_address) = boot::layout_for(&layout, kernel, length as u64)?;
     ram.write(layout.offset(entry, kernel.len())?, kernel)?;
-    ram.place_file(layout.offset(initrd_address, length)?, file, length)?;
+    let offset = layout.offset(initrd_address, length)?;
+    if !ram.map_file(offset, file, length)? {
+        let bytes = super::memory::Mapped::open(path).map_err(|e| format!("PV initrd map: {e}"))?;
+        ram.write(
+            offset,
+            bytes
+                .get(..length)
+                .ok_or("PV initrd shorter than its length")?,
+        )?;
+    }
     Ok(Images {
         entry,
         initrd_address,

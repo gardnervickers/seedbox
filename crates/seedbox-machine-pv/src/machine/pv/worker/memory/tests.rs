@@ -39,7 +39,7 @@ fn archive(directory: &std::path::Path, length: usize) -> (std::fs::File, Vec<u8
 }
 
 #[test]
-fn a_file_placed_on_a_page_reads_as_its_bytes_and_writes_stay_in_ram() {
+fn a_file_mapped_on_a_page_reads_as_its_bytes_and_writes_stay_in_ram() {
     let directory = tempfile::tempdir().unwrap();
     // Not a whole number of pages: the rest of the last page reads as zeros,
     // as RAM that was never written does.
@@ -48,7 +48,7 @@ fn a_file_placed_on_a_page_reads_as_its_bytes_and_writes_stay_in_ram() {
     ram.write(PAGE - 4, b"edge").unwrap();
     ram.write(5 * PAGE, b"after").unwrap();
     // SAFETY: nothing writes the file while it is mapped.
-    unsafe { ram.place_file(PAGE, &file, bytes.len()) }.unwrap();
+    assert!(unsafe { ram.map_file(PAGE, &file, bytes.len()) }.unwrap());
     // SAFETY: no other borrow of the mapping.
     let live = unsafe { ram.bytes() };
     assert_eq!(&live[PAGE - 4..PAGE], b"edge");
@@ -69,30 +69,18 @@ fn a_file_placed_on_a_page_reads_as_its_bytes_and_writes_stay_in_ram() {
 }
 
 #[test]
-fn a_file_placed_off_a_page_is_read_in() {
-    let directory = tempfile::tempdir().unwrap();
-    let (file, bytes) = archive(directory.path(), PAGE + 9);
-    let mut ram = super::Memory::new(4 * PAGE).unwrap();
-    ram.write(100 + PAGE + 9, b"kept").unwrap();
-    // SAFETY: nothing writes the file while it is placed.
-    unsafe { ram.place_file(100, &file, bytes.len()) }.unwrap();
-    // SAFETY: no other borrow of the mapping.
-    let live = unsafe { ram.bytes() };
-    assert_eq!(&live[100..100 + bytes.len()], &bytes[..]);
-    assert_eq!(&live[100 + bytes.len()..104 + bytes.len()], b"kept");
-}
-
-#[test]
-fn only_the_given_length_of_a_longer_file_is_placed() {
+fn a_file_off_a_page_or_longer_than_its_bytes_is_left_to_the_caller() {
     let directory = tempfile::tempdir().unwrap();
     let (file, bytes) = archive(directory.path(), 2 * PAGE);
     let mut ram = super::Memory::new(4 * PAGE).unwrap();
-    // SAFETY: nothing writes the file while it is placed.
-    unsafe { ram.place_file(PAGE, &file, PAGE + 3) }.unwrap();
-    // SAFETY: no other borrow of the mapping.
-    let live = unsafe { ram.bytes() };
-    assert_eq!(&live[PAGE..2 * PAGE + 3], &bytes[..PAGE + 3]);
-    assert!(live[2 * PAGE + 3..].iter().all(|b| *b == 0));
+    // Off a host page; and on one, but the file goes on past these bytes,
+    // which a mapping would show to the end of its last page.
+    for (offset, length) in [(100, bytes.len()), (PAGE, PAGE + 3)] {
+        // SAFETY: nothing writes the file while it is mapped.
+        assert!(!unsafe { ram.map_file(offset, &file, length) }.unwrap());
+    }
+    // SAFETY: no other borrow of the mapping; nothing was mapped.
+    assert!(unsafe { ram.bytes() }.iter().all(|b| *b == 0));
 }
 
 #[test]
@@ -107,7 +95,7 @@ fn a_short_file_or_one_outside_ram_is_refused() {
         (usize::MAX, 1),         // offset overflow
     ] {
         // SAFETY: nothing writes the file while it is placed.
-        let error = unsafe { ram.place_file(offset, &file, length) }.unwrap_err();
+        let error = unsafe { ram.map_file(offset, &file, length) }.unwrap_err();
         assert!(
             error.to_string().contains("shorter") || error.to_string().contains("outside"),
             "{error}"
