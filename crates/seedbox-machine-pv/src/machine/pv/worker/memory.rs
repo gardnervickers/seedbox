@@ -225,6 +225,8 @@ impl Memory {
     /// As [`Mapped::open`]: nothing may write or shorten the file while this
     /// mapping lives. A mapped page shortened away ends the worker with
     /// SIGBUS when touched.
+    // x86 Load copies: its guest kernel copies every file out of the archive.
+    #[cfg(any(test, target_arch = "aarch64"))]
     pub(super) unsafe fn map_file(
         &mut self,
         offset: usize,
