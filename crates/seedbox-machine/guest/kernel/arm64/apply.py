@@ -88,24 +88,162 @@ def futex_retries(text):
         '\t: "+r" (ret), "=&r" (val), "+Q" (*uaddr), "=&r" (tmp)\n'
         '\t: "r" (oldval), "r" (newval)\n')
 
+# The readers' arithmetic (ktime_get_real_ts64, ktime_get_ts64,
+# ktime_get_raw_ts64, ktime_get_boottime) for a cycle value the EL0 fast path
+# has claimed, statement for statement, in .seedbox.text so timekeeping.o's
+# own code and every kernel address stay as they are (no new callers of its
+# static helpers, no jump tables, no data). One CPU with IRQs masked: no
+# timekeeping update can be in progress. TIME_NS is off, so the posix clocks'
+# namespace offsets are nil.
+FAST_TIMESPEC = """
+/* Seedbox: see arch/arm64/kernel/seedbox_fast.c. */
+#include <asm/seedbox.h>
+
+static __always_inline u64 seedbox_cycles_to_ns(const struct tk_read_base *tkr, u64 cycles)
+{
+	u64 mask = tkr->mask, delta = (cycles - tkr->cycle_last) & mask;
+
+	if (unlikely(delta > tkr->clock->max_cycles)) {
+		if (delta & ~(mask >> 1))
+			return tkr->xtime_nsec >> tkr->shift;
+		return delta_to_ns_safe(tkr, delta);
+	}
+	return ((delta * tkr->mult) + tkr->xtime_nsec) >> tkr->shift;
+}
+
+__section(".seedbox.text") noinline
+bool __efistub_seedbox_fast_timespec(int which, u64 cycles, struct timespec64 *ts)
+{
+	struct timekeeper *tk = &tk_core.timekeeper;
+	struct timespec64 tomono;
+	ktime_t base;
+	u64 nsecs;
+
+	/* Only the PV clocksource (rating 500; jiffies is 1) reads seedbox_read(). */
+	if (unlikely(timekeeping_suspended) || (raw_read_seqcount(&tk_core.seq) & 1) ||
+	    tk->tkr_mono.clock != tk->tkr_raw.clock || tk->tkr_mono.clock->rating != 500)
+		return false;
+	if (which == CLOCK_REALTIME) {
+		ts->tv_sec = tk->xtime_sec;
+		nsecs = seedbox_cycles_to_ns(&tk->tkr_mono, cycles);
+		ts->tv_nsec = 0;
+		timespec64_add_ns(ts, nsecs);
+		return true;
+	}
+	if (which == CLOCK_MONOTONIC) {
+		ts->tv_sec = tk->xtime_sec;
+		nsecs = seedbox_cycles_to_ns(&tk->tkr_mono, cycles);
+		tomono = tk->wall_to_monotonic;
+		ts->tv_sec += tomono.tv_sec;
+		ts->tv_nsec = 0;
+		timespec64_add_ns(ts, nsecs + tomono.tv_nsec);
+		return true;
+	}
+	if (which == CLOCK_MONOTONIC_RAW) {
+		ts->tv_sec = tk->raw_sec;
+		nsecs = seedbox_cycles_to_ns(&tk->tkr_raw, cycles);
+		ts->tv_nsec = 0;
+		timespec64_add_ns(ts, nsecs);
+		return true;
+	}
+	if (which == CLOCK_BOOTTIME) {
+		base = ktime_add(tk->tkr_mono.base, tk->offs_boot);
+		nsecs = seedbox_cycles_to_ns(&tk->tkr_mono, cycles);
+		*ts = ktime_to_timespec64(ktime_add_ns(base, nsecs));
+		return true;
+	}
+	return false;
+}
+"""
+
+# A NIC transmit notify that nothing would interrupt or stop the guest at is
+# logged in the PV page (seedbox.c) instead of trapping; the worker reads the
+# log at the guest's next exit (worker/mod.rs). It traps as before when the
+# guest wants transmit interrupts (the completion would raise one at the
+# notify) or would leave 64 or more chains outstanding. The trap is
+# vm_notify's own store, so a trapped notify takes its interrupts at the same
+# address as before. Like the clock fast path: in .seedbox.text under a name
+# kallsyms leaves out, reached through the queue's notify pointer, and
+# calling vm_notify only indirectly, so no existing kernel address moves.
+SEEDBOX_VM_NOTIFY = """
+/* Seedbox: see arch/arm64/kernel/seedbox.c (__efistub_seedbox_log_transmit). */
+#include <uapi/linux/virtio_ids.h>
+#include <asm/seedbox.h>
+
+__section(".seedbox.text") noinline
+bool __efistub_seedbox_vm_notify(struct virtqueue *vq)
+{
+	bool (*notify)(struct virtqueue *vq) = vm_notify;
+	struct virtio_device *vdev = vq->vdev;
+	const struct vring *vring;
+	u16 avail;
+
+	if (vq->index == 1 && vdev->id.device == VIRTIO_ID_NET) {
+		vring = virtqueue_get_vring(vq);
+		avail = virtio16_to_cpu(vdev, READ_ONCE(vring->avail->idx));
+		if ((virtio16_to_cpu(vdev, READ_ONCE(vring->avail->flags)) &
+		     VRING_AVAIL_F_NO_INTERRUPT) &&
+		    (u16)(avail - virtio16_to_cpu(vdev, READ_ONCE(vring->used->idx))) < 64 &&
+		    __efistub_seedbox_log_transmit(avail))
+			return true;
+	}
+	/* No direct caller that could change how vm_notify is compiled or placed. */
+	OPTIMIZER_HIDE_VAR(notify);
+	return notify(vq);
+}
+"""
+
+def virtio_mmio(text):
+    # The worker's virtio devices raise only used-ring interrupts, on
+    # edge-triggered lines, and the worker acknowledges each at the guest's
+    # next exit. The handler has no status to read and nothing to acknowledge:
+    # no trapped access per interrupt.
+    text = replace(text,
+        "\tstatus = readl(vm_dev->base + VIRTIO_MMIO_INTERRUPT_STATUS);\n"
+        "\twritel(status, vm_dev->base + VIRTIO_MMIO_INTERRUPT_ACK);\n",
+        "\tstatus = VIRTIO_MMIO_INT_VRING;\n")
+    # Every queue's notify goes through SEEDBOX_VM_NOTIFY, appended whole. Its
+    # declaration shares the notify pointer's line: a line added would
+    # renumber the __LINE__-named initcall symbol.
+    text = replace(text,
+        "\tbool (*notify)(struct virtqueue *vq);\n",
+        "\tbool (*notify)(struct virtqueue *vq), __efistub_seedbox_vm_notify(struct virtqueue *vq);\n")
+    text = replace(text, "\t\tnotify = vm_notify;\n", "\t\tnotify = __efistub_seedbox_vm_notify;\n")
+    return text + SEEDBOX_VM_NOTIFY
+
+def fast_vector(text):
+    # The EL0 64-bit synchronous vector branches to the clock fast path
+    # (seedbox_vector.S) instead of el0t_64_sync: a copy of kernel_ventry with
+    # only that branch target changed, so the vector table keeps its bytes but
+    # one instruction. The new symbols carry the __efistub_ prefix, which
+    # scripts/mksysmap drops, so kallsyms (kernel rodata) is unchanged too.
+    start = text.index("\t.macro kernel_ventry, el:req, ht:req, regsize:req, label:req\n")
+    end = text.index("\t.endm\n", start) + len("\t.endm\n")
+    macro = text[start:end]
+    branch = "\tb\tel\\el\\ht\\()_\\regsize\\()_\\label\n"
+    if macro.count(branch) != 2:
+        raise ValueError("kernel_ventry branch drift")
+    copy = macro.replace("kernel_ventry,", "seedbox_kernel_ventry,").replace(
+        branch, "\tb\t__efistub_seedbox_el0t_64_sync_fast\n")
+    text = text[:end] + "\n" + copy + text[end:]
+    text = replace(text, "\tkernel_ventry\t0, t, 64, sync\t\t// Synchronous 64-bit EL0\n",
+                   "\tseedbox_kernel_ventry\t0, t, 64, sync\t// Synchronous 64-bit EL0 (seedbox_vector.S)\n")
+    return replace(text, "\tentry_handler\t0, t, 64, sync\n",
+                   "\tentry_handler\t0, t, 64, sync\n"
+                   "\t.globl\t__efistub_seedbox_el0t_64_sync\t// seedbox_vector.S falls back here\n"
+                   "\t.set\t__efistub_seedbox_el0t_64_sync, el0t_64_sync\n")
+
 def changes(root):
     edits = {}
     def edit(path, fn):
         edits[path] = fn((root / path).read_text())
     edit("arch/arm64/Kconfig", lambda s: replace(s, "\tselect ARM_ARCH_TIMER\n", "\t# Seedbox uses its dedicated PV clocksource.\n"))
-    edit("arch/arm64/kernel/Makefile", lambda s: s + "\n# Dedicated deterministic guest input.\nobj-y += seedbox.o\n")
+    edit("arch/arm64/kernel/Makefile", lambda s: s + "\n# Dedicated deterministic guest input.\nobj-y += seedbox.o\n# EL0 clock fast path, linked after it (code only in .seedbox.text).\nobj-y += seedbox_vector.o seedbox_fast.o\n")
     def time(s):
         s = replace(s, "#include <asm/paravirt.h>", "#include <asm/paravirt.h>\n#include <asm/seedbox.h>")
         return body(s, "time_init", "\tof_clk_init(NULL);\n\tseedbox_time_init();\n\ttick_setup_hrtimer_broadcast();\n\tlpj_fine = 1000000000UL / HZ;")
     edit("arch/arm64/kernel/time.c", time)
-    # The worker's virtio devices raise only used-ring interrupts, on
-    # edge-triggered lines, and the worker acknowledges each at the guest's
-    # next exit. The handler has no status to read and nothing to acknowledge:
-    # no trapped access per interrupt.
-    edit("drivers/virtio/virtio_mmio.c", lambda s: replace(s,
-        "\tstatus = readl(vm_dev->base + VIRTIO_MMIO_INTERRUPT_STATUS);\n"
-        "\twritel(status, vm_dev->base + VIRTIO_MMIO_INTERRUPT_ACK);\n",
-        "\tstatus = VIRTIO_MMIO_INT_VRING;\n"))
+    edit("drivers/virtio/virtio_mmio.c", virtio_mmio)
     edit("arch/arm64/kernel/process.c", lambda s: permanent_halt(counter_access(s)))
     edit("arch/arm64/include/asm/futex.h", futex_retries)
     # Guest time advances only in the kernel, so every tick interrupts EL1 and
@@ -121,7 +259,10 @@ def changes(root):
     # a host-only interruption. Publish its epoch and clear the physical
     # reservation before restoring user x0/x1; EL1 returns do not publish one.
     # Keep the restore instructions in the anchor so source drift fails closed.
-    edit("arch/arm64/kernel/entry.S", lambda s: replace(s,
+    # The EL0 64-bit synchronous vector tries the clock fast path first
+    # (seedbox_vector.S). The vector keeps its size: only its branch target
+    # changes, and el0t_64_sync is exported for the fall-back.
+    edit("arch/arm64/kernel/entry.S", lambda s: replace(fast_vector(s),
         "\tmsr\telr_el1, x21\t\t\t// set up the return data\n"
         "\tmsr\tspsr_el1, x22\n"
         "\tldp\tx0, x1, [sp, #16 * 0]\n",
@@ -138,6 +279,16 @@ def changes(root):
         "\tmsr\telr_el1, x21\t\t\t// set up the return data\n"
         "\tmsr\tspsr_el1, x22\n"
         "\tldp\tx0, x1, [sp, #16 * 0]\n"))
+    # The fast path's code goes in the padding before the 64K-aligned end of
+    # text, so no existing kernel address moves.
+    edit("arch/arm64/kernel/vmlinux.lds.S", lambda s: replace(s,
+        "\t\t\tHYPERVISOR_TEXT\n\t\t\t*(.gnu.warning)\n",
+        "\t\t\tHYPERVISOR_TEXT\n\t\t\t*(.seedbox.text)\n\t\t\t*(.gnu.warning)\n"))
+    def timekeeping(s):
+        # Appended whole, include and all: a line added above would renumber
+        # __LINE__-named initcall symbols and change kallsyms.
+        return s + FAST_TIMESPEC
+    edit("kernel/time/timekeeping.c", timekeeping)
     def syscall(s):
         s = replace(s, "#include <asm/syscall.h>",
                     "#include <asm/syscall.h>\n#include <asm/seedbox.h>")
@@ -204,8 +355,8 @@ def changes(root):
             s = body(s, name, "\treturn 0; /* no host RNDR or firmware RNG */")
         return s
     edit("arch/arm64/include/asm/archrandom.h", rng)
-    for name in ["seedbox.c", "seedbox.h"]:
-        target = "arch/arm64/" + ("kernel/" if name.endswith(".c") else "include/asm/") + name
+    for name in ["seedbox.c", "seedbox.h", "seedbox_fast.c", "seedbox_vector.S"]:
+        target = "arch/arm64/" + ("include/asm/" if name.endswith(".h") else "kernel/") + name
         if (root / target).exists(): raise ValueError(f"already patched: {target}")
         edits[target] = (HERE / name).read_text()
     return edits

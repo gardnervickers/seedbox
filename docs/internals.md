@@ -31,6 +31,22 @@ charges a marked syscall a tenth of a syscall. A JVM makes millions of these whi
 it starts, and at full price they dominated simulated startup time. x86 has no such
 mark yet and charges translator syscalls in full, as system time.
 
+On ARM the guest kernel serves `clock_gettime` and `gettimeofday` in its EL0
+synchronous vector, before the generic syscall entry
+([vector](../crates/seedbox-machine/guest/kernel/arm64/seedbox_vector.S),
+[fast path](../crates/seedbox-machine/guest/kernel/arm64/seedbox_fast.c)): the
+syscall's one clock read, the timekeeper readers' arithmetic and a store through
+the exception table. It declines without changing anything whenever the syscall
+could behave differently: a read past the machine's own wake (the worker publishes
+it beside the bound) or with a deferred interrupt, syscall work (seccomp, tracing,
+single-step), pending return work, another clock, a timezone or a faulting store.
+A read past only the run's bound yields there, masked, and goes on: declining
+would leave a different kernel stack wherever the host ended a run. An interrupt
+raised at that yield is deferred, and the syscall takes it. Values and charges are
+the syscall's, so simulated time does not change. Interrupted kernel PCs feed the guest
+RNG, so the code sits in the padding before the end of kernel text and its symbols
+are left out of kallsyms: no existing kernel address moves.
+
 Guest time advances only inside the kernel, so every timer tick interrupts kernel
 mode and tick accounting would charge all translated compute as system time
 (`utime` zero, `ITIMER_VIRTUAL` never firing). The progress client passes a fixed
@@ -393,6 +409,20 @@ Making an interrupt pending while idle has interrupts masked can slide delivery 
 That changes saved kernel state and entropy even when application output looks identical.
 The patched idle path unmasks before the stopped PV rendezvous, then restores the caller's mask on return.
 The [kernel hook](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c) lets the VMM assert the line at that exact boundary.
+
+## ARM transmit notify log
+
+The ARM guest logs a NIC transmit notify in the PV page instead of trapping when the trap would deliver and
+stop nothing: transmit interrupts suppressed, fewer than 64 chains outstanding, its clock before the bound, no
+deferred interrupt, room in the log ([guest](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c)). The
+worker reads the log at the guest's next exit, stamping each frame with its notify's clock, and completes the
+chains at the next semantic exit that is not a transmit notify, as it does for a notify that traps under the
+same conditions ([worker](../crates/seedbox-machine-pv/src/machine/pv/worker/mod.rs)). A notify that would
+interrupt the guest completes every chain at once, and so does one that would leave 64 outstanding: the
+guest's ring never looks fuller than with each chain completed at its notify. At the run's end the notify
+traps, so the next run's inputs reach the guest where they reached it before, and the worker treats it as a
+bound yield. A trapped notify still stores in `vm_notify`, so it takes interrupts at the same address; the
+hook sits in `.seedbox.text`, as the clock fast path does.
 
 ## Canonical saved vector state
 

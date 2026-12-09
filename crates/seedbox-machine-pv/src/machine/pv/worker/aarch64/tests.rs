@@ -1,5 +1,6 @@
 use super::super::{
     memory::GRANULE, State, Stop, BOUND, EVENT_MMIO, IRQ_DEFERRED, LAST, NOW, SYSCALL_COST,
+    TRANSMIT_LOG_CAPACITY, TRANSMIT_LOG_COUNT, TRANSMIT_LOG_ENTRIES, TRANSMIT_LOG_ENTRY,
 };
 use super::*;
 use std::{
@@ -26,8 +27,12 @@ enum Step {
     /// published bound it yields, and reads again when next entered.
     Clock(u64),
     /// Make one frame with this tag available on the NIC's transmit queue
-    /// ([`transmitting`]) and notify the queue.
+    /// ([`transmitting`]) and notify the queue: log the notify, as the guest
+    /// kernel does, if nothing would interrupt or stop the guest there and
+    /// the log has room, or else trap.
     Send(u8),
+    /// Ask for transmit interrupts, or suppress them.
+    Interrupts(bool),
     /// Exit so.
     Exit(Exit),
 }
@@ -45,12 +50,50 @@ impl Scripted {
                 }
                 Step::Send(tag) => {
                     offer_frame(&self.ram, self.transmit, tag);
-                    return Ok(transmit_notify());
+                    if !self.log_transmit() {
+                        return Ok(transmit_notify());
+                    }
+                }
+                Step::Interrupts(on) => {
+                    let flags = RINGS[1][1];
+                    let value = if on { 0 } else { 1u16 };
+                    unsafe {
+                        self.ram.modify(|ram| {
+                            ram[flags..flags + 2].copy_from_slice(&value.to_le_bytes())
+                        })
+                    };
                 }
                 Step::Exit(exit) => return Ok(exit),
             }
         }
         Err("unexpected scripted entry".into())
+    }
+}
+impl Scripted {
+    /// The guest kernel's transmit notify (`__efistub_seedbox_vm_notify` and
+    /// `__efistub_seedbox_log_transmit`): log it if transmit interrupts are
+    /// suppressed, fewer than 64 chains are outstanding, the clock is before
+    /// the bound, no interrupt waits and the log has room.
+    fn log_transmit(&self) -> bool {
+        let ram = unsafe { self.ram.bytes() };
+        let word = |at: usize| u16::from_le_bytes([ram[at], ram[at + 1]]);
+        let [_, available, used] = RINGS[1];
+        let page = &self.page;
+        let count = page.word(TRANSMIT_LOG_COUNT);
+        let avail = word(available + 2);
+        if word(available) & 1 == 0
+            || avail.wrapping_sub(word(used + 2)) >= 64
+            || page.word(LAST) >= page.word(BOUND)
+            || page.word(IRQ_DEFERRED) != 0
+            || count >= page.word(TRANSMIT_LOG_CAPACITY)
+        {
+            return false;
+        }
+        let at = TRANSMIT_LOG_ENTRIES + count as usize * TRANSMIT_LOG_ENTRY;
+        page.set_word(at, page.word(LAST));
+        page.set_word(at + 8, avail.into());
+        page.set_word(TRANSMIT_LOG_COUNT, count + 1);
+        true
     }
 }
 impl Backend for Scripted {
@@ -1112,11 +1155,12 @@ fn a_snapshot_between_a_pulse_and_the_next_exit_keeps_the_pulse() {
     assert_eq!(go_on(&mut vm), straight);
 }
 
-/// A guest that has negotiated a transmit queue of 16 descriptors and will
-/// run `program`, with transmit interrupts on or suppressed.
-fn transmitting(program: &[Step], interrupts: bool) -> Machine<Scripted> {
+/// A guest that has negotiated a transmit queue of 128 descriptors and will
+/// run `program`, with transmit interrupts on or suppressed and a transmit
+/// log of `log` entries (zero: it traps every notify).
+fn transmitting(program: &[Step], interrupts: bool, log: u64) -> Machine<Scripted> {
     use super::super::virtio::AVAILABLE_NO_INTERRUPT;
-    let mut vm = negotiated(16);
+    let mut vm = negotiated(128);
     if !interrupts {
         let flags = RINGS[1][1];
         unsafe {
@@ -1125,6 +1169,7 @@ fn transmitting(program: &[Step], interrupts: bool) -> Machine<Scripted> {
             })
         };
     }
+    vm.page.set_word(TRANSMIT_LOG_CAPACITY, log);
     vm.native.program = program.iter().cloned().collect();
     vm
 }
@@ -1146,13 +1191,13 @@ fn transmitted(vm: &Machine<Scripted>) -> (Vec<(u64, u8)>, u16) {
     (frames, u16::from_le_bytes([ram[used + 2], ram[used + 3]]))
 }
 /// What a stopped machine shows, entries left out: a run that ends at a
-/// bound yield enters the guest once more.
+/// bound yield enters the guest once more, and a logged notify once less.
 fn shown(vm: &Machine<Scripted>) -> (String, [u64; 4], Vec<(u32, bool)>) {
     let (state, page, _) = look(vm);
     (state, page, vm.native.irqs.clone())
 }
-/// Run `program` from time 0 to `end`, with the run ending at each of
-/// `stops` first. Returns the last run's stop.
+/// Run from time 0 to `end`, with the run ending at each of `stops` first.
+/// Returns the last run's stop.
 fn run_stopping(vm: &mut Machine<Scripted>, stops: &[u64], end: u64) -> Stop {
     let mut now = 0;
     for &stop in stops.iter().chain([&end]) {
@@ -1166,57 +1211,225 @@ fn run_stopping(vm: &mut Machine<Scripted>, stops: &[u64], end: u64) -> Stop {
     }
     unreachable!()
 }
-/// A guest that sends between clock reads and other exits.
-const SENDS: &[Step] = &[
-    Step::Clock(3),
-    Step::Send(1),
-    Step::Clock(5),
-    Step::Send(2),
-    Step::Send(3),
-    Step::Clock(9),
+fn flag_read() -> Step {
     Step::Exit(Exit::Mmio {
         address: UART_MMIO + 0x18,
         width: 4,
         write: false,
         value: 0,
-    }),
-    Step::Clock(12),
-    Step::Send(4),
-    Step::Clock(15),
-    Step::Exit(Exit::Mmio {
-        address: 0x0a01_0010,
-        width: 8,
-        write: true,
-        value: 0,
-    }),
-];
+    })
+}
+fn go_idle() -> Step {
+    Step::Exit(idle())
+}
+/// The guest sends between clock reads and other exits; its timer, due at
+/// 13, interrupts it at a send.
+fn sends() -> Vec<Step> {
+    use Step::*;
+    vec![
+        Clock(3),
+        Send(1),
+        Clock(5),
+        Send(2),
+        Send(3),
+        Clock(9),
+        flag_read(),
+        Clock(12),
+        Send(4),
+        Clock(13),
+        Send(5),
+        Exit(acknowledge()),
+        Clock(15),
+        Send(6),
+        Interrupts(true),
+        Clock(17),
+        Send(7),
+        Interrupts(false),
+        Send(8),
+        Clock(19),
+        go_idle(),
+    ]
+}
+/// The guest sends 70 frames between two clock reads, with no other exit.
+fn burst() -> Vec<Step> {
+    let mut program = vec![Step::Clock(2)];
+    program.extend((1..=70).map(Step::Send));
+    program.extend([Step::Clock(4), flag_read(), Step::Clock(6), go_idle()]);
+    program
+}
 
-/// C3 for transmission: wherever runs end, before, at or after any exit or
-/// clock read, the guest's frames carry the same times, their chains reach
-/// the used ring at the same exits, and the stopped machine is the one that
-/// ran straight through. With transmit interrupts on, each completion pulses
-/// the NIC at the same exits.
+/// C3 for transmission, with the guest's transmit log. Wherever runs end,
+/// before, at or after any exit, clock read or send, and whether the guest
+/// logs its notifies, its log fills up, or it traps every one, the frames
+/// carry the same times, their chains reach the used ring at the same exits
+/// with the same interrupts, and the stopped machine (state, witness, page,
+/// interrupt lines) is the one that ran straight through.
 #[test]
-fn transmission_is_the_same_wherever_runs_end() {
-    for interrupts in [false, true] {
-        let mut straight = transmitting(SENDS, interrupts);
-        assert_eq!(run_stopping(&mut straight, &[], 20), Stop::Blocked(None));
-        assert_eq!(
-            transmitted(&straight),
-            (vec![(3, 1), (5, 2), (5, 3), (12, 4)], 4)
-        );
-        assert_eq!(straight.native.irqs.is_empty(), !interrupts);
-        let expected = shown(&straight);
-        let mut schedules: Vec<Vec<u64>> = (0..=16).map(|stop| vec![stop]).collect();
-        schedules.push((1..20).collect());
-        for stops in schedules {
-            let mut vm = transmitting(SENDS, interrupts);
-            assert_eq!(
-                run_stopping(&mut vm, &stops, 20),
-                Stop::Blocked(None),
-                "{stops:?}"
-            );
-            assert_eq!(shown(&vm), expected, "stops {stops:?}");
+fn transmission_is_the_same_wherever_runs_end_and_whatever_the_guest_logs() {
+    for (program, end, deadline) in [(sends(), 22, Some(13)), (burst(), 8, None)] {
+        for interrupts in [false, true] {
+            let make = |log| {
+                let mut vm = transmitting(&program, interrupts, log);
+                vm.state.deadline = deadline;
+                vm
+            };
+            let mut straight = make(64);
+            assert_eq!(run_stopping(&mut straight, &[], end), Stop::Blocked(None));
+            let expected = shown(&straight);
+            let mut entries = Vec::new();
+            for log in [64, 2, 0] {
+                let mut schedules: Vec<Vec<u64>> = (0..end).map(|stop| vec![stop]).collect();
+                schedules.push((1..end).collect());
+                for stops in schedules {
+                    let mut vm = make(log);
+                    assert_eq!(
+                        run_stopping(&mut vm, &stops, end),
+                        Stop::Blocked(None),
+                        "log {log} stops {stops:?}"
+                    );
+                    assert_eq!(shown(&vm), expected, "log {log} stops {stops:?}");
+                    assert_eq!(vm.page.word(TRANSMIT_LOG_COUNT), 0);
+                    if stops.is_empty() || stops == [0] {
+                        entries.push(vm.native.entries);
+                    }
+                }
+            }
+            // The log saves exits while transmit interrupts are off.
+            if !interrupts {
+                assert!(entries[0] < entries[2], "{entries:?}");
+            }
         }
+    }
+}
+
+/// With transmit interrupts suppressed, a logged notify's frames are read at
+/// the guest's next exit, a bound yield included, and its chains complete at
+/// the next semantic exit. A notify made with interrupts on completes every
+/// chain before it and interrupts the guest there; one that would leave 64
+/// chains outstanding completes them all.
+#[test]
+fn logged_transmissions_are_read_at_the_next_exit_and_complete_at_a_semantic_one() {
+    let mut vm = transmitting(&sends(), false, 64);
+    vm.state.deadline = Some(13);
+    // Ends at the bound yield of the read at 9, before the flag read.
+    assert_eq!(run_stopping(&mut vm, &[], 8), Stop::Horizon);
+    assert_eq!(transmitted(&vm), (vec![(3, 1), (5, 2), (5, 3)], 0));
+    assert_eq!(vm.native.entries, 1);
+    assert_eq!(vm.state.net.as_ref().unwrap().unfinished().len(), 3);
+    // The flag read completes them, raising nothing.
+    vm.native.program.truncate(2);
+    vm.native.program.push_back(go_idle());
+    vm.run(8, 22, 1000, false, &[], Vec::new(), &[]).unwrap();
+    assert_eq!(transmitted(&vm).1, 3);
+    assert!(vm.native.irqs.is_empty());
+
+    // Interrupts on at the seventh send: it completes the sixth and itself.
+    let mut vm = transmitting(&sends(), false, 64);
+    vm.state.deadline = Some(13);
+    run_stopping(&mut vm, &[], 16);
+    let (frames, used) = transmitted(&vm);
+    assert_eq!((frames.len(), used), (6, 5));
+    let irqs = vm.native.irqs.len();
+    vm.run(16, 18, 1000, false, &[], Vec::new(), &[]).unwrap();
+    assert_eq!(
+        transmitted(&vm),
+        (
+            (1..=8)
+                .zip([3, 5, 5, 12, 13, 15, 17, 17])
+                .map(|(tag, time)| (time, tag))
+                .collect(),
+            7
+        )
+    );
+    assert_eq!(vm.native.irqs[irqs..], PULSE);
+
+    // The 64th of a burst traps and completes all 64.
+    let mut vm = transmitting(&burst(), false, 64);
+    run_stopping(&mut vm, &[], 3);
+    let (frames, used) = transmitted(&vm);
+    assert_eq!((frames.len(), used), (70, 64));
+    assert_eq!(vm.native.entries, 2, "one trap, then the bound yield");
+}
+
+/// A capture between a logged notify's read and its completion keeps the
+/// chains read, and the machine rewound to it goes on as the one that was
+/// never stopped there. The log itself is always empty at a capture.
+#[test]
+fn a_snapshot_with_logged_transmissions_unfinished_keeps_them() {
+    let mut vm = transmitting(&sends(), false, 64);
+    vm.state.deadline = Some(13);
+    assert_eq!(run_stopping(&mut vm, &[], 8), Stop::Horizon);
+    assert_eq!(vm.state.net.as_ref().unwrap().unfinished().len(), 3);
+    let version = vm.snapshot(u64::MAX, true).unwrap().unwrap().id;
+    let program = vm.native.program.clone();
+    let go_on = |vm: &mut Machine<Scripted>| {
+        // A rewind resets the scripted registers, which captures leave out.
+        vm.native.core[PSTATE as usize] &= !PSTATE_I;
+        vm.native.program = program.clone();
+        vm.native.irqs.clear();
+        let stop = vm.run(8, 22, 1000, false, &[], Vec::new(), &[]).unwrap();
+        (stop, shown(vm), transmitted(vm))
+    };
+    let straight = go_on(&mut vm);
+    assert_eq!(straight.2 .1, 8);
+    vm.rewind(version, true).unwrap();
+    assert_eq!(vm.state.net.as_ref().unwrap().unfinished().len(), 3);
+    assert_eq!(go_on(&mut vm), straight);
+
+    vm.page.set_word(TRANSMIT_LOG_COUNT, 1);
+    assert_eq!(
+        vm.snapshot(u64::MAX, true).err().unwrap(),
+        "PV capture with unread logged transmit notifies"
+    );
+}
+
+/// The worker checks what it can of each logged notify: in order, before
+/// the bound, with no interrupt waiting, fewer than 64 chains outstanding,
+/// within the available ring and the log's capacity.
+#[test]
+fn a_log_entry_the_guest_had_to_trap_is_refused() {
+    const TRAP: &str = "PV guest logged a transmit notify it had to trap";
+    /// The error, the entries as (clock, available index), the count, and
+    /// whether an interrupt waits.
+    type Case = (&'static str, &'static [(u64, u64)], u64, bool);
+    let cases: [Case; 6] = [
+        (TRAP, &[(5, 1), (4, 2)], 2, false),
+        (TRAP, &[(10, 1)], 1, false),
+        (TRAP, &[(5, 1)], 1, true),
+        (TRAP, &[(5, 64)], 1, false),
+        (
+            "virtio net TX index beyond the available ring",
+            &[(5, 3)],
+            1,
+            false,
+        ),
+        ("PV transmit log overflow", &[], 65, false),
+    ];
+    for (error, entries, count, waiting) in cases {
+        // One frame available, and a flag read at the guest's clock, 5.
+        let mut vm = transmitting(&[], false, 64);
+        offer_frame(&vm.ram, 128, 9);
+        vm.page.set_word(LAST, 5);
+        for (slot, &(last, avail)) in entries.iter().enumerate() {
+            let at = TRANSMIT_LOG_ENTRIES + slot * TRANSMIT_LOG_ENTRY;
+            vm.page.set_word(at, last);
+            vm.page.set_word(at + 8, avail);
+        }
+        vm.page.set_word(TRANSMIT_LOG_COUNT, count);
+        if waiting {
+            vm.state.devices.deferred.insert(NET);
+        }
+        vm.native.exits.push_back(flag_read_exit());
+        assert_eq!(
+            vm.run(0, 10, 1000, false, &[], Vec::new(), &[])
+                .unwrap_err(),
+            error
+        );
+    }
+}
+fn flag_read_exit() -> Exit {
+    match flag_read() {
+        Step::Exit(exit) => exit,
+        _ => unreachable!(),
     }
 }

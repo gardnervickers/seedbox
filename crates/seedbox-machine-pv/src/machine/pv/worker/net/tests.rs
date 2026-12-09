@@ -282,13 +282,13 @@ fn tx_read_takes_frames_and_finish_completes_them_in_order() {
         let (a, b, c) = (ethernet(60, 1), ethernet(61, 2), ethernet(62, 3));
         let first = [guest.send(&packet(&a), &[]), guest.send(&packet(&b), &[7])];
         let before = guest.ram.clone();
-        device.read_transmitted(&guest.ram, 10).unwrap();
+        device.read_transmitted(&guest.ram, None, 10).unwrap();
         assert_eq!(guest.ram, before, "a read writes no guest RAM");
         assert!(!device.irq());
         let late = guest.send(&packet(&c), &[]);
-        device.read_transmitted(&guest.ram, 12).unwrap();
+        device.read_transmitted(&guest.ram, None, 12).unwrap();
         // Nothing new to read.
-        device.read_transmitted(&guest.ram, 13).unwrap();
+        device.read_transmitted(&guest.ram, None, 13).unwrap();
         assert!(guest.used(TX).is_empty());
         assert_eq!(device.unfinished, [first[0], first[1], late]);
         device.finish_transmitted(&mut guest.ram).unwrap();
@@ -317,7 +317,7 @@ fn snapshot_between_read_and_finish_keeps_the_chains_read() {
         guest.send(&packet(&ethernet(60, 1)), &[]),
         guest.send(&packet(&ethernet(60, 2)), &[]),
     ];
-    device.read_transmitted(&guest.ram, 4).unwrap();
+    device.read_transmitted(&guest.ram, None, 4).unwrap();
     device.take_transmitted();
     device.validate_snapshot().unwrap();
     let mut bytes = Vec::new();
@@ -335,7 +335,7 @@ fn snapshot_between_read_and_finish_keeps_the_chains_read() {
     let mut restored = Net::decode(&mut r).unwrap();
     assert_eq!(restored.unfinished, heads);
     let mut copy = guest.ram.clone();
-    restored.read_transmitted(&copy, 5).unwrap();
+    restored.read_transmitted(&copy, None, 5).unwrap();
     assert!(restored.take_transmitted().is_empty(), "read again");
     restored.finish_transmitted(&mut copy).unwrap();
     device.finish_transmitted(&mut guest.ram).unwrap();
