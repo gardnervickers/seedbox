@@ -41,12 +41,12 @@ mod resource_tests;
 mod timed_tests;
 
 type Result<T> = std::result::Result<T, String>;
-// Seedbox PV v3 shared-page ABI. Guest advances LAST while executing; a stopped
+// Seedbox PV v4 shared-page ABI (v4: an ARM deadline write also deasserts the timer). Guest advances LAST while executing; a stopped
 // forward adoption aligns it to canonical time without consuming pending work.
 // Guest may also advance the exclusive epoch on exception return; all other
 // publication words are host-owned. x86 word 56 is a pending PIC transaction;
 // words 64/72/80 publish virtio status (low u32) and guest ACKs (high u32).
-const ABI: u64 = 3;
+const ABI: u64 = 4;
 const PAGE_BYTES: usize = 16384;
 const NOW: usize = 0;
 const LAST: usize = 8;
@@ -64,6 +64,21 @@ const PREEMPT_SEED: usize = 96;
 // path yields past only the run's end and leaves a read past the wake to the
 // syscall.
 const WAKE: usize = 104;
+// The ARM guest's clockevent (guest/kernel/arm64/seedbox.c). Word 112 is its
+// deadline, zero for none. While word 120 is set (host-owned) the guest arms
+// with interrupts masked and none waiting without a trap: it stores the
+// deadline here and makes it its own limit, the earlier of it and words 1232
+// and 1240, the bound and the wake without the timer, which the worker
+// publishes beside BOUND and WAKE. The worker reads the deadline at the
+// guest's next exit (`adopt_deadline`), writes it at a trapped arm and clears
+// it when it fires. Word 120 is zero on x86, which traps every arm, and while
+// a timer policy draws for every arm.
+const TIMER_DEADLINE: usize = 112;
+const TIMER_ENABLE: usize = 120;
+const HOST_BOUND: usize = 1232;
+const HOST_WAKE: usize = 1240;
+/// Whether the guest may arm its timer without a trap: the ARM guest.
+const TIMER_WORD: bool = cfg!(target_arch = "aarch64");
 // Bytes 128..192 hold the name of a breakpoint write; the event register at
 // BREAK_EVENT carries its length (guest/kernel/*/seedbox.c).
 const BREAK_NAME: usize = 128;
@@ -212,6 +227,11 @@ impl<B: Backend> Machine<B> {
         )?;
         page.set_word(BOUND, u64::MAX);
         page.set_word(WAKE, u64::MAX);
+        if TIMER_WORD {
+            page.set_word(HOST_BOUND, u64::MAX);
+            page.set_word(HOST_WAKE, u64::MAX);
+            page.set_word(TIMER_ENABLE, 1);
+        }
         page.set_word(VERSION, ABI);
         page.set_word(SYSCALL_COST, 1000);
         if TRANSMIT_LOG {
@@ -241,19 +261,34 @@ impl<B: Backend> Machine<B> {
     /// When the machine next has work of its own: its timer, or a pending
     /// disk completion. The guest stops there and an idle guest wakes there.
     fn wake(&self) -> Option<u64> {
-        let disk = self.block.as_ref().and_then(block::Block::next_due);
+        let disk = self.disk_wake();
         match (self.state.deadline, disk) {
             (Some(timer), Some(disk)) => Some(timer.min(disk)),
             (timer, disk) => timer.or(disk),
+        }
+    }
+    /// The machine's next disk completion: its wake without the timer.
+    fn disk_wake(&self) -> Option<u64> {
+        self.block.as_ref().and_then(block::Block::next_due)
+    }
+    /// Publish the bound (the earlier of the wake and `upto`) and the wake,
+    /// each also without the timer for a guest that arms it in the page.
+    fn publish_bound(&self, upto: u64) {
+        self.page
+            .set_word(BOUND, self.wake().map_or(upto, |d| d.min(upto)));
+        self.page.set_word(WAKE, self.wake().unwrap_or(u64::MAX));
+        if TIMER_WORD {
+            self.page
+                .set_word(HOST_BOUND, self.disk_wake().map_or(upto, |d| d.min(upto)));
+            self.page
+                .set_word(HOST_WAKE, self.disk_wake().unwrap_or(u64::MAX));
         }
     }
     fn publish(&self, upto: u64) {
         #[cfg(target_arch = "x86_64")]
         self.publish_virtio_irq();
         self.page.set_word(NOW, self.state.now);
-        self.page
-            .set_word(BOUND, self.wake().map_or(upto, |d| d.min(upto)));
-        self.page.set_word(WAKE, self.wake().unwrap_or(u64::MAX));
+        self.publish_bound(upto);
         self.page.set_word(VERSION, ABI);
         self.page
             .set_word(IRQ_DEFERRED, self.state.devices.deferred() as u64);
@@ -509,8 +544,7 @@ impl<B: Backend> Machine<B> {
         breaks: &[String],
     ) -> Result<Stop> {
         let stop = self.run_until(now, upto, syscall_cost_ns, shutdown, input, frames, breaks)?;
-        self.page.set_word(BOUND, self.wake().unwrap_or(u64::MAX));
-        self.page.set_word(WAKE, self.wake().unwrap_or(u64::MAX));
+        self.publish_bound(u64::MAX);
         Ok(stop)
     }
     /// [`Machine::run`] with a timed inbox: each of `timed`, a frame and its
@@ -689,6 +723,36 @@ impl<B: Backend> Machine<B> {
     fn bound_yield(&mut self, upto: u64) -> Result<bool> {
         Ok(self.wake().is_none_or(|wake| upto < wake) && !self.takes_deferred()?)
     }
+    /// Arm the timer as a trapped arm would, word and all.
+    #[cfg(all(test, target_arch = "aarch64"))]
+    fn set_deadline(&mut self, deadline: Option<u64>) {
+        self.state.deadline = deadline;
+        if TIMER_WORD {
+            self.page.set_word(TIMER_DEADLINE, deadline.unwrap_or(0));
+        }
+    }
+    /// Take the deadline the ARM guest armed in the page since its last exit
+    /// (`TIMER_DEADLINE`), as if its arm had trapped there. It arms in the
+    /// page only past its clock, with interrupts masked and none waiting, so
+    /// a trap there would deliver nothing: a tick it replaces was pulsed and
+    /// is acknowledged at this exit. Its own limit already stopped it at the
+    /// deadline, or at the run's end or a disk completion before it, as the
+    /// trapped arm's bound would have. Before anything else at every guest
+    /// exit.
+    fn adopt_deadline(&mut self) -> Result<()> {
+        if !TIMER_WORD {
+            return Ok(());
+        }
+        let word = self.page.word(TIMER_DEADLINE);
+        if word == self.state.deadline.unwrap_or(0) {
+            return Ok(());
+        }
+        if word == 0 || word <= self.state.now || self.page.word(TIMER_ENABLE) == 0 {
+            return Err("PV guest armed its timer in the page where it had to trap".into());
+        }
+        self.state.deadline = Some(word);
+        Ok(())
+    }
     #[allow(clippy::too_many_arguments)]
     fn run_until(
         &mut self,
@@ -780,7 +844,9 @@ impl<B: Backend> Machine<B> {
             if self.maintenance(&exit)? {
                 continue;
             }
-            // The guest stopped of its own accord, outside its log's append.
+            // The guest stopped of its own accord, outside its log's append
+            // and its timer's arm.
+            self.adopt_deadline()?;
             if TRANSMIT_LOG {
                 self.read_transmit_log()?;
             }
@@ -826,7 +892,11 @@ impl<B: Backend> Machine<B> {
                 self.consume_irq_update()?;
                 self.record_exit(&exit)?;
             }
-            self.complete_disk()?;
+            // A yield completes what is due itself, once it has chosen the
+            // time it advances to (`clock_event`).
+            if !yielded {
+                self.complete_disk()?;
+            }
             // Any other yield happens on every schedule; its record does not
             // hold the bound.
             if yielded && !bound {
@@ -976,6 +1046,14 @@ impl<B: Backend> Machine<B> {
         let mut effect = Effect::default();
         match offset {
             0 => {
+                // The ARM guest's deadline write stands for its deassert too
+                // (guest/kernel/arm64/seedbox.c): the pending tick is the one
+                // being rearmed, or one a cancelled timer no longer needs.
+                #[cfg(target_arch = "aarch64")]
+                if self.state.timer {
+                    self.state.timer = false;
+                    self.lower(arch::TIMER)?;
+                }
                 self.state.deadline = match &mut self.state.policy {
                     Some(policy) => policy.arm(value)?,
                     None => {
@@ -985,6 +1063,10 @@ impl<B: Backend> Machine<B> {
                             Some(value)
                         }
                     }
+                };
+                if TIMER_WORD {
+                    self.page
+                        .set_word(TIMER_DEADLINE, self.state.deadline.unwrap_or(0));
                 }
             }
             8 => {
@@ -999,13 +1081,19 @@ impl<B: Backend> Machine<B> {
             }
             24 => {
                 // The run loop recorded the yield unless it was a bound yield.
+                // The guest yielded for its wake: advance to it, or to the
+                // run's horizon, before completing anything. A disk request
+                // due now is that wake, so time stays here and the guest takes
+                // its interrupt now. Completing it first would make the next
+                // wake the target, and the interrupt would come at that wake
+                // or at the horizon, wherever the run happens to end (C3).
                 if !self.state.devices.deferred() {
                     self.state.now = self
                         .wake()
                         .map_or(upto, |d| d.min(upto))
                         .max(self.state.now);
-                    self.complete_disk()?;
                 }
+                self.complete_disk()?;
             }
             32 => {
                 if value != ABI || self.state.ready {
@@ -1057,6 +1145,9 @@ impl<B: Backend> Machine<B> {
         }
         if self.page.word(TRANSMIT_LOG_COUNT) != 0 {
             return Err("PV capture with unread logged transmit notifies".into());
+        }
+        if TIMER_WORD && self.page.word(TIMER_DEADLINE) != self.state.deadline.unwrap_or(0) {
+            return Err("PV capture with an unread timer deadline".into());
         }
         let layout = self.ram.layout()?;
         Ok(Capture {

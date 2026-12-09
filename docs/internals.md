@@ -424,6 +424,18 @@ traps, so the next run's inputs reach the guest where they reached it before, an
 bound yield. A trapped notify still stores in `vm_notify`, so it takes interrupts at the same address; the
 hook sits in `.seedbox.text`, as the clock fast path does.
 
+## ARM timer arm in the PV page
+
+The ARM guest arms its clockevent without a trap: with interrupts masked and none deferred, it stores the
+deadline in the PV page and lowers its own bound and wake to it, from host words that leave the timer out
+([guest](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c)). The worker takes the deadline at the guest's
+next exit, before anything else there, and pulses the timer line, an edge like the virtio lines, when it is due;
+the pulse is acknowledged at the guest's next exit ([worker](../crates/seedbox-machine-pv/src/machine/pv/worker/mod.rs)).
+A trapped arm there would have delivered nothing: the guest is masked, so where a run ends inside its kernel
+code changes no interrupt it takes. An arm traps as before while an interrupt is deferred (it drops a tick it
+replaces), with interrupts enabled (`next_event` itself), and for every arm while a timer policy draws per arm.
+The clock fast path installs the hook on its first call, so no existing kernel address moves.
+
 ## Canonical saved vector state
 
 XSAVE buffers can restore identical initial x87, SSE or zero AVX state while differing in presence bits or ignored payload bytes.

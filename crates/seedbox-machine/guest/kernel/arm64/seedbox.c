@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Single-CPU PV ABI 3. Matches seedbox-machine stopped worker; no architectural timer. */
+/* Single-CPU PV ABI 4. Matches seedbox-machine stopped worker; no architectural timer. */
 #include <linux/clockchips.h>
 #include <linux/clocksource.h>
 #include <linux/fs.h>
@@ -230,16 +230,22 @@ static struct clocksource cs = {
 	.mask = CLOCKSOURCE_MASK(64), .flags = CLOCK_SOURCE_IS_CONTINUOUS,
 	/* Zero-initialized vdso_clock_mode = VDSO_CLOCKMODE_NONE. */
 };
+/* A deadline write also deasserts the timer line at the VMM. The interrupt
+ * handler nearly always arms the next deadline, so it deasserts on its own
+ * only when it armed none: one trapped write per timer interrupt, not two. */
+static bool armed;
 static int next_event(unsigned long delta, struct clock_event_device *dev)
 {
 	u64 now = seedbox_read();
 	if (U64_MAX - now < delta)
 		panic("seedbox: deadline overflow");
+	armed = true;
 	writeq(now + delta, event);
 	return 0;
 }
 static int shutdown_event(struct clock_event_device *dev)
 {
+	armed = true;
 	writeq(0, event);
 	writeq(1, event + 8);
 	return 0;
@@ -247,9 +253,13 @@ static int shutdown_event(struct clock_event_device *dev)
 static int oneshot_event(struct clock_event_device *dev) { return 0; }
 static irqreturn_t timer_irq(int irq, void *dev)
 {
-	/* Deassert before invoking the clock core; it may arm another deadline. */
-	writeq(1, event + 8);
+	/* The clock core runs with the line still asserted and interrupts
+	 * masked; its deadline write deasserts it, and re-asserts for a
+	 * deadline already due. */
+	armed = false;
 	ce.event_handler(&ce);
+	if (!armed)
+		writeq(1, event + 8);
 	return IRQ_HANDLED;
 }
 void seedbox_idle(void)
@@ -286,11 +296,11 @@ void __init seedbox_time_init(void)
 	isb();
 	event = ioremap(EVENT_IPA, SZ_16K);
 	page = memremap(TIME_IPA, SZ_16K, MEMREMAP_WB);
-	if (!event || !page || READ_ONCE(page->abi) != 3)
-		panic("seedbox: PV ABI 3 page unavailable");
+	if (!event || !page || READ_ONCE(page->abi) != 4)
+		panic("seedbox: PV ABI 4 page unavailable");
 	seedbox_exclusive_epoch = &page->exclusive_epoch;
 	seedbox_early_charge();
-	writeq(3, event + 32);
+	writeq(4, event + 32);
 	node = of_find_compatible_node(NULL, NULL, "seedbox,pv-time-v3");
 	if (!node)
 		panic("seedbox: missing PV FDT node");
@@ -422,4 +432,59 @@ __section(".seedbox.text") noinline bool __efistub_seedbox_log_transmit(u16 avai
 	}
 	local_irq_restore(flags);
 	return logged;
+}
+
+/*
+ * The clockevent without a trap (worker/mod.rs, TIMER_DEADLINE). Once the
+ * host enables it (byte 120; a timer policy that draws per arm does not), an
+ * arm with IRQs masked stores its deadline at byte 112 and makes it the
+ * guest's own limit: the bound and the wake become the earlier of it and the
+ * host's, which leave the timer out (bytes 1232 and 1240). The host reads the
+ * deadline at the guest's next exit and pulses the timer line, an edge, when
+ * it is due. The arm still traps while an interrupt waits for the guest (the
+ * trapped arm drops a tick it replaces), and an arm with IRQs enabled is the
+ * old next_event whole, so it traps where it did. In .seedbox.text under
+ * names kallsyms leaves out; the clock fast path installs it, and next_event
+ * is reached only indirectly, so no existing kernel address moves.
+ */
+#define SEEDBOX_TIMER_DEADLINE 112
+#define SEEDBOX_TIMER_ENABLE 120
+#define SEEDBOX_HOST_BOUND 1232
+#define SEEDBOX_HOST_WAKE 1240
+#define SEEDBOX_WAKE 104
+#define seedbox_word(byte) (*(u64 *)((void *)page + (byte)))
+
+__section(".seedbox.text") noinline
+int __efistub_seedbox_next_event(unsigned long delta, struct clock_event_device *dev)
+{
+	int (*trapped)(unsigned long, struct clock_event_device *) = next_event;
+	u64 now, deadline;
+
+	if (irqs_disabled()) {
+		now = seedbox_read();
+		if (U64_MAX - now < delta)
+			panic("seedbox: deadline overflow");
+		deadline = now + delta;
+		armed = true;
+		if (READ_ONCE(page->deferred_irq_pending)) {
+			writeq(deadline, event);
+			return 0;
+		}
+		WRITE_ONCE(seedbox_word(SEEDBOX_TIMER_DEADLINE), deadline);
+		WRITE_ONCE(page->bound, min(READ_ONCE(seedbox_word(SEEDBOX_HOST_BOUND)), deadline));
+		WRITE_ONCE(seedbox_word(SEEDBOX_WAKE),
+			   min(READ_ONCE(seedbox_word(SEEDBOX_HOST_WAKE)), deadline));
+		return 0;
+	}
+	/* No direct caller that could change how next_event is compiled or placed. */
+	OPTIMIZER_HIDE_VAR(trapped);
+	return trapped(delta, dev);
+}
+
+/* Arm the clockevent in the page from now on, if the host enables it. */
+__section(".seedbox.text") noinline void __efistub_seedbox_timer_install(void)
+{
+	if (READ_ONCE(ce.set_next_event) != __efistub_seedbox_next_event &&
+	    page && READ_ONCE(seedbox_word(SEEDBOX_TIMER_ENABLE)))
+		WRITE_ONCE(ce.set_next_event, __efistub_seedbox_next_event);
 }

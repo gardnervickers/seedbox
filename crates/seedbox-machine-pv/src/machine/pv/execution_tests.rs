@@ -264,7 +264,7 @@ _start:
  movz x21, #0xa01, lsl #16
  movz x22, #0x900, lsl #16
  mov x24, #0
- mov x3, #3
+ mov x3, #4
  str x3, [x21, #32]
 unit:
  ldr x19, [x20, #48]
