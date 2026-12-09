@@ -125,6 +125,7 @@ fn native_device_structure_backlog_controls_irq_and_register_shapes() {
         |v| v["state"]["net"]["backlog"] = serde_json::json!([[1, 2, 3]]),
         |v| v["state"]["net"]["backlog"] = serde_json::json!(vec![vec![1u8; 14]]),
         |v| v["state"]["net"]["transmitted"] = serde_json::json!([{"time":7,"bytes":vec![1u8;14]}]),
+        |v| v["state"]["net"]["unfinished"] = serde_json::json!([0]),
         |v| v["state"]["console"]["controls"] = serde_json::json!([[0, 1]]),
         |v| v["state"]["console"]["output"] = serde_json::json!([{"time":7,"bytes":[1]}]),
     ] {

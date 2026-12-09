@@ -268,6 +268,81 @@ fn tx_stamps_frames_at_notify_in_guest_order_without_header() {
     assert_eq!(device.stats().tx_frames, 4);
 }
 
+/// Reading and completing are separate steps. A read takes the chains and
+/// stamps their frames without writing guest RAM; reads add up until the
+/// completion, which writes every used entry in the order read, and the
+/// used-ring status only if the guest wants TX interrupts.
+#[test]
+fn tx_read_takes_frames_and_finish_completes_them_in_order() {
+    for suppressed in [false, true] {
+        let (mut device, mut guest) = ready();
+        if suppressed {
+            guest.suppress_interrupts(TX);
+        }
+        let (a, b, c) = (ethernet(60, 1), ethernet(61, 2), ethernet(62, 3));
+        let first = [guest.send(&packet(&a), &[]), guest.send(&packet(&b), &[7])];
+        let before = guest.ram.clone();
+        device.read_transmitted(&guest.ram, 10).unwrap();
+        assert_eq!(guest.ram, before, "a read writes no guest RAM");
+        assert!(!device.irq());
+        let late = guest.send(&packet(&c), &[]);
+        device.read_transmitted(&guest.ram, 12).unwrap();
+        // Nothing new to read.
+        device.read_transmitted(&guest.ram, 13).unwrap();
+        assert!(guest.used(TX).is_empty());
+        assert_eq!(device.unfinished, [first[0], first[1], late]);
+        device.finish_transmitted(&mut guest.ram).unwrap();
+        assert_eq!(guest.used(TX), [(first[0], 0), (first[1], 0), (late, 0)]);
+        assert_eq!(device.irq(), !suppressed);
+        assert!(device.unfinished.is_empty());
+        // Nothing left to complete.
+        let after = guest.ram.clone();
+        device.finish_transmitted(&mut guest.ram).unwrap();
+        assert_eq!(guest.ram, after);
+        assert_eq!(
+            device.take_transmitted(),
+            [(10, a), (10, b), (12, c)].map(|(time, bytes)| Frame { time, bytes })
+        );
+    }
+}
+
+/// A snapshot between a read and its completion keeps the chains read: the
+/// restored device completes them as the source does, and reads none again.
+#[test]
+fn snapshot_between_read_and_finish_keeps_the_chains_read() {
+    use seedbox_machine::snapshot::{DecodeLimits, Reader, Record, Writer};
+    let (mut device, mut guest) = ready();
+    guest.suppress_interrupts(TX);
+    let heads = [
+        guest.send(&packet(&ethernet(60, 1)), &[]),
+        guest.send(&packet(&ethernet(60, 2)), &[]),
+    ];
+    device.read_transmitted(&guest.ram, 4).unwrap();
+    device.take_transmitted();
+    device.validate_snapshot().unwrap();
+    let mut bytes = Vec::new();
+    device.encode(&mut Writer::new(&mut bytes)).unwrap();
+    let limits = DecodeLimits {
+        encoded_bytes: 1 << 20,
+        allocation_bytes: 1 << 20,
+        collection_items: 1000,
+        total_items: 1000,
+        string_bytes: 1000,
+        blob_bytes: 10000,
+    };
+    let mut input = &bytes[..];
+    let mut r = Reader::new(&mut input, bytes.len() as u64, 0, &limits).unwrap();
+    let mut restored = Net::decode(&mut r).unwrap();
+    assert_eq!(restored.unfinished, heads);
+    let mut copy = guest.ram.clone();
+    restored.read_transmitted(&copy, 5).unwrap();
+    assert!(restored.take_transmitted().is_empty(), "read again");
+    restored.finish_transmitted(&mut copy).unwrap();
+    device.finish_transmitted(&mut guest.ram).unwrap();
+    assert_eq!(copy, guest.ram);
+    assert_eq!(guest.used(TX), heads.map(|h| (h, 0)));
+}
+
 #[test]
 fn tx_drops_bad_lengths_and_offload_headers_but_completes_them() {
     let (mut device, mut guest) = ready();
