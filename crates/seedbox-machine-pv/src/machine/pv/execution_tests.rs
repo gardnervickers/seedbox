@@ -594,12 +594,12 @@ __attribute__((noreturn)) void _start(void)
     );
 }
 
-/// The ARM kernel answers clock reads in its EL0 vector when the syscall would
-/// make one unbounded read, and otherwise takes the syscall. Which path served
-/// a read must not show: the guest reads every clock, with good and bad
-/// buffers, once as it is and once under a seccomp filter that sends every
-/// syscall down the full path, at a wide and a splitting bound. Each run hashes
-/// every result and value it saw.
+/// The ARM kernel answers clock reads in its EL0 vector when it can, and
+/// otherwise takes the syscall. Which path served a read must not show: the
+/// guest reads every clock into an aligned buffer (served in the vector) and,
+/// in a second boot, into one 4 bytes off (always the syscall), each at a wide
+/// and a splitting bound, then the same bad buffers. Each run hashes every
+/// result and value it saw.
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires a native PV worker, current PV Linux kernel and fixture clang/linker"]
@@ -608,17 +608,15 @@ fn native_linux_clock_reads_do_not_depend_on_the_kernel_path() {
 #include "pv-syscall.h"
 enum {
     SYS_WRITE = 64, SYS_PPOLL = 73, SYS_CLOCK_GETTIME = 113, SYS_CLOCK_GETRES = 114,
-    SYS_REBOOT = 142, SYS_PRCTL = 167, SYS_GETTIMEOFDAY = 169, SYS_GETPID = 172,
-    SYS_MMAP = 222, SYS_MPROTECT = 226, SYS_SECCOMP = 277,
-    PR_SET_NO_NEW_PRIVS = 38, SECCOMP_SET_MODE_FILTER = 1,
+    SYS_REBOOT = 142, SYS_GETTIMEOFDAY = 169, SYS_GETPID = 172,
+    SYS_MMAP = 222, SYS_MPROTECT = 226,
     PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, MAP_PRIVATE = 2, MAP_ANONYMOUS = 0x20,
     BLOCK = 65536,
     LINUX_REBOOT_MAGIC1 = 0xfee1dead, LINUX_REBOOT_MAGIC2 = 0x28121969,
     LINUX_REBOOT_CMD_POWER_OFF = 0x4321fedc,
 };
-#define FILTERED FILTERED_VALUE
-struct sock_filter { unsigned short code; unsigned char jt, jf; unsigned int k; };
-struct sock_fprog { unsigned short len; const struct sock_filter *filter; };
+/* 0: reads land in an aligned buffer; 4: they don't, and take the syscall. */
+#define OFFSET OFFSET_VALUE
 struct pair { long first, second; } __attribute__((packed, aligned(1)));
 static unsigned long hash = 14695981039346656037UL, count;
 static long special[12];
@@ -650,29 +648,26 @@ static long exclusive_gettime(long *word, long *buffer) {
     return status;
 }
 __attribute__((noreturn)) void _start(void) {
-    static const struct sock_filter allow = { 0x06 /* BPF_RET | BPF_K */, 0, 0, 0x7fff0000 /* ALLOW */ };
-    static const struct sock_fprog program = { 1, &allow };
     static const long clocks[] = { 0, 1, 4, 7, 6, 5, 2, 3 };
     static long words[4] __attribute__((aligned(16)));
     static char bytes[32] __attribute__((aligned(16)));
+    static char trace[32] __attribute__((aligned(16)));
     static long word;
-    call(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0);
-    /* Without a program the same syscall fails, at the same price. */
-    special[0] = call(SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, 0, FILTERED ? (long)&program : 0, 0, 0, 0);
+    long at = (long)trace + OFFSET;
+    for (unsigned i = 0; i < sizeof(trace); ++i)
+        ((volatile char *)trace)[i] = 0;
+    special[0] = OFFSET;
     long base = call(SYS_MMAP, 0, 4 * BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     long region = (base + BLOCK - 1) & -(long)BLOCK;
     call(SYS_MPROTECT, region + BLOCK, BLOCK, PROT_NONE, 0, 0, 0);
     call(SYS_MPROTECT, region + 2 * BLOCK, BLOCK, PROT_READ, 0, 0, 0);
     for (unsigned round = 0; round < 64; ++round) {
         for (unsigned i = 0; i < sizeof(clocks) / sizeof(*clocks); ++i) {
-            if (!gettime(clocks[i], (long)words)) {
-                put(words[0]);
-                put(words[1]);
-            }
+            if (!gettime(clocks[i], at))
+                put_pair(at);
         }
-        put(call(SYS_GETTIMEOFDAY, (long)words, 0, 0, 0, 0, 0));
-        put(words[0]);
-        put(words[1]);
+        put(call(SYS_GETTIMEOFDAY, at, 0, 0, 0, 0, 0));
+        put_pair(at);
         put(call(SYS_GETTIMEOFDAY, (long)words, (long)&words[2], 0, 0, 0, 0));
         put(words[0]);
         put(words[1]);
@@ -711,10 +706,8 @@ __attribute__((noreturn)) void _start(void) {
     const EFAULT: i64 = -14;
     const EINVAL: i64 = -22;
     let mut traces = Vec::new();
-    for filtered in [false, true] {
-        let initrd = linux::initrd_source(
-            SOURCE.replace("FILTERED_VALUE", if filtered { "1" } else { "0" }),
-        );
+    for offset in [0, 4] {
+        let initrd = linux::initrd_source(SOURCE.replace("OFFSET_VALUE", &offset.to_string()));
         for quantum in [1_000_000, 997] {
             let mut machine = PVMachine::from_boot_inputs(
                 &input("SEEDBOX_PV_WORKER"),
@@ -756,23 +749,19 @@ __attribute__((noreturn)) void _start(void) {
                 .chunks(8)
                 .map(|word| i64::from_le_bytes(word.try_into().unwrap()))
                 .collect();
-            assert_eq!(
-                words[0],
-                if filtered { 0 } else { EFAULT },
-                "seccomp install, filtered {filtered}"
-            );
+            assert_eq!(words[0], offset, "buffer offset");
             assert_eq!(
                 words[1..10],
                 [EFAULT, 0, 0, EFAULT, EFAULT, EINVAL, EFAULT, 0, 1],
-                "filtered {filtered}, quantum {quantum}: NULL, unaligned, page-crossing, \
+                "offset {offset}, quantum {quantum}: NULL, unaligned, page-crossing, \
                  half-unmapped, read-only, bad clock, tagged, gettimeofday(NULL, NULL), \
                  store-exclusive status"
             );
-            traces.push((filtered, quantum, words[10], words[11]));
+            traces.push((offset, quantum, words[10], words[11]));
         }
     }
     assert!(
         traces.iter().all(|trace| (trace.2, trace.3) == (traces[0].2, traces[0].3)),
-        "clock reads depend on the kernel path or the bound (filtered, quantum, reads, hash): {traces:?}"
+        "clock reads depend on the kernel path or the bound (offset, quantum, reads, hash): {traces:?}"
     );
 }
