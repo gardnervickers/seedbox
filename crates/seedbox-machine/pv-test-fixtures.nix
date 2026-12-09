@@ -24,6 +24,7 @@ let
       ./guest/progress/fixtures/cpu-loop.c
       ./src/pv/guest_progress_state.c
       ./src/pv/guest_progress_exclusive.c
+      ./src/pv/guest_progress_x18.c
       ./src/pv/guest_prepared_fixture.c
       ./src/pv/guest_oom_fixture.c
       ./tests/fixtures/simulation-control.c
@@ -44,7 +45,7 @@ let
       export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
       export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
       build() { zig cc -target ${triple} -O2 -static "$1" -o "$2"; }
-      zig cc -target ${triple} -O2 -static guest/progress/fixtures/cpu-loop.c src/pv/guest_progress_state.c src/pv/guest_progress_exclusive.c -o cpu-loop
+      zig cc -target ${triple} -O2 -static guest/progress/fixtures/cpu-loop.c src/pv/guest_progress_state.c src/pv/guest_progress_exclusive.c src/pv/guest_progress_x18.c -o cpu-loop
       build src/pv/guest_prepared_fixture.c prepared-fixture
       build src/pv/guest_oom_fixture.c oom-fixture
       build tests/fixtures/simulation-control.c simulation-control

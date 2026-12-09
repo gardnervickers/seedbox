@@ -43,46 +43,55 @@ kernel mode, and the charge itself is unchanged.
 The exclusives workload's [CPU-time check](../harness/acceptance/images/exclusives/cputime.c)
 requires compute to accrue user time and fire `ITIMER_VIRTUAL`, and syscalls to stay system time.
 
-Progress instrumentation saves a scratch register in thread-local storage and
-decrements the block budget in it without changing application flags. x86-64
-always uses RCX and restores it before application execution. ARM picks a
-register per block: one the block overwrites before reading it is never
-restored, which keeps a reload off the block's first instructions; otherwise it
-restores a register the block names last or not at all. Every block still
-charges once. The choice must not change simulated time in other ways either:
-DynamoRIO's own syscalls are charged, so the instrumentation keeps the same
-length (a NOP replaces the skipped reload), which keeps code-cache growth the
-same, and it marks instructions with notes rather than allocating labels,
-which keeps DynamoRIO's heap growth the same.
-On ARM the charge goes in as raw words, encoded once per scratch register by
-DynamoRIO's encoder: process start-up is mostly block building, and a dozen
-instructions created, scanned and encoded per block was a fifth of it. The
-pinned fork keeps such raw meta instructions' notes and NULL translations if it
-ever decodes them, and its flags scan stops at them rather than decoding.
+Progress instrumentation decrements a per-thread block budget without changing
+application flags. x86-64 keeps the budget in thread-local storage and charges
+through RCX, saved there and restored before application execution. Every block
+charges once, and the instrumentation keeps one length, so DynamoRIO's charged
+syscalls for code-cache growth stay the same.
+
+ARM keeps the budget in X18 (the fork's `dr_reserve_x18()`): each block charges
+with `sub x18, x18, #1; cbz x18, tail`, no memory access. DynamoRIO treats X18
+as an application register, so cache exits, clean calls, syscalls and signal
+interruptions carry the budget for free. The application's own X18 lives in a
+client slot. A block whose application instructions name X18 renames it there to
+a register the block is about to overwrite, or else saves one, loads the
+application's value into it and puts both back after the last user. A branch on
+X18, a syscall between users or an instruction DynamoRIO rewrites instead swaps
+the application's value into X18 around those instructions, never across a
+syscall or the block's last instruction. The fork takes `br`/`blr`/`ret` targets
+on X18 from the slot, shows the slot in signal frames, restores it from
+`rt_sigreturn` frames while the register keeps the current budget (no refund for
+the handler's blocks), and starts new threads with the full budget and the
+parent's slot. The client's restore-state event repairs X18, the slot and a
+borrowed register for a fault or suspension anywhere in a block, from the
+instruction list or, for stored translations, from the fragment's own code.
+The charge goes in as raw words, encoded once by DynamoRIO's encoder: process
+start-up is mostly block building. The fork keeps such raw meta instructions'
+notes and NULL translations if it ever decodes them, and its flags scan stops at
+them rather than decoding.
+The exhaustion stub is the block's cold tail: the fork puts the block's final
+exit before the client's `DR_NOTE_COLD_TAIL` label, so the charge's branch falls
+through on every entry but the exhausting one. Fragments are smaller than with a
+padded inline stub, which changes DynamoRIO's charged cache-growth syscalls once.
 
 Exhaustion branches to one shared routine instead of emitting a context-save
-sequence in every block. The routine first puts the scratch register's saved
-value back. On ARM it has one entry per register, each reached through its own
-thread-local word, so the register is known from the entry a block took and
-never from register values, which the application controls. Its clean call
-then charges progress and resumes the block from its start, refunding the
-repeated charge. A pending signal, JIT synchronization or flush completes in
-DynamoRIO's dispatcher, so the client redirects through it. On ARM, when the
-dispatcher would do nothing but look the block up, the fork's
-`dr_redirect_entry()` finds the block's cache entry instead, and the clean call
-returns into a routine DynamoRIO wrote at the end of the client's page, which
-enters it, or leaves for the dispatcher after all if a signal has arrived since.
-The routine is not among DynamoRIO's generated routines, whose size decides how
-many pages it keeps committed. `dr_redirect_entry()` never waits: it tries the
-locks the lookup needs and refuses when one is held, as the dispatcher would
-wait for it. Neither path makes a syscall of its own, short of waking a thread
-that began to wait for one of those locks, so the guest sees the same charges.
-x86-64 always redirects through the dispatcher.
-Charge instructions have no application translation and cannot be
-relocation points. Until a dead register is overwritten, a fault in an
-application instruction must still report its saved value. Reconstructed
-instruction lists let the client restore it in reported contexts; stored
-translation tables alone do not, and the client never asks for them.
+sequence in every block. On x86-64 it first puts RCX back; on ARM it reloads X18
+with the budget plus one. Its clean call then charges progress and resumes the
+block from its start, refunding the repeated charge. A pending signal, JIT
+synchronization or flush completes in DynamoRIO's dispatcher, so the client
+redirects through it. On ARM, when the dispatcher would do nothing but look the
+block up, the fork's `dr_redirect_entry()` finds the block's cache entry
+instead, and the clean call returns into a routine DynamoRIO wrote at the end of
+the client's page, which enters it, or leaves for the dispatcher after all if a
+signal has arrived since. The routine is not among DynamoRIO's generated
+routines, whose size decides how many pages it keeps committed.
+`dr_redirect_entry()` never waits: it tries the locks the lookup needs and
+refuses when one is held, as the dispatcher would wait for it. Neither path
+makes a syscall of its own, short of waking a thread that began to wait for one
+of those locks, so the guest sees the same charges. x86-64 always redirects
+through the dispatcher.
+Charge instructions have no application translation and cannot be relocation
+points.
 
 A syscall that DynamoRIO can ignore, and whose number its block sets, runs in
 the code cache. By default DynamoRIO keeps such a block in the thread's private
