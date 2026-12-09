@@ -76,15 +76,8 @@ fn native_shared_pic_handler_snapshot_preserves_mask_ack_and_exact_redelivery() 
         network: None,
         policy: None,
     };
-    let mut vm = Machine::<Native>::boot(
-        &kernel,
-        b"initrd",
-        7,
-        &inputs.command_line,
-        None,
-        None,
-    )
-    .unwrap();
+    let mut vm =
+        Machine::<Native>::boot(&kernel, b"initrd", 7, &inputs.command_line, None, None).unwrap();
     assert_eq!(
         vm.run(0, 5, 1000, false, &[], vec![], &[]).unwrap(),
         Stop::Blocked(Some(5))
@@ -105,7 +98,8 @@ fn native_shared_pic_handler_snapshot_preserves_mask_ack_and_exact_redelivery() 
     let path = directory.path().join("handler");
     vm.capture(&path).unwrap();
     let loaded = Loaded::new(kernel.clone(), b"initrd", inputs.memory_bytes).unwrap();
-    let mut restored = restore_machine(loaded, &inputs, read_snapshot(&path, &inputs).unwrap()).unwrap();
+    let mut restored =
+        restore_machine(loaded, &inputs, read_snapshot(&path, &inputs).unwrap()).unwrap();
     // Adopt beyond the new deadline before the stopped handler arms it.
     // Its old ACK clears only the old timer. Arming the overdue timer then
     // unmasking must deliver another IRQ at IRET, without another clock read.
@@ -207,7 +201,8 @@ fn native_shared_virtio_handler_snapshot_preserves_ack_and_exact_redelivery() {
     let path = directory.path().join("virtio-handler");
     vm.capture(&path).unwrap();
     let loaded = Loaded::new(kernel.clone(), b"initrd", inputs.memory_bytes).unwrap();
-    let mut restored = restore_machine(loaded, &inputs, read_snapshot(&path, &inputs).unwrap()).unwrap();
+    let mut restored =
+        restore_machine(loaded, &inputs, read_snapshot(&path, &inputs).unwrap()).unwrap();
     for machine in [&mut vm, &mut restored] {
         // New arrivals cross the stopped masked handler, first with no budget.
         assert_eq!(
