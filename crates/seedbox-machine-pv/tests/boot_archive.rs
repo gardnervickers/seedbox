@@ -128,9 +128,7 @@ fn definition(tree: &[Planned]) -> MachineDefinition {
         header.set_mtime(entry.mtime);
         header.set_size(entry.data.len() as u64);
         match &entry.link {
-            Some(link) => archive
-                .append_link(&mut header, &entry.path, link)
-                .unwrap(),
+            Some(link) => archive.append_link(&mut header, &entry.path, link).unwrap(),
             None => archive
                 .append_data(&mut header, &entry.path, entry.data.as_slice())
                 .unwrap(),
@@ -170,10 +168,7 @@ fn output(mut machine: PVMachine) -> String {
         guard.remaining().unwrap();
         let now = Timestamp::from_nanos(clock.now());
         let upto = progress
-            .next(
-                Duration::from_nanos(clock.now()),
-                Duration::from_millis(5),
-            )
+            .next(Duration::from_nanos(clock.now()), Duration::from_millis(5))
             .unwrap_or_else(|error| panic!("{error}: {events:?}"));
         let upto = Timestamp::from_nanos(upto.as_nanos().try_into().unwrap());
         machine
@@ -332,7 +327,12 @@ fn the_root_is_the_same_whether_its_pages_are_taken_or_copied() {
             tar::EntryType::Fifo => 0o010000,
             _ => 0o100000,
         };
-        assert_eq!(fields["mode"], format!("{:o}", kind | entry.mode), "{}", entry.path);
+        assert_eq!(
+            fields["mode"],
+            format!("{:o}", kind | entry.mode),
+            "{}",
+            entry.path
+        );
         assert_eq!(
             (fields["uid"].as_str(), fields["gid"].as_str()),
             (
@@ -345,7 +345,12 @@ fn the_root_is_the_same_whether_its_pages_are_taken_or_copied() {
         if kind == 0o040000 {
             continue;
         }
-        assert_eq!(fields["mtime"], format!("{}.000000000", entry.mtime), "{}", entry.path);
+        assert_eq!(
+            fields["mtime"],
+            format!("{}.000000000", entry.mtime),
+            "{}",
+            entry.path
+        );
         assert_eq!(fields["nlink"], entry.nlink.to_string(), "{}", entry.path);
         match entry.kind {
             tar::EntryType::Symlink => {
@@ -354,11 +359,18 @@ fn the_root_is_the_same_whether_its_pages_are_taken_or_copied() {
             tar::EntryType::Fifo => {}
             _ => {
                 let data = match entry.kind {
-                    tar::EntryType::Link => &tree.iter().find(|e| e.path == "data/linked").unwrap().data,
+                    tar::EntryType::Link => {
+                        &tree.iter().find(|e| e.path == "data/linked").unwrap().data
+                    }
                     _ => &entry.data,
                 };
                 assert_eq!(fields["size"], data.len().to_string(), "{}", entry.path);
-                assert_eq!(fields["fnv"], format!("{:016x}", fnv(data)), "{}", entry.path);
+                assert_eq!(
+                    fields["fnv"],
+                    format!("{:016x}", fnv(data)),
+                    "{}",
+                    entry.path
+                );
             }
         }
     }
