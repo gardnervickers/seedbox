@@ -57,7 +57,8 @@ let
     '';
     installPhase = ''
       mkdir -p "$out/bin"
-      cp cpu-loop oom-fixture prepared-fixture root-fixture simulation-control driver-simulation-control clock-faults kernel-terminal network-probe "$out/bin/"
+      cp root-fixture "$out/bin/"
+      cp cpu-loop oom-fixture prepared-fixture simulation-control driver-simulation-control clock-faults kernel-terminal network-probe "$out/bin/"
     '';
   };
   disk = import ./disk-test-fixtures.nix { inherit pkgs triple; };
