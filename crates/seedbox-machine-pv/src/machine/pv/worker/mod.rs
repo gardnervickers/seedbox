@@ -1066,10 +1066,11 @@ impl Loaded {
     /// lives.
     #[cfg(target_arch = "aarch64")]
     unsafe fn map(kernel: Vec<u8>, initrd: &Path, memory_bytes: u64) -> Result<Self> {
-        let file = std::fs::File::open(initrd).map_err(|e| format!("PV initrd open: {e}"))?;
+        // The same error text as copying from a `Mapped` file.
+        let file = std::fs::File::open(initrd).map_err(|e| format!("PV initrd map: {e}"))?;
         let length = file
             .metadata()
-            .map_err(|e| format!("PV initrd size: {e}"))
+            .map_err(|e| format!("PV initrd map: {e}"))
             .and_then(|m| usize::try_from(m.len()).map_err(|_| "PV initrd size".into()))?;
         let layout = boot::RamLayout::native(memory_bytes)?;
         boot::layout_for(&layout, &kernel, length as u64)?;
