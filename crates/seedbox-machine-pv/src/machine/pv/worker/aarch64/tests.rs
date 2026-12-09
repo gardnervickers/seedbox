@@ -10,15 +10,59 @@ struct Scripted {
     core: [u64; 34],
     system: BTreeMap<u16, u64>,
     exits: VecDeque<Exit>,
+    /// What the guest does once `exits` is empty, between its exits.
+    program: VecDeque<Step>,
+    /// The size of the NIC transmit queue the program sends on.
+    transmit: u16,
+    ram: Rc<Memory>,
+    page: Rc<Memory>,
     entries: usize,
     irqs: Vec<(u32, bool)>,
 }
+/// One step of a scripted guest's program.
+#[derive(Clone, Debug)]
+enum Step {
+    /// Read the clock at this time, as `seedbox_read` does: past the
+    /// published bound it yields, and reads again when next entered.
+    Clock(u64),
+    /// Make one frame with this tag available on the NIC's transmit queue
+    /// ([`transmitting`]) and notify the queue.
+    Send(u8),
+    /// Exit so.
+    Exit(Exit),
+}
+impl Scripted {
+    /// The next exit of the guest's program, having done what comes before it.
+    fn run_program(&mut self) -> Result<Exit> {
+        while let Some(step) = self.program.pop_front() {
+            match step {
+                Step::Clock(time) => {
+                    if time > self.page.word(BOUND) {
+                        self.program.push_front(step);
+                        return Ok(clock_yield());
+                    }
+                    self.page.set_word(LAST, time.max(self.page.word(LAST)));
+                }
+                Step::Send(tag) => {
+                    offer_frame(&self.ram, self.transmit, tag);
+                    return Ok(transmit_notify());
+                }
+                Step::Exit(exit) => return Ok(exit),
+            }
+        }
+        Err("unexpected scripted entry".into())
+    }
+}
 impl Backend for Scripted {
-    fn create(_: Rc<Memory>, _: Rc<Memory>) -> Result<Self> {
+    fn create(ram: Rc<Memory>, page: Rc<Memory>) -> Result<Self> {
         Ok(Self {
             core: [0; 34],
             system: BTreeMap::new(),
             exits: VecDeque::new(),
+            program: VecDeque::new(),
+            transmit: 0,
+            ram,
+            page,
             entries: 0,
             irqs: Vec::new(),
         })
@@ -39,9 +83,10 @@ impl Backend for Scripted {
     }
     fn enter(&mut self) -> Result<Exit> {
         self.entries += 1;
-        self.exits
-            .pop_front()
-            .ok_or("unexpected scripted entry".into())
+        match self.exits.pop_front() {
+            Some(exit) => Ok(exit),
+            None => self.run_program(),
+        }
     }
     fn complete(&mut self, _: Option<u64>) -> Result<()> {
         Ok(())
@@ -60,8 +105,9 @@ impl Backend for Scripted {
             &(&self.core[..], &self.system),
         )?])
     }
-    // Retained snapshots keep no native state of the script; guest writes are
-    // never scripted, so there is nothing to track, collect or reset.
+    // Retained snapshots keep no native state of the script, and no test
+    // snapshots a machine whose program writes guest RAM, so there is
+    // nothing to track, collect or reset.
     fn capture(&self) -> Result<Architecture> {
         Ok(Architecture {
             core: Vec::new(),
@@ -765,10 +811,16 @@ const RINGS: [[usize; 3]; 2] = [
     [0x100_3000, 0x100_4000, 0x100_5000],
 ];
 const BUFFERS: usize = 0x101_0000;
+/// Where [`offer_frame`] puts each transmit descriptor's frame.
+const TRANSMIT_BUFFERS: usize = 0x102_0000;
 /// A networked guest that negotiated its NIC as Linux does and posted four
 /// receive buffers, with interrupts unmasked: each frame delivered fills one
 /// and sets the NIC's used-ring status.
 fn receiving() -> Machine<Scripted> {
+    negotiated(4)
+}
+/// [`receiving`], with a transmit queue of `transmit` descriptors.
+fn negotiated(transmit: u16) -> Machine<Scripted> {
     use super::super::boot::RAM_BASE;
     use super::super::virtio::*;
     let mut vm = networked();
@@ -781,7 +833,8 @@ fn receiving() -> Machine<Scripted> {
     ]);
     registers.extend([(DRIVER_FEATURES, 1), (STATUS, 3 | STATUS_FEATURES_OK)]);
     for (queue, rings) in RINGS.iter().enumerate() {
-        registers.extend([(QUEUE_SEL, queue as u32), (QUEUE_NUM, 4)]);
+        let size = if queue == 0 { 4 } else { transmit.into() };
+        registers.extend([(QUEUE_SEL, queue as u32), (QUEUE_NUM, size)]);
         for (&ring, (low, high)) in rings.iter().zip([
             (QUEUE_DESC_LOW, QUEUE_DESC_HIGH),
             (QUEUE_AVAIL_LOW, QUEUE_AVAIL_HIGH),
@@ -811,7 +864,41 @@ fn receiving() -> Machine<Scripted> {
             ram[available + 2..available + 4].copy_from_slice(&4u16.to_le_bytes());
         })
     };
+    vm.native.transmit = transmit;
     vm
+}
+/// Make one frame tagged `tag` available on a transmit queue of `size`
+/// descriptors, as the guest driver does: one descriptor per frame, in slot
+/// order, holding the virtio-net header and the frame.
+fn offer_frame(ram: &Memory, size: u16, tag: u8) {
+    use super::super::boot::RAM_BASE;
+    unsafe {
+        ram.modify(|ram| {
+            let [descriptors, available, _] = RINGS[1];
+            let index = u16::from_le_bytes([ram[available + 2], ram[available + 3]]);
+            let slot = index % size;
+            let buffer = TRANSMIT_BUFFERS + 128 * slot as usize;
+            let mut packet = vec![0; 12];
+            packet.extend(broadcast(tag));
+            ram[buffer..buffer + packet.len()].copy_from_slice(&packet);
+            let at = descriptors + 16 * slot as usize;
+            ram[at..at + 8].copy_from_slice(&(RAM_BASE + buffer as u64).to_le_bytes());
+            ram[at + 8..at + 12].copy_from_slice(&(packet.len() as u32).to_le_bytes());
+            ram[at + 12..at + 16].fill(0);
+            let entry = available + 4 + 2 * slot as usize;
+            ram[entry..entry + 2].copy_from_slice(&slot.to_le_bytes());
+            ram[available + 2..available + 4].copy_from_slice(&index.wrapping_add(1).to_le_bytes());
+        })
+    }
+}
+/// The guest's notify of the NIC's transmit queue.
+fn transmit_notify() -> Exit {
+    Exit::Mmio {
+        address: super::super::NET_MMIO + super::super::virtio::QUEUE_NOTIFY,
+        width: 4,
+        write: true,
+        value: 1,
+    }
 }
 fn broadcast(tag: u8) -> Vec<u8> {
     let mut frame = vec![0xff; 6];
@@ -1023,4 +1110,113 @@ fn a_snapshot_between_a_pulse_and_the_next_exit_keeps_the_pulse() {
     vm.rewind(version, true).unwrap();
     assert!(nic_status(&vm));
     assert_eq!(go_on(&mut vm), straight);
+}
+
+/// A guest that has negotiated a transmit queue of 16 descriptors and will
+/// run `program`, with transmit interrupts on or suppressed.
+fn transmitting(program: &[Step], interrupts: bool) -> Machine<Scripted> {
+    use super::super::virtio::AVAILABLE_NO_INTERRUPT;
+    let mut vm = negotiated(16);
+    if !interrupts {
+        let flags = RINGS[1][1];
+        unsafe {
+            vm.ram.modify(|ram| {
+                ram[flags..flags + 2].copy_from_slice(&AVAILABLE_NO_INTERRUPT.to_le_bytes())
+            })
+        };
+    }
+    vm.native.program = program.iter().cloned().collect();
+    vm
+}
+/// The frames a machine has transmitted, as (time, tag), and the transmit
+/// chains in its used ring.
+fn transmitted(vm: &Machine<Scripted>) -> (Vec<(u64, u8)>, u16) {
+    use seedbox_machine::pv::transport::GuestWrite;
+    let frames = vm
+        .state
+        .writes
+        .iter()
+        .filter_map(|write| match write {
+            GuestWrite::Frame(frame) => Some((frame.time, frame.bytes[14])),
+            _ => None,
+        })
+        .collect();
+    let used = RINGS[1][2];
+    let ram = unsafe { vm.ram.bytes() };
+    (frames, u16::from_le_bytes([ram[used + 2], ram[used + 3]]))
+}
+/// What a stopped machine shows, entries left out: a run that ends at a
+/// bound yield enters the guest once more.
+fn shown(vm: &Machine<Scripted>) -> (String, [u64; 4], Vec<(u32, bool)>) {
+    let (state, page, _) = look(vm);
+    (state, page, vm.native.irqs.clone())
+}
+/// Run `program` from time 0 to `end`, with the run ending at each of
+/// `stops` first. Returns the last run's stop.
+fn run_stopping(vm: &mut Machine<Scripted>, stops: &[u64], end: u64) -> Stop {
+    let mut now = 0;
+    for &stop in stops.iter().chain([&end]) {
+        let result = vm
+            .run(now, stop, 1000, false, &[], Vec::new(), &[])
+            .unwrap();
+        if result != Stop::Horizon || stop == end {
+            return result;
+        }
+        now = stop;
+    }
+    unreachable!()
+}
+/// A guest that sends between clock reads and other exits.
+const SENDS: &[Step] = &[
+    Step::Clock(3),
+    Step::Send(1),
+    Step::Clock(5),
+    Step::Send(2),
+    Step::Send(3),
+    Step::Clock(9),
+    Step::Exit(Exit::Mmio {
+        address: UART_MMIO + 0x18,
+        width: 4,
+        write: false,
+        value: 0,
+    }),
+    Step::Clock(12),
+    Step::Send(4),
+    Step::Clock(15),
+    Step::Exit(Exit::Mmio {
+        address: 0x0a01_0010,
+        width: 8,
+        write: true,
+        value: 0,
+    }),
+];
+
+/// C3 for transmission: wherever runs end, before, at or after any exit or
+/// clock read, the guest's frames carry the same times, their chains reach
+/// the used ring at the same exits, and the stopped machine is the one that
+/// ran straight through. With transmit interrupts on, each completion pulses
+/// the NIC at the same exits.
+#[test]
+fn transmission_is_the_same_wherever_runs_end() {
+    for interrupts in [false, true] {
+        let mut straight = transmitting(SENDS, interrupts);
+        assert_eq!(run_stopping(&mut straight, &[], 20), Stop::Blocked(None));
+        assert_eq!(
+            transmitted(&straight),
+            (vec![(3, 1), (5, 2), (5, 3), (12, 4)], 4)
+        );
+        assert_eq!(straight.native.irqs.is_empty(), !interrupts);
+        let expected = shown(&straight);
+        let mut schedules: Vec<Vec<u64>> = (0..=16).map(|stop| vec![stop]).collect();
+        schedules.push((1..20).collect());
+        for stops in schedules {
+            let mut vm = transmitting(SENDS, interrupts);
+            assert_eq!(
+                run_stopping(&mut vm, &stops, 20),
+                Stop::Blocked(None),
+                "{stops:?}"
+            );
+            assert_eq!(shown(&vm), expected, "stops {stops:?}");
+        }
+    }
 }
