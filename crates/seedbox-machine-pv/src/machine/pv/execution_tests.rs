@@ -706,8 +706,8 @@ __attribute__((noreturn)) void _start(void) {
     const EFAULT: i64 = -14;
     const EINVAL: i64 = -22;
     let mut traces = Vec::new();
-    for offset in [0, 4] {
-        let initrd = linux::initrd_source(SOURCE.replace("OFFSET_VALUE", &offset.to_string()));
+    for shift in [0_i64, 4] {
+        let initrd = linux::initrd_source(SOURCE.replace("OFFSET_VALUE", &shift.to_string()));
         for quantum in [1_000_000, 997] {
             let mut machine = PVMachine::from_boot_inputs(
                 &input("SEEDBOX_PV_WORKER"),
@@ -749,15 +749,15 @@ __attribute__((noreturn)) void _start(void) {
                 .chunks(8)
                 .map(|word| i64::from_le_bytes(word.try_into().unwrap()))
                 .collect();
-            assert_eq!(words[0], offset, "buffer offset");
+            assert_eq!(words[0], shift, "buffer offset");
             assert_eq!(
                 words[1..10],
                 [EFAULT, 0, 0, EFAULT, EFAULT, EINVAL, EFAULT, 0, 1],
-                "offset {offset}, quantum {quantum}: NULL, unaligned, page-crossing, \
+                "offset {shift}, quantum {quantum}: NULL, unaligned, page-crossing, \
                  half-unmapped, read-only, bad clock, tagged, gettimeofday(NULL, NULL), \
                  store-exclusive status"
             );
-            traces.push((offset, quantum, words[10], words[11]));
+            traces.push((shift, quantum, words[10], words[11]));
         }
     }
     assert!(
