@@ -151,7 +151,9 @@ fn cpio_member<'a>(bytes: &'a [u8], expected: &[u8]) -> (u32, &'a [u8]) {
         let size = field(6);
         let name_size = field(11);
         assert!(name_size > 0);
-        let name = &bytes[offset + 110..offset + 110 + name_size - 1];
+        // Up to the first NUL: a page-aligned file's name is padded with NULs.
+        let field = &bytes[offset + 110..offset + 110 + name_size];
+        let name = &field[..field.iter().position(|b| *b == 0).unwrap()];
         assert_eq!(bytes[offset + 110 + name_size - 1], 0);
         offset = (offset + 110 + name_size + 3) & !3;
         let data = &bytes[offset..offset + size];

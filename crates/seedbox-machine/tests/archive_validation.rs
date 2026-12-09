@@ -179,7 +179,9 @@ fn bounded_validation_does_not_discard_payload_when_packaging_later() {
         };
         let size = number(6);
         let end = at + 110 + number(11);
-        let name = &bytes[at + 110..end - 1];
+        // Up to the first NUL: a page-aligned file's name is padded with NULs.
+        let field = &bytes[at + 110..end];
+        let name = &field[..field.iter().position(|b| *b == 0).unwrap()];
         let data = (end + 3) & !3;
         if name == b"rootfs/app" {
             assert_eq!(&bytes[data..data + size], payload);
