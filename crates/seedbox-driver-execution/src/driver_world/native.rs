@@ -189,6 +189,19 @@ impl Native {
             Self::Tcg { name, .. } => name,
         }
     }
+    /// Have a PV machine's first worker load its boot images while nothing
+    /// waits for it ([`pv::PVMachine::load_ahead`]); TCG machines start QEMU
+    /// at their boot as before.
+    pub(super) fn load_ahead(&mut self) {
+        match self {
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            ))]
+            Self::Pv { machine, .. } => machine.load_ahead(),
+            Self::Tcg { .. } => {}
+        }
+    }
     /// The descriptor-backed branch decodes exactly one body, restores the live
     /// target, then drops the decoded Snapshot before the next Driver callback.
     pub(super) fn restore(

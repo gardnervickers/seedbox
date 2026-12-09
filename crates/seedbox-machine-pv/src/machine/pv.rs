@@ -335,6 +335,27 @@ pub struct PVMachine {
     /// A run [`Machine::start`] sent to the worker and [`Machine::finish`]
     /// has not received.
     in_flight: Option<InFlight>,
+    /// The worker of the next boot, loading ([`PVMachine::load_ahead`]).
+    ahead: Option<Ahead>,
+}
+/// A worker starting and loading a machine's boot images on its own thread.
+/// Dropped unjoined, it waits for the thread and the worker then exits.
+struct Ahead(Option<std::thread::JoinHandle<Result<Occupant, String>>>);
+impl Ahead {
+    /// The loaded worker, or what failed to start or load it.
+    fn join(mut self) -> Result<Occupant, String> {
+        let thread = self.0.take().expect("an Ahead is joined once");
+        thread
+            .join()
+            .unwrap_or_else(|_| Err("PV worker load thread panicked".into()))
+    }
+}
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
 }
 /// A sent run: its interval, whether the machine was held at its start, and
 /// in a timed run the times of the timed frames offered to it, ascending.
@@ -707,6 +728,7 @@ impl PVMachine {
             hit: None,
             aux: Default::default(),
             in_flight: None,
+            ahead: None,
         })
     }
     /// Write the boot inputs every worker of this machine reads, once. A
@@ -731,6 +753,29 @@ impl PVMachine {
     }
     fn boot(&mut self, seed: u64, now: u64) -> Result<(), String> {
         self.boot_restore(seed, now, None)
+    }
+    /// Start the worker of this machine's next boot and have it load the
+    /// boot images (read the kernel, map the initrd, copy both into guest
+    /// RAM) on a thread of its own, so that the boot waits only for what is
+    /// left. The boot then reports a failure to start or load the worker as
+    /// it would have without this. A machine that already has a worker, or
+    /// one loading, is left as it is; dropping the machine ends the worker.
+    ///
+    /// Host work only: the worker loads what it would load at the boot, and
+    /// nothing a boot draws from its seed, time or devices.
+    pub fn load_ahead(&mut self) {
+        if self.worker.is_some() || self.ahead.is_some() || self.stage().is_err() {
+            // A staging failure is the boot's to report.
+            return;
+        }
+        let executable = self.executable.clone();
+        let directory = self.directory.clone();
+        let request = self.load_request();
+        let spawned = std::thread::Builder::new()
+            .name("seedbox-pv-load".into())
+            .spawn(move || load(&executable, &directory, request));
+        // Without a thread the boot loads as it would have.
+        self.ahead = spawned.ok().map(|thread| Ahead(Some(thread)));
     }
     /// What every worker of this machine loads before its boot: the staged
     /// kernel and the initrd, in RAM of the machine's size.
@@ -781,7 +826,11 @@ impl PVMachine {
         };
         let selected = self.aux.policy.as_ref().map(|p| p.setup(owner));
         let witness = self.witness_setup(owner)?;
-        let mut worker = load(&self.executable, &self.directory, self.load_request())?;
+        // A worker loaded ahead fails, if it does, here and as it would now.
+        let mut worker = match self.ahead.take() {
+            Some(ahead) => ahead.join()?,
+            None => load(&self.executable, &self.directory, self.load_request())?,
+        };
         protocol::ready(
             worker.call(Request::Boot {
                 witness: Box::new(witness.clone()),
