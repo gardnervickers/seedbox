@@ -59,6 +59,11 @@ const SYSCALL_COST: usize = 48;
 // kernel's syscall hook reads; zero is off. See docs/faults.md.
 const PREEMPT_PPM: usize = 88;
 const PREEMPT_SEED: usize = 96;
+// The machine's own next wake (timer deadline or disk completion), or MAX. The
+// bound is the earlier of it and the run's end; the ARM guest's EL0 clock fast
+// path yields past only the run's end and leaves a read past the wake to the
+// syscall.
+const WAKE: usize = 104;
 // Bytes 128..192 hold the name of a breakpoint write; the event register at
 // BREAK_EVENT carries its length (guest/kernel/*/seedbox.c).
 const BREAK_NAME: usize = 128;
@@ -188,6 +193,7 @@ impl<B: Backend> Machine<B> {
             network.is_some(),
         )?;
         page.set_word(BOUND, u64::MAX);
+        page.set_word(WAKE, u64::MAX);
         page.set_word(VERSION, ABI);
         page.set_word(SYSCALL_COST, 1000);
         let ram = Rc::new(ram);
@@ -226,6 +232,7 @@ impl<B: Backend> Machine<B> {
         self.page.set_word(NOW, self.state.now);
         self.page
             .set_word(BOUND, self.wake().map_or(upto, |d| d.min(upto)));
+        self.page.set_word(WAKE, self.wake().unwrap_or(u64::MAX));
         self.page.set_word(VERSION, ABI);
         self.page
             .set_word(IRQ_DEFERRED, self.state.devices.deferred() as u64);
@@ -482,6 +489,7 @@ impl<B: Backend> Machine<B> {
     ) -> Result<Stop> {
         let stop = self.run_until(now, upto, syscall_cost_ns, shutdown, input, frames, breaks)?;
         self.page.set_word(BOUND, self.wake().unwrap_or(u64::MAX));
+        self.page.set_word(WAKE, self.wake().unwrap_or(u64::MAX));
         Ok(stop)
     }
     /// [`Machine::run`] with a timed inbox: each of `timed`, a frame and its

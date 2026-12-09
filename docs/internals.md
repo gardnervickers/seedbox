@@ -37,10 +37,13 @@ synchronous vector, before the generic syscall entry
 [fast path](../crates/seedbox-machine/guest/kernel/arm64/seedbox_fast.c)): the
 syscall's one clock read, the timekeeper readers' arithmetic and a store through
 the exception table. It declines without changing anything whenever the syscall
-could behave differently: a read that would yield (past the bound, or with a
-deferred interrupt), syscall work (seccomp, tracing, single-step), pending return
-work, another clock, a timezone or a faulting store. Values and charges are the
-syscall's, so simulated time does not change. Interrupted kernel PCs feed the guest
+could behave differently: a read past the machine's own wake (the worker publishes
+it beside the bound) or with a deferred interrupt, syscall work (seccomp, tracing,
+single-step), pending return work, another clock, a timezone or a faulting store.
+A read past only the run's bound yields there, masked, and goes on: declining
+would leave a different kernel stack wherever the host ended a run. An interrupt
+raised at that yield is deferred, and the syscall takes it. Values and charges are
+the syscall's, so simulated time does not change. Interrupted kernel PCs feed the guest
 RNG, so the code sits in the padding before the end of kernel text and its symbols
 are left out of kallsyms: no existing kernel address moves.
 

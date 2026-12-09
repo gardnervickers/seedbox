@@ -373,3 +373,11 @@ static int __init seedbox_break_init(void)
 	return misc_register(&break_device);
 }
 device_initcall(seedbox_break_init);
+
+/* The EL0 clock fast path's yield at the run's bound (seedbox_fast.c), the
+ * masked one seedbox_read makes. Appended in .seedbox.text under a name that
+ * kallsyms leaves out, so no existing kernel address moves. */
+__section(".seedbox.text") noinline void __efistub_seedbox_fast_yield(void)
+{
+	writeq(1, event + 24);
+}

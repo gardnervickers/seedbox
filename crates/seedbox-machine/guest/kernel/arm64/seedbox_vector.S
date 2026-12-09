@@ -54,6 +54,14 @@ SYM_CODE_START(__efistub_seedbox_el0t_64_sync_fast)
 	stp	x29, x30, [sp, #S_LR - 8]
 	mrs	x9, sp_el0
 	str	x9, [sp, #S_SP]
+	/* A faulting store in the call takes a nested EL1 abort, which leaves
+	 * its own ELR, SPSR and ESR behind: keep the SVC's for the eret or the
+	 * full path (ESR in the orig_x0 slot, which kernel_entry leaves alone). */
+	mrs	x9, elr_el1
+	mrs	x10, spsr_el1
+	stp	x9, x10, [sp, #S_PC]
+	mrs	x9, esr_el1
+	str	x9, [sp, #S_PSTATE + 8]
 	/* ldr_this_cpu without its VHE alternative: this guest runs at EL1. */
 	adr_l	x9, __entry_task
 	mrs	x10, tpidr_el1
@@ -65,6 +73,9 @@ SYM_CODE_START(__efistub_seedbox_el0t_64_sync_fast)
 	bl	__efistub_seedbox_fast_syscall
 	ldr	x9, [sp, #S_SP]
 	msr	sp_el0, x9
+	ldp	x9, x10, [sp, #S_PC]
+	msr	elr_el1, x9
+	msr	spsr_el1, x10
 	cbnz	w0, .Lrestore
 	adrp	x0, seedbox_exclusive_epoch
 	add	x0, x0, :lo12:seedbox_exclusive_epoch
@@ -91,6 +102,8 @@ SYM_CODE_START(__efistub_seedbox_el0t_64_sync_fast)
 	dsb	nsh
 	isb
 .Lrestore:
+	ldr	x9, [sp, #S_PSTATE + 8]
+	msr	esr_el1, x9
 	ldp	x2, x3, [sp, #16 * 1]
 	ldp	x4, x5, [sp, #16 * 2]
 	ldp	x6, x7, [sp, #16 * 3]
