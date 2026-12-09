@@ -11,8 +11,10 @@
  * file's tail, unaligned files and everything else are written as before.
  * Pages no file took are freed as before, without the 0xcc fill.
  *
- * Everything here is __init: init text and data lie after kernel text and
- * read-only data, so no address the running kernel uses moves.
+ * Both helpers are inlined into their __init callers and add no symbol: init
+ * text and data lie after kernel text and read-only data, so no address the
+ * running kernel uses moves, and kallsyms (which lists init symbols too)
+ * keeps its size, so read-only data after it stays where it is.
  */
 #include <linux/initrd.h>
 #include <linux/pagemap.h>
@@ -20,7 +22,7 @@
 static int __initdata do_retain_initrd;
 
 /* Make the initrd page at victim page wfile_pos of wfile, or change nothing. */
-static bool __init seedbox_adopt(void)
+static __always_inline bool seedbox_adopt(void)
 {
 	struct address_space *mapping = file_inode(wfile)->i_mapping;
 	unsigned long at = (unsigned long)victim;
@@ -57,7 +59,8 @@ static bool __init seedbox_adopt(void)
 }
 
 /* Free the initrd pages no file took, unfilled, as free_reserved_area would. */
-static void __init seedbox_free_initrd(unsigned long start, unsigned long end)
+static __always_inline void seedbox_free_initrd(unsigned long start,
+						unsigned long end)
 {
 	unsigned long at, pages = 0;
 

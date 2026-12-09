@@ -165,8 +165,9 @@ def changes(root):
     edit("arch/arm64/lib/delay.c", delay)
     # The root is ramfs, and the boot archive page-aligns large files' data:
     # make those initrd pages the files' pages instead of copying them, and
-    # free the rest without the 0xcc fill (initramfs_adopt.c). All of it is
-    # __init, so no address of kernel text or data moves.
+    # free the rest without the 0xcc fill (initramfs_adopt.c). It is inlined
+    # into __init code and adds no symbol, so no address of kernel text or
+    # data moves.
     def initramfs(s):
         s = replace(s, "static int __initdata do_retain_initrd;\n\n", "")
         s = replace(s, "static int __init do_copy(void)\n{\n\tif (byte_count >= body_len) {\n",
