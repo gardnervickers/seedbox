@@ -1043,11 +1043,39 @@ struct Loaded {
     images: arch::Images,
 }
 impl Loaded {
+    /// Copy the initrd bytes into RAM (x86 Load, and tests).
+    #[cfg(any(test, target_arch = "x86_64"))]
     fn new(kernel: Vec<u8>, initrd: &[u8], memory_bytes: u64) -> Result<Self> {
         let layout = boot::RamLayout::native(memory_bytes)?;
         boot::layout_for(&layout, &kernel, initrd.len() as u64)?;
         let mut ram = Memory::ram(layout)?;
         let images = arch::load_images(&mut ram, &kernel, initrd)?;
+        Ok(Self {
+            memory_bytes,
+            kernel,
+            ram,
+            images,
+        })
+    }
+    /// As [`Loaded::new`], with the initrd file mapped into RAM, not read
+    /// and copied ([`arch::map_images`]).
+    ///
+    /// # Safety
+    ///
+    /// Nothing may write or shorten the file at `initrd` while the result
+    /// lives.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn map(kernel: Vec<u8>, initrd: &Path, memory_bytes: u64) -> Result<Self> {
+        // The same error text as copying from a `Mapped` file.
+        let file = std::fs::File::open(initrd).map_err(|e| format!("PV initrd map: {e}"))?;
+        let length = file
+            .metadata()
+            .map_err(|e| format!("PV initrd map: {e}"))
+            .and_then(|m| usize::try_from(m.len()).map_err(|_| "PV initrd size".into()))?;
+        let layout = boot::RamLayout::native(memory_bytes)?;
+        boot::layout_for(&layout, &kernel, length as u64)?;
+        let mut ram = Memory::ram(layout)?;
+        let images = arch::map_images(&mut ram, &kernel, initrd, &file, length)?;
         Ok(Self {
             memory_bytes,
             kernel,
@@ -1226,15 +1254,27 @@ pub(crate) fn serve() -> Result<()> {
                 }
                 boot::RamLayout::native(memory_bytes)?;
                 let kernel = std::fs::read(kernel).map_err(|e| format!("PV kernel read: {e}"))?;
-                // The boot archive is hundreds of MB that only guest RAM needs:
-                // map it, so loading copies it once instead of reading it first.
-                // SAFETY: the archive is written once before the first worker
-                // starts and never again: either into this machine's own
-                // directory, or (booting from a retained archive) as the
-                // attempt's private input copy, which nothing writes.
-                let initrd = unsafe { memory::Mapped::open(&initrd) }
-                    .map_err(|e| format!("PV initrd map: {e}"))?;
-                loaded = Some(Loaded::new(kernel, &initrd, memory_bytes)?);
+                // SAFETY (both arms): the archive is written once before the
+                // first worker starts and never again: either into this
+                // machine's own directory, or (booting from a retained
+                // archive) as the attempt's input, a link to the immutable
+                // store object or a copy of it, which nothing writes.
+                // The ARM guest kernel takes most of the archive's pages in
+                // place as its root's file pages and never reads them: map
+                // the archive into guest RAM, so a page is read only if the
+                // guest touches it, and copied only if it writes it.
+                #[cfg(target_arch = "aarch64")]
+                let images = unsafe { Loaded::map(kernel, &initrd, memory_bytes) }?;
+                // The x86 guest kernel copies every file out: copy the
+                // archive in here, ahead of the guest. It is hundreds of MB
+                // that only guest RAM needs, so map it to copy it once.
+                #[cfg(target_arch = "x86_64")]
+                let images = {
+                    let initrd = unsafe { memory::Mapped::open(&initrd) }
+                        .map_err(|e| format!("PV initrd map: {e}"))?;
+                    Loaded::new(kernel, &initrd, memory_bytes)?
+                };
+                loaded = Some(images);
                 Ok(Response::Loaded)
             }
             Request::Boot {

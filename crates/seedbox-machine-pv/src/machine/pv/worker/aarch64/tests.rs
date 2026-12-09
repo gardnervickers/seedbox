@@ -758,3 +758,82 @@ fn live_disk_digests_like_its_exported_overlays_over_its_base() {
         "PV disk digest without a disk"
     );
 }
+
+/// A newc entry whose data starts at `data` bytes into `out` (the name padded
+/// with NULs up to there), or right after a plain name when `data` is `None`.
+fn newc_entry(
+    out: &mut Vec<u8>,
+    magic: &[u8; 6],
+    mode: u32,
+    name: &str,
+    data: Option<usize>,
+    size: usize,
+) {
+    let plain = out.len() + 110 + name.len() + 1;
+    let field = data.map_or(name.len() + 1, |data| data - out.len() - 110);
+    assert!(field > name.len() && data.is_none_or(|data| data >= plain));
+    out.extend_from_slice(magic);
+    for value in [
+        1,
+        mode,
+        0,
+        0,
+        1,
+        0,
+        size as u32,
+        0,
+        0,
+        0,
+        0,
+        field as u32,
+        0,
+    ] {
+        out.extend_from_slice(format!("{value:08x}").as_bytes());
+    }
+    out.extend_from_slice(name.as_bytes());
+    out.resize(out.len() + field - name.len(), 0);
+    out.resize(out.len().next_multiple_of(4), 0);
+    out.extend((0..size).map(|i| i as u8 | 1));
+    out.resize(out.len().next_multiple_of(4), 0);
+}
+#[test]
+fn the_pages_the_kernel_takes_are_aligned_regular_files_whole_pages() {
+    let mut archive = vec![];
+    newc_entry(&mut archive, b"070701", 0o40755, "dir", None, 0);
+    // Aligned at 4096: three whole pages and a tail; only the pages are taken.
+    newc_entry(
+        &mut archive,
+        b"070701",
+        0o100644,
+        "big",
+        Some(4096),
+        3 * 4096 + 10,
+    );
+    // Unaligned file, and an aligned symlink: neither is taken.
+    newc_entry(&mut archive, b"070701", 0o100644, "small", None, 5000);
+    let at = archive.len().next_multiple_of(4096) + 4096;
+    newc_entry(&mut archive, b"070701", 0o120777, "link", Some(at), 4096);
+    // NULs between archives are skipped.
+    archive.resize(archive.len() + 64, 0);
+    let at = archive.len().next_multiple_of(4096) + 4096;
+    newc_entry(
+        &mut archive,
+        b"070701",
+        0o100755,
+        "next",
+        Some(at),
+        2 * 4096,
+    );
+    let next = at / 4096;
+    // A checksummed archive ends the scan: its aligned file stays untaken.
+    let at = archive.len().next_multiple_of(4096) + 4096;
+    newc_entry(&mut archive, b"070702", 0o100644, "summed", Some(at), 4096);
+    let taken = taken_pages(&archive);
+    assert_eq!(taken.len(), archive.len().div_ceil(4096));
+    let expected: Vec<usize> = [1, 2, 3, next, next + 1].into();
+    let found: Vec<usize> = (0..taken.len()).filter(|&page| taken[page]).collect();
+    assert_eq!(found, expected);
+    // Anything that is not an archive takes nothing.
+    assert!(!taken_pages(&vec![7; 3 * 4096]).contains(&true));
+    assert!(!taken_pages(&archive[..200]).contains(&true));
+}

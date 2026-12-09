@@ -211,6 +211,86 @@ impl Memory {
             .as_mut()
             .map_or_else(Vec::new, PageSet::take)
     }
+    /// Map the first `length` bytes of `file` privately over the mapping at
+    /// `offset`, in place of writing them there: a page is read from the file
+    /// when first touched and copied only when written, so pages nothing
+    /// touches cost nothing. False, changing nothing, where that cannot be
+    /// exact: `offset` not on a host page, or the file not ending where these
+    /// bytes do (a mapping shows the file to the end of its last page); the
+    /// caller writes the bytes instead. A file shorter than `length` is an
+    /// error.
+    ///
+    /// # Safety
+    ///
+    /// As [`Mapped::open`]: nothing may write or shorten the file while this
+    /// mapping lives. A mapped page shortened away ends the worker with
+    /// SIGBUS when touched.
+    // x86 Load copies: its guest kernel copies every file out of the archive.
+    #[cfg(any(test, target_arch = "aarch64"))]
+    pub(super) unsafe fn map_file(
+        &mut self,
+        offset: usize,
+        file: &std::fs::File,
+        length: usize,
+    ) -> Result<bool> {
+        use std::os::fd::AsRawFd;
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > self.length)
+        {
+            return Err("PV RAM file outside mapping".into());
+        }
+        let size = file
+            .metadata()
+            .map_err(|e| format!("PV RAM file size: {e}"))?
+            .len();
+        if size < length as u64 {
+            return Err("PV RAM file shorter than its length".into());
+        }
+        let page =
+            usize::try_from(libc::sysconf(libc::_SC_PAGESIZE)).map_err(|_| "PV host page size")?;
+        if length == 0
+            || size != length as u64
+            || !offset.is_multiple_of(page)
+            || offset + length.next_multiple_of(page) > self.length
+        {
+            return Ok(false);
+        }
+        // SAFETY: whole host pages inside this mapping, replaced by a new
+        // private mapping of an open file; `drop` unmaps the whole range.
+        let pointer = libc::mmap(
+            self.ptr().add(offset).cast(),
+            length,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_FIXED,
+            file.as_raw_fd(),
+            0,
+        );
+        // A failed fixed mapping may leave the range unmapped: the Load fails
+        // and its RAM is dropped unused.
+        if pointer == libc::MAP_FAILED {
+            return Err(format!(
+                "PV RAM file map: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        self.mark(offset, length);
+        Ok(true)
+    }
+    /// Make the host page holding `offset` private now, as the guest's first
+    /// write to it would (a page of a file mapping is copied), keeping its
+    /// bytes. Panics outside the mapping.
+    #[cfg(any(test, target_arch = "aarch64"))]
+    pub(super) fn privatize(&mut self, offset: usize) {
+        assert!(offset < self.length);
+        let page = offset / GRANULE * GRANULE;
+        // SAFETY: inside the mapping, no outstanding borrow (`&mut self`).
+        unsafe {
+            let byte = self.ptr().add(page);
+            byte.write_volatile(byte.read_volatile());
+        }
+        self.mark_page(page / GRANULE);
+    }
     /// Put back a page's retained contents (`None` is the zero page) without
     /// recording a write. The guest may have executed the old contents, so the
     /// instruction cache is invalidated: a VM that keeps its mapping of the
