@@ -433,3 +433,58 @@ __section(".seedbox.text") noinline bool __efistub_seedbox_log_transmit(u16 avai
 	local_irq_restore(flags);
 	return logged;
 }
+
+/*
+ * The clockevent without a trap (worker/mod.rs, TIMER_DEADLINE). Once the
+ * host enables it (byte 120; a timer policy that draws per arm does not), an
+ * arm with IRQs masked stores its deadline at byte 112 and makes it the
+ * guest's own limit: the bound and the wake become the earlier of it and the
+ * host's, which leave the timer out (bytes 1232 and 1240). The host reads the
+ * deadline at the guest's next exit and pulses the timer line, an edge, when
+ * it is due. The arm still traps while an interrupt waits for the guest (the
+ * trapped arm drops a tick it replaces), and an arm with IRQs enabled is the
+ * old next_event whole, so it traps where it did. In .seedbox.text under
+ * names kallsyms leaves out; the clock fast path installs it, and next_event
+ * is reached only indirectly, so no existing kernel address moves.
+ */
+#define SEEDBOX_TIMER_DEADLINE 112
+#define SEEDBOX_TIMER_ENABLE 120
+#define SEEDBOX_HOST_BOUND 1232
+#define SEEDBOX_HOST_WAKE 1240
+#define SEEDBOX_WAKE 104
+#define seedbox_word(byte) (*(u64 *)((void *)page + (byte)))
+
+__section(".seedbox.text") noinline
+int __efistub_seedbox_next_event(unsigned long delta, struct clock_event_device *dev)
+{
+	int (*trapped)(unsigned long, struct clock_event_device *) = next_event;
+	u64 now, deadline;
+
+	if (irqs_disabled()) {
+		now = seedbox_read();
+		if (U64_MAX - now < delta)
+			panic("seedbox: deadline overflow");
+		deadline = now + delta;
+		armed = true;
+		if (READ_ONCE(page->deferred_irq_pending)) {
+			writeq(deadline, event);
+			return 0;
+		}
+		WRITE_ONCE(seedbox_word(SEEDBOX_TIMER_DEADLINE), deadline);
+		WRITE_ONCE(page->bound, min(READ_ONCE(seedbox_word(SEEDBOX_HOST_BOUND)), deadline));
+		WRITE_ONCE(seedbox_word(SEEDBOX_WAKE),
+			   min(READ_ONCE(seedbox_word(SEEDBOX_HOST_WAKE)), deadline));
+		return 0;
+	}
+	/* No direct caller that could change how next_event is compiled or placed. */
+	OPTIMIZER_HIDE_VAR(trapped);
+	return trapped(delta, dev);
+}
+
+/* Arm the clockevent in the page from now on, if the host enables it. */
+__section(".seedbox.text") noinline void __efistub_seedbox_timer_install(void)
+{
+	if (READ_ONCE(ce.set_next_event) != __efistub_seedbox_next_event &&
+	    page && READ_ONCE(seedbox_word(SEEDBOX_TIMER_ENABLE)))
+		WRITE_ONCE(ce.set_next_event, __efistub_seedbox_next_event);
+}

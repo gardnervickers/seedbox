@@ -28,4 +28,9 @@ bool __efistub_seedbox_log_transmit(u16 avail);
 struct virtqueue;
 /* drivers/virtio/virtio_mmio.c: every virtqueue's notify. */
 bool __efistub_seedbox_vm_notify(struct virtqueue *vq);
+struct clock_event_device;
+/* seedbox.c: the clockevent's set_next_event when the host lets it arm in
+ * the page, and its installation (from the clock fast path). */
+int __efistub_seedbox_next_event(unsigned long delta, struct clock_event_device *dev);
+void __efistub_seedbox_timer_install(void);
 #endif

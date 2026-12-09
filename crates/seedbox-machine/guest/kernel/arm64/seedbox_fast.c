@@ -62,6 +62,7 @@ SEEDBOX_FAST int __efistub_seedbox_fast_syscall(u64 a0, u64 a1, u64 nr)
 
 	if (unlikely(!epoch))
 		return 1;
+	__efistub_seedbox_timer_install();
 	p = container_of(epoch, struct seedbox_fast_page, exclusive_epoch);
 	if (read_thread_flags() & SEEDBOX_FAST_FLAGS)
 		return 1;

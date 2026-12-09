@@ -167,14 +167,16 @@ impl<B: Backend> Machine<B> {
             && devices.pulsed.is_empty()
             && self.native.core(PSTATE)? & PSTATE_I == 0)
     }
-    /// Virtio lines are edges. The guest's handler neither reads the
-    /// device's status nor acknowledges it, so the worker pulses the line
-    /// (the interrupt controller keeps the edge pending) and acknowledges the
-    /// device itself at the guest's next exit, where the handler's acknowledge
-    /// used to arrive ([`Machine::acknowledge_pulsed`]). Until then the status
-    /// stays set, and work the device completes before the guest has run is
-    /// covered by the pending edge, as the asserted level covered it.
-    fn virtio(&mut self, number: u32, status: bool) -> Result<()> {
+    /// Virtio lines and the timer are edges. The guest's virtio handler
+    /// neither reads the device's status nor acknowledges it, so the worker
+    /// pulses the line (the interrupt controller keeps the edge pending) and
+    /// acknowledges the device itself at the guest's next exit, where the
+    /// handler's acknowledge used to arrive ([`Machine::acknowledge_pulsed`]).
+    /// Until then the status stays set, and work the device completes before
+    /// the guest has run is covered by the pending edge, as the asserted level
+    /// covered it. The timer's handler writes nothing either (it arms the next
+    /// deadline in the page), and its pulse is acknowledged the same way.
+    fn edge(&mut self, number: u32, status: bool) -> Result<()> {
         if !status {
             self.state.devices.deferred.remove(&number);
             return Ok(());
@@ -212,7 +214,8 @@ impl<B: Backend> Machine<B> {
                         net.acknowledge_interrupt(USED_RING_INTERRUPT);
                     }
                 }
-                _ => unreachable!("only virtio lines are pulsed"),
+                TIMER => self.state.timer = false,
+                _ => unreachable!("only virtio lines and the timer are pulsed"),
             }
         }
     }
@@ -226,25 +229,31 @@ impl<B: Backend> Machine<B> {
     pub(super) fn interrupts(&mut self) -> Result<()> {
         if self.state.deadline.is_some_and(|d| d <= self.state.now) {
             self.state.deadline = None;
+            self.page.set_word(super::TIMER_DEADLINE, 0);
             self.state.timer = true;
-            self.irq(TIMER, true)?;
+            self.edge(TIMER, true)?;
         }
         let uart = &self.state.devices.uart;
         self.irq(
             UART,
             uart[0x38 / 4] & 0x20 != 0 && uart[0x30 / 4] & 0x101 == 0x101,
         )?;
-        self.virtio(CONSOLE, self.state.console.irq())?;
-        self.virtio(DISK, self.block.as_ref().is_some_and(|block| block.irq()))?;
-        self.virtio(NET, self.state.net.as_ref().is_some_and(|net| net.irq()))?;
+        self.edge(CONSOLE, self.state.console.irq())?;
+        self.edge(DISK, self.block.as_ref().is_some_and(|block| block.irq()))?;
+        self.edge(NET, self.state.net.as_ref().is_some_and(|net| net.irq()))?;
         // Only the timer or the UART can wait here when a source is admitted:
         // a virtio line with its status set was offered above, at this same
-        // rendezvous, and stays deferred only when none is admitted.
+        // rendezvous, and stays deferred only when none is admitted. The
+        // timer is pulsed, the UART asserted.
         if self.admits()? {
             if let Some(number) = self.state.devices.deferred.pop_first() {
-                self.native.irq(number, true)?;
-                self.record_native(b'I', 0, number.into(), 0);
-                self.state.devices.asserted.insert(number);
+                if number == TIMER {
+                    self.edge(TIMER, true)?;
+                } else {
+                    self.native.irq(number, true)?;
+                    self.record_native(b'I', 0, number.into(), 0);
+                    self.state.devices.asserted.insert(number);
+                }
             }
         }
         Ok(())

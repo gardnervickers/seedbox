@@ -8,7 +8,8 @@
 //! * `FUTEX`: futex-style read-modify-write and PI-lock compare-and-swap loops
 //!   on LDXR/STLXR that retry a failed store without counting it, as the
 //!   patched kernel's `futex_atomic_op_inuser` does.
-//! * `PENDING`, `ACTIVE`, `MASKED`: a periodic PV timer whose handler counts
+//! * `PENDING`, `ACTIVE`, `MASKED`: a periodic PV timer, an edge as the
+//!   worker pulses it, whose handler counts
 //!   (x19) and rearms it, and a PL011 device interrupt raised on every fourth
 //!   tick (x20). `ACTIVE` idles inside the handler until the next deadline
 //!   before its EOI; `MASKED` masks IRQs across each deadline and unmasks
@@ -126,6 +127,8 @@ Lsb_code:
     tbnz w3, #31, 2b
     mov w3, #0x102
     str w3, [x1, #0x84]                 // IGROUPR1: SPIs 33 and 40
+    movz w3, #0x2, lsl #16
+    str w3, [x1, #0xc08]                // ICFGR2: SPI 40 (the timer) is an edge
     mov w3, #0xa0
     strb w3, [x1, #0x421]
     strb w3, [x1, #0x428]
@@ -609,7 +612,7 @@ fn inputs(vm: &Machine, kernel: &[u8]) -> BootInputs {
 /// Run an interrupt-mode guest to `capture`, checkpoint it and continue to
 /// `end`; then (HVF allows one VM per process) restore the checkpoint into a
 /// fresh VM and run it to `end`. Returns both results, the captured deferred
-/// and asserted lines, and the captured PC.
+/// and pulsed lines, and the captured PC.
 fn capture_and_restore(
     mode: u32,
     capture: u64,
@@ -620,7 +623,7 @@ fn capture_and_restore(
     run_to(&mut original, capture);
     assert_eq!(original.state.now, capture);
     let deferred = original.state.devices.deferred.iter().copied().collect();
-    let asserted = original.state.devices.asserted.iter().copied().collect();
+    let pulsed = original.state.devices.pulsed.iter().copied().collect();
     let pc = core(&original, 32);
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("machine.snapshot");
@@ -631,7 +634,7 @@ fn capture_and_restore(
     drop(original);
     let mut restored = restore_machine(&inputs, read_snapshot(&path, &inputs).unwrap()).unwrap();
     run_to(&mut restored, end);
-    (continued, finish(&mut restored), deferred, asserted, pc)
+    (continued, finish(&mut restored), deferred, pulsed, pc)
 }
 
 /// Checkpoint a guest whose timer interrupt is pending in the GIC, active
@@ -649,14 +652,14 @@ fn checkpoints_restore_pending_active_and_masked_interrupts() {
         (ACTIVE, "active", 10 * PERIOD + PERIOD / 2),
         (MASKED, "masked", 9 * PERIOD),
     ] {
-        let (continued, restored, deferred, asserted, pc) = capture_and_restore(mode, capture, end);
+        let (continued, restored, deferred, pulsed, pc) = capture_and_restore(mode, capture, end);
         eprintln!(
             "{name}: captured at {capture} ns with PC {pc:#x}, deferred {deferred:?}, \
-             asserted {asserted:?}; ticks {} uart {}",
+             pulsed {pulsed:?}; ticks {} uart {}",
             continued.ticks, continued.uart
         );
         match mode {
-            PENDING => assert!(asserted.contains(&TIMER), "{name}: {asserted:?}"),
+            PENDING => assert!(pulsed.contains(&TIMER), "{name}: {pulsed:?}"),
             MASKED => assert!(deferred.contains(&TIMER), "{name}: {deferred:?}"),
             _ => {
                 // Stopped inside the handler, between acknowledge and EOI.

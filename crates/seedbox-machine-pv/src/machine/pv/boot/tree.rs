@@ -8,6 +8,9 @@ use sha2::{Digest, Sha256};
 /// Virtio lines are edge-triggered (rising): the worker pulses them and the
 /// guest's handler neither reads nor acknowledges the device's status.
 const VIRTIO_EDGE: u32 = 1;
+/// The ARM timer is an edge too: the worker pulses it when the guest's
+/// deadline is due, and the guest's handler writes nothing.
+const TIMER_TYPE: u32 = VIRTIO_EDGE;
 struct Tree {
     body: Vec<u8>,
     names: Vec<u8>,
@@ -161,7 +164,7 @@ pub(in crate::machine::pv) fn build_for(
     t.string("compatible", "seedbox,pv-time-v3");
     t.cells("reg", &[0, 0x0a00_0000, 0, 16384, 0, 0x0a01_0000, 0, 16384]);
     t.prop("reg-names", b"time\0event\0");
-    t.cells("interrupts", &[0, 8, 4]);
+    t.cells("interrupts", &[0, 8, TIMER_TYPE]);
     t.end();
     t.node("virtio@b010000");
     t.string("compatible", "virtio,mmio");
