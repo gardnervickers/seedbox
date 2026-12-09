@@ -150,6 +150,15 @@ not fit stays unaligned. Tree, entry order and inode numbers are the unaligned a
 unpacks it; Seedbox's readers take a name up to its first NUL ([engine](../crates/seedbox-driver-execution/src/driver_world/boot.rs)).
 The archive starts on a page of guest RAM, so such a file's whole pages lie on guest pages.
 
+The ARM PV kernel's unpacker takes those pages in place: each whole page of a page-aligned file becomes that
+ramfs file's page, as a write would leave it, and only tails, small and unaligned files are copied
+([`initramfs_adopt.c`](../crates/seedbox-machine/guest/kernel/arm64/initramfs_adopt.c), spliced into
+`init/initramfs.c` by `apply.py`). The pages no file took are freed without the 0xcc fill. It is all `__init`,
+so no kernel text or data address moves; `System.map` outside the init sections stays the same. The root the
+guest sees is the same (contents, inode numbers, times, directory order, `statfs`). `MemFree` and `MemAvailable`
+read higher after boot: the kernel frees fewer archive pages one by one, so fewer stay on the per-CPU free lists,
+which those counters leave out; total free memory is the same.
+
 ## PV round execution
 
 Every machine runs on the thread that steps the Driver. A TCG world runs its

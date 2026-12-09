@@ -163,6 +163,22 @@ def changes(root):
         s = body(s, "__delay_cycles", "\treturn seedbox_read();")
         return body(s, "__delay", "\tcycles_t start = __delay_cycles();\n\twhile ((__delay_cycles() - start) < cycles)\n\t\tcpu_relax();")
     edit("arch/arm64/lib/delay.c", delay)
+    # The root is ramfs, and the boot archive page-aligns large files' data:
+    # make those initrd pages the files' pages instead of copying them, and
+    # free the rest without the 0xcc fill (initramfs_adopt.c). All of it is
+    # __init, so no address of kernel text or data moves.
+    def initramfs(s):
+        s = replace(s, "static int __initdata do_retain_initrd;\n\n", "")
+        s = replace(s, "static int __init do_copy(void)\n{\n\tif (byte_count >= body_len) {\n",
+            (HERE / "initramfs_adopt.c").read_text() +
+            "static int __init do_copy(void)\n{\n\tif (byte_count >= body_len) {\n"
+            "\t\t/* Seedbox: a page-aligned file's whole pages stay where they lie. */\n"
+            "\t\twhile (body_len >= PAGE_SIZE && seedbox_adopt()) {\n"
+            "\t\t\twfile_pos += PAGE_SIZE;\n\t\t\tbody_len -= PAGE_SIZE;\n\t\t\teat(PAGE_SIZE);\n\t\t}\n")
+        return replace(s,
+            "\tfree_reserved_area((void *)start, (void *)end, POISON_FREE_INITMEM,\n\t\t\t\"initrd\");\n",
+            "\tseedbox_free_initrd(start, end);\n")
+    edit("init/initramfs.c", initramfs)
     edit("arch/arm64/kernel/idle.c", lambda s: replace(replace(s, "#include <asm/sysreg.h>", "#include <asm/sysreg.h>\n#include <asm/seedbox.h>"), "\twfi();", "\tseedbox_idle();"))
     def traps(s):
         # CNTVCT/CNTVCTSS already use arch_timer_read_counter(), now PV.
