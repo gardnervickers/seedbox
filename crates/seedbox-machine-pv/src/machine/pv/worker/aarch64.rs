@@ -50,34 +50,50 @@ impl Devices {
     }
 }
 pub(super) struct Entry(u64, u64);
-/// Place the Image, initrd and generated device tree in guest RAM.
-pub(super) fn load(
+/// Where [`load_images`] placed the Image and initrd.
+pub(super) struct Images {
+    entry: u64,
+    initrd_address: u64,
+    initrd_length: usize,
+}
+/// Place the Image and initrd in guest RAM: everything of a boot that does not
+/// depend on its seed, command line or devices.
+pub(super) fn load_images(ram: &mut Memory, kernel: &[u8], initrd: &[u8]) -> Result<Images> {
+    let layout = ram.layout()?.clone();
+    let (entry, initrd_address) = boot::layout_for(&layout, kernel, initrd.len() as u64)?;
+    ram.write(layout.offset(entry, kernel.len())?, kernel)?;
+    ram.write(layout.offset(initrd_address, initrd.len())?, initrd)?;
+    Ok(Images {
+        entry,
+        initrd_address,
+        initrd_length: initrd.len(),
+    })
+}
+/// Place the generated device tree beside the images [`load_images`] placed.
+pub(super) fn load_boot(
     ram: &mut Memory,
-    kernel: &[u8],
-    initrd: &[u8],
+    _kernel: &[u8],
+    images: &Images,
     seed: u64,
     command_line: &str,
     disk: bool,
     network: bool,
 ) -> Result<Entry> {
     let layout = ram.layout()?.clone();
-    let (entry, initrd_address) = boot::layout_for(&layout, kernel, initrd.len() as u64)?;
     let dtb = layout.dtb()?;
-    ram.write(layout.offset(entry, kernel.len())?, kernel)?;
-    ram.write(layout.offset(initrd_address, initrd.len())?, initrd)?;
     ram.write(
         layout.offset(dtb, 65536)?,
         &tree::build_for(
             &layout,
-            initrd_address,
-            initrd.len(),
+            images.initrd_address,
+            images.initrd_length,
             seed,
             command_line,
             disk,
             network,
         )?,
     )?;
-    Ok(Entry(entry, dtb))
+    Ok(Entry(images.entry, dtb))
 }
 pub(super) fn reset<B: Backend>(native: &mut B, entry: &Entry) -> Result<()> {
     // No EL2, PMU or host topology belongs in the guest profile.

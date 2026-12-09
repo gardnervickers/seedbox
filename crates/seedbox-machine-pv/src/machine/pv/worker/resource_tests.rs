@@ -32,8 +32,6 @@ fn inputs(memory: u64) -> BootInputs {
             initial: seedbox_machine::machine::execution_evidence::chain::initial(),
         },
         memory_bytes: memory,
-        kernel: vec![],
-        initrd: vec![].into(),
         seed: 1,
         command_line: String::new(),
         policy: None,
