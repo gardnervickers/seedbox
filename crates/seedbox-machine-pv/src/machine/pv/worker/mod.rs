@@ -1256,8 +1256,8 @@ pub(crate) fn serve() -> Result<()> {
                 // SAFETY (both arms): the archive is written once before the
                 // first worker starts and never again: either into this
                 // machine's own directory, or (booting from a retained
-                // archive) as the attempt's private input copy, which nothing
-                // writes.
+                // archive) as the attempt's input, a link to the immutable
+                // store object or a copy of it, which nothing writes.
                 // The ARM guest kernel takes most of the archive's pages in
                 // place as its root's file pages and never reads them: map
                 // the archive into guest RAM, so a page is read only if the
