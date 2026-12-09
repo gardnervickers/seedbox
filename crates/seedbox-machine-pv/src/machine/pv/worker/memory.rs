@@ -211,6 +211,71 @@ impl Memory {
             .as_mut()
             .map_or_else(Vec::new, PageSet::take)
     }
+    /// Place the first `length` bytes of `file` at `offset`, as `write`
+    /// would. Where `offset` starts a host page, the file is mapped there
+    /// privately instead of copied: a page is read from the file when first
+    /// touched and copied only when written, so pages nothing touches cost
+    /// nothing. Elsewhere, or when the file is longer, it is read in. A file
+    /// shorter than `length` is an error.
+    ///
+    /// # Safety
+    ///
+    /// As [`Mapped::open`]: nothing may write or shorten the file while this
+    /// mapping lives. A mapped page shortened away ends the worker with
+    /// SIGBUS when touched.
+    pub(super) unsafe fn place_file(
+        &mut self,
+        offset: usize,
+        file: &std::fs::File,
+        length: usize,
+    ) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let end = offset
+            .checked_add(length)
+            .filter(|end| *end <= self.length)
+            .ok_or("PV RAM file outside mapping")?;
+        let size = file
+            .metadata()
+            .map_err(|e| format!("PV RAM file size: {e}"))?
+            .len();
+        if size < length as u64 {
+            return Err("PV RAM file shorter than its length".into());
+        }
+        let page =
+            usize::try_from(libc::sysconf(libc::_SC_PAGESIZE)).map_err(|_| "PV host page size")?;
+        // A mapping shows the file to the end of its last page: map only a
+        // file that ends where these bytes do.
+        if length == 0
+            || size != length as u64
+            || !offset.is_multiple_of(page)
+            || offset + length.next_multiple_of(page) > self.length
+        {
+            let ram = std::slice::from_raw_parts_mut(self.ptr().add(offset), length);
+            std::os::unix::fs::FileExt::read_exact_at(file, ram, 0)
+                .map_err(|e| format!("PV RAM file read: {e}"))?;
+        } else {
+            // SAFETY: whole host pages inside this mapping, replaced by a new
+            // private mapping of an open file; `drop` unmaps the whole range.
+            let pointer = libc::mmap(
+                self.ptr().add(offset).cast(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_FIXED,
+                file.as_raw_fd(),
+                0,
+            );
+            // A failed fixed mapping may leave the range unmapped: the Load
+            // fails and its RAM is dropped unused.
+            if pointer == libc::MAP_FAILED {
+                return Err(format!(
+                    "PV RAM file map: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        self.mark(offset, end - offset);
+        Ok(())
+    }
     /// Put back a page's retained contents (`None` is the zero page) without
     /// recording a write. The guest may have executed the old contents, so the
     /// instruction cache is invalidated: a VM that keeps its mapping of the
@@ -227,10 +292,13 @@ impl Memory {
         sys_icache_invalidate(live.as_mut_ptr().cast(), GRANULE);
     }
 }
-/// A whole file mapped to read. The file is a boot input written once before
-/// its worker starts and never changed while the worker lives. Pages are read
-/// on first touch, so a read error then, or a file shortened from outside,
-/// ends the worker with SIGBUS, which the client reports as a dead worker.
+/// A whole file mapped to read: x86 copies its boot archive into RAM from one
+/// (ARM maps the archive there instead, [`Memory::place_file`]). The file is a
+/// boot input written once before its worker starts and never changed while
+/// the worker lives. Pages are read on first touch, so a read error then, or a
+/// file shortened from outside, ends the worker with SIGBUS, which the client
+/// reports as a dead worker.
+#[cfg(any(test, target_arch = "x86_64"))]
 pub(super) struct Mapped {
     /// `None` for an empty file, which cannot be mapped.
     pointer: Option<NonNull<u8>>,
@@ -249,6 +317,7 @@ impl From<Vec<u8>> for Mapped {
         }
     }
 }
+#[cfg(any(test, target_arch = "x86_64"))]
 impl Mapped {
     /// Map the file at `path`.
     ///
@@ -297,6 +366,7 @@ impl Mapped {
         })
     }
 }
+#[cfg(any(test, target_arch = "x86_64"))]
 impl std::ops::Deref for Mapped {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
@@ -310,6 +380,7 @@ impl std::ops::Deref for Mapped {
         }
     }
 }
+#[cfg(any(test, target_arch = "x86_64"))]
 impl Drop for Mapped {
     fn drop(&mut self) {
         if let Some(pointer) = self.pointer {

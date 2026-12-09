@@ -50,14 +50,16 @@ impl Devices {
     }
 }
 pub(super) struct Entry(u64, u64);
-/// Where [`load_images`] placed the Image and initrd.
+/// Where Load placed the Image and initrd.
 pub(super) struct Images {
     entry: u64,
     initrd_address: u64,
     initrd_length: usize,
 }
 /// Place the Image and initrd in guest RAM: everything of a boot that does not
-/// depend on its seed, command line or devices.
+/// depend on its seed, command line or devices. Load maps the initrd instead
+/// ([`map_images`]); tests boot from bytes.
+#[cfg(test)]
 pub(super) fn load_images(ram: &mut Memory, kernel: &[u8], initrd: &[u8]) -> Result<Images> {
     let layout = ram.layout()?.clone();
     let (entry, initrd_address) = boot::layout_for(&layout, kernel, initrd.len() as u64)?;
@@ -69,7 +71,31 @@ pub(super) fn load_images(ram: &mut Memory, kernel: &[u8], initrd: &[u8]) -> Res
         initrd_length: initrd.len(),
     })
 }
-/// Place the generated device tree beside the images [`load_images`] placed.
+/// As `load_images`, with the initrd taken from `length` bytes of `file`
+/// and mapped over its place in RAM rather than copied there
+/// ([`Memory::place_file`]). The guest kernel takes most of the archive's
+/// pages in place as its root's file pages, so most are never touched.
+///
+/// # Safety
+///
+/// Nothing may write or shorten `file` while `ram` lives.
+pub(super) unsafe fn map_images(
+    ram: &mut Memory,
+    kernel: &[u8],
+    file: &std::fs::File,
+    length: usize,
+) -> Result<Images> {
+    let layout = ram.layout()?.clone();
+    let (entry, initrd_address) = boot::layout_for(&layout, kernel, length as u64)?;
+    ram.write(layout.offset(entry, kernel.len())?, kernel)?;
+    ram.place_file(layout.offset(initrd_address, length)?, file, length)?;
+    Ok(Images {
+        entry,
+        initrd_address,
+        initrd_length: length,
+    })
+}
+/// Place the generated device tree beside the images Load placed.
 pub(super) fn load_boot(
     ram: &mut Memory,
     _kernel: &[u8],
