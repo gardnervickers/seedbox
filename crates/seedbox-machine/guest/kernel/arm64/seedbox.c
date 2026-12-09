@@ -381,3 +381,45 @@ __section(".seedbox.text") noinline void __efistub_seedbox_fast_yield(void)
 {
 	writeq(1, event + 24);
 }
+
+/*
+ * The transmit notify log (worker/mod.rs): the host publishes its capacity at
+ * page byte 192 (zero: no log), the guest counts its entries at 200 and the
+ * host empties it at the guest's next exit, reading each notify's frames with
+ * its clock, as if the notify had trapped there. A notify is logged only when
+ * the trap would have nothing to deliver or stop: the clock is before the
+ * bound (no run end, timer or disk completion due) and no interrupt waits.
+ * drivers/virtio/virtio_mmio.c (__efistub_seedbox_vm_notify) checks the ring.
+ * Appended in .seedbox.text under a name kallsyms leaves out.
+ */
+#define SEEDBOX_TRANSMIT_LOG 192
+struct seedbox_transmit_log {
+	u64 capacity, count;
+	struct {
+		u64 last, avail;
+	} entry[];
+};
+__section(".seedbox.text") noinline bool __efistub_seedbox_log_transmit(u16 avail)
+{
+	struct seedbox_transmit_log *log;
+	unsigned long flags;
+	u64 last, count;
+	bool logged = false;
+
+	if (unlikely(!page))
+		return false;
+	log = (void *)page + SEEDBOX_TRANSMIT_LOG;
+	/* One CPU: nothing else appends between the count's read and write. */
+	local_irq_save(flags);
+	last = READ_ONCE(page->last);
+	count = READ_ONCE(log->count);
+	if (last < READ_ONCE(page->bound) && !READ_ONCE(page->deferred_irq_pending) &&
+	    count < READ_ONCE(log->capacity)) {
+		WRITE_ONCE(log->entry[count].last, last);
+		WRITE_ONCE(log->entry[count].avail, avail);
+		WRITE_ONCE(log->count, count + 1);
+		logged = true;
+	}
+	local_irq_restore(flags);
+	return logged;
+}

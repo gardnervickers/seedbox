@@ -410,6 +410,20 @@ That changes saved kernel state and entropy even when application output looks i
 The patched idle path unmasks before the stopped PV rendezvous, then restores the caller's mask on return.
 The [kernel hook](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c) lets the VMM assert the line at that exact boundary.
 
+## ARM transmit notify log
+
+The ARM guest logs a NIC transmit notify in the PV page instead of trapping when the trap would deliver and
+stop nothing: transmit interrupts suppressed, fewer than 64 chains outstanding, its clock before the bound, no
+deferred interrupt, room in the log ([guest](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c)). The
+worker reads the log at the guest's next exit, stamping each frame with its notify's clock, and completes the
+chains at the next semantic exit that is not a transmit notify, as it does for a notify that traps under the
+same conditions ([worker](../crates/seedbox-machine-pv/src/machine/pv/worker/mod.rs)). A notify that would
+interrupt the guest completes every chain at once, and so does one that would leave 64 outstanding: the
+guest's ring never looks fuller than with each chain completed at its notify. At the run's end the notify
+traps, so the next run's inputs reach the guest where they reached it before, and the worker treats it as a
+bound yield. A trapped notify still stores in `vm_notify`, so it takes interrupts at the same address; the
+hook sits in `.seedbox.text`, as the clock fast path does.
+
 ## Canonical saved vector state
 
 XSAVE buffers can restore identical initial x87, SSE or zero AVX state while differing in presence bits or ignored payload bytes.

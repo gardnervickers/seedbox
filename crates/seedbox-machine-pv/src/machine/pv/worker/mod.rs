@@ -68,6 +68,24 @@ const WAKE: usize = 104;
 // BREAK_EVENT carries its length (guest/kernel/*/seedbox.c).
 const BREAK_NAME: usize = 128;
 const BREAK_EVENT: u64 = 48;
+// The ARM guest's transmit notify log (guest/kernel/arm64/seedbox.c): word 192
+// is its capacity in entries (host-owned; zero, as on x86, means no log), word
+// 200 the guest's count, and from byte 208 each entry is the guest's clock
+// (LAST) and the TX available index of one notify that it logged instead of
+// trapping. The worker empties it at every guest exit (`read_transmit_log`).
+const TRANSMIT_LOG_CAPACITY: usize = 192;
+const TRANSMIT_LOG_COUNT: usize = 200;
+const TRANSMIT_LOG_ENTRIES: usize = 208;
+const TRANSMIT_LOG_ENTRY: usize = 16;
+/// Whether the guest logs transmit notifies: the ARM guest does, and every
+/// NIC transmit notify there completes its chains later
+/// ([`net::Net::transmit_later`]). The x86 guest traps each, and completes
+/// its chains at it.
+const TRANSMIT_LOG: bool = cfg!(target_arch = "aarch64");
+/// Entries in the transmit log: at most [`net::UNFINISHED_LIMIT`] chains are
+/// outstanding at a logged notify, so it fills only with notifies that make
+/// no new chain available.
+const TRANSMIT_LOG_ENTRIES_MAX: u64 = net::UNFINISHED_LIMIT as u64;
 const EVENT_MMIO: u64 = 0x0a01_0000;
 const EVENT_END: u64 = EVENT_MMIO + PAGE_BYTES as u64 - 1;
 const LIFECYCLE_MMIO: u64 = 0x0b01_0000;
@@ -196,6 +214,9 @@ impl<B: Backend> Machine<B> {
         page.set_word(WAKE, u64::MAX);
         page.set_word(VERSION, ABI);
         page.set_word(SYSCALL_COST, 1000);
+        if TRANSMIT_LOG {
+            page.set_word(TRANSMIT_LOG_CAPACITY, TRANSMIT_LOG_ENTRIES_MAX);
+        }
         let ram = Rc::new(ram);
         let mut native = B::create(ram.clone(), page.clone())?;
         arch::reset(&mut native, &entry)?;
@@ -579,6 +600,86 @@ impl<B: Backend> Machine<B> {
             _ => false,
         }
     }
+    /// Whether `exit` is the guest's notify of the NIC's transmit queue.
+    fn is_transmit_notify(&self, exit: &Exit) -> bool {
+        matches!(*exit, Exit::Mmio { address, width: 4, write: true, value: 1 }
+            if self.state.net.is_some() && address == NET_MMIO + virtio::QUEUE_NOTIFY)
+    }
+    /// Whether `exit` is a transmit notify that nothing interrupts or stops
+    /// there, which the ARM guest logs instead of trapping
+    /// (`read_transmit_log`): the guest suppresses TX interrupts, no
+    /// interrupt waits for it, its clock is before its own wake, and it
+    /// leaves fewer than [`net::UNFINISHED_LIMIT`] chains outstanding. The
+    /// guest traps such a notify only when its log is full, `Some(false)`, or
+    /// at the run's end, `Some(true)`: then it stopped where its clock
+    /// reached `upto`, as a bound yield, and the next run's inputs land there.
+    fn quiet_transmit_notify(&self, exit: &Exit, upto: u64) -> Option<bool> {
+        if !TRANSMIT_LOG || !self.is_transmit_notify(exit) {
+            return None;
+        }
+        let net = self.state.net.as_ref()?;
+        // The guest is stopped; RAM is only read here.
+        let ram = unsafe { self.ram.bytes() };
+        let last = self.page.word(LAST);
+        let quiet = net.transmit_quiet(ram)
+            && net.transmit_outstanding(ram, None) < net::UNFINISHED_LIMIT
+            && !self.state.devices.deferred()
+            && self.wake().is_none_or(|wake| last < wake)
+            && last <= upto;
+        quiet.then_some(last == upto)
+    }
+    /// Read the transmit notifies the ARM guest logged since its last exit,
+    /// in order, as their trapped notifies would have been read: each frame
+    /// stamped with the guest's clock at its notify, and no chain completed.
+    /// Empties the log. The guest logs only a notify that nothing interrupts
+    /// or stops there (`quiet_transmit_notify`); what of that the worker can
+    /// still see is checked.
+    fn read_transmit_log(&mut self) -> Result<()> {
+        let count = self.page.word(TRANSMIT_LOG_COUNT);
+        if count == 0 {
+            return Ok(());
+        }
+        if count > self.page.word(TRANSMIT_LOG_CAPACITY) {
+            return Err("PV transmit log overflow".into());
+        }
+        let net = self
+            .state
+            .net
+            .as_mut()
+            .ok_or("PV transmit log without a NIC")?;
+        // The guest is stopped; RAM is only read here.
+        let ram = unsafe { self.ram.bytes() };
+        let bound = self.page.word(BOUND);
+        let mut previous = self.state.now;
+        for entry in 0..count as usize {
+            let at = TRANSMIT_LOG_ENTRIES + entry * TRANSMIT_LOG_ENTRY;
+            let last = self.page.word(at);
+            let until = u16::try_from(self.page.word(at + 8))
+                .map_err(|_| "PV transmit log available index")?;
+            if last < previous
+                || last >= bound
+                || self.state.devices.deferred()
+                || net.transmit_outstanding(ram, Some(until)) >= net::UNFINISHED_LIMIT
+            {
+                return Err("PV guest logged a transmit notify it had to trap".into());
+            }
+            net.read_transmitted(ram, Some(until), last)?;
+            previous = last;
+        }
+        if previous > self.page.word(LAST) {
+            return Err("PV guest logged a transmit notify past its clock".into());
+        }
+        self.page.set_word(TRANSMIT_LOG_COUNT, 0);
+        self.collect_network();
+        Ok(())
+    }
+    /// Complete the NIC's transmit chains read and not yet completed.
+    fn finish_transmitted(&mut self) -> Result<()> {
+        match &mut self.state.net {
+            Some(net) => unsafe { self.ram.guest(|ram| net.finish_transmitted(ram)) },
+            None => Ok(()),
+        }
+    }
     /// Whether a yield is a bound yield: the guest stopped only for this
     /// run's bound, which is before its own next wake, and takes no deferred
     /// interrupt there. Whether it happens depends on where the host ends the
@@ -679,15 +780,40 @@ impl<B: Backend> Machine<B> {
             if self.maintenance(&exit)? {
                 continue;
             }
+            // The guest stopped of its own accord, outside its log's append.
+            if TRANSMIT_LOG {
+                self.read_transmit_log()?;
+            }
+            // A transmit notify the guest would have logged, but for a full
+            // log, is read as a logged one and leaves no trace.
+            let quiet_notify = self.quiet_transmit_notify(&exit, upto);
+            if quiet_notify == Some(false) {
+                let now = self.state.now.max(self.page.word(LAST));
+                let net = self.state.net.as_mut().expect("NIC window mapped");
+                net.read_transmitted(unsafe { self.ram.bytes() }, None, now)?;
+                self.collect_network();
+                self.native.complete(None)?;
+                continue;
+            }
             // The guest took the virtio interrupts pulsed before it ran; this
             // exit stands where their handler's acknowledge write stood.
             #[cfg(target_arch = "aarch64")]
             self.acknowledge_pulsed();
             // Only a real semantic guest rendezvous invalidates reservations.
             // Maintenance exits above, host interruptions and a yield only
-            // for this run's bound do not.
+            // for this run's bound do not, nor does a quiet transmit notify
+            // at it.
             let yielded = Self::is_yield(&exit);
-            let bound = yielded && self.bound_yield(upto)?;
+            let bound = yielded && self.bound_yield(upto)? || quiet_notify == Some(true);
+            // Transmit chains read at quiet notifies, logged or not, complete
+            // at the next semantic exit that is not a transmit notify: what
+            // the guest sees of them first there, with whatever interrupt
+            // they raise. A transmit notify completes them itself if its
+            // completion would interrupt the guest or too many are
+            // outstanding (`transmit_later`).
+            if TRANSMIT_LOG && !bound && !self.is_transmit_notify(&exit) {
+                self.finish_transmitted()?;
+            }
             if !bound {
                 self.boundary()?;
             }
@@ -779,9 +905,18 @@ impl<B: Backend> Machine<B> {
                     let net = self.state.net.as_mut().expect("NIC window mapped");
                     if write {
                         let now = self.state.now;
+                        let later = TRANSMIT_LOG
+                            && offset == virtio::QUEUE_NOTIFY
+                            && width == 4
+                            && value == 1;
                         unsafe {
-                            self.ram
-                                .guest(|ram| net.write(ram, offset, width, value as u32, now))
+                            self.ram.guest(|ram| {
+                                if later {
+                                    net.transmit_later(ram, now)
+                                } else {
+                                    net.write(ram, offset, width, value as u32, now)
+                                }
+                            })
                         }?;
                         self.collect_network();
                     } else {
@@ -919,6 +1054,9 @@ impl<B: Backend> Machine<B> {
         }
         if self.block.as_ref().is_some_and(block::Block::held) {
             return Err("PV capture while a guest disk request is held".into());
+        }
+        if self.page.word(TRANSMIT_LOG_COUNT) != 0 {
+            return Err("PV capture with unread logged transmit notifies".into());
         }
         let layout = self.ram.layout()?;
         Ok(Capture {

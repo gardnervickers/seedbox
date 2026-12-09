@@ -13,11 +13,12 @@
 //! rendezvous, then completes them in the same order. Reading and completing
 //! are separate steps ([`Net::read_transmitted`], [`Net::finish_transmitted`]):
 //! between them the device holds the chains it has read, and snapshots carry
-//! them. Each frame within bounds whose header requests no offload (`flags`
-//! and `gso_type` zero) is stamped with the time it is read. The remaining
-//! header fields are ignored. Other frames are dropped, and their completion
-//! is still visible to the guest. Their size is known before anything is
-//! gathered, so a guest cannot force an allocation larger than one frame.
+//! them. The ARM worker completes later ([`Net::transmit_later`]). Each frame
+//! within bounds whose header requests no offload (`flags` and `gso_type`
+//! zero) is stamped with the time it is read. The remaining header fields are
+//! ignored. Other frames are dropped, and their completion is still visible to
+//! the guest. Their size is known before anything is gathered, so a guest
+//! cannot force an allocation larger than one frame.
 //!
 //! The host offers RX frames through [`Net::receive`]. Admission always
 //! consumes a valid frame; delivery to the guest is separate. Frames are
@@ -60,6 +61,9 @@ const CONFIG: u64 = 0x100;
 const CONFIG_MTU: u64 = CONFIG + 10;
 const CONFIG_END: u64 = CONFIG + 12;
 const MTU: u16 = 1500;
+/// TX chains a notify may leave outstanding, read or not: one that would
+/// leave this many completes them all ([`Net::transmit_later`]).
+pub(super) const UNFINISHED_LIMIT: usize = 64;
 
 /// One guest transmission, stamped at its TX notify rendezvous.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +142,11 @@ impl Net {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn stats(&self) -> &Stats {
         &self.stats
+    }
+    /// Heads of the TX chains read and not yet completed.
+    #[cfg(all(test, target_arch = "aarch64"))]
+    pub(super) fn unfinished(&self) -> &[u16] {
+        &self.unfinished
     }
     /// Frames transmitted since the last call, in guest order.
     pub(super) fn take_transmitted(&mut self) -> Vec<Frame> {
@@ -260,19 +269,61 @@ impl Net {
     /// Read every available TX chain and complete it. Chains read before a
     /// malformed one are completed before the error returns.
     fn transmit(&mut self, ram: &mut (impl Ram + ?Sized), now: u64) -> Result<()> {
-        let read = self.read_transmitted(ram.bytes(), now);
+        let read = self.read_transmitted(ram.bytes(), None, now);
         self.finish_transmitted(ram)?;
         read
     }
-    /// Read every chain the guest has made available on TX, in order: stamp
-    /// each frame with `now` for [`Net::take_transmitted`] and keep the
-    /// chain's head until [`Net::finish_transmitted`] puts it in the used
-    /// ring. Nothing is written to guest RAM. Ignored before DRIVER_OK.
-    pub(super) fn read_transmitted(&mut self, ram: &[u8], now: u64) -> Result<()> {
+    /// A TX notify whose chains may complete later: read them, and complete
+    /// every chain read so far only if the guest wants TX interrupts (the
+    /// completion interrupts it here) or [`UNFINISHED_LIMIT`] chains are read
+    /// and not completed. The guest's ring then never looks fuller than it
+    /// would with each chain completed at its notify: Linux stops its queue
+    /// below 19 free descriptors and asks for an interrupt.
+    pub(super) fn transmit_later(&mut self, ram: &mut (impl Ram + ?Sized), now: u64) -> Result<()> {
+        self.read_transmitted(ram.bytes(), None, now)?;
+        if !self.transmit_quiet(ram.bytes()) || self.unfinished.len() >= UNFINISHED_LIMIT {
+            self.finish_transmitted(ram)?;
+        }
+        Ok(())
+    }
+    /// Whether the guest has suppressed TX interrupts: then a completion
+    /// sets no status, and can wait.
+    pub(super) fn transmit_quiet(&self, ram: &[u8]) -> bool {
+        let q = &self.queues[TX];
+        self.ready()
+            && q.ready
+            && u16_at(ram, q.available).is_ok_and(|flags| flags & AVAILABLE_NO_INTERRUPT != 0)
+    }
+    /// TX chains not completed once the guest's are read up to its available
+    /// index `until` (the ring's when `None`): those read and those not yet.
+    pub(super) fn transmit_outstanding(&self, ram: &[u8], until: Option<u16>) -> usize {
+        let q = &self.queues[TX];
+        let until =
+            until.unwrap_or_else(|| u16_at(ram, q.available.wrapping_add(2)).unwrap_or(q.cursor));
+        self.unfinished.len() + until.wrapping_sub(q.cursor) as usize
+    }
+    /// Read the chains the guest has made available on TX, in order, up to
+    /// its available index `until` (all of them when `None`): stamp each
+    /// frame with `now` for [`Net::take_transmitted`] and keep the chain's
+    /// head until [`Net::finish_transmitted`] puts it in the used ring.
+    /// Nothing is written to guest RAM. Ignored before DRIVER_OK. An index
+    /// the ring has not reached is an error.
+    pub(super) fn read_transmitted(
+        &mut self,
+        ram: &[u8],
+        until: Option<u16>,
+        now: u64,
+    ) -> Result<()> {
         if !self.ready() {
             return Ok(());
         }
-        while let Some((head, chain)) = self.queues[TX].take_chain(ram, Direction::Readable)? {
+        while until != Some(self.queues[TX].cursor) {
+            let Some((head, chain)) = self.queues[TX].take_chain(ram, Direction::Readable)? else {
+                if until.is_some() {
+                    return Err("virtio net TX index beyond the available ring".into());
+                }
+                break;
+            };
             // At most QUEUE_LIMIT descriptors of < 2^32 bytes: no overflow.
             let length: usize = chain.iter().map(|d| d.length).sum();
             let mut frame = None;

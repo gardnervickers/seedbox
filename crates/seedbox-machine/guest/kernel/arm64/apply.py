@@ -156,6 +156,61 @@ bool __efistub_seedbox_fast_timespec(int which, u64 cycles, struct timespec64 *t
 }
 """
 
+# A NIC transmit notify that nothing would interrupt or stop the guest at is
+# logged in the PV page (seedbox.c) instead of trapping; the worker reads the
+# log at the guest's next exit (worker/mod.rs). It traps as before when the
+# guest wants transmit interrupts (the completion would raise one at the
+# notify) or would leave 64 or more chains outstanding. The trap is
+# vm_notify's own store, so a trapped notify takes its interrupts at the same
+# address as before. Like the clock fast path: in .seedbox.text under a name
+# kallsyms leaves out, reached through the queue's notify pointer, and
+# calling vm_notify only indirectly, so no existing kernel address moves.
+SEEDBOX_VM_NOTIFY = """
+/* Seedbox: see arch/arm64/kernel/seedbox.c (__efistub_seedbox_log_transmit). */
+#include <uapi/linux/virtio_ids.h>
+#include <asm/seedbox.h>
+
+__section(".seedbox.text") noinline
+bool __efistub_seedbox_vm_notify(struct virtqueue *vq)
+{
+	bool (*notify)(struct virtqueue *vq) = vm_notify;
+	struct virtio_device *vdev = vq->vdev;
+	const struct vring *vring;
+	u16 avail;
+
+	if (vq->index == 1 && vdev->id.device == VIRTIO_ID_NET) {
+		vring = virtqueue_get_vring(vq);
+		avail = virtio16_to_cpu(vdev, READ_ONCE(vring->avail->idx));
+		if ((virtio16_to_cpu(vdev, READ_ONCE(vring->avail->flags)) &
+		     VRING_AVAIL_F_NO_INTERRUPT) &&
+		    (u16)(avail - virtio16_to_cpu(vdev, READ_ONCE(vring->used->idx))) < 64 &&
+		    __efistub_seedbox_log_transmit(avail))
+			return true;
+	}
+	/* No direct caller that could change how vm_notify is compiled or placed. */
+	OPTIMIZER_HIDE_VAR(notify);
+	return notify(vq);
+}
+"""
+
+def virtio_mmio(text):
+    # The worker's virtio devices raise only used-ring interrupts, on
+    # edge-triggered lines, and the worker acknowledges each at the guest's
+    # next exit. The handler has no status to read and nothing to acknowledge:
+    # no trapped access per interrupt.
+    text = replace(text,
+        "\tstatus = readl(vm_dev->base + VIRTIO_MMIO_INTERRUPT_STATUS);\n"
+        "\twritel(status, vm_dev->base + VIRTIO_MMIO_INTERRUPT_ACK);\n",
+        "\tstatus = VIRTIO_MMIO_INT_VRING;\n")
+    # Every queue's notify goes through SEEDBOX_VM_NOTIFY, appended whole. Its
+    # declaration shares the notify pointer's line: a line added would
+    # renumber the __LINE__-named initcall symbol.
+    text = replace(text,
+        "\tbool (*notify)(struct virtqueue *vq);\n",
+        "\tbool (*notify)(struct virtqueue *vq), __efistub_seedbox_vm_notify(struct virtqueue *vq);\n")
+    text = replace(text, "\t\tnotify = vm_notify;\n", "\t\tnotify = __efistub_seedbox_vm_notify;\n")
+    return text + SEEDBOX_VM_NOTIFY
+
 def fast_vector(text):
     # The EL0 64-bit synchronous vector branches to the clock fast path
     # (seedbox_vector.S) instead of el0t_64_sync: a copy of kernel_ventry with
@@ -188,14 +243,7 @@ def changes(root):
         s = replace(s, "#include <asm/paravirt.h>", "#include <asm/paravirt.h>\n#include <asm/seedbox.h>")
         return body(s, "time_init", "\tof_clk_init(NULL);\n\tseedbox_time_init();\n\ttick_setup_hrtimer_broadcast();\n\tlpj_fine = 1000000000UL / HZ;")
     edit("arch/arm64/kernel/time.c", time)
-    # The worker's virtio devices raise only used-ring interrupts, on
-    # edge-triggered lines, and the worker acknowledges each at the guest's
-    # next exit. The handler has no status to read and nothing to acknowledge:
-    # no trapped access per interrupt.
-    edit("drivers/virtio/virtio_mmio.c", lambda s: replace(s,
-        "\tstatus = readl(vm_dev->base + VIRTIO_MMIO_INTERRUPT_STATUS);\n"
-        "\twritel(status, vm_dev->base + VIRTIO_MMIO_INTERRUPT_ACK);\n",
-        "\tstatus = VIRTIO_MMIO_INT_VRING;\n"))
+    edit("drivers/virtio/virtio_mmio.c", virtio_mmio)
     edit("arch/arm64/kernel/process.c", lambda s: permanent_halt(counter_access(s)))
     edit("arch/arm64/include/asm/futex.h", futex_retries)
     # Guest time advances only in the kernel, so every tick interrupts EL1 and
