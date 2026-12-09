@@ -408,6 +408,12 @@ static void gpr_uses(instr_t *instruction, uint *reads, uint *writes);
 static instr_t *slot_instr(void *context, bool store, reg_id_t reg, uint word, uint note);
 static uint encode_one(void *context, instr_t *instruction, byte *pc);
 
+/* Whether `word` is the charge's branch, `cbz x18, tail`. */
+static bool charge_branch(uint word)
+{
+    return (word & 0xff00001fu) == 0xb4000012u;
+}
+
 /* restore_x18() for a translation DynamoRIO makes from stored tables, which
  * has no instruction list (a fragment built with stored translations, or a
  * flushed one under -safe_translate_flushed): the same state from the
@@ -431,12 +437,12 @@ static bool restore_x18_from_code(void *context, dr_restore_state_info_t *info)
     }
     /* Before the charge's branch nothing is open; a fragment without the
      * charge is not this client's. */
-    if (stop < start + 2 || (start[1] & 0xff00001fu) != 0xb4000012u)
+    if (stop < start + 2 || !charge_branch(start[1]))
         return true;
     uint *tail = start + 1 + (start[1] >> 5 & 0x7ffffu);
     byte *base = dr_get_tls_field(context);
     if (stop >= tail) {
-        info->mcontext->r18 = 0;
+        info->mcontext->r18 = 1;
         return true;
     }
     bool inside = false, dirty = false, stored = false;
@@ -493,16 +499,27 @@ static bool restore_x18_from_code(void *context, dr_restore_state_info_t *info)
 
 /* Inside a window the register holds the application's X18 and BSAVE the
  * budget: the translated state takes the budget, and APP18 the application's
- * live value. Inside the exhaustion stub the budget is spent: zero. While a
- * register is borrowed its application value is in LENT, and it holds the
- * application's X18, which APP18 takes if it has been written since the last
- * store. */
+ * live value. While a register is borrowed its application value is in LENT,
+ * and it holds the application's X18, which APP18 takes if it has been written
+ * since the last store.
+ *
+ * DynamoRIO translates a pc at the charge's branch or in the exhaustion stub
+ * to the block's start, whose charge would run again: the translated X18
+ * undoes this entry's decrement. In the stub that is one (the decrement left
+ * zero, and the stub has since overwritten X18), so a resumed block enters the
+ * stub at once, as the interrupted one would have. Both are client pcs that
+ * DynamoRIO answers as a pc only: no synchronization relocates a thread there,
+ * and a signal there waits for the dispatcher. */
 static bool restore_x18(void *context, bool restore_memory, dr_restore_state_info_t *info)
 {
     byte *pc = info->fragment_info.cache_start_pc;
     (void)restore_memory;
     if (pc == NULL || !info->raw_mcontext_valid)
         return true;
+    if (info->raw_mcontext->pc == pc + 4 && charge_branch(*(uint *)(pc + 4))) {
+        info->mcontext->r18++;
+        return true;
+    }
     if (info->fragment_info.ilist == NULL)
         return restore_x18_from_code(context, info);
     bool inside = false, dirty = false;
@@ -517,7 +534,7 @@ static bool restore_x18(void *context, bool restore_memory, dr_restore_state_inf
         if (length != 0 && pc == info->raw_mcontext->pc) {
             byte *base = dr_get_tls_field(context);
             if (note == W_STUB)
-                info->mcontext->r18 = 0;
+                info->mcontext->r18 = 1;
             else if (inside || note == W_ALONE) {
                 *(reg_t *)(base + slot(APP18)) = info->mcontext->r18;
                 info->mcontext->r18 = *(reg_t *)(base + slot(BSAVE));

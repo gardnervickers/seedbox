@@ -604,6 +604,86 @@ static int flushed(void)
     return 1;
 }
 
+/* ---- Signals from another thread while a thread exhausts its budget. ----
+ * At a budget of one block every block of the loop below runs the exhaustion
+ * stub, and a signal from another CPU can land in it. A second thread sends
+ * one signal at a time, each after the handler acknowledged the last, then
+ * stops the loop. Every frame must show the loop's own x18 (its start plus a
+ * multiple of three). On one guest CPU the signaller runs only if the loop
+ * keeps charging: a loop resumed with its budget gone would never yield.
+ * Futex wakes order every step; there is no pacing. */
+#include <linux/futex.h>
+enum { STORM_SIGNALS = 20 };
+static const uint64_t storm_base = 0x5170000000000000ull;
+static volatile uint32_t storm_ready, storm_acked, storm_done;
+static volatile uint64_t storm_bad;
+static pid_t storm_target;
+
+static void futex_wake(volatile uint32_t *word)
+{
+    syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+
+static void futex_wait_while(volatile uint32_t *word, uint32_t value)
+{
+    while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == value)
+        syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, value, NULL, NULL, 0);
+}
+
+static void on_storm(int sig, siginfo_t *info, void *uc_)
+{
+    uint64_t seen = ((ucontext_t *)uc_)->uc_mcontext.regs[18];
+    (void)sig;
+    (void)info;
+    if (seen < storm_base || (seen - storm_base) % 3 != 0)
+        storm_bad++;
+    __atomic_add_fetch(&storm_acked, 1, __ATOMIC_RELEASE);
+    futex_wake(&storm_acked);
+}
+
+static void *storm_sender(void *arg)
+{
+    (void)arg;
+    futex_wait_while(&storm_ready, 0);
+    for (uint32_t sent = 0; sent < STORM_SIGNALS; sent++) {
+        syscall(SYS_tgkill, getpid(), storm_target, SIGUSR2);
+        futex_wait_while(&storm_acked, sent);
+    }
+    __atomic_store_n(&storm_done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static int storm(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = on_storm;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR2, &sa, NULL);
+    storm_target = (pid_t)syscall(SYS_gettid);
+    pthread_t sender;
+    pthread_create(&sender, NULL, storm_sender, NULL);
+    uint64_t out;
+    register uint64_t x0 __asm__("x0") = (uint64_t)&storm_ready;
+    register uint64_t x1 __asm__("x1") = FUTEX_WAKE_PRIVATE;
+    register uint64_t x2 __asm__("x2") = 1;
+    register uint64_t x8 __asm__("x8") = SYS_futex;
+    /* x18 is the loop's own from before the wake: no frame sees another. */
+    __asm__ volatile("mov x18, %[base]\n"
+                     " mov w9, #1\n str w9, [x0]\n svc #0\n"
+                     "1: add x18, x18, #3\n"
+                     " ldr w9, [%[done]]\n"
+                     " cbz w9, 1b\n"
+                     " mov %[out], x18\n"
+                     : [out] "=&r"(out), "+r"(x0)
+                     : [base] "r"(storm_base), [done] "r"(&storm_done), "r"(x1), "r"(x2),
+                       "r"(x8)
+                     : "x9", "x18", "memory");
+    pthread_join(sender, NULL);
+    return storm_acked == STORM_SIGNALS && storm_bad == 0 && out > storm_base &&
+        (out - storm_base) % 3 == 0;
+}
+
 static void *thread_main(void *arg)
 {
     uint64_t id = (uint64_t)(uintptr_t)arg;
@@ -663,6 +743,7 @@ int x18_fixture(void)
         all &= ok != NULL;
     }
     check("threads keep their own x18", all);
+    check("signals from another thread while exhausting every block", storm());
     if (failures != 0) {
         fprintf(stderr, "X18 failures=%d of %d\n", failures, checks);
         return 86;

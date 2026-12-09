@@ -173,10 +173,12 @@ fn factory_progress_keeps_the_applications_x18_in_every_block_shape() {
         // stale X18, and repeats the shapes in threads and a forked child:
         // under a million blocks, bounded here by four. Its faults inside a
         // flushed fragment need userfaultfd, which this guest kernel lacks:
-        // the fixture says so, and they run natively and under drrun.
+        // the fixture says so, and they run natively and under drrun. Last,
+        // another thread signals a thread that exhausts its budget in every
+        // block, which must keep charging for the signaller to run.
         let stdout = run_fixture(&mut factory, "--x18".into(), 4_000_000, 1000);
         assert_eq!(
-            stdout, "X18=OK CHECKS=56 FLUSHED=UNAVAILABLE\n",
+            stdout, "X18=OK CHECKS=57 FLUSHED=UNAVAILABLE\n",
             "budget={budget}"
         );
     }
