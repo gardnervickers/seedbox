@@ -11,10 +11,10 @@
  * file's tail, unaligned files and everything else are written as before.
  * Pages no file took are freed as before, without the 0xcc fill.
  *
- * Both helpers are inlined into their __init callers and add no symbol: init
- * text and data lie after kernel text and read-only data, so no address the
- * running kernel uses moves, and kallsyms (which lists init symbols too)
- * keeps its size, so read-only data after it stays where it is.
+ * Both helpers are inlined into their __init callers and add no symbol, and
+ * the one new string is init data: init text and data lie after kernel text
+ * and read-only data, so no address the running kernel uses moves. (kallsyms
+ * lists init symbols too: a new function name would grow it.)
  */
 #include <linux/initrd.h>
 #include <linux/pagemap.h>
@@ -62,6 +62,12 @@ static __always_inline bool seedbox_adopt(void)
 static __always_inline void seedbox_free_initrd(unsigned long start,
 						unsigned long end)
 {
+	/*
+	 * free_reserved_area's message. Its format lives in init data: a new
+	 * literal (the linker does not share it with page_alloc.c's) would move
+	 * the string literals after it in read-only data.
+	 */
+	static const char __initconst message[] = KERN_INFO "Freeing %s memory: %ldK\n";
 	unsigned long at, pages = 0;
 
 	for (at = PAGE_ALIGN(start); at < (end & PAGE_MASK); at += PAGE_SIZE) {
@@ -72,9 +78,7 @@ static __always_inline void seedbox_free_initrd(unsigned long start,
 			pages++;
 		}
 	}
-	/* free_reserved_area's own message, so no new string is added. */
 	if (pages)
-		pr_info("Freeing %s memory: %ldK\n", "initrd",
-			pages << (PAGE_SHIFT - 10));
+		printk(message, "initrd", pages << (PAGE_SHIFT - 10));
 }
 

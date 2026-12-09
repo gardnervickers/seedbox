@@ -154,7 +154,8 @@ The ARM PV kernel's unpacker takes those pages in place: each whole page of a pa
 ramfs file's page, as a write would leave it, and only tails, small and unaligned files are copied
 ([`initramfs_adopt.c`](../crates/seedbox-machine/guest/kernel/arm64/initramfs_adopt.c), spliced into
 `init/initramfs.c` by `apply.py`). The pages no file took are freed without the 0xcc fill. The code is inlined
-into `__init` functions and adds no symbol, so no kernel text or data address moves and kallsyms keeps its size;
+into `__init` functions and adds no symbol, and its one string is init data, so no kernel text or data address
+moves (kallsyms lists init symbols too, and a new string literal is not shared with an identical one elsewhere);
 `System.map` outside the init sections stays the same. The root the
 guest sees is the same (contents, inode numbers, times, directory order, `statfs`). `MemFree` and `MemAvailable`
 read higher after boot: the kernel frees fewer archive pages one by one, so fewer stay on the per-CPU free lists,
