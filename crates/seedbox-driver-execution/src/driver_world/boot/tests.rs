@@ -2,6 +2,18 @@
 use super::*;
 use std::io::Read;
 fn entry(out: &mut Vec<u8>, name: &str, mode: u32, inode: u32, links: u32, data: &[u8]) {
+    padded(out, name, name.len() + 1, mode, inode, links, data);
+}
+/// An entry whose name field is `field` bytes: the name, then NULs.
+fn padded(
+    out: &mut Vec<u8>,
+    name: &str,
+    field: usize,
+    mode: u32,
+    inode: u32,
+    links: u32,
+    data: &[u8],
+) {
     out.extend_from_slice(b"070701");
     for value in [
         inode,
@@ -15,13 +27,13 @@ fn entry(out: &mut Vec<u8>, name: &str, mode: u32, inode: u32, links: u32, data:
         0,
         0,
         0,
-        name.len() as u32 + 1,
+        field as u32,
         0,
     ] {
         out.extend_from_slice(format!("{value:08x}").as_bytes());
     }
     out.extend_from_slice(name.as_bytes());
-    out.push(0);
+    out.resize(out.len() + field - name.len(), 0);
     while !out.len().is_multiple_of(4) {
         out.push(0);
     }
@@ -93,6 +105,29 @@ fn forward_newc_hardlink_payload_and_concatenated_inode_namespaces_are_preserved
     let mut data = vec![];
     third.read_to_end(&mut data).unwrap();
     assert_eq!(data, b"separate archive");
+}
+#[test]
+fn a_name_padded_with_nuls_is_the_name_before_them() {
+    // The boot archive pads a large file's name so that its data starts on a
+    // page; Linux reads the name up to its first NUL.
+    let mut bytes = vec![];
+    padded(&mut bytes, "big", 4096 - 110, 0o100644, 1, 1, b"aligned");
+    assert_eq!(&bytes[4096..4103], b"aligned");
+    trailer(&mut bytes);
+    let view = filesystem(&bytes).unwrap();
+    let mut archive = tar::Archive::new(view.as_slice());
+    let mut only = archive.entries().unwrap().next().unwrap().unwrap();
+    assert_eq!(only.path().unwrap(), Path::new("big"));
+    let mut data = vec![];
+    only.read_to_end(&mut data).unwrap();
+    assert_eq!(data, b"aligned");
+    // As in Linux, the field must end in a NUL and the name must not be empty.
+    for (name, field) in [("big", 3), ("", 4)] {
+        let mut bytes = vec![];
+        padded(&mut bytes, name, field, 0o100644, 1, 1, b"");
+        trailer(&mut bytes);
+        assert!(filesystem(&bytes).is_err(), "{name:?} in {field} bytes");
+    }
 }
 #[test]
 fn import_refuses_truncation_and_retains_a_verified_attempt_owned_view() {

@@ -73,7 +73,8 @@ fn cpio(bytes: &[u8]) -> Vec<Cpio> {
             )
             .unwrap();
         }
-        let name = bytes[at + 110..at + 110 + fields[11] as usize - 1].to_vec();
+        let field = &bytes[at + 110..at + 110 + fields[11] as usize];
+        let name = field[..field.iter().position(|b| *b == 0).unwrap()].to_vec();
         at = (at + 110 + fields[11] as usize + 3) & !3;
         let data = bytes[at..at + fields[6] as usize].to_vec();
         at = (at + fields[6] as usize + 3) & !3;
@@ -562,4 +563,203 @@ fn nonroot_execute_only_and_directory_path_candidates_plain_and_wrapped() {
         );
     }
     fs::set_permissions(last.join("program"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Bytes that differ from page to page, so a misplaced page shows.
+fn pattern(length: usize, seed: u8) -> Vec<u8> {
+    (0..length)
+        .map(|i| (i as u8).wrapping_mul(31) ^ (i >> 12) as u8 ^ seed)
+        .collect()
+}
+/// A tree with regular files on both sides of the alignment threshold, a
+/// hard-link group whose data is large, a symlink and small files.
+fn mixed_tree() -> PreparedApplication {
+    let (large, edge, under, linked) = (
+        pattern(100_000, 1),
+        pattern(ALIGNED_FILE_BYTES, 2),
+        pattern(ALIGNED_FILE_BYTES - 1, 3),
+        pattern(20_000, 4),
+    );
+    let deep = format!("deep/{}/large", "d".repeat(200));
+    app(tar(&[
+        ("data", tar::EntryType::Directory, 0o750, 1, 2, b"", None),
+        (
+            "data/small",
+            tar::EntryType::Regular,
+            0o640,
+            1,
+            2,
+            b"x",
+            None,
+        ),
+        (
+            "data/large",
+            tar::EntryType::Regular,
+            0o755,
+            1,
+            2,
+            &large,
+            None,
+        ),
+        (
+            "data/edge",
+            tar::EntryType::Regular,
+            0o644,
+            0,
+            0,
+            &edge,
+            None,
+        ),
+        (
+            "data/under",
+            tar::EntryType::Regular,
+            0o644,
+            0,
+            0,
+            &under,
+            None,
+        ),
+        (
+            "data/linked",
+            tar::EntryType::Regular,
+            0o600,
+            3,
+            4,
+            &linked,
+            None,
+        ),
+        (
+            "data/alias",
+            tar::EntryType::Link,
+            0,
+            0,
+            0,
+            b"",
+            Some("data/linked"),
+        ),
+        (
+            "data/link",
+            tar::EntryType::Symlink,
+            0o777,
+            0,
+            0,
+            b"",
+            Some("large"),
+        ),
+        (&deep, tar::EntryType::Regular, 0o644, 0, 0, &large, None),
+        ("empty", tar::EntryType::Regular, 0o644, 0, 0, b"", None),
+    ]))
+}
+#[test]
+fn large_files_start_on_a_page_of_the_boot_archive() {
+    // An opaque base of 22 bytes puts the rendered archive at offset 24:
+    // alignment is to the whole boot archive, which starts on a guest page.
+    for base in [vec![], b"opaque backend archive".to_vec()] {
+        let mut bootstrap = bootstrap();
+        bootstrap.base_initramfs = base;
+        let bytes = boot_archive(&mixed_tree(), &bootstrap).unwrap();
+        let start = bootstrap.base_initramfs.len().next_multiple_of(4);
+        let entries = crate::test_support::boot_archive::entries(&bytes[start..]);
+        let mut aligned = vec![];
+        for entry in &entries {
+            let regular = entry.mode() & 0o170000 == 0o100000;
+            if regular && entry.size() >= ALIGNED_FILE_BYTES {
+                assert_eq!((start + entry.data) % ARCHIVE_PAGE, 0, "{entry:?}");
+                assert!(entry.name_field <= NEWC_NAME_LIMIT);
+                aligned.push(String::from_utf8(entry.name.clone()).unwrap());
+            } else {
+                assert_eq!(entry.name_field, entry.name.len() + 1, "{entry:?}");
+            }
+        }
+        // A hard-link group's data goes with its first name in path order
+        // (alias); the other name (linked) carries none and is not padded.
+        assert_eq!(
+            aligned,
+            [
+                "rootfs/data/alias".to_string(),
+                "rootfs/data/edge".into(),
+                "rootfs/data/large".into(),
+                format!("rootfs/deep/{}/large", "d".repeat(200)),
+            ]
+        );
+    }
+}
+#[test]
+fn aligning_changes_only_the_name_fields() {
+    let application = mixed_tree();
+    let aligned = boot_archive(&application, &bootstrap()).unwrap();
+    let plain = package(&application, &bootstrap(), &[], None, None, usize::MAX).unwrap();
+    assert_ne!(aligned, plain);
+    assert_eq!(
+        crate::test_support::boot_archive::unaligned(&aligned),
+        plain
+    );
+    // So the same entries in the same order, with the same paths, inode
+    // numbers, metadata and data; only the name fields' lengths differ.
+    let (aligned, plain) = (cpio(&aligned), cpio(&plain));
+    assert_eq!(aligned.len(), plain.len());
+    for (a, p) in aligned.iter().zip(&plain) {
+        assert_eq!((&a.name, &a.data), (&p.name, &p.data));
+        assert_eq!(a.fields[..11], p.fields[..11]);
+        assert_eq!(a.fields[12], p.fields[12]);
+    }
+}
+#[test]
+fn a_name_that_padding_would_take_past_path_max_stays_unaligned() {
+    let newc = Newc {
+        output: vec![0; 8],
+        next: 0,
+        start: 0,
+        aligned_from: ALIGNED_FILE_BYTES,
+    };
+    let file = 0o100644;
+    // 8 + 110 + 11 bytes: padded to the page, 3978 bytes of name field.
+    assert_eq!(
+        newc.name_field(b"short-name", file, ALIGNED_FILE_BYTES),
+        3978
+    );
+    // A long name whose page would need a 8074-byte field keeps 4001.
+    let long = vec![b'n'; 4000];
+    assert_eq!(newc.name_field(&long, file, 1 << 20), 4001);
+    // Small files and other types are never padded.
+    assert_eq!(
+        newc.name_field(b"short-name", file, ALIGNED_FILE_BYTES - 1),
+        11
+    );
+    assert_eq!(newc.name_field(b"short-name", 0o40755, 1 << 20), 11);
+    assert_eq!(newc.name_field(b"short-name", 0o120777, 1 << 20), 11);
+    // Already on a page: one NUL is enough.
+    let at_page = Newc {
+        output: vec![0; 4096 - 110 - 11],
+        ..newc
+    };
+    assert_eq!(at_page.name_field(b"short-name", file, 1 << 20), 11);
+}
+#[test]
+fn a_large_file_with_a_name_too_long_to_pad_is_rendered_unaligned() {
+    let data = pattern(ALIGNED_FILE_BYTES, 9);
+    // rootfs/ + 4088 bytes + NUL is PATH_MAX already, and 110 + 4096 bytes
+    // after a 4-byte boundary is never on a page.
+    let name = format!("{}/file", "p".repeat(4083));
+    let bytes = boot_archive(
+        &app(tar(&[(
+            &name,
+            tar::EntryType::Regular,
+            0o644,
+            0,
+            0,
+            &data,
+            None,
+        )])),
+        &bootstrap(),
+    )
+    .unwrap();
+    let entries = crate::test_support::boot_archive::entries(&bytes);
+    let entry = entries
+        .iter()
+        .find(|e| e.name == format!("rootfs/{name}").as_bytes())
+        .unwrap();
+    assert_eq!(entry.name_field, entry.name.len() + 1);
+    assert_ne!(entry.data % ARCHIVE_PAGE, 0);
+    assert_eq!(&bytes[entry.data..entry.data + entry.size()], data);
 }

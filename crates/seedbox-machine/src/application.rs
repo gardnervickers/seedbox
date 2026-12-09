@@ -522,11 +522,45 @@ fn recipe(launch: &Launch, prefix: &[String]) -> Result<Vec<u8>, DefinitionError
     text(&mut out, &launch.user)?;
     Ok(out)
 }
+/// A regular file of at least this many bytes has its data at a page offset of
+/// the boot archive, so a guest kernel can take the archive's pages as the
+/// file's pages instead of copying them. Files this size and larger hold over
+/// 90 % of an image's bytes; below it the padding outweighs the copy it saves.
+const ALIGNED_FILE_BYTES: usize = 16 * 1024;
+/// The guest page the data is aligned to (4 KiB on every guest kernel).
+const ARCHIVE_PAGE: usize = 4096;
+/// Linux's PATH_MAX: the kernel skips an entry whose name, with its NUL, is
+/// longer, so padding never takes a name past it.
+const NEWC_NAME_LIMIT: usize = 4096;
 struct Newc {
     output: Vec<u8>,
     next: u32,
+    /// Where `output` starts in the boot archive: alignment is relative to
+    /// the archive, and so to guest RAM, where the archive starts on a page.
+    start: usize,
+    /// Smallest regular file whose data is page-aligned.
+    aligned_from: usize,
 }
 impl Newc {
+    /// The name field for an entry, NUL-terminated. A regular file of at least
+    /// `aligned_from` bytes gets more NULs, up to where its data starts on a
+    /// page of the archive. Linux reads the name as a C string (it takes the
+    /// field's length only to find the data and requires its last byte to be
+    /// NUL), so the path is unchanged; a name that would pass `NEWC_NAME_LIMIT`
+    /// stays as it is and its file unaligned.
+    fn name_field(&self, name: &[u8], mode: u32, size: usize) -> usize {
+        let plain = name.len() + 1;
+        if size < self.aligned_from || mode & 0o170000 != 0o100000 {
+            return plain;
+        }
+        let end = self.start + self.output.len() + 110 + plain;
+        let padded = plain + (ARCHIVE_PAGE - end % ARCHIVE_PAGE) % ARCHIVE_PAGE;
+        if padded <= NEWC_NAME_LIMIT {
+            padded
+        } else {
+            plain
+        }
+    }
     fn inode(&mut self) -> Result<u32, DefinitionError> {
         self.next = self
             .next
@@ -543,22 +577,26 @@ impl Newc {
         data: &[u8],
     ) -> Result<(), DefinitionError> {
         let size = narrow(data.len() as u64, "newc file")?;
-        let namesize = narrow(name.len() as u64 + 1, "newc name")?;
+        let field = self.name_field(name, node.mode, data.len());
+        let namesize = narrow(field as u64, "newc name")?;
         let (major, minor) = match node.kind {
             Kind::Character(a, b) | Kind::Block(a, b) => (a, b),
             _ => (0, 0),
         };
         write!(self.output,"070701{inode:08x}{:08x}{:08x}{:08x}{nlink:08x}{:08x}{size:08x}{:08x}{:08x}{major:08x}{minor:08x}{namesize:08x}{:08x}",node.mode,node.uid,node.gid,node.mtime,0,0,0).map_err(|e|invalid(e.to_string()))?;
         self.output.extend(name);
-        self.output.push(0);
-        while !self.output.len().is_multiple_of(4) {
-            self.output.push(0);
-        }
+        self.output
+            .resize(self.output.len() + field - name.len(), 0);
+        self.pad();
         self.output.extend(data);
-        while !self.output.len().is_multiple_of(4) {
+        self.pad();
+        Ok(())
+    }
+    /// Pad to the archive's next 4-byte boundary.
+    fn pad(&mut self) {
+        while !(self.start + self.output.len()).is_multiple_of(4) {
             self.output.push(0);
         }
-        Ok(())
     }
     fn owned(&mut self, name: &[u8], mode: u32, data: &[u8]) -> Result<(), DefinitionError> {
         let inode = self.inode()?;
@@ -586,7 +624,7 @@ pub fn boot_archive(
     application: &PreparedApplication,
     bootstrap: &GuestBootstrap,
 ) -> Result<Vec<u8>, DefinitionError> {
-    package(application, bootstrap, &[], None, None)
+    package(application, bootstrap, &[], None, None, ALIGNED_FILE_BYTES)
 }
 /// Owned workload/runtime tree and execution prefix derived for boot packaging.
 /// The original prepared application remains independent and reusable. The
@@ -609,6 +647,7 @@ pub fn boot_derived(
         &application.execution_prefix,
         None,
         None,
+        ALIGNED_FILE_BYTES,
     )
 }
 /// Package explicit configured setup alongside the unchanged launch recipe.
@@ -624,7 +663,14 @@ pub fn boot_archive_configured(
     environment: &GuestEnvironment,
     formatter: Option<&[u8]>,
 ) -> Result<Vec<u8>, DefinitionError> {
-    package(application, bootstrap, &[], Some(environment), formatter)
+    package(
+        application,
+        bootstrap,
+        &[],
+        Some(environment),
+        formatter,
+        ALIGNED_FILE_BYTES,
+    )
 }
 /// Package a derived runtime and explicit setup, without mutating either.
 /// The canonical private DynamoRIO prefix reserves 96 descriptors in addition
@@ -645,6 +691,7 @@ pub fn boot_derived_configured(
         &application.execution_prefix,
         Some(environment),
         formatter,
+        ALIGNED_FILE_BYTES,
     )
 }
 fn package(
@@ -653,6 +700,7 @@ fn package(
     prefix: &[String],
     environment: Option<&GuestEnvironment>,
     formatter: Option<&[u8]>,
+    aligned_from: usize,
 ) -> Result<Vec<u8>, DefinitionError> {
     let setup = environment
         .map(|e| environment::recipe(e, prefix))
@@ -687,6 +735,8 @@ fn package(
     let mut archive = Newc {
         output: vec![],
         next: 0,
+        start: bootstrap.base_initramfs.len().next_multiple_of(4),
+        aligned_from,
     };
     for name in [b"dev".as_slice(), b"proc", b"sys", b"seedbox"] {
         archive.owned(name, 0o40755, &[])?;

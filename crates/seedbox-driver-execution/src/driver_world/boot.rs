@@ -73,10 +73,15 @@ pub(super) fn filesystem(bytes: &[u8]) -> Result<Vec<u8>> {
         let size = field(6)? as usize;
         let name_len = field(11)? as usize;
         let name = take(bytes, &mut cursor, name_len)?;
-        if name.last() != Some(&0) || name.len() < 2 {
+        // Linux requires the field's last byte to be NUL and reads the name
+        // as a C string: a page-aligned file's name is padded with NULs.
+        if name.last() != Some(&0) {
             return Err(bad("invalid complete boot newc path"));
         }
-        let name = &name[..name.len() - 1];
+        let name = &name[..name.iter().position(|b| *b == 0).unwrap_or_default()];
+        if name.is_empty() {
+            return Err(bad("invalid complete boot newc path"));
+        }
         align(bytes, &mut cursor)?;
         let data = take(bytes, &mut cursor, size)?;
         align(bytes, &mut cursor)?;

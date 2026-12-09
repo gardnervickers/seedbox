@@ -10,6 +10,7 @@ pub use rng::SeededRng;
 /// 2000-01-01T00:00:00Z. A test choice, not a library default.
 pub const TEST_EPOCH_SECONDS: u32 = 946_684_800;
 pub mod assets;
+pub mod boot_archive;
 pub mod disk_scenario;
 pub mod factory_definition;
 pub mod guest_service_snapshot_tests;
