@@ -1,5 +1,5 @@
 //! Shared process-entry assertions: only EOF, malformed framing and preboot
-//! requests. No Boot request is sent, so no hypervisor or guest is constructed.
+//! requests. No Load is sent, so no hypervisor or guest is constructed.
 use seedbox_test::process::Guarded;
 use std::{
     ffi::OsString,
@@ -138,6 +138,7 @@ pub fn preboot_requests(binary: &Path) {
             Some("PV capture before boot".into()),
             Some("PV disk export before boot".into()),
             Some("PV disk digest before boot".into()),
+            Some("PV boot before load".into()),
             Some("PV run before boot".into()),
         ]
     );

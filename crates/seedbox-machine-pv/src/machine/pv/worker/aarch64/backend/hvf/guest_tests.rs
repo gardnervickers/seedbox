@@ -24,7 +24,7 @@ use super::*;
 use crate::machine::pv::{
     policy::Named,
     protocol::{self, Stop},
-    worker::{memory::Ram, read_snapshot, restore_machine, BootInputs, Machine},
+    worker::{memory::Ram, read_snapshot, restore_machine, BootInputs, Loaded, Machine},
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -587,8 +587,14 @@ fn run_to(vm: &mut Machine, to: u64) {
     }
 }
 
+/// A new worker's machine restored from the snapshot file at `path`.
+fn restore(kernel: &[u8], inputs: &BootInputs, path: &std::path::Path) -> Machine {
+    let loaded = Loaded::new(kernel.to_vec(), INITRD, MEMORY).unwrap();
+    restore_machine(loaded, inputs, read_snapshot(path, inputs).unwrap()).unwrap()
+}
+
 /// What a new worker is booted with to restore a snapshot file of `vm`.
-fn inputs(vm: &Machine, kernel: &[u8]) -> BootInputs {
+fn inputs(vm: &Machine) -> BootInputs {
     BootInputs {
         witness: protocol::BootWitness {
             mark: None,
@@ -596,8 +602,6 @@ fn inputs(vm: &Machine, kernel: &[u8]) -> BootInputs {
             initial: vm.state.witness_origin,
         },
         memory_bytes: MEMORY,
-        kernel: kernel.to_vec(),
-        initrd: INITRD.to_vec().into(),
         seed: 1,
         command_line: String::new(),
         disk: None,
@@ -625,11 +629,11 @@ fn capture_and_restore(
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("machine.snapshot");
     original.capture(&path).unwrap();
-    let inputs = inputs(&original, &kernel);
+    let inputs = inputs(&original);
     run_to(&mut original, end);
     let continued = finish(&mut original);
     drop(original);
-    let mut restored = restore_machine(&inputs, read_snapshot(&path, &inputs).unwrap()).unwrap();
+    let mut restored = restore(&kernel, &inputs, &path);
     run_to(&mut restored, end);
     (continued, finish(&mut restored), deferred, asserted, pc)
 }

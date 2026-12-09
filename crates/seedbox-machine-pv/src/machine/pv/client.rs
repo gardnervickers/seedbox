@@ -453,6 +453,23 @@ pub(crate) fn preboot_errors(executable: &Path) -> Result<Vec<Option<String>>> {
         worker.call(Request::ExportDisk(unused)).err(),
         worker.call(Request::DiskDigest { torn: false }).err(),
         worker
+            .call(Request::Boot {
+                witness: Box::new(super::protocol::BootWitness {
+                    mark: None,
+                    boot: 0,
+                    initial: [0; 32],
+                }),
+                restore: None,
+                command_line: String::new(),
+                seed: 0,
+                now: 0,
+                disk: None,
+                network: None,
+                policy: Box::new(None),
+                faults: Box::default(),
+            })
+            .err(),
+        worker
             .send_run(run, &[vec![0; 60]])
             .and_then(|_| worker.receive_run())
             .err(),

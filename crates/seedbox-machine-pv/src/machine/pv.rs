@@ -732,6 +732,19 @@ impl PVMachine {
     fn boot(&mut self, seed: u64, now: u64) -> Result<(), String> {
         self.boot_restore(seed, now, None)
     }
+    /// What every worker of this machine loads before its boot: the staged
+    /// kernel and the initrd, in RAM of the machine's size.
+    fn load_request(&self) -> Request {
+        Request::Load {
+            memory_bytes: self.memory_bytes,
+            layout_version: boot::LAYOUT_VERSION,
+            kernel: self.directory.path().join("kernel"),
+            initrd: match &self.initrd {
+                Initrd::Bytes(_) => self.directory.path().join("initrd"),
+                Initrd::File { path, .. } => path.to_path_buf(),
+            },
+        }
+    }
     fn boot_restore(
         &mut self,
         seed: u64,
@@ -768,18 +781,11 @@ impl PVMachine {
         };
         let selected = self.aux.policy.as_ref().map(|p| p.setup(owner));
         let witness = self.witness_setup(owner)?;
-        let mut worker = Occupant::spawn(&self.executable, &self.directory)?;
+        let mut worker = load(&self.executable, &self.directory, self.load_request())?;
         protocol::ready(
             worker.call(Request::Boot {
                 witness: Box::new(witness.clone()),
-                memory_bytes: self.memory_bytes,
-                layout_version: boot::LAYOUT_VERSION,
                 restore,
-                kernel: self.directory.path().join("kernel"),
-                initrd: match &self.initrd {
-                    Initrd::Bytes(_) => self.directory.path().join("initrd"),
-                    Initrd::File { path, .. } => path.to_path_buf(),
-                },
                 seed,
                 now,
                 // The boot's realtime offset derives from its seed, like
@@ -1497,6 +1503,16 @@ impl PVMachine {
 /// Validate the effective path, not just the supplied spelling: an ASCII relative
 /// root or TMPDIR can resolve beneath a non-UTF-8 working directory. No cwd/env
 /// mutation or lossy substitution is allowed in this host authority.
+/// Start a worker in `directory` (a machine's scratch) and have it load the
+/// boot images `request` ([`Request::Load`]) names, ready for its boot.
+fn load(executable: &Path, directory: &Arc<TempDir>, request: Request) -> Result<Occupant, String> {
+    let mut worker = Occupant::spawn(executable, directory)?;
+    match worker.call(request)? {
+        Response::Loaded => Ok(worker),
+        _ => Err("PV worker returned unexpected load response".into()),
+    }
+}
+
 fn scratch_directory(root: Option<&Path>) -> Result<TempDir, String> {
     let requested = root
         .map(Path::to_owned)

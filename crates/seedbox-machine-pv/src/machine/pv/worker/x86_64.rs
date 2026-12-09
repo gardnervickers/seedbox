@@ -205,18 +205,39 @@ fn put(ram: &mut Memory, address: u64, bytes: &[u8]) -> Result<()> {
     ram.write(offset, bytes)
 }
 
-/// Place the payload, boot parameters, identity page tables and initrd in RAM.
-pub(super) fn load(
+/// Where [`load_images`] placed the initrd.
+#[derive(Clone, Copy)]
+pub(super) struct Images {
+    initrd_address: u64,
+    initrd_length: usize,
+}
+/// Place the payload and initrd in RAM: everything of a boot that does not
+/// depend on its seed, command line or devices.
+pub(super) fn load_images(ram: &mut Memory, kernel: &[u8], initrd: &[u8]) -> Result<Images> {
+    let (setup, initrd_address) = boot::layout_for(ram.layout()?, kernel, initrd.len() as u64)?;
+    let setup = usize::try_from(setup).map_err(|_| "PV setup offset overflow")?;
+    put(ram, boot::KERNEL, &kernel[setup..])?;
+    put(ram, initrd_address, initrd)?;
+    Ok(Images {
+        initrd_address,
+        initrd_length: initrd.len(),
+    })
+}
+/// Place the boot parameters and identity page tables beside the images
+/// [`load_images`] placed.
+pub(super) fn load_boot(
     ram: &mut Memory,
     kernel: &[u8],
-    initrd: &[u8],
+    images: &Images,
     seed: u64,
     command_line: &str,
     disk: bool,
     network: bool,
 ) -> Result<Entry> {
-    let (setup, initrd_address) = boot::layout_for(ram.layout()?, kernel, initrd.len() as u64)?;
-    let setup = usize::try_from(setup).map_err(|_| "PV setup offset overflow")?;
+    let Images {
+        initrd_address,
+        initrd_length,
+    } = *images;
     let command_line = if disk || network {
         let mut arguments = command_line.to_owned();
         if disk {
@@ -230,8 +251,6 @@ pub(super) fn load(
     } else {
         std::borrow::Cow::Borrowed(command_line)
     };
-    put(ram, boot::KERNEL, &kernel[setup..])?;
-    put(ram, initrd_address, initrd)?;
     // Flat 64-bit code and data descriptors.
     let mut gdt = Vec::new();
     for descriptor in [
@@ -267,7 +286,7 @@ pub(super) fn load(
         zero[at..at + bytes.len()].copy_from_slice(bytes);
     };
     set(&mut zero, 0x218, &(initrd_address as u32).to_le_bytes());
-    set(&mut zero, 0x21c, &(initrd.len() as u32).to_le_bytes());
+    set(&mut zero, 0x21c, &(initrd_length as u32).to_le_bytes());
     set(&mut zero, 0x228, &(COMMAND_LINE as u32).to_le_bytes());
     set(&mut zero, 0x250, &SETUP_DATA.to_le_bytes());
     let mut memory = vec![(0u64, 0x9_fc00u64)];

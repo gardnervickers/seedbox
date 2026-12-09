@@ -67,7 +67,7 @@ fn loader_e820_excludes_apertures_and_retains_default_boot_geometry() {
 #[test]
 #[ignore = "requires native KVM and SEEDBOX_PV_CLANG/SEEDBOX_PV_LD"]
 fn native_shared_pic_handler_snapshot_preserves_mask_ack_and_exact_redelivery() {
-    use super::super::{read_snapshot, restore_machine, BootInputs};
+    use super::super::{read_snapshot, restore_machine, BootInputs, Loaded};
     let kernel = super::super::super::test_image::assemble(include_str!(
         "../../../../../../seedbox-machine/src/pv/guest_irq_shared.S"
     ));
@@ -78,8 +78,6 @@ fn native_shared_pic_handler_snapshot_preserves_mask_ack_and_exact_redelivery() 
             initial: seedbox_machine::machine::execution_evidence::chain::initial(),
         },
         memory_bytes: boot::RAM_BYTES as u64,
-        kernel,
-        initrd: b"initrd".to_vec().into(),
         seed: 7,
         command_line: "console=ttyS0".into(),
         disk: None,
@@ -87,8 +85,8 @@ fn native_shared_pic_handler_snapshot_preserves_mask_ack_and_exact_redelivery() 
         policy: None,
     };
     let mut vm = Machine::<Native>::boot(
-        &inputs.kernel,
-        &inputs.initrd,
+        &kernel,
+        b"initrd",
         7,
         &inputs.command_line,
         None,
@@ -114,7 +112,8 @@ fn native_shared_pic_handler_snapshot_preserves_mask_ack_and_exact_redelivery() 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("handler");
     vm.capture(&path).unwrap();
-    let mut restored = restore_machine(&inputs, read_snapshot(&path, &inputs).unwrap()).unwrap();
+    let loaded = Loaded::new(kernel.clone(), b"initrd", inputs.memory_bytes).unwrap();
+    let mut restored = restore_machine(loaded, &inputs, read_snapshot(&path, &inputs).unwrap()).unwrap();
     // Adopt beyond the new deadline before the stopped handler arms it.
     // Its old ACK clears only the old timer. Arming the overdue timer then
     // unmasking must deliver another IRQ at IRET, without another clock read.
@@ -140,7 +139,7 @@ fn native_shared_pic_handler_snapshot_preserves_mask_ack_and_exact_redelivery() 
 #[test]
 #[ignore = "requires native KVM and SEEDBOX_PV_CLANG/SEEDBOX_PV_LD"]
 fn native_shared_virtio_handler_snapshot_preserves_ack_and_exact_redelivery() {
-    use super::super::{read_snapshot, restore_machine, BootInputs};
+    use super::super::{read_snapshot, restore_machine, BootInputs, Loaded};
     let kernel = super::super::super::test_image::assemble(include_str!(
         "../../../../../../seedbox-machine/src/pv/guest_virtio_irq_shared.S"
     ));
@@ -151,8 +150,6 @@ fn native_shared_virtio_handler_snapshot_preserves_ack_and_exact_redelivery() {
             initial: seedbox_machine::machine::execution_evidence::chain::initial(),
         },
         memory_bytes: boot::RAM_BYTES as u64,
-        kernel,
-        initrd: b"initrd".to_vec().into(),
         seed: 7,
         command_line: "console=ttyS0".into(),
         disk: None,
@@ -160,8 +157,8 @@ fn native_shared_virtio_handler_snapshot_preserves_ack_and_exact_redelivery() {
         policy: None,
     };
     let mut vm = Machine::<Native>::boot(
-        &inputs.kernel,
-        &inputs.initrd,
+        &kernel,
+        b"initrd",
         7,
         &inputs.command_line,
         None,
@@ -217,7 +214,8 @@ fn native_shared_virtio_handler_snapshot_preserves_ack_and_exact_redelivery() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("virtio-handler");
     vm.capture(&path).unwrap();
-    let mut restored = restore_machine(&inputs, read_snapshot(&path, &inputs).unwrap()).unwrap();
+    let loaded = Loaded::new(kernel.clone(), b"initrd", inputs.memory_bytes).unwrap();
+    let mut restored = restore_machine(loaded, &inputs, read_snapshot(&path, &inputs).unwrap()).unwrap();
     for machine in [&mut vm, &mut restored] {
         // New arrivals cross the stopped masked handler, first with no budget.
         assert_eq!(
