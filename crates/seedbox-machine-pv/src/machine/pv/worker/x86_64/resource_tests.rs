@@ -12,16 +12,8 @@ fn loader_e820_excludes_apertures_and_retains_default_boot_geometry() {
         image[0x258..0x260].copy_from_slice(&0x1000000u64.to_le_bytes());
         let layout = boot::RamLayout::native(mib << 20).unwrap();
         let mut ram = Memory::ram(layout.clone()).unwrap();
-        let entry = load(
-            &mut ram,
-            &image,
-            b"initrd",
-            7,
-            "console=ttyS0",
-            false,
-            false,
-        )
-        .unwrap();
+        let images = load_images(&mut ram, &image, b"initrd").unwrap();
+        let entry = load_boot(&mut ram, &image, &images, 7, "console=ttyS0", false, false).unwrap();
         assert_eq!(entry.rip, boot::KERNEL + 0x200);
         let bytes = unsafe { ram.bytes() };
         let zero = &bytes[ZERO_PAGE as usize..ZERO_PAGE as usize + 4096];
