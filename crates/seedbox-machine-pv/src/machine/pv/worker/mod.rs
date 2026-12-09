@@ -1199,7 +1199,8 @@ pub(crate) fn serve() -> Result<()> {
                 // SAFETY: the archive is written once before the first worker
                 // starts and never again: either into this machine's own
                 // directory, or (booting from a retained archive) as the
-                // attempt's private input copy, which nothing writes.
+                // attempt's input, a link to the immutable store object or a
+                // copy of it, which nothing writes.
                 let initrd = unsafe { memory::Mapped::open(&initrd) }
                     .map_err(|e| format!("PV initrd map: {e}"))?;
                 let (store, base) = disk.as_ref().map(open_disk).transpose()?.unzip();
