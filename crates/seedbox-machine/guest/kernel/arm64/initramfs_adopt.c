@@ -65,9 +65,10 @@ static __always_inline void seedbox_free_initrd(unsigned long start,
 	/*
 	 * free_reserved_area's message. Its format lives in init data: a new
 	 * literal (the linker does not share it with page_alloc.c's) would move
-	 * the string literals after it in read-only data.
+	 * the string literals after it in read-only data. Not const, so the
+	 * compiler cannot make it a literal again.
 	 */
-	static const char __initconst message[] = KERN_INFO "Freeing %s memory: %ldK\n";
+	static char __initdata message[] = KERN_INFO "Freeing %s memory: %ldK\n";
 	unsigned long at, pages = 0;
 
 	for (at = PAGE_ALIGN(start); at < (end & PAGE_MASK); at += PAGE_SIZE) {
