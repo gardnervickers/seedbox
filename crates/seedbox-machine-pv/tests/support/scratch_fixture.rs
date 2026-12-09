@@ -52,15 +52,21 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     let mut now = 0;
     let mut policy = Value::Null;
     let mut memory = 0;
+    let mut layout = Value::Null;
     let mut native_chain = Value::Null;
     while let Some(command) = receive(&mut io)? {
         log(&record, json!({"kind":"command", "command":command}))?;
-        let response = if let Some(boot) = command.get("Boot") {
-            native_chain = boot["witness"]["initial"].clone();
-            let kernel = PathBuf::from(boot["kernel"].as_str().unwrap());
-            let directory = kernel.parent().unwrap().to_owned();
+        let response = if let Some(load) = command.get("Load") {
+            let kernel = PathBuf::from(load["kernel"].as_str().unwrap());
             assert!(fs::read(&kernel)?.len() >= 64);
-            assert!(!fs::read(boot["initrd"].as_str().unwrap())?.is_empty());
+            assert!(!fs::read(load["initrd"].as_str().unwrap())?.is_empty());
+            root = Some(kernel.parent().unwrap().to_owned());
+            memory = load["memory_bytes"].as_u64().unwrap();
+            layout = load["layout_version"].clone();
+            json!("Loaded")
+        } else if let Some(boot) = command.get("Boot") {
+            native_chain = boot["witness"]["initial"].clone();
+            let directory = root.clone().expect("PV fixture boot before load");
             if let Some(boot_disk) = boot.get("disk").filter(|v| !v.is_null()) {
                 let sectors = boot_disk["sectors"].as_u64().unwrap();
                 if let Some(base) = boot_disk["base"].as_str() {
@@ -82,14 +88,12 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
                 assert_eq!(saved["fixture"], "pv-scratch-NOT-native");
                 overlays = serde_json::from_value(saved["overlays"].clone())?;
             }
-            root = Some(directory);
             policy = boot.get("policy").cloned().unwrap_or(Value::Null);
-            memory = boot["memory_bytes"].as_u64().unwrap();
             now = boot["now"].as_u64().unwrap();
             if mode == "boot-error" {
                 json!({"Error":"scratch fixture boot error"})
             } else {
-                let mut response = json!({"Ready":{"witness":boot["witness"],"memory_bytes":boot["memory_bytes"],"layout_version":boot["layout_version"]}});
+                let mut response = json!({"Ready":{"witness":boot["witness"],"memory_bytes":memory,"layout_version":layout}});
                 if !policy.is_null() {
                     response["Ready"]["policy"] = policy.clone();
                 }
