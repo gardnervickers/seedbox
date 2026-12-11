@@ -102,6 +102,12 @@ impl Store {
         }
     }
 
+    /// Sectors held by the two overlays together: what a copy of the store
+    /// allocates beyond its shared base.
+    pub fn overlay_sectors(&self) -> usize {
+        self.durable.len() + self.unflushed.len()
+    }
+
     pub fn capacity(&self) -> u64 {
         self.capacity
     }
