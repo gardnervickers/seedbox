@@ -118,6 +118,20 @@ impl Orchestrator {
         self
     }
 
+    /// Before removing the attempts an orchestrator over `runs` made, remove
+    /// their inputs linked to `store`'s objects, so this process need not hash
+    /// those objects again ([`ContentStore::remove_inputs`]).
+    pub fn remove_inputs(store: &ContentStore, runs: &Path) -> Result<()> {
+        let attempts = match fs::read_dir(runs) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            attempts => attempts?,
+        };
+        for attempt in attempts {
+            store.remove_inputs(&attempt?.path().join("inputs"))?;
+        }
+        Ok(())
+    }
+
     pub fn with_log_policy(mut self, policy: LogPolicy) -> Self {
         self.log_policy = policy;
         self
@@ -255,7 +269,8 @@ impl Orchestrator {
                 if !artifacts.contains_key(digest) {
                     let inputs = directory.join("inputs");
                     // The retained engine is the one host-executed input; guest
-                    // inputs are read as bytes (see Runtime::select).
+                    // inputs are only read (see Runtime::select), so they are
+                    // linked where they can be and runs share their page cache.
                     let executable = record
                         .identity
                         .inputs
@@ -265,7 +280,7 @@ impl Orchestrator {
                         let directory = self.executables.as_deref().unwrap_or(&inputs);
                         self.store.materialize_executable(digest, directory)?
                     } else {
-                        self.store.materialize(digest, &inputs)?
+                        self.store.materialize_input(digest, &inputs)?
                     };
                     artifacts.insert(digest.clone(), path);
                 }

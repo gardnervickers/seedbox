@@ -106,6 +106,10 @@ fn fresh(request: &wire::Request) -> Result<Worker<Native>> {
         .chain(machines.iter().map(|machine| machine.name.clone()))
         .collect();
     initial.sort();
+    // Initial machines load their first boot's images in parallel, each in
+    // its own worker, while the Driver is built and earlier machines boot.
+    // Spawned machines are created when they boot, so they load then.
+    let mut ahead: std::collections::BTreeSet<String> = initial.iter().cloned().collect();
     let constructed: Constructed = Arc::new(Mutex::new(VecDeque::new()));
     let ledger = constructed.clone();
     let network = NetworkConfig::new(
@@ -153,7 +157,10 @@ fn fresh(request: &wire::Request) -> Result<Worker<Native>> {
         spawned,
         network,
         move |definition| {
-            let machine = factory.create(definition)?;
+            let mut machine = factory.create(definition)?;
+            if ahead.remove(&definition.name) {
+                machine.load_ahead();
+            }
             ledger
                 .lock()
                 .map_err(|_| "Driver construction ledger poisoned".to_owned())?
