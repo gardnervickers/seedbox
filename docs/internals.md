@@ -30,6 +30,9 @@ stubs put a fixed mark in x7, which arm64 syscalls leave unused, and the kernel
 charges a marked syscall a tenth of a syscall. A JVM makes millions of these while
 it starts, and at full price they dominated simulated startup time. x86 has no such
 mark yet and charges translator syscalls in full, as system time.
+The fork asks a freshly exec'd process's thread id once, at early injection,
+instead of once per lock DynamoRIO takes before the thread's TLS exists: that
+was about 7,600 `gettid` calls in every process start (0.76 ms simulated on ARM).
 
 On ARM the guest kernel serves `clock_gettime` and `gettimeofday` in its EL0
 synchronous vector, before the generic syscall entry
@@ -56,41 +59,55 @@ kernel mode, and the charge itself is unchanged.
 The exclusives workload's [CPU-time check](../harness/acceptance/images/exclusives/cputime.c)
 requires compute to accrue user time and fire `ITIMER_VIRTUAL`, and syscalls to stay system time.
 
-Progress instrumentation saves a scratch register in thread-local storage and
-decrements the block budget in it without changing application flags. x86-64
-always uses RCX and restores it before application execution. ARM picks a
-register per block: one the block overwrites before reading it is never
-restored, which keeps a reload off the block's first instructions; otherwise it
-restores a register the block names last or not at all. Every block still
-charges once. The choice must not change simulated time in other ways either:
-DynamoRIO's own syscalls are charged, so the instrumentation keeps the same
-length (a NOP replaces the skipped reload), which keeps code-cache growth the
-same, and it marks instructions with notes rather than allocating labels,
-which keeps DynamoRIO's heap growth the same.
+Progress instrumentation decrements a per-thread block budget without changing
+application flags. x86-64 keeps the budget in thread-local storage and charges
+through RCX, saved there and restored before application execution. Every block
+charges once, and the instrumentation keeps one length, so DynamoRIO's charged
+syscalls for code-cache growth stay the same.
+
+ARM keeps the budget in X18 (the fork's `dr_reserve_x18()`): each block charges
+with `sub x18, x18, #1; cbz x18, tail`, no memory access. DynamoRIO treats X18
+as an application register, so cache exits, clean calls, syscalls and signal
+interruptions carry the budget for free. The application's own X18 lives in a
+client slot. A block whose application instructions name X18 renames it there to
+a register the block is about to overwrite, or else saves one, loads the
+application's value into it and puts both back after the last user. A branch on
+X18, a syscall between users or an instruction DynamoRIO rewrites instead swaps
+the application's value into X18 around those instructions, never across a
+syscall or the block's last instruction. The fork takes `br`/`blr`/`ret` targets
+on X18 from the slot, shows the slot in signal frames, restores it from
+`rt_sigreturn` frames while the register keeps the current budget (no refund for
+the handler's blocks), and starts new threads with the full budget and the
+parent's slot. The client's restore-state event repairs X18, the slot and a
+borrowed register for a fault or suspension anywhere in a block, from the
+instruction list or, for stored translations, from the fragment's own code.
+The charge goes in as raw words, encoded once by DynamoRIO's encoder: process
+start-up is mostly block building. The fork keeps such raw meta instructions'
+notes and NULL translations if it ever decodes them, and its flags scan stops at
+them rather than decoding.
+The exhaustion stub is the block's cold tail: the fork puts the block's final
+exit before the client's `DR_NOTE_COLD_TAIL` label, so the charge's branch falls
+through on every entry but the exhausting one. Fragments are smaller than with a
+padded inline stub, which changes DynamoRIO's charged cache-growth syscalls once.
 
 Exhaustion branches to one shared routine instead of emitting a context-save
-sequence in every block. The routine first puts the scratch register's saved
-value back. On ARM it has one entry per register, each reached through its own
-thread-local word, so the register is known from the entry a block took and
-never from register values, which the application controls. Its clean call
-then charges progress and resumes the block from its start, refunding the
-repeated charge. A pending signal, JIT synchronization or flush completes in
-DynamoRIO's dispatcher, so the client redirects through it. On ARM, when the
-dispatcher would do nothing but look the block up, the fork's
-`dr_redirect_entry()` finds the block's cache entry instead, and the clean call
-returns into a routine DynamoRIO wrote at the end of the client's page, which
-enters it, or leaves for the dispatcher after all if a signal has arrived since.
-The routine is not among DynamoRIO's generated routines, whose size decides how
-many pages it keeps committed. `dr_redirect_entry()` never waits: it tries the
-locks the lookup needs and refuses when one is held, as the dispatcher would
-wait for it. Neither path makes a syscall of its own, short of waking a thread
-that began to wait for one of those locks, so the guest sees the same charges.
-x86-64 always redirects through the dispatcher.
-Charge instructions have no application translation and cannot be
-relocation points. Until a dead register is overwritten, a fault in an
-application instruction must still report its saved value. Reconstructed
-instruction lists let the client restore it in reported contexts; stored
-translation tables alone do not, and the client never asks for them.
+sequence in every block. On x86-64 it first puts RCX back; on ARM it reloads X18
+with the budget plus one. Its clean call then charges progress and resumes the
+block from its start, refunding the repeated charge. A pending signal, JIT
+synchronization or flush completes in DynamoRIO's dispatcher, so the client
+redirects through it. On ARM, when the dispatcher would do nothing but look the
+block up, the fork's `dr_redirect_entry()` finds the block's cache entry
+instead, and the clean call returns into a routine DynamoRIO wrote at the end of
+the client's page, which enters it, or leaves for the dispatcher after all if a
+signal has arrived since. The routine is not among DynamoRIO's generated
+routines, whose size decides how many pages it keeps committed.
+`dr_redirect_entry()` never waits: it tries the locks the lookup needs and
+refuses when one is held, as the dispatcher would wait for it. Neither path
+makes a syscall of its own, short of waking a thread that began to wait for one
+of those locks, so the guest sees the same charges. x86-64 always redirects
+through the dispatcher.
+Charge instructions have no application translation and cannot be relocation
+points.
 
 A syscall that DynamoRIO can ignore, and whose number its block sets, runs in
 the code cache. By default DynamoRIO keeps such a block in the thread's private
@@ -166,6 +183,17 @@ name as a C string and skips an entry whose name field is longer than PATH_MAX, 
 not fit stays unaligned. Tree, entry order and inode numbers are the unaligned archive's, and any newc reader
 unpacks it; Seedbox's readers take a name up to its first NUL ([engine](../crates/seedbox-driver-execution/src/driver_world/boot.rs)).
 The archive starts on a page of guest RAM, so such a file's whole pages lie on guest pages.
+
+The ARM PV kernel's unpacker takes those pages in place: each whole page of a page-aligned file becomes that
+ramfs file's page, as a write would leave it, and only tails, small and unaligned files are copied
+([`initramfs_adopt.c`](../crates/seedbox-machine/guest/kernel/arm64/initramfs_adopt.c), spliced into
+`init/initramfs.c` by `apply.py`). The pages no file took are freed without the 0xcc fill. The code is inlined
+into `__init` functions and adds no symbol, and its one string is init data, so no kernel text or data address
+moves (kallsyms lists init symbols too, and a new string literal is not shared with an identical one elsewhere);
+`System.map` outside the init sections stays the same. The root the
+guest sees is the same (contents, inode numbers, times, directory order, `statfs`). `MemFree` and `MemAvailable`
+read higher after boot: the kernel frees fewer archive pages one by one, so fewer stay on the per-CPU free lists,
+which those counters leave out; total free memory is the same.
 
 ## PV round execution
 
@@ -485,6 +513,18 @@ guest's ring never looks fuller than with each chain completed at its notify. At
 traps, so the next run's inputs reach the guest where they reached it before, and the worker treats it as a
 bound yield. A trapped notify still stores in `vm_notify`, so it takes interrupts at the same address; the
 hook sits in `.seedbox.text`, as the clock fast path does.
+
+## ARM timer arm in the PV page
+
+The ARM guest arms its clockevent without a trap: with interrupts masked and none deferred, it stores the
+deadline in the PV page and lowers its own bound and wake to it, from host words that leave the timer out
+([guest](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c)). The worker takes the deadline at the guest's
+next exit, before anything else there, and pulses the timer line, an edge like the virtio lines, when it is due;
+the pulse is acknowledged at the guest's next exit ([worker](../crates/seedbox-machine-pv/src/machine/pv/worker/mod.rs)).
+A trapped arm there would have delivered nothing: the guest is masked, so where a run ends inside its kernel
+code changes no interrupt it takes. An arm traps as before while an interrupt is deferred (it drops a tick it
+replaces), with interrupts enabled (`next_event` itself), and for every arm while a timer policy draws per arm.
+The clock fast path installs the hook on its first call, so no existing kernel address moves.
 
 ## Canonical saved vector state
 
