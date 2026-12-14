@@ -175,6 +175,17 @@ impl Memory {
         }
         self.mark(offset, 8);
     }
+    /// Store a little-endian 32-bit register value, as a guest load reads it.
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn set_register(&self, offset: usize, value: u32) {
+        assert!(offset.is_multiple_of(4) && offset + 4 <= self.length);
+        unsafe {
+            self.ptr()
+                .add(offset)
+                .cast::<u32>()
+                .write_volatile(value.to_le());
+        }
+    }
     pub(super) fn pages(&self) -> usize {
         self.length / GRANULE
     }

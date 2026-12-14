@@ -41,12 +41,12 @@ mod resource_tests;
 mod timed_tests;
 
 type Result<T> = std::result::Result<T, String>;
-// Seedbox PV v3 shared-page ABI. Guest advances LAST while executing; a stopped
+// Seedbox PV v4 shared-page ABI (v4: an ARM deadline write also deasserts the timer). Guest advances LAST while executing; a stopped
 // forward adoption aligns it to canonical time without consuming pending work.
 // Guest may also advance the exclusive epoch on exception return; all other
 // publication words are host-owned. x86 word 56 is a pending PIC transaction;
 // words 64/72/80 publish virtio status (low u32) and guest ACKs (high u32).
-const ABI: u64 = 3;
+const ABI: u64 = 4;
 const PAGE_BYTES: usize = 16384;
 const NOW: usize = 0;
 const LAST: usize = 8;
@@ -143,6 +143,13 @@ struct Machine<B: Backend = Native> {
     resume: bool,
     /// The retained snapshots of this machine.
     versions: versions::Versions,
+    /// The page the guest reads the NIC's registers from, if the backend
+    /// maps one (`Machine::map_views`).
+    #[cfg(target_arch = "aarch64")]
+    net_view: Option<Rc<Memory>>,
+    /// The same for the disk's registers.
+    #[cfg(target_arch = "aarch64")]
+    disk_view: Option<Rc<Memory>>,
 }
 impl<B: Backend> Machine<B> {
     #[cfg(test)]
@@ -214,7 +221,8 @@ impl<B: Backend> Machine<B> {
         let ram = Rc::new(ram);
         let mut native = B::create(ram.clone(), page.clone())?;
         arch::reset(&mut native, &entry)?;
-        Ok(Self {
+        #[allow(unused_mut)]
+        let mut machine = Self {
             native,
             entry,
             ram,
@@ -230,7 +238,14 @@ impl<B: Backend> Machine<B> {
             ended: false,
             resume: false,
             versions: versions::Versions::new(),
-        })
+            #[cfg(target_arch = "aarch64")]
+            net_view: None,
+            #[cfg(target_arch = "aarch64")]
+            disk_view: None,
+        };
+        #[cfg(target_arch = "aarch64")]
+        machine.map_views()?;
+        Ok(machine)
     }
     /// When the machine next has work of its own: its timer, or a pending
     /// disk completion. The guest stops there and an idle guest wakes there.
@@ -692,6 +707,10 @@ impl<B: Backend> Machine<B> {
             if self.maintenance(&exit)? {
                 continue;
             }
+            // The guest took the virtio interrupts pulsed before it ran; this
+            // exit stands where their handler's acknowledge write stood.
+            #[cfg(target_arch = "aarch64")]
+            self.acknowledge_pulsed();
             // Only a real semantic guest rendezvous invalidates reservations.
             // Maintenance exits above, host interruptions and a yield only
             // for this run's bound do not.
@@ -854,6 +873,14 @@ impl<B: Backend> Machine<B> {
         let mut effect = Effect::default();
         match offset {
             0 => {
+                // The ARM guest's deadline write stands for its deassert too
+                // (guest/kernel/arm64/seedbox.c): the pending tick is the one
+                // being rearmed, or one a cancelled timer no longer needs.
+                #[cfg(target_arch = "aarch64")]
+                if self.state.timer {
+                    self.state.timer = false;
+                    self.lower(arch::TIMER)?;
+                }
                 self.state.deadline = match &mut self.state.policy {
                     Some(policy) => policy.arm(value)?,
                     None => {
