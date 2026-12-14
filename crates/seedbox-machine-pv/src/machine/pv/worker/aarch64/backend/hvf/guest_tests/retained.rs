@@ -162,10 +162,10 @@ fn a_rewound_guest_repeats_its_run() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("exported.snapshot");
     vm.export(id, &path).unwrap();
-    let inputs = inputs(&vm, &kernel);
+    let inputs = inputs(&vm);
     // HVF allows one VM per process.
     drop(vm);
-    let mut restored = restore_machine(&inputs, read_snapshot(&path, &inputs).unwrap()).unwrap();
+    let mut restored = restore(&kernel, &inputs, &path);
     assert_eq!(futex_words(&restored), words);
     futex_drive(&mut restored, horizon, |_, _| ());
     same(&futex_result(&mut restored), &continued, "exported");
@@ -259,11 +259,10 @@ fn rewinds_keep_pending_active_and_masked_interrupts() {
         check(finish(&mut vm), "from the later version");
 
         vm.export(first, &file("first")).unwrap();
-        let inputs = inputs(&vm, &kernel);
+        let inputs = inputs(&vm);
         // HVF allows one VM per process.
         drop(vm);
-        let mut restored =
-            restore_machine(&inputs, read_snapshot(&file("first"), &inputs).unwrap()).unwrap();
+        let mut restored = restore(&kernel, &inputs, &file("first"));
         run_to(&mut restored, late);
         run_to(&mut restored, end);
         check(finish(&mut restored), "exported");
