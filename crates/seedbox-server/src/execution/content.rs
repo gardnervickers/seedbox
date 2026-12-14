@@ -105,7 +105,10 @@ fn digests_of(value: &impl serde::Serialize) -> Result<BTreeSet<ContentDigest>, 
 impl ExecutionService {
     /// For a graceful stop: reclaim what no remaining resource names, then
     /// make what remains cache content, so a saved definition naming it still
-    /// resubmits in a later session until eviction removes it. Returns the
+    /// resubmits in a later session until eviction removes it. That is a
+    /// remaining simulation's content and checkpoints fetched from one. An
+    /// upload not yet submitted ends with the session: only the request that
+    /// made it had its definition, and the file uploads again. Returns the
     /// promoted digests. Without this call, removing the session removes
     /// every owned object, as it does after a crash.
     pub fn promote_named_content(&self) -> Result<Vec<ContentDigest>, Error> {
@@ -114,6 +117,11 @@ impl ExecutionService {
             .lock()
             .map_err(|_| catalogue::Error::StorageFailed)?;
         let references = self.write_references()?;
+        self.pins
+            .lock()
+            .map_err(|_| catalogue::Error::StorageFailed)?
+            .uploads
+            .clear();
         self.reclaim_unreferenced(&references, None)?;
         Ok(self.store.promote_owned()?)
     }
