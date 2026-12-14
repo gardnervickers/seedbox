@@ -11,6 +11,7 @@ use super::{
     boot,
     memory::{self, Memory},
     protocol::Stop,
+    virtio::USED_RING_INTERRUPT,
     Effect, Machine, Result,
 };
 pub(super) use backend::{Architecture, Backend, Exit, Native};
@@ -37,12 +38,16 @@ const UART_END: u64 = UART_MMIO + 0xfff;
 pub(super) struct Devices {
     deferred: BTreeSet<u32>,
     asserted: BTreeSet<u32>,
+    /// Virtio lines pulsed at a rendezvous the guest has not left: each edge
+    /// is pending in the interrupt controller and its device's status stays
+    /// set until the guest's next exit.
+    pulsed: BTreeSet<u32>,
     uart: [u32; 16],
 }
 impl Devices {
-    /// No interrupt is asserted or awaiting an unmasked rendezvous.
+    /// No interrupt is asserted, pending or awaiting an unmasked rendezvous.
     pub(super) fn quiet(&self) -> bool {
-        self.asserted.is_empty() && self.deferred.is_empty()
+        self.asserted.is_empty() && self.pulsed.is_empty() && self.deferred.is_empty()
     }
     /// An interrupt awaits the guest's next unmasked PV rendezvous.
     pub(super) fn deferred(&self) -> bool {
@@ -144,9 +149,7 @@ impl<B: Backend> Machine<B> {
         if self.state.devices.asserted.contains(&number) {
             return Ok(());
         }
-        // Admit one unmasked IRQ source at a rendezvous; a second host-pending
-        // source must not skid into a later guest instruction based on host timing.
-        if !self.state.devices.asserted.is_empty() || self.native.core(PSTATE)? & PSTATE_I != 0 {
+        if !self.admits()? {
             self.state.devices.deferred.insert(number);
             return Ok(());
         }
@@ -155,6 +158,63 @@ impl<B: Backend> Machine<B> {
         self.record_native(b'I', 0, number.into(), 0);
         self.state.devices.asserted.insert(number);
         Ok(())
+    }
+    /// Admit one unmasked IRQ source at a rendezvous; a second host-pending
+    /// source must not skid into a later guest instruction based on host timing.
+    fn admits(&mut self) -> Result<bool> {
+        let devices = &self.state.devices;
+        Ok(devices.asserted.is_empty()
+            && devices.pulsed.is_empty()
+            && self.native.core(PSTATE)? & PSTATE_I == 0)
+    }
+    /// Virtio lines are edges. The guest's handler neither reads the
+    /// device's status nor acknowledges it, so the worker pulses the line
+    /// (the interrupt controller keeps the edge pending) and acknowledges the
+    /// device itself at the guest's next exit, where the handler's acknowledge
+    /// used to arrive ([`Machine::acknowledge_pulsed`]). Until then the status
+    /// stays set, and work the device completes before the guest has run is
+    /// covered by the pending edge, as the asserted level covered it.
+    fn virtio(&mut self, number: u32, status: bool) -> Result<()> {
+        if !status {
+            self.state.devices.deferred.remove(&number);
+            return Ok(());
+        }
+        if self.state.devices.pulsed.contains(&number) {
+            return Ok(());
+        }
+        if !self.admits()? {
+            self.state.devices.deferred.insert(number);
+            return Ok(());
+        }
+        self.state.devices.deferred.remove(&number);
+        self.native.irq(number, true)?;
+        self.native.irq(number, false)?;
+        self.record_native(b'I', 0, number.into(), 0);
+        self.state.devices.pulsed.insert(number);
+        Ok(())
+    }
+    /// The guest exited after taking its pulsed interrupts: acknowledge their
+    /// devices here, as its handler's acknowledge write did.
+    pub(super) fn acknowledge_pulsed(&mut self) {
+        for number in std::mem::take(&mut self.state.devices.pulsed) {
+            match number {
+                CONSOLE => self
+                    .state
+                    .console
+                    .acknowledge_interrupt(USED_RING_INTERRUPT),
+                DISK => {
+                    if let Some(block) = &mut self.block {
+                        block.acknowledge_interrupt(USED_RING_INTERRUPT);
+                    }
+                }
+                NET => {
+                    if let Some(net) = &mut self.state.net {
+                        net.acknowledge_interrupt(USED_RING_INTERRUPT);
+                    }
+                }
+                _ => unreachable!("only virtio lines are pulsed"),
+            }
+        }
     }
     /// ARM asserts lines at rendezvous; nothing is injected at guest entry.
     pub(super) fn prepare(&mut self) -> Result<()> {
@@ -174,14 +234,13 @@ impl<B: Backend> Machine<B> {
             UART,
             uart[0x38 / 4] & 0x20 != 0 && uart[0x30 / 4] & 0x101 == 0x101,
         )?;
-        self.irq(CONSOLE, self.state.console.irq())?;
-        if let Some(irq) = self.block.as_ref().map(|block| block.irq()) {
-            self.irq(DISK, irq)?;
-        }
-        if let Some(irq) = self.state.net.as_ref().map(|net| net.irq()) {
-            self.irq(NET, irq)?;
-        }
-        if self.state.devices.asserted.is_empty() && self.native.core(PSTATE)? & PSTATE_I == 0 {
+        self.virtio(CONSOLE, self.state.console.irq())?;
+        self.virtio(DISK, self.block.as_ref().is_some_and(|block| block.irq()))?;
+        self.virtio(NET, self.state.net.as_ref().is_some_and(|net| net.irq()))?;
+        // Only the timer or the UART can wait here when a source is admitted:
+        // a virtio line with its status set was offered above, at this same
+        // rendezvous, and stays deferred only when none is admitted.
+        if self.admits()? {
             if let Some(number) = self.state.devices.deferred.pop_first() {
                 self.native.irq(number, true)?;
                 self.record_native(b'I', 0, number.into(), 0);
@@ -315,6 +374,7 @@ mod tests;
 impl seedbox_machine::snapshot::Record for Devices {
     const MIN: u64 = <BTreeSet<u32> as seedbox_machine::snapshot::Record>::MIN
         + <BTreeSet<u32> as seedbox_machine::snapshot::Record>::MIN
+        + <BTreeSet<u32> as seedbox_machine::snapshot::Record>::MIN
         + <[u32; 16] as seedbox_machine::snapshot::Record>::MIN;
     fn encode<W: std::io::Write>(
         &self,
@@ -323,10 +383,12 @@ impl seedbox_machine::snapshot::Record for Devices {
         let Self {
             deferred,
             asserted,
+            pulsed,
             uart,
         } = self;
         deferred.encode(w)?;
         asserted.encode(w)?;
+        pulsed.encode(w)?;
         uart.encode(w)?;
         Ok(())
     }
@@ -336,6 +398,7 @@ impl seedbox_machine::snapshot::Record for Devices {
         Ok(Self {
             deferred: seedbox_machine::snapshot::Record::decode(r)?,
             asserted: seedbox_machine::snapshot::Record::decode(r)?,
+            pulsed: seedbox_machine::snapshot::Record::decode(r)?,
             uart: seedbox_machine::snapshot::Record::decode(r)?,
         })
     }
