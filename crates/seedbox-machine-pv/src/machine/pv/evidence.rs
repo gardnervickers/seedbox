@@ -92,15 +92,19 @@ pub(super) fn disk_digest(store: &Store, torn: bool) -> Result<String, String> {
         .state_digest(torn)
         .map_err(|e| format!("PV disk evidence: {e:?}"))
 }
+/// The store after `boot`'s end, how many unflushed sectors it lost, and the
+/// ones that survived, ascending.
 pub(super) fn lose(
     store: &Store,
     p: Option<&policy::Named>,
     boot: u64,
-) -> Result<(Store, u64), String> {
+) -> Result<(Store, u64, Vec<u64>), String> {
     let torn = p
         .filter(|p| p.settings.torn_writes)
         .map(|p| (p.settings.seed, p.name.as_str()));
-    store.crash(torn, boot).map_err(|e| format!("PV {e}"))
+    store
+        .crash_survivors(torn, boot)
+        .map_err(|e| format!("PV {e}"))
 }
 pub(super) fn policy_digest(
     policy: &policy::Named,
@@ -158,29 +162,54 @@ pub(super) fn policy_digest(
 }
 impl PVMachine {
     pub(super) fn stopped_store(&mut self) -> Result<Option<Store>, String> {
-        let mut store = match &self.disk {
-            None => return Ok(None),
-            Some(d) => match &d.store {
-                Some(s) => return Ok(Some(s.clone())),
+        self.exported_store(None).map(|(store, _)| store)
+    }
+    /// [`PVMachine::stopped_store`], and whether the live worker exported it
+    /// now. With `keep`, such an export is that file, replacing any file
+    /// there, and stays after this call; otherwise it is removed.
+    pub(super) fn exported_store(
+        &mut self,
+        keep: Option<&std::path::Path>,
+    ) -> Result<(Option<Store>, bool), String> {
+        let mut store = match &mut self.disk {
+            None => return Ok((None, false)),
+            Some(d) => match d.stopped()? {
+                Some(s) => return Ok((Some(s.clone()), false)),
                 None => d.empty.clone(),
             },
         };
-        let directory = tempfile::Builder::new()
-            .prefix("disk-export-")
-            .tempdir_in(self.directory.path())
-            .map_err(|e| format!("PV disk evidence scratch: {e}"))?;
-        let path = directory.path().join("overlays");
-        if !matches!(
-            self.worker()?.call(Request::ExportDisk(path.clone()))?,
-            Response::Exported
-        ) {
-            return Err("PV disk evidence acknowledgement".into());
-        }
+        let directory;
+        let path = match keep {
+            Some(path) => path.to_owned(),
+            None => {
+                directory = tempfile::Builder::new()
+                    .prefix("disk-export-")
+                    .tempdir_in(self.directory.path())
+                    .map_err(|e| format!("PV disk evidence scratch: {e}"))?;
+                directory.path().join("overlays")
+            }
+        };
+        self.export_disk(&path)?;
         let bytes = fs::read(path).map_err(|e| format!("PV disk evidence export: {e}"))?;
         store
             .replace_overlays(&bytes)
             .map_err(|e| format!("PV disk evidence overlays: {e:?}"))?;
-        Ok(Some(store))
+        Ok((Some(store), true))
+    }
+    /// Have the live worker write its disk's overlays to `path`, replacing
+    /// any file there.
+    pub(super) fn export_disk(&mut self, path: &std::path::Path) -> Result<(), String> {
+        // The worker creates the file anew.
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("PV disk export scratch: {e}"))
+            }
+            _ => (),
+        }
+        match self.worker()?.call(Request::ExportDisk(path.to_owned()))? {
+            Response::Exported => Ok(()),
+            _ => Err("PV disk evidence acknowledgement".into()),
+        }
     }
     /// The digest of the disk the live worker holds, computed there.
     pub(super) fn worker_disk_digest(&mut self, torn: bool) -> Result<String, String> {

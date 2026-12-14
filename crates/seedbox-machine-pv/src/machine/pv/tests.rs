@@ -135,6 +135,93 @@ fn native_retained_initrd_file_boots_in_place_and_captures_like_its_bytes() {
 
 #[test]
 #[ignore = "requires a native PV hypervisor and SEEDBOX_PV_WORKER"]
+fn native_machine_loaded_ahead_boots_and_fails_as_one_loaded_at_its_boot() {
+    let executable = std::env::var_os("SEEDBOX_PV_WORKER").expect("set SEEDBOX_PV_WORKER");
+    let executable = Path::new(&executable);
+    let initrd: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("boot-archive");
+    fs::write(&file, &initrd).unwrap();
+    let missing = directory.path().join("missing-archive");
+    let machine = |path: &Path, ahead: bool| {
+        let mut raw = super::PVMachine::construct_with_memory(
+            executable,
+            program(&[Op::Ready, Op::Idle]),
+            Initrd::File {
+                path: path.into(),
+                length: initrd.len() as u64,
+            },
+            TEST_COMMAND_LINE.into(),
+            None,
+            None,
+            128 << 20,
+        )
+        .unwrap();
+        if ahead {
+            raw.load_ahead();
+            assert!(raw.ahead.is_some());
+        }
+        seedbox_machine::test_support::test_environment::Environment::configured(
+            raw,
+            SeededRng::new(7),
+            Arc::new(crate::clock::SimulationClock::new(37)),
+        )
+    };
+    let mut captures = Vec::new();
+    let mut errors = Vec::new();
+    for ahead in [false, true] {
+        let mut booted = machine(&file, ahead);
+        assert_eq!(
+            booted.run(&mut (), at(100)).unwrap(),
+            StopReason::Blocked {
+                reached: at(37),
+                deadline: None
+            }
+        );
+        let mut bytes = Vec::new();
+        booted.snapshot().unwrap().write_to(&mut bytes).unwrap();
+        captures.push(bytes);
+        drop(booted);
+        // A load that fails is the boot's error, with the same text.
+        let mut failing = machine(&missing, ahead);
+        errors.push(failing.run(&mut (), at(100)).unwrap_err().to_string());
+        // A machine dropped before its boot ends its loading worker.
+        drop(machine(&file, ahead));
+    }
+    assert!(captures[0] == captures[1]);
+    assert_eq!(errors[0], errors[1]);
+    assert!(errors[0].contains("PV initrd map"), "{}", errors[0]);
+}
+
+#[test]
+fn a_worker_that_cannot_start_ahead_fails_its_boot_as_without() {
+    let errors: Vec<_> = [false, true]
+        .into_iter()
+        .map(|ahead| {
+            let mut raw = super::PVMachine::from_boot_inputs(
+                Path::new("/missing/pv-worker"),
+                program(&[Op::Spin]),
+                b"initrd".to_vec(),
+            )
+            .unwrap();
+            if ahead {
+                raw.load_ahead();
+            }
+            let mut machine =
+                seedbox_machine::test_support::test_environment::Environment::configured(
+                    raw,
+                    SeededRng::new(7),
+                    Arc::new(crate::clock::SimulationClock::new(0)),
+                );
+            machine.run(&mut (), at(1)).unwrap_err().to_string()
+        })
+        .collect();
+    assert_eq!(errors[0], errors[1]);
+    assert!(errors[0].contains("/missing/pv-worker"), "{}", errors[0]);
+}
+
+#[test]
+#[ignore = "requires a native PV hypervisor and SEEDBOX_PV_WORKER"]
 fn native_runnable_gap_adopts_time_without_executing_guest_work() {
     let executable = std::env::var_os("SEEDBOX_PV_WORKER").expect("set SEEDBOX_PV_WORKER");
     let executable = Path::new(&executable);
