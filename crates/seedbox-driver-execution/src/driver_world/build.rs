@@ -106,6 +106,10 @@ fn fresh(request: &wire::Request) -> Result<Worker<Native>> {
         .chain(machines.iter().map(|machine| machine.name.clone()))
         .collect();
     initial.sort();
+    // Initial machines load their first boot's images in parallel, each in
+    // its own worker, while the Driver is built and earlier machines boot.
+    // Spawned machines are created when they boot, so they load then.
+    let mut ahead: std::collections::BTreeSet<String> = initial.iter().cloned().collect();
     let constructed: Constructed = Arc::new(Mutex::new(VecDeque::new()));
     let ledger = constructed.clone();
     let network = NetworkConfig::new(
@@ -153,7 +157,10 @@ fn fresh(request: &wire::Request) -> Result<Worker<Native>> {
         spawned,
         network,
         move |definition| {
-            let machine = factory.create(definition)?;
+            let mut machine = factory.create(definition)?;
+            if ahead.remove(&definition.name) {
+                machine.load_ahead();
+            }
             ledger
                 .lock()
                 .map_err(|_| "Driver construction ledger poisoned".to_owned())?
@@ -631,8 +638,16 @@ pub(super) fn open_input(artifact: &Artifact) -> Result<fs::File> {
 pub(super) fn read_input(artifact: &Artifact) -> Result<Vec<u8>> {
     read(&mut open_input(artifact)?, artifact.length)
 }
-pub(super) fn definition(input: &wire::Machine) -> Result<MachineDefinition> {
-    let bytes = read_input(&input.filesystem)?;
+/// Convert one retained machine. A machine that boots a retained archive
+/// (`retained_boot`) has its filesystem in that archive already, and the
+/// factory uses the archive verbatim, so its filesystem is not read and its
+/// definition carries an empty one.
+pub(super) fn definition(input: &wire::Machine, retained_boot: bool) -> Result<MachineDefinition> {
+    let bytes = if retained_boot {
+        Vec::new()
+    } else {
+        read_input(&input.filesystem)?
+    };
     let application = definition::PreparedApplication {
         filesystem: FilesystemArchive::new(bytes).map_err(|e| bad(e.to_string()))?,
         launch: definition::Launch {
