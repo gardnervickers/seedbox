@@ -28,7 +28,7 @@ fn counter(limit: u32) -> Vec<u8> {
     assert!(limit < 4096);
     test_image::kernel(&[
         0xd2a1_4021,               // MOV X1,#0x0a010000 (PV registers).
-        0xd280_0060,               // MOV X0,#3.
+        0xd280_0080,               // MOV X0,#4.
         0xf900_1020,               // STR X0,[X1,#32] (ready).
         0x1000_01a3,               // ADR X3,+52 (the count).
         0xf940_0064,               // LDR X4,[X3].
