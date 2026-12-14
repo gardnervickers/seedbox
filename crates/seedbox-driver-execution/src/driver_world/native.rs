@@ -372,7 +372,7 @@ pub(super) struct Factory {
     /// is per machine, so no two machines share a file; each lasts as long
     /// as this factory.
     scratch: std::path::PathBuf,
-    composed: Vec<tempfile::NamedTempFile>,
+    composed: Vec<tempfile::TempPath>,
 }
 fn check_boot_memory(
     definition: &seedbox_machine::definition::MachineDefinition,
@@ -388,7 +388,7 @@ fn check_boot_memory(
 /// The file QEMU boots for a segmented archive: its segments written in
 /// order into a new file in `scratch`, which `composed` keeps.
 fn compose_file(
-    composed: &mut Vec<tempfile::NamedTempFile>,
+    composed: &mut Vec<tempfile::TempPath>,
     scratch: &Path,
     boot: &seedbox_engine_protocol::driver_world::BootArchive,
 ) -> crate::Result<std::path::PathBuf> {
@@ -406,8 +406,9 @@ fn compose_file(
             "boot archive segments differ from their composed length".into(),
         ));
     }
+    // QEMU opens it by name: keep the name, not the descriptor.
     let path = file.path().to_owned();
-    composed.push(file);
+    composed.push(file.into_temp_path());
     Ok(path)
 }
 
