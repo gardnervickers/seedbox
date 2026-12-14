@@ -68,7 +68,9 @@ fn a_copy_ending_inside_a_promotion_waits_for_its_record() {
     thread::scope(|scope| {
         let promotion = scope.spawn(move || {
             set_hook(move |at| {
-                assert_eq!(at, Hook::Promoted);
+                if at != Hook::Promoted {
+                    return;
+                }
                 move_ctime(&cached, trusted.ctime);
                 pause.send(()).unwrap();
                 // Until the copy is at its last check, or done.
@@ -169,8 +171,9 @@ fn a_copy_outlives_a_materialization_that_saw_the_same_promotion() {
         // the ctime both readers trusted.
         let cached = store.path(&digest);
         set_hook(move |at| {
-            assert_eq!(at, Hook::Promoted);
-            move_ctime(&cached, trusted.ctime);
+            if at == Hook::Promoted {
+                move_ctime(&cached, trusted.ctime);
+            }
         });
         assert_eq!(store.put(&bytes).unwrap(), digest);
         HOOK.with(|slot| slot.borrow_mut().take());
@@ -189,6 +192,85 @@ fn a_copy_outlives_a_materialization_that_saw_the_same_promotion() {
         assert_eq!(fs::read(path).unwrap(), bytes);
     });
     assert!(store.owned_objects().unwrap().is_empty());
+}
+
+/// A verification that hashes an object between its promotion's link and
+/// unlink saw a stamp the object no longer has once the promotion recorded
+/// its own: it leaves that record, so a copy that trusted the object before
+/// the promotion stands.
+#[test]
+fn a_verification_inside_a_promotion_keeps_the_promotions_record() {
+    let root = tempfile::tempdir().unwrap();
+    let store =
+        ContentStore::new(root.path().join("cache")).with_owned_objects(root.path().join("owned"));
+    let bytes = vec![3u8; 256 * 1024];
+    let digest = store.put_reader_owned(bytes.as_slice()).unwrap();
+    store.verify(&digest).unwrap();
+    let trusted = store.lock()[&digest];
+    let cached = store.path(&digest);
+    let (export_started, export_running) = mpsc::channel();
+    let (go_export, export_may) = mpsc::channel();
+    let (start_verifier, verifier_may_start) = mpsc::channel();
+    let (verifier_hashed, hashed) = mpsc::channel();
+    let (go_verifier, verifier_may) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        let export = scope.spawn(|| {
+            let mut output = BeforeFirstWrite {
+                written: Vec::new(),
+                hook: Some(move || {
+                    export_started.send(()).unwrap();
+                    guard("the export may end").recv(&export_may).unwrap();
+                }),
+            };
+            store.copy_to(&digest, &mut output).map(|()| output.written)
+        });
+        let (verifying, object) = (&store, &digest);
+        let verifier = scope.spawn(move || {
+            set_hook(move |at| {
+                if at == Hook::Hashed {
+                    verifier_hashed.send(()).unwrap();
+                    guard("the verifier may record")
+                        .recv(&verifier_may)
+                        .unwrap();
+                }
+            });
+            guard("the promotion links")
+                .recv(&verifier_may_start)
+                .unwrap();
+            let verified = verifying.verify(object);
+            HOOK.with(|slot| slot.borrow_mut().take());
+            verified
+        });
+        guard("the export starts").recv(&export_running).unwrap();
+        // The preparation's ordinary put promotes the object. Between its
+        // link and unlink, the verifier hashes the linked file.
+        let linked = Rc::new(Cell::new(trusted.ctime));
+        let seen = linked.clone();
+        let path = cached.clone();
+        set_hook(move |at| match at {
+            Hook::Linked => {
+                move_ctime(&path, trusted.ctime);
+                seen.set(Stamp::of_metadata(&fs::metadata(&path).unwrap()).ctime);
+                start_verifier.send(()).unwrap();
+                guard("the verifier hashes").recv(&hashed).unwrap();
+            }
+            Hook::Promoted => move_ctime(&path, seen.get()),
+            _ => {}
+        });
+        assert_eq!(store.put(&bytes).unwrap(), digest);
+        HOOK.with(|slot| slot.borrow_mut().take());
+        let promoted = Stamp::of_metadata(&fs::metadata(&cached).unwrap());
+        assert_ne!(promoted.ctime, linked.get());
+        assert_eq!(store.lock()[&digest], promoted);
+        go_verifier.send(()).unwrap();
+        let verified = verifier.join().unwrap();
+        let recorded = store.lock()[&digest];
+        go_export.send(()).unwrap();
+        let exported = export.join().unwrap();
+        verified.unwrap();
+        assert_eq!(recorded, promoted);
+        assert_eq!(exported.unwrap(), bytes);
+    });
 }
 
 /// A reader that misses the cache just before a promotion links an object

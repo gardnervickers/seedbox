@@ -274,9 +274,13 @@ impl ContentStore {
         // the only one the link may carry this process's trust from. None
         // when the cache holds the object already, or the copy changed while
         // it was hashed.
+        let context = |error: Error| match error {
+            Error::Io(error) => failed(error),
+            error => error,
+        };
         let mut carried = None;
-        if !self.holds_in(&to)? {
-            let Intact::Holds(stamp) = self.intact(digest, &from)? else {
+        if !self.holds_in(&to).map_err(context)? {
+            let Intact::Holds(stamp) = self.intact(digest, &from).map_err(context)? else {
                 return Err(Error::Integrity(format!(
                     "promoting owned object {}: the owned copy is corrupt; keeping it owned",
                     digest.hex()
@@ -292,7 +296,7 @@ impl ContentStore {
                     && fs::symlink_metadata(&to).is_ok_and(|m| m.is_file()) =>
             {
                 carried = None;
-                if let Intact::Corrupt = self.intact(digest, &to)? {
+                if let Intact::Corrupt = self.intact(digest, &to).map_err(context)? {
                     return Err(Error::Integrity(format!(
                         "promoting owned object {}: the cache's copy is corrupt; \
                          keeping the owned copy",
@@ -302,15 +306,20 @@ impl ContentStore {
             }
             Err(e) => return Err(failed(e)),
         }
+        #[cfg(test)]
+        hook(Hook::Linked);
         remove_if_present(&from).map_err(failed)?;
         #[cfg(test)]
         hook(Hook::Promoted);
         // Still the file trusted before the link, which changes only its
-        // ctime. Any other record names a stamp no file has any more.
-        if let (Some(stamp), Ok(metadata)) = (carried, fs::metadata(&to)) {
-            if Stamp::of_metadata(&metadata).same_unmodified_file(&stamp) {
-                self.lock()
-                    .insert(digest.clone(), Stamp::of_metadata(&metadata));
+        // ctime. Any other record names a stamp no file has any more. Looked
+        // at under the verified lock, as `trust_if_unchanged` does.
+        if let Some(stamp) = carried {
+            let mut verified = self.lock();
+            if let Ok(metadata) = fs::metadata(&to) {
+                if Stamp::of_metadata(&metadata).same_unmodified_file(&stamp) {
+                    verified.insert(digest.clone(), Stamp::of_metadata(&metadata));
+                }
             }
         }
         Ok(())
@@ -329,11 +338,31 @@ impl ContentStore {
         if transfer(&mut file, &mut io::sink())? != *digest {
             return Ok(Intact::Corrupt);
         }
-        if Stamp::of(&file)? != before {
+        if !self.trust_if_unchanged(digest, &file, before)? {
             return Ok(Intact::Holds(None));
         }
-        self.lock().insert(digest.clone(), before);
         Ok(Intact::Holds(Some(before)))
+    }
+
+    /// Trust `digest` at `before`, the stamp `file` had when its bytes were
+    /// hashed, if it still has it. The look and the record are one step
+    /// under the verified lock, so a reader never replaces a newer record,
+    /// such as the one a promotion leaves, with a stamp the file no longer
+    /// has. Returns whether it trusted it.
+    fn trust_if_unchanged(
+        &self,
+        digest: &ContentDigest,
+        file: &fs::File,
+        before: Stamp,
+    ) -> io::Result<bool> {
+        #[cfg(test)]
+        hook(Hook::Hashed);
+        let mut verified = self.lock();
+        if Stamp::of(file)? != before {
+            return Ok(false);
+        }
+        verified.insert(digest.clone(), before);
+        Ok(true)
     }
 
     /// The owned lock, if this store owns objects.
@@ -574,22 +603,28 @@ impl ContentStore {
         // owned object out of `path`. Only the file reads are served from
         // counts: an evidence object shadowed by a cache or owned one is
         // verified through that one.
-        let named = if published && self.served(&digest)?.as_ref() == Some(&path) {
-            Some(Stamp::of_metadata(&fs::metadata(&path)?))
-        } else {
-            None
-        };
-        drop(lock);
+        //
         // A new object holds the bytes that were hashed as they were staged:
         // trust it, as long as only the rename changed it (its ctime), rather
-        // than reading it back. Verify an existing entry; never repair
-        // corruption implicitly.
-        if let Some(named) = named {
-            if unchanged && named.same_unmodified_file(&stamp) {
-                self.lock().insert(digest.clone(), named);
-                progress(0)?;
-                return Ok(digest);
+        // than reading it back. Recorded before the lock is released, and
+        // looked at under the verified lock, so no promotion's newer record
+        // is replaced. Verify an existing entry; never repair corruption
+        // implicitly.
+        let trusted = if published && self.served(&digest)?.as_ref() == Some(&path) {
+            let mut verified = self.lock();
+            let named = Stamp::of_metadata(&fs::metadata(&path)?);
+            let trust = unchanged && named.same_unmodified_file(&stamp);
+            if trust {
+                verified.insert(digest.clone(), named);
             }
+            trust
+        } else {
+            false
+        };
+        drop(lock);
+        if trusted {
+            progress(0)?;
+            return Ok(digest);
         }
         self.verify_observed(&digest, progress)?;
         Ok(digest)
@@ -835,9 +870,7 @@ impl ContentStore {
             self.forget(digest);
             return Err(Error::Integrity(format!("hash mismatch: {}", digest.hex())));
         }
-        if Stamp::of(&file)? == before {
-            self.lock().insert(digest.clone(), before);
-        }
+        self.trust_if_unchanged(digest, &file, before)?;
         Ok(())
     }
 
@@ -875,9 +908,7 @@ impl ContentStore {
             return Err(Error::Integrity(format!("hash mismatch: {}", digest.hex())));
         }
         // Only an object that did not change while it was hashed counts.
-        if Stamp::of(&file)? == before {
-            self.lock().insert(digest.clone(), before);
-        }
+        self.trust_if_unchanged(digest, &file, before)?;
         Ok(())
     }
 
@@ -1320,9 +1351,14 @@ type HookFn = Box<dyn FnMut(Hook)>;
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hook {
+    /// `promote` has linked an object into the cache and not yet unlinked
+    /// the owned one.
+    Linked,
     /// `promote` has linked and unlinked an object, and not yet recorded the
     /// stamp that leaves.
     Promoted,
+    /// An object's bytes are hashed, and their stamp not yet recorded.
+    Hashed,
     /// `copy_to` saw only a ctime change and is about to wait for promotions.
     Rechecking,
     /// `materialize_input` has chosen the file it links.
