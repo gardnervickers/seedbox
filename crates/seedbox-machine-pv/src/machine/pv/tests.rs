@@ -82,6 +82,59 @@ fn native_indefinite_idle_and_capture_failure_keep_valid_machine() {
 
 #[test]
 #[ignore = "requires a native PV hypervisor and SEEDBOX_PV_WORKER"]
+fn native_retained_initrd_file_boots_in_place_and_captures_like_its_bytes() {
+    let executable = std::env::var_os("SEEDBOX_PV_WORKER").expect("set SEEDBOX_PV_WORKER");
+    let executable = Path::new(&executable);
+    let initrd: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("boot-archive");
+    fs::write(&file, &initrd).unwrap();
+    let mut captures = Vec::new();
+    for retained in [false, true] {
+        let input = if retained {
+            Initrd::File {
+                path: file.as_path().into(),
+                length: initrd.len() as u64,
+            }
+        } else {
+            initrd.clone().into()
+        };
+        let raw = super::PVMachine::construct_with_memory(
+            executable,
+            program(&[Op::Ready, Op::Idle]),
+            input,
+            TEST_COMMAND_LINE.into(),
+            None,
+            None,
+            128 << 20,
+        )
+        .unwrap();
+        // Only a machine given bytes writes them into its scratch directory.
+        assert_eq!(raw.directory.path().join("initrd").exists(), !retained);
+        let clock = Arc::new(crate::clock::SimulationClock::new(37));
+        let mut machine = seedbox_machine::test_support::test_environment::Environment::configured(
+            raw,
+            SeededRng::new(7),
+            clock,
+        );
+        assert_eq!(
+            machine.run(&mut (), at(100)).unwrap(),
+            StopReason::Blocked {
+                reached: at(37),
+                deadline: None
+            }
+        );
+        let mut bytes = Vec::new();
+        machine.snapshot().unwrap().write_to(&mut bytes).unwrap();
+        captures.push(bytes);
+    }
+    // The worker loaded the same initrd into RAM either way.
+    assert!(captures[0] == captures[1]);
+    assert_eq!(fs::read(&file).unwrap(), initrd);
+}
+
+#[test]
+#[ignore = "requires a native PV hypervisor and SEEDBOX_PV_WORKER"]
 fn native_runnable_gap_adopts_time_without_executing_guest_work() {
     let executable = std::env::var_os("SEEDBOX_PV_WORKER").expect("set SEEDBOX_PV_WORKER");
     let executable = Path::new(&executable);

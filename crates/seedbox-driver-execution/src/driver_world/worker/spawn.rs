@@ -139,7 +139,7 @@ where
                 request.name
             )));
         }
-        let definition = super::super::build::definition(&spawned.machine)?;
+        let definition = super::super::build::definition(&spawned.machine, false)?;
         let environments = self
             .environments
             .as_ref()
