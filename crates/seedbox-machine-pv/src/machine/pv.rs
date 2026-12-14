@@ -146,37 +146,40 @@ enum Initrd {
     /// Bytes packaged here or decoded from a snapshot. The machine writes
     /// them once beneath its scratch directory for its workers to read.
     Bytes(Arc<Vec<u8>>),
-    /// A retained file of exactly `length` bytes that its owner keeps
-    /// unchanged while this machine or a snapshot of it exists. Workers read
-    /// it in place; only a whole capture reads it here.
-    File { path: Arc<Path>, length: u64 },
+    /// Retained files one after another (a boot archive's segments, or one
+    /// whole archive), each of exactly its length, that their owner keeps
+    /// unchanged while this machine or a snapshot of it exists. Workers map
+    /// them in place; only a whole capture reads them here.
+    Files(Arc<[(PathBuf, u64)]>),
 }
 impl Initrd {
     #[cfg(test)]
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Bytes(bytes) => bytes,
-            Self::File { .. } => panic!("initrd is a retained file"),
+            Self::Files(_) => panic!("initrd is retained files"),
         }
     }
     fn len(&self) -> u64 {
         match self {
             Self::Bytes(bytes) => bytes.len() as u64,
-            Self::File { length, .. } => *length,
+            Self::Files(files) => files.iter().map(|(_, length)| length).sum(),
         }
     }
     /// Append the bytes to a whole capture.
     fn append_to(&self, bytes: &mut Vec<u8>) -> Result<(), String> {
         match self {
             Self::Bytes(initrd) => bytes.extend_from_slice(initrd),
-            Self::File { path, length } => {
-                let failed = |e: String| format!("PV initrd {}: {e}", path.display());
-                let start = bytes.len();
-                fs::File::open(path)
-                    .and_then(|file| file.take(length.saturating_add(1)).read_to_end(bytes))
-                    .map_err(|e| failed(e.to_string()))?;
-                if (bytes.len() - start) as u64 != *length {
-                    return Err(failed(format!("no longer {length} bytes")));
+            Self::Files(files) => {
+                for (path, length) in files.iter() {
+                    let failed = |e: String| format!("PV initrd {}: {e}", path.display());
+                    let start = bytes.len();
+                    fs::File::open(path)
+                        .and_then(|file| file.take(length.saturating_add(1)).read_to_end(bytes))
+                        .map_err(|e| failed(e.to_string()))?;
+                    if (bytes.len() - start) as u64 != *length {
+                        return Err(failed(format!("no longer {length} bytes")));
+                    }
                 }
             }
         }
@@ -858,8 +861,8 @@ impl PVMachine {
             layout_version: boot::LAYOUT_VERSION,
             kernel: self.directory.path().join("kernel"),
             initrd: match &self.initrd {
-                Initrd::Bytes(_) => self.directory.path().join("initrd"),
-                Initrd::File { path, .. } => path.to_path_buf(),
+                Initrd::Bytes(_) => vec![self.directory.path().join("initrd")],
+                Initrd::Files(files) => files.iter().map(|(path, _)| path.clone()).collect(),
             },
         }
     }

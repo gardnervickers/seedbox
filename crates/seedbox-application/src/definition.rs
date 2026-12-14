@@ -302,16 +302,25 @@ pub fn materialize_start(
     validate_references(manifest)?;
     let mut manifest = manifest.clone();
     let mut paths = BTreeMap::new();
+    // One file per object: machines share boot segments, each under its own
+    // asset name, and the closure check hashes each file once.
+    let mut files = BTreeMap::new();
     for (name, reference) in assets {
-        // Names are logical keys; never use them as host paths.
-        let destination = directory
-            .join("checkpoint-assets")
-            .join(paths.len().to_string());
-        let file = store.materialize(&digest(reference)?, &destination)?;
-        paths.insert(
-            format!("asset:{name}"),
-            std::path::absolute(file)?.to_string_lossy().into_owned(),
-        );
+        let object = digest(reference)?;
+        let file = match files.get(&object) {
+            Some(file) => String::clone(file),
+            None => {
+                // Names are logical keys; never use them as host paths.
+                let destination = directory
+                    .join("checkpoint-assets")
+                    .join(files.len().to_string());
+                let file = store.materialize(&object, &destination)?;
+                let file = std::path::absolute(file)?.to_string_lossy().into_owned();
+                files.insert(object, file.clone());
+                file
+            }
+        };
+        paths.insert(format!("asset:{name}"), file);
     }
     fn visit(value: &mut serde_json::Value, paths: &BTreeMap<String, String>) -> Result<()> {
         match value {
@@ -695,6 +704,44 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_checkpoint_object_is_one_file_however_many_names_it_has() {
+        let (temporary, store, mut definition, _) = fixture();
+        let owned = temporary.path().join("attempt");
+        std::fs::create_dir(&owned).unwrap();
+        // Two machines' boot archives share one image segment.
+        let (first, second) = (owned.join("image-a"), owned.join("image-b"));
+        std::fs::write(&first, b"image segment").unwrap();
+        std::fs::write(&second, b"image segment").unwrap();
+        let sha256 = ContentDigest::of(b"image segment").hex().to_string();
+        let manifest = owned.join("checkpoint.json");
+        std::fs::write(
+            &manifest,
+            serde_json::to_vec(&serde_json::json!({"machines":[
+            {"artifact":first,"sha256":sha256},{"artifact":second,"sha256":sha256}]}))
+            .unwrap(),
+        )
+        .unwrap();
+        definition.start = capture_start(&manifest, &owned, &store).unwrap();
+        let Start::Checkpoint { assets, .. } = &definition.start else {
+            panic!("checkpoint start")
+        };
+        assert_eq!(assets.len(), 2);
+        let restored =
+            materialize_start(&definition, &store, &temporary.path().join("new-attempt"))
+                .unwrap()
+                .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(restored).unwrap()).unwrap();
+        let path = |index: usize| {
+            value["machines"][index]["artifact"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(path(0), path(1));
+        assert_eq!(std::fs::read(path(0)).unwrap(), b"image segment");
+    }
+    #[test]
     fn checkpoint_binary_closure_survives_source_deletion_and_preserves_guest_paths() {
         let (temporary, store, mut definition, _) = fixture();
         let owned = temporary.path().join("attempt");
@@ -1075,8 +1122,8 @@ mod tests {
             panic!("expected PV fixture")
         };
         let complete = &boot_archives["oracle"];
-        assert_eq!(complete.sha256, replacement.hex());
-        assert_eq!(std::fs::read(&complete.artifact).unwrap(), boot);
+        assert_eq!(complete.manifest.sha256, replacement.hex());
+        assert_eq!(std::fs::read(&complete.segments[0].artifact).unwrap(), boot);
         assert_ne!(worker.prepared.oracle.filesystem.sha256, rootfs.hex());
         let mut archive = tar::Archive::new(
             std::fs::File::open(&worker.prepared.oracle.filesystem.artifact).unwrap(),
@@ -1089,7 +1136,47 @@ mod tests {
         assert_eq!(bytes, b"replacement application bytes");
         assert!(entries.next().is_none());
 
-        // TCG launch adaptation also preserves paired complete boot authority.
+        // A segment manifest this definition did not prepare names segments
+        // its closure never materializes or exports: refused, naming the field.
+        let (head, tail) = boot.split_at(boot.len() / 2);
+        let segmented =
+            seedbox_driver_execution::test_support::put_boot_segments(&store, &[head, tail])
+                .unwrap();
+        definition.oracle.boot_archive = asset(&segmented);
+        let foreign_inputs = prepared(&definition, &store).unwrap();
+        let mut artifacts = BTreeMap::new();
+        for (index, digest) in foreign_inputs.digests().enumerate() {
+            artifacts.entry(digest.clone()).or_insert_with(|| {
+                store
+                    .materialize(
+                        digest,
+                        &temporary
+                            .path()
+                            .join("foreign-manifest-materialized")
+                            .join(index.to_string()),
+                    )
+                    .unwrap()
+            });
+        }
+        let output = temporary.path().join("foreign-manifest-output");
+        std::fs::create_dir(&output).unwrap();
+        let error = seedbox_driver_execution::driver_world::retained::adapt_request(
+            &crate::execution::ExecutionRequest {
+                prepared: &foreign_inputs,
+                artifacts: &artifacts,
+                output: &output,
+                ..request
+            },
+            &output.join("control"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("bootArchive"), "{error}");
+        definition.oracle.boot_archive = asset(&replacement);
+
+        // TCG launch adaptation also preserves paired boot authority, here a
+        // real segment manifest: kept and re-pointed at each materialized
+        // segment, or dropped for an inline process edit.
         // This serializes actual worker requests only: no executable/VM starts.
         for process_changed in [false, true] {
             let mut world = prepared_world.clone();
@@ -1117,7 +1204,20 @@ mod tests {
                 environments: BTreeMap::from([("oracle".into(), oracle_environment(true))]),
                 boot_archives: BTreeMap::from([(
                     "oracle".into(),
-                    artifact(&format!("tcg-paired-boot-{process_changed}"), &boot),
+                    wire::BootArchive {
+                        manifest: artifact(
+                            &format!("tcg-paired-manifest-{process_changed}"),
+                            &store.read(&segmented).unwrap(),
+                        ),
+                        segments: vec![
+                            artifact(&format!("tcg-paired-head-{process_changed}"), head),
+                            artifact(&format!("tcg-paired-tail-{process_changed}"), tail),
+                        ],
+                        composed: wire::Composed {
+                            sha256: ContentDigest::of(&boot).hex().into(),
+                            length: boot.len() as u64,
+                        },
+                    },
                 )]),
                 epoch_seconds: 86400,
             };
@@ -1135,9 +1235,7 @@ mod tests {
                 Some(DriverExecutor::descriptor("x86_64"));
             tcg_inputs.profile.semantic_parameters.torn_writes = true;
             tcg_inputs.profile.witness_mode = crate::execution::WitnessMode::FullState;
-            tcg_inputs
-                .guests
-                .insert("oracle".into(), replacement.clone());
+            tcg_inputs.guests.insert("oracle".into(), segmented.clone());
             seedbox_driver_execution::driver_world::retain_prepared(
                 &mut tcg_inputs,
                 &world,
@@ -1145,6 +1243,7 @@ mod tests {
             )
             .unwrap();
             let mut tcg_definition = definition.clone();
+            tcg_definition.oracle.boot_archive = asset(&segmented);
             tcg_definition.architecture = seedbox_spec::definition::Architecture::X86_64;
             tcg_definition.simulator.disk.torn_writes = true;
             tcg_definition.simulator.oracle_control = true;
@@ -1212,9 +1311,14 @@ mod tests {
             if process_changed {
                 assert!(!boot_archives.contains_key("oracle"), "same paired boot plus inline process edit rebuilds from the retained application, not stale complete bytes");
             } else {
-                let complete = &boot_archives["oracle"];
-                assert_eq!(complete.sha256, replacement.hex());
-                assert_eq!(std::fs::read(&complete.artifact).unwrap(), boot);
+                let paired = &boot_archives["oracle"];
+                assert_eq!(paired.manifest.sha256, segmented.hex());
+                let mut composed = Vec::new();
+                for segment in &paired.segments {
+                    assert!(std::path::Path::new(&segment.artifact).is_absolute());
+                    composed.extend(std::fs::read(&segment.artifact).unwrap());
+                }
+                assert_eq!(composed, boot);
             }
             assert!(!output.join("world.json").exists());
         }

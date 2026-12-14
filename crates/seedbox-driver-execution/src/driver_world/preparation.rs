@@ -196,8 +196,13 @@ pub struct OciBoot<'a> {
     pub hosts: &'a str,
 }
 pub struct BootArchive {
-    pub bytes: Vec<u8>,
+    pub segments: seedbox_machine::application::BootSegments,
     pub filesystem: ContentDigest,
+}
+/// Length of the archive a prepared machine boots: its segments' sum, or a
+/// complete archive's own length.
+pub fn boot_length(store: &ContentStore, boot: &ContentDigest) -> Result<u64> {
+    Ok(super::boot::stored(store, boot)?.composed.length)
 }
 #[cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
@@ -342,7 +347,7 @@ impl OciBootFactory {
                     .map_err(|error| Error::Execution(format!("TCG boot preparation: {error}")))?,
             };
             Ok(BootArchive {
-                bytes: segments.concat(),
+                segments,
                 filesystem: request.filesystem,
             })
         }
@@ -390,14 +395,17 @@ pub fn retain_oci_prepared(
             .guests
             .get(name)
             .ok_or_else(|| Error::Integrity(format!("prepared boot missing for {name}")))?;
-        if !super::boot::complete(&store.read_prefix(boot, 6)?) {
-            return Err(Error::Integrity(
-                "OCI preparation did not produce a complete Linux boot archive".into(),
-            ));
+        let boot = super::boot::stored(store, boot)?;
+        // Reading the manifest checks its shape, not what its segments hold;
+        // Linux unpacks nothing after a first segment that is not newc.
+        let first = ContentDigest::try_from(boot.segments[0].sha256.clone())?;
+        if !super::boot::complete(&store.read_prefix(&first, 6)?) {
+            return Err(Error::Integrity(format!(
+                "service {name}: OCI preparation did not produce a complete Linux boot archive"
+            )));
         }
-        let boot = stored(store, boot)?;
         let memory_bytes = u64::from(inputs.memory_mb(name)?) * 1024 * 1024;
-        if memory_bytes < super::boot::minimum_memory(boot.length)? {
+        if memory_bytes < super::boot::minimum_memory(boot.composed.length)? {
             return Err(Error::Execution(format!(
                 "service {name}: guest RAM is below the actual Driver archive boot floor"
             )));

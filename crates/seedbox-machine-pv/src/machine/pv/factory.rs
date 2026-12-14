@@ -222,21 +222,17 @@ impl Factory {
         self.construct_archive(definition, archive)
     }
     /// Construct like [`Self::create_boot_archive`] from a complete boot
-    /// archive file of `length` bytes that the caller retains unchanged while
-    /// the machine or any snapshot of it exists. Each boot's worker reads the
-    /// file in place; nothing else reads it until a whole capture.
-    pub fn create_boot_archive_file(
+    /// archive that is these files one after another (its segments, or one
+    /// whole archive), each of its length, which the caller retains unchanged
+    /// while the machine or any snapshot of it exists. Each boot's worker maps
+    /// the files in place; nothing else reads them until a whole capture.
+    pub fn create_boot_archive_files(
         &mut self,
         definition: &MachineDefinition,
-        archive: &Path,
-        length: u64,
+        files: Vec<(PathBuf, u64)>,
     ) -> io::Result<PVMachine> {
         boot::RamLayout::native(definition.resources.memory_bytes).map_err(io::Error::other)?;
-        let initrd = super::Initrd::File {
-            path: archive.into(),
-            length,
-        };
-        self.construct_archive(definition, initrd)
+        self.construct_archive(definition, super::Initrd::Files(files.into()))
     }
     fn construct_archive(
         &self,
