@@ -169,6 +169,11 @@ fn bounded_validation_does_not_discard_payload_when_packaging_later() {
     .unwrap();
     let mut at = 0;
     loop {
+        // Each segment ends with NULs up to a 16 KiB boundary.
+        while bytes.get(at) == Some(&0) {
+            at += 1;
+        }
+        assert!(at < bytes.len(), "the archive ends before its trailer");
         assert_eq!(&bytes[at..at + 6], b"070701");
         let number = |field: usize| {
             usize::from_str_radix(
@@ -187,8 +192,8 @@ fn bounded_validation_does_not_discard_payload_when_packaging_later() {
             assert_eq!(&bytes[data..data + size], payload);
             break;
         }
-        assert_ne!(name, b"TRAILER!!!");
         at = (data + size + 3) & !3;
+        assert!(at < bytes.len(), "no segment holds rootfs/app");
     }
 }
 #[test]

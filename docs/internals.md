@@ -177,8 +177,8 @@ a request admitted for it boots it early. Spawns and reboots boot at once.
 Repeated OCI preparation reuses finished boot archives and logical filesystem views
 through content-store records. The [key](../crates/seedbox-driver-execution/src/driver_world/preparation/cache.rs)
 covers runtime/engine bytes, the logical rootfs, resolved launch and mounted configs,
-generated machine setup, epoch, progress budget and memory. Hits verify both retained
-objects; missing objects render again. Image resolution, runtime validation, boot
+generated machine setup, epoch, progress budget and memory. Hits verify the boot
+manifest, each of its segments and the view; missing objects render again. Image resolution, runtime validation, boot
 memory checks and retention of the complete replay closure still run on every preparation.
 A server hashes the engine and runtime files again only when their identity (inode,
 length, times) has changed since it last did, and remembers a file only once its
@@ -205,6 +205,38 @@ moves (kallsyms lists init symbols too, and a new string literal is not shared w
 guest sees is the same (contents, inode numbers, times, directory order, `statfs`). `MemFree` and `MemAvailable`
 read higher after boot: the kernel frees fewer archive pages one by one, so fewer stay on the per-CPU free lists,
 which those counters leave out; total free memory is the same.
+
+## Boot segments
+
+A machine's initramfs is three newc archives one after another
+([`BootSegments`](../crates/seedbox-machine/src/application.rs)): the machine's
+recipe, setup and clock; the backend's init, its formatter for a machine with named
+volumes and, on PV, the protected runtime tree at `/seedbox/progress`; and the image's
+`rootfs`. Linux unpacks each in turn; a trailer ends its hard-link table, so no link
+crosses segments. Each segment ends with NULs up to a 16 KiB boundary, which Linux and the
+engine skip, so every segment starts on a page of the archive and of guest RAM, and a
+page-aligned file (above) aligns within its own segment. A runtime segment that puts files under `/seedbox` names it again,
+which Linux keeps, applying the same owner and mode. A view without its own `/seedbox`
+takes the runtime's directory, so the image segment depends on the runtime as well as
+the view. Machines of one image and engine share the image segment byte for byte, and
+machines of one engine with the same need for a formatter share the runtime segment.
+The store keeps each once: sharing is by content digest only, never by the view or
+engine a segment came from, and the prepared boot cache keys on the runtime.
+
+A prepared machine's `bootArchive` names a small manifest: the segment digests and
+lengths in order, and the digest and length of their concatenation
+([`boot.rs`](../crates/seedbox-driver-execution/src/driver_world/boot.rs)). The
+per-segment digests and the total length are the check; the concatenation's digest is
+informational, and booting does not hash the composed bytes. The retained inventory
+lists the segments as artifacts, so the closure, export and reclamation carry them like
+any other input. A `bootArchive` that is a newc archive is booted whole, as its own
+only segment; one replaced with a manifest the definition did not prepare is refused,
+since its segments are outside the closure. The PV worker's Load maps each segment's
+input (a link to its store object) at its place in guest RAM, as it maps a whole archive,
+copying a segment only where it cannot start on a host page; machines of one image map
+one image segment file and share its page cache. QEMU takes a single initramfs file, so TCG writes each machine's composed
+archive into the run's scratch, one full-size file per machine per run; a whole archive
+is read in place. The memory floor sizes the composed length.
 
 ## PV round execution
 

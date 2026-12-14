@@ -7,7 +7,7 @@ mod actions;
 mod doctor;
 pub use doctor::{doctor, DoctorReport};
 pub(crate) mod binding;
-mod boot;
+pub(crate) mod boot;
 mod build;
 mod checkpoint;
 mod events;

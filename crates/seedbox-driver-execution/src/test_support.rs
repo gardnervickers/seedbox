@@ -161,3 +161,36 @@ pub fn sdk(
         .unwrap();
     (runtime, selected, package)
 }
+
+/// The archive a prepared machine boots, composed from its stored segments,
+/// with each segment's and the composed length checked.
+pub fn boot_bytes(
+    store: &crate::store::ContentStore,
+    boot: &crate::store::ContentDigest,
+) -> crate::Result<Vec<u8>> {
+    let archive = crate::driver_world::boot::stored(store, boot)?;
+    let mut bytes = Vec::new();
+    for segment in archive.segments {
+        let start = bytes.len() as u64;
+        store.copy_to(&segment.sha256.try_into()?, &mut bytes)?;
+        if bytes.len() as u64 - start != segment.length {
+            return Err(crate::Error::Integrity(
+                "boot segment length differs from its manifest".into(),
+            ));
+        }
+    }
+    if bytes.len() as u64 != archive.composed.length {
+        return Err(crate::Error::Integrity(
+            "boot segments differ from their composed length".into(),
+        ));
+    }
+    Ok(bytes)
+}
+/// Store a boot archive's segments and a manifest naming them, as
+/// preparation does; returns the manifest's digest.
+pub fn put_boot_segments(
+    store: &crate::store::ContentStore,
+    parts: &[&[u8]],
+) -> crate::Result<crate::store::ContentDigest> {
+    crate::driver_world::boot::put_segments(store, parts)
+}

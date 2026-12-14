@@ -145,7 +145,10 @@ fn complete_boot_factory_authority_is_named_by_its_store_digest() {
     let wire::Inventory::Pv { boot_archives, .. } = &mut inventory else {
         unreachable!()
     };
-    boot_archives.insert("future-machine".into(), artifact.clone());
+    boot_archives.insert(
+        "future-machine".into(),
+        wire::BootArchive::whole(artifact.clone()),
+    );
     let store = crate::store::ContentStore::new(root.path().join("store"));
     super::retain_inventory(&store, &inventory);
     let output = root.path().join("output");
@@ -169,7 +172,10 @@ fn complete_boot_factory_authority_is_named_by_its_store_digest() {
     let wire::Inventory::Pv { boot_archives, .. } = &envelope.inventory else {
         unreachable!()
     };
-    assert_eq!(boot_archives["future-machine"], artifact);
+    assert_eq!(
+        boot_archives["future-machine"],
+        wire::BootArchive::whole(artifact.clone())
+    );
     super::super::open(&envelope, limits()).unwrap();
     // The store's objects are enough: the authority files are not read.
     fs::remove_dir_all(&authority).unwrap();
@@ -178,7 +184,7 @@ fn complete_boot_factory_authority_is_named_by_its_store_digest() {
         panic!("checkpoint expected")
     };
     let name = manifest
-        .pointer("/inventory/boot_archives/future-machine/artifact")
+        .pointer("/inventory/boot_archives/future-machine/segments/0/artifact")
         .and_then(|v| v.as_str())
         .and_then(|v| v.strip_prefix("asset:"))
         .unwrap();

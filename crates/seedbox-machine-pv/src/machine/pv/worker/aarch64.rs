@@ -65,59 +65,80 @@ pub(super) struct Images {
 /// depend on its seed, command line or devices. Load maps the initrd instead
 /// ([`map_images`]); tests boot from bytes.
 #[cfg(test)]
-pub(super) fn load_images(ram: &mut Memory, kernel: &[u8], initrd: &[u8]) -> Result<Images> {
+pub(super) fn load_images(ram: &mut Memory, kernel: &[u8], initrd: &[&[u8]]) -> Result<Images> {
     let layout = ram.layout()?.clone();
-    let (entry, initrd_address) = boot::layout_for(&layout, kernel, initrd.len() as u64)?;
+    let length: usize = initrd.iter().map(|part| part.len()).sum();
+    let (entry, initrd_address) = boot::layout_for(&layout, kernel, length as u64)?;
     ram.write(layout.offset(entry, kernel.len())?, kernel)?;
-    ram.write(layout.offset(initrd_address, initrd.len())?, initrd)?;
+    let mut offset = layout.offset(initrd_address, length)?;
+    for part in initrd {
+        ram.write(offset, part)?;
+        offset += part.len();
+    }
     Ok(Images {
         entry,
         initrd_address,
-        initrd_length: initrd.len(),
+        initrd_length: length,
     })
 }
-/// As `load_images`, with the initrd taken from `length` bytes of `file` (at
-/// `path`) and mapped over its place in RAM rather than copied there
-/// ([`Memory::map_file`]); copied where it cannot be mapped. The guest kernel
-/// takes most of the archive's pages in place as its root's file pages, so
-/// most are never touched.
+/// As `load_images`, with the initrd the concatenation of `files` (path,
+/// open file, length each: a boot archive's segments), each mapped over its
+/// place in RAM rather than copied there ([`Memory::map_file`]); a file is
+/// copied where it cannot be mapped, as one that does not start on a host
+/// page. The guest kernel takes most of the archive's pages in place as its
+/// root's file pages, so most are never touched. A boot archive's segments
+/// are whole 16 KiB pages, so every one starts on a host page and shares the
+/// page cache of its file with every machine that maps the same file.
 ///
 /// # Safety
 ///
-/// Nothing may write or shorten the file while `ram` lives.
+/// Nothing may write or shorten the files while `ram` lives.
 pub(super) unsafe fn map_images(
     ram: &mut Memory,
     kernel: &[u8],
-    path: &std::path::Path,
-    file: &std::fs::File,
-    length: usize,
+    files: &[(&std::path::Path, std::fs::File, usize)],
 ) -> Result<Images> {
+    let length: usize = files.iter().map(|(_, _, length)| length).sum();
     let layout = ram.layout()?.clone();
     let (entry, initrd_address) = boot::layout_for(&layout, kernel, length as u64)?;
     ram.write(layout.offset(entry, kernel.len())?, kernel)?;
     let offset = layout.offset(initrd_address, length)?;
-    if ram.map_file(offset, file, length)? {
+    let mut mapped = Vec::with_capacity(files.len());
+    let mut at = offset;
+    for (path, file, size) in files {
+        if ram.map_file(at, file, *size)? {
+            mapped.push(at..at + size);
+        } else if *size != 0 {
+            let bytes =
+                super::memory::Mapped::open(path).map_err(|e| format!("PV initrd map: {e}"))?;
+            ram.write(
+                at,
+                bytes
+                    .get(..*size)
+                    .ok_or("PV initrd shorter than its length")?,
+            )?;
+        }
+        at += size;
+    }
+    if !mapped.is_empty() {
         // The guest copies every other page out (headers, small files, tails),
         // frees it and reuses it as fresh memory, and each such host page is
         // copied at its first write, one fault at a time in the guest's time.
-        // Copy the host pages holding any of them now, ahead of power-on; the
-        // pages the guest takes in place stay mapped.
+        // Copy the mapped host pages holding any of them now, ahead of
+        // power-on; the pages the guest takes in place stay mapped.
         // SAFETY: no borrow of RAM is outstanding; Load runs before the VM.
         let taken = taken_pages(&unsafe { ram.bytes() }[offset..offset + length]);
-        let per = super::memory::GRANULE / 4096;
-        for host in 0..length.div_ceil(super::memory::GRANULE) {
-            if !(host * per..((host + 1) * per).min(taken.len())).all(|page| taken[page]) {
-                ram.privatize(offset + host * super::memory::GRANULE);
+        let granule = super::memory::GRANULE;
+        let per = granule / 4096;
+        for range in mapped {
+            // A mapped file starts on a host page.
+            for host in (range.start..range.end).step_by(granule) {
+                let first = (host - offset) / 4096;
+                if !(first..(first + per).min(taken.len())).all(|page| taken[page]) {
+                    ram.privatize(host);
+                }
             }
         }
-    } else {
-        let bytes = super::memory::Mapped::open(path).map_err(|e| format!("PV initrd map: {e}"))?;
-        ram.write(
-            offset,
-            bytes
-                .get(..length)
-                .ok_or("PV initrd shorter than its length")?,
-        )?;
     }
     Ok(Images {
         entry,

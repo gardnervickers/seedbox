@@ -1340,13 +1340,19 @@ struct Loaded {
     written: Vec<u32>,
 }
 impl Loaded {
-    /// Copy the initrd bytes into RAM (x86 Load, and tests).
-    #[cfg(any(test, target_arch = "x86_64"))]
+    /// Copy the initrd bytes into RAM (tests).
+    #[cfg(test)]
     fn new(kernel: Vec<u8>, initrd: &[u8], memory_bytes: u64) -> Result<Self> {
+        Self::copy(kernel, &[initrd], memory_bytes)
+    }
+    /// Copy the initrd, the concatenation of `parts`, into RAM (x86 Load).
+    #[cfg(any(test, target_arch = "x86_64"))]
+    fn copy(kernel: Vec<u8>, parts: &[&[u8]], memory_bytes: u64) -> Result<Self> {
+        let length = parts.iter().map(|part| part.len() as u64).sum();
         let layout = boot::RamLayout::native(memory_bytes)?;
-        boot::layout_for(&layout, &kernel, initrd.len() as u64)?;
+        boot::layout_for(&layout, &kernel, length)?;
         let mut ram = Memory::ram(layout)?;
-        let (images, written) = ram.recording(|ram| arch::load_images(ram, &kernel, initrd));
+        let (images, written) = ram.recording(|ram| arch::load_images(ram, &kernel, parts));
         Ok(Self {
             memory_bytes,
             kernel,
@@ -1355,26 +1361,36 @@ impl Loaded {
             written,
         })
     }
-    /// As [`Loaded::new`], with the initrd file mapped into RAM, not read
-    /// and copied ([`arch::map_images`]).
+    /// As [`Loaded::copy`], with the initrd files (a boot archive's segments,
+    /// one after another) mapped into RAM, not read and copied
+    /// ([`arch::map_images`]).
     ///
     /// # Safety
     ///
-    /// Nothing may write or shorten the file at `initrd` while the result
+    /// Nothing may write or shorten the files at `initrd` while the result
     /// lives.
     #[cfg(target_arch = "aarch64")]
-    unsafe fn map(kernel: Vec<u8>, initrd: &Path, memory_bytes: u64) -> Result<Self> {
-        // The same error text as copying from a `Mapped` file.
-        let file = std::fs::File::open(initrd).map_err(|e| format!("PV initrd map: {e}"))?;
-        let length = file
-            .metadata()
-            .map_err(|e| format!("PV initrd map: {e}"))
-            .and_then(|m| usize::try_from(m.len()).map_err(|_| "PV initrd size".into()))?;
+    unsafe fn map(
+        kernel: Vec<u8>,
+        initrd: &[std::path::PathBuf],
+        memory_bytes: u64,
+    ) -> Result<Self> {
+        let mut files = Vec::with_capacity(initrd.len());
+        let mut length = 0usize;
+        for path in initrd {
+            // The same error text as copying from a `Mapped` file.
+            let file = std::fs::File::open(path).map_err(|e| format!("PV initrd map: {e}"))?;
+            let size = file
+                .metadata()
+                .map_err(|e| format!("PV initrd map: {e}"))
+                .and_then(|m| usize::try_from(m.len()).map_err(|_| "PV initrd size".into()))?;
+            length = length.checked_add(size).ok_or("PV initrd size")?;
+            files.push((path.as_path(), file, size));
+        }
         let layout = boot::RamLayout::native(memory_bytes)?;
         boot::layout_for(&layout, &kernel, length as u64)?;
         let mut ram = Memory::ram(layout)?;
-        let (images, written) =
-            ram.recording(|ram| arch::map_images(ram, &kernel, initrd, &file, length));
+        let (images, written) = ram.recording(|ram| arch::map_images(ram, &kernel, &files));
         Ok(Self {
             memory_bytes,
             kernel,
@@ -1566,11 +1582,12 @@ pub(crate) fn serve() -> Result<()> {
                 }
                 boot::RamLayout::native(memory_bytes)?;
                 let kernel = std::fs::read(kernel).map_err(|e| format!("PV kernel read: {e}"))?;
-                // SAFETY (both arms): the archive is written once before the
-                // first worker starts and never again: either into this
-                // machine's own directory, or (booting from a retained
-                // archive) as the attempt's input, a link to the immutable
-                // store object or a copy of it, which nothing writes.
+                // SAFETY (both arms): the archive's files are written once
+                // before the first worker starts and never again: either
+                // into this machine's own directory, or (booting from a
+                // retained archive) as the attempt's inputs, one per segment,
+                // links to the immutable store objects or copies of them,
+                // which nothing writes.
                 // The ARM guest kernel takes most of the archive's pages in
                 // place as its root's file pages and never reads them: map
                 // the archive into guest RAM, so a page is read only if the
@@ -1582,9 +1599,13 @@ pub(crate) fn serve() -> Result<()> {
                 // that only guest RAM needs, so map it to copy it once.
                 #[cfg(target_arch = "x86_64")]
                 let images = {
-                    let initrd = unsafe { memory::Mapped::open(&initrd) }
+                    let files = initrd
+                        .iter()
+                        .map(|path| unsafe { memory::Mapped::open(path) })
+                        .collect::<std::io::Result<Vec<_>>>()
                         .map_err(|e| format!("PV initrd map: {e}"))?;
-                    Loaded::new(kernel, &initrd, memory_bytes)?
+                    let parts: Vec<&[u8]> = files.iter().map(|file| &file[..]).collect();
+                    Loaded::copy(kernel, &parts, memory_bytes)?
                 };
                 loaded = Some(images);
                 Ok(Response::Loaded)

@@ -60,10 +60,16 @@ struct Cpio {
     fields: [u32; 13],
     data: Vec<u8>,
 }
+/// Every entry of a boot archive's segments, trailers included, in order.
 fn cpio(bytes: &[u8]) -> Vec<Cpio> {
     let mut out = vec![];
     let mut at = 0;
     while at < bytes.len() {
+        // Each segment ends with NULs up to a segment boundary.
+        if bytes[at] == 0 {
+            at += 1;
+            continue;
+        }
         assert_eq!(&bytes[at..at + 6], b"070701");
         let mut fields = [0; 13];
         for (i, value) in fields.iter_mut().enumerate() {
@@ -78,11 +84,8 @@ fn cpio(bytes: &[u8]) -> Vec<Cpio> {
         at = (at + 110 + fields[11] as usize + 3) & !3;
         let data = bytes[at..at + fields[6] as usize].to_vec();
         at = (at + fields[6] as usize + 3) & !3;
-        let done = name == b"TRAILER!!!";
+        // Every segment ends in its own trailer; read them all.
         out.push(Cpio { name, fields, data });
-        if done {
-            break;
-        }
     }
     out
 }
@@ -688,12 +691,41 @@ fn large_files_start_on_a_page_of_the_boot_archive() {
 fn aligning_changes_only_the_name_fields() {
     let application = mixed_tree();
     let aligned = boot_archive(&application, &bootstrap()).unwrap();
-    let plain = package(&application, &bootstrap(), &[], None, None, usize::MAX).unwrap();
-    assert_ne!(aligned, plain);
-    assert_eq!(
-        crate::test_support::boot_archive::unaligned(&aligned),
-        plain
-    );
+    let plain = package(
+        &application,
+        &bootstrap(),
+        &[],
+        None,
+        None,
+        None,
+        usize::MAX,
+    )
+    .unwrap();
+    assert_ne!(aligned, plain.concat());
+    // Segment by segment, apart from the NULs that end each segment on a
+    // segment boundary.
+    let segments = package(
+        &application,
+        &bootstrap(),
+        &[],
+        None,
+        None,
+        None,
+        ALIGNED_FILE_BYTES,
+    )
+    .unwrap();
+    assert_eq!(segments.concat(), aligned);
+    let trimmed = |bytes: &[u8]| {
+        let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |at| at + 1);
+        bytes[..end].to_vec()
+    };
+    for (a, p) in segments.parts().into_iter().zip(plain.parts()) {
+        assert_eq!(
+            trimmed(&crate::test_support::boot_archive::unaligned(a)),
+            trimmed(p)
+        );
+    }
+    let plain = plain.concat();
     // So the same entries in the same order, with the same paths, inode
     // numbers, metadata and data; only the name fields' lengths differ.
     let (aligned, plain) = (cpio(&aligned), cpio(&plain));

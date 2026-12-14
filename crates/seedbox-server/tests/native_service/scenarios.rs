@@ -455,7 +455,8 @@ fn fixture_submission(
         .unwrap()
         .with_progress_budget(NonZeroU32::new(32).unwrap())
         .boot_archive_configured(&definition, &environment)
-        .unwrap(),
+        .unwrap()
+        .concat(),
         CpuBackend::Tcg => seedbox_machine_tcg::machine::tcg::Factory::new(
             selected
                 .qemu
@@ -466,7 +467,8 @@ fn fixture_submission(
         )
         .unwrap()
         .boot_archive_configured(&definition, &environment)
-        .unwrap(),
+        .unwrap()
+        .concat(),
     };
     let floor = u64::try_from(boot.len())
         .unwrap()
@@ -1684,6 +1686,7 @@ fn network_world_submission(
                     .with_progress_budget(NonZeroU32::new(32).unwrap())
                     .boot_archive_configured(&definition, &environment)
                     .unwrap()
+                    .concat()
             }
             CpuBackend::Tcg => seedbox_machine_tcg::machine::tcg::Factory::new(
                 selected
@@ -1695,7 +1698,8 @@ fn network_world_submission(
             )
             .unwrap()
             .boot_archive_configured(&definition, &environment)
-            .unwrap(),
+            .unwrap()
+            .concat(),
         };
         largest = largest.max(u64::try_from(boot.len()).unwrap());
     }
