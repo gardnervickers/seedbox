@@ -33,15 +33,21 @@ pub(super) enum Request {
     Attach {
         capacity: u64,
     },
+    /// Read the kernel, map the initrd and copy both into new guest RAM of
+    /// this size: the part of a boot that depends on none of its seed,
+    /// command line or devices. Answered with [`Response::Loaded`]; the
+    /// worker's one `Boot` starts from it.
+    Load {
+        memory_bytes: u64,
+        layout_version: u32,
+        kernel: PathBuf,
+        initrd: PathBuf,
+    },
     Boot {
         /// Required structural resource contract; old fixed-size workers cannot acknowledge it.
         witness: Box<BootWitness>,
-        memory_bytes: u64,
-        layout_version: u32,
         /// Restore into a newly staged worker after validating the native file.
         restore: Option<PathBuf>,
-        kernel: PathBuf,
-        initrd: PathBuf,
         command_line: String,
         seed: u64,
         now: u64,
@@ -178,6 +184,8 @@ pub(super) struct BootDisk {
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Response {
     Attached,
+    Loaded,
+    /// The booted machine's resources, the size it was loaded with included.
     Ready {
         witness: BootWitness,
         memory_bytes: u64,
