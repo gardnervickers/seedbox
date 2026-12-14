@@ -156,6 +156,25 @@ fn factory_progress_preserves_live_application_and_fault_state() {
     }
 }
 #[test]
+#[ignore = "requires native PV worker, factory guest assets and CPU-loop exclusive fixture"]
+fn factory_progress_keeps_an_exclusive_reservation_across_its_own_checkpoint() {
+    for budget in [1, 97, 10_000] {
+        let mut factory = Factory::new(
+            &input("SEEDBOX_PV_WORKER"),
+            &input("SEEDBOX_PV_ASSETS"),
+            TEST_EPOCH_SECONDS,
+        )
+        .unwrap()
+        .with_progress_budget(std::num::NonZeroU32::new(budget).unwrap());
+        // Two threads' 1,000 compare-and-swap increments, each with a block
+        // boundary between its exclusives. At budget 1 a checkpoint lands
+        // between every pair; one that cleared the reservation would retry
+        // until the simulated deadline.
+        let stdout = run_fixture(&mut factory, "--exclusive".into(), 2_000_000, 1000);
+        assert_eq!(stdout, "EXCLUSIVE=OK COUNT=2000\n", "budget={budget}");
+    }
+}
+#[test]
 #[ignore = "requires native PV worker, factory guest assets and existing CPU-loop fixture"]
 fn factory_automatically_charges_cpu_work_and_execution_rate() {
     let mut factory = Factory::new(
