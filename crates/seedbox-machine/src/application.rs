@@ -933,6 +933,21 @@ fn package(
             _ => {}
         }
     }
+    // The protected runtime and the image are separate segments, and a hard
+    // link cannot cross a segment's trailer.
+    if protected_runtime && overlay.is_none() {
+        let mut sides: BTreeMap<&[u8], bool> = BTreeMap::new();
+        for name in nodes.keys() {
+            let (key, node) = resolve(&nodes, name)?;
+            if matches!(node.kind, Kind::File(_))
+                && *sides.entry(key).or_insert(protected(name)) != protected(name)
+            {
+                return Err(invalid(
+                    "a hard link joins the protected runtime and the application tree",
+                ));
+            }
+        }
+    }
     let recipe = recipe(&application.launch, prefix)?;
     Ok(BootSegments {
         machine: machine_segment(bootstrap, &recipe, setup.as_deref(), aligned_from)?,
