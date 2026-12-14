@@ -273,6 +273,94 @@ fn a_verification_inside_a_promotion_keeps_the_promotions_record() {
     });
 }
 
+/// A verification of a session evidence copy that ends after an owned
+/// object with the same bytes was published and promoted does not record
+/// the evidence copy's stamp over the promotion's: reads are served from the
+/// promoted file, so a copy that trusted it stands.
+#[test]
+fn a_verification_of_a_shadowed_evidence_copy_keeps_the_promotions_record() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ContentStore::with_ephemeral_evidence(
+        root.path().join("cache"),
+        root.path().join("evidence"),
+    )
+    .with_owned_objects(root.path().join("owned"));
+    let bytes = vec![9u8; 256 * 1024];
+    // A run's evidence with these bytes, no longer trusted: an owned object
+    // with the same bytes was put and reclaimed.
+    let digest = store.put_unsynced(&bytes).unwrap();
+    assert_eq!(store.put_reader_owned(bytes.as_slice()).unwrap(), digest);
+    assert_eq!(
+        store.reclaim_owned(&Default::default()).unwrap(),
+        std::slice::from_ref(&digest)
+    );
+    assert!(!store.lock().contains_key(&digest));
+    let cached = store.path(&digest);
+    let (verifier_hashed, hashed) = mpsc::channel();
+    let (go_verifier, verifier_may) = mpsc::channel::<()>();
+    let (start_export, export_may_start) = mpsc::channel::<()>();
+    let (export_started, export_running) = mpsc::channel();
+    let (go_export, export_may) = mpsc::channel();
+    thread::scope(|scope| {
+        let (verifying, object) = (&store, &digest);
+        // Hashes the evidence copy, the only one there is.
+        let verifier = scope.spawn(move || {
+            set_hook(move |at| {
+                if at == Hook::Hashed {
+                    verifier_hashed.send(()).unwrap();
+                    guard("the verifier may record")
+                        .recv(&verifier_may)
+                        .unwrap();
+                }
+            });
+            let verified = verifying.verify(object);
+            HOOK.with(|slot| slot.borrow_mut().take());
+            verified
+        });
+        guard("the verifier hashes").recv(&hashed).unwrap();
+        // An import publishes the same bytes as an owned object, and an
+        // export starts copying it, trusted.
+        assert_eq!(store.put_reader_owned(bytes.as_slice()).unwrap(), digest);
+        let trusted = store.lock()[&digest];
+        let export = scope.spawn(move || {
+            guard("the export may start")
+                .recv(&export_may_start)
+                .unwrap();
+            let mut output = BeforeFirstWrite {
+                written: Vec::new(),
+                hook: Some(move || {
+                    export_started.send(()).unwrap();
+                    guard("the export may end").recv(&export_may).unwrap();
+                }),
+            };
+            verifying
+                .copy_to(object, &mut output)
+                .map(|()| output.written)
+        });
+        start_export.send(()).unwrap();
+        guard("the export starts").recv(&export_running).unwrap();
+        // A preparation's ordinary put promotes it.
+        let path = cached.clone();
+        set_hook(move |at| {
+            if at == Hook::Promoted {
+                move_ctime(&path, trusted.ctime);
+            }
+        });
+        assert_eq!(store.put(&bytes).unwrap(), digest);
+        HOOK.with(|slot| slot.borrow_mut().take());
+        let promoted = Stamp::of_metadata(&fs::metadata(&cached).unwrap());
+        assert_eq!(store.lock()[&digest], promoted);
+        go_verifier.send(()).unwrap();
+        let verified = verifier.join().unwrap();
+        let recorded = store.lock()[&digest];
+        go_export.send(()).unwrap();
+        let exported = export.join().unwrap();
+        verified.unwrap();
+        assert_eq!(recorded, promoted);
+        assert_eq!(exported.unwrap(), bytes);
+    });
+}
+
 /// A reader that misses the cache just before a promotion links an object
 /// there, and the owned store just after it unlinks it, finds the object on
 /// its second look at the cache.
