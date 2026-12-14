@@ -25,8 +25,8 @@ struct Pax {
 /// metadata have additional per-header/aggregate bounds; links and all sparse
 /// representations are rejected without invoking tar's extension parsers.
 /// PAX may override paths; a size record must agree with the raw file header,
-/// avoiding ambiguous framing. The offline producer uses POSIX pax on both GNU
-/// tar and BSD tar, with no sparse-file option and no AppleDouble sidecars.
+/// avoiding ambiguous framing. The offline producer (xtask) writes GNU headers
+/// with long-name records, no sparse files and no AppleDouble sidecars.
 pub(super) fn extract<R: Read>(archive: &mut tar::Archive<R>, root: &Path) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut headers = 0usize;
