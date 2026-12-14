@@ -6,11 +6,12 @@ use seedbox_machine::snapshot::DecodeLimits;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod hvf;
 
-/// Limits that admit a snapshot of `bytes` encoded bytes.
+/// Limits that admit a snapshot of `bytes` encoded bytes, with the decoder
+/// scratch of each of its six bodies.
 fn limits(bytes: u64) -> DecodeLimits {
     DecodeLimits {
         encoded_bytes: bytes,
-        allocation_bytes: bytes * 2,
+        allocation_bytes: bytes * 2 + 6 * seedbox_machine::snapshot::body::DECODER_SCRATCH,
         collection_items: 50000,
         total_items: 200000,
         string_bytes: 1 << 20,

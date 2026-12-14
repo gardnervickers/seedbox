@@ -2080,6 +2080,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]
@@ -2103,6 +2104,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]
@@ -2121,6 +2123,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]

@@ -34,6 +34,7 @@ seedbox-machine = { workspace = true, features = ["test-support"] }
 seedbox-test.workspace = true
 hex.workspace = true
 libc.workspace = true
+zstd.workspace = true
 
 [[test]]
 name = "native_machine"

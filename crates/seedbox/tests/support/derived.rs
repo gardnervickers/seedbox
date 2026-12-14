@@ -2,7 +2,9 @@
 //! from its file: checkpoint branches at a marked phase, an interactive crash
 //! while a stop is held, torn-write disk models, and retained-output checks.
 //! Every helper runs against the owned server of the calling test.
-use super::application::{compare, invoke, invoke_stdout, oracle_line, replayed, simulation_id};
+use super::application::{
+    compare, invoke, invoke_stdout, oracle_line, replayed, simulation_id, Server,
+};
 use seedbox_api::{
     CheckpointState, ControlCommand, ControlReceipt, ControlRequest, ControlState, FaultStatus,
     PlaybackRate, Simulation, SimulationId, TestVerdict,
@@ -542,6 +544,129 @@ pub fn checkpoint_branches(
         &["replay", branches[0].as_str(), "--wall-time", "30m"],
     )?)?;
     Ok(())
+}
+
+/// Capture a `checkpoint-*` workload at its marked phase, save the checkpoint
+/// to a file, and start it on a second server whose store is empty, so the
+/// file alone carries every input and captured body. The run must pass and
+/// print the source's continuation evidence. Its machines' compressed state
+/// must take less room than their memory.
+pub fn checkpoint_file_on_empty_server(
+    cli: &Path,
+    directory: &Path,
+    state: &Path,
+    workload: &Path,
+) -> Result<(), String> {
+    let session = Session::new(state)?;
+    let id = start_paused(cli, directory, state, workload)?;
+    let (checkpoint, _) = session
+        .runtime
+        .block_on(capture_at_marked_phase(&session.client, &id))?;
+    let file = directory.join("checkpoint.seedbox");
+    let length = session.runtime.block_on(async {
+        let mut output = tokio::fs::File::create_new(&file)
+            .await
+            .map_err(|e| e.to_string())?;
+        session
+            .client
+            .export_checkpoint_bundle(
+                &id,
+                &checkpoint,
+                &mut output,
+                seedbox_api::BUNDLE_MAX_BYTES,
+                || false,
+            )
+            .await
+            .map_err(|e| format!("export {checkpoint}: {e}"))
+    })?;
+    passed(cli, directory, state, &session, "source", &id)?;
+    let expected = oracle_line(
+        cli,
+        directory,
+        state,
+        "source-evidence",
+        id.as_str(),
+        "CONTINUATION ",
+    )?;
+    let seedbox_api::InputSource::Resolved { definition } = session.describe(&id)?.spec.inputs
+    else {
+        return Err(format!("{id} has no resolved definition"));
+    };
+    let memory: u64 = definition
+        .machines
+        .values()
+        .chain(std::iter::once(&definition.oracle))
+        .map(|machine| machine.memory_bytes)
+        .sum();
+    eprintln!("checkpoint file: {length} bytes for {memory} bytes of guest memory");
+    if length >= memory {
+        return Err(format!(
+            "a {length}-byte checkpoint file is not smaller than its {memory} bytes of memory"
+        ));
+    }
+    let empty = tempfile::Builder::new()
+        .prefix("seedbox-apps-empty-")
+        .tempdir_in("/tmp")
+        .map_err(|e| e.to_string())?;
+    let second = empty.path().join("state");
+    let server = match Server::start(cli, &second) {
+        Ok(server) => server,
+        Err(error) => {
+            let retained = empty.keep();
+            return Err(format!(
+                "{error}; retained empty server state: {}",
+                retained.display()
+            ));
+        }
+    };
+    let result = (|| {
+        let restored = submitted(&invoke_stdout(
+            cli,
+            directory,
+            &second,
+            "file-run",
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--detach",
+                "--json",
+                "--wall-time",
+                "30m",
+            ],
+        )?)?
+        .metadata
+        .id;
+        passed(
+            cli,
+            directory,
+            &second,
+            &Session::new(&second)?,
+            "file-run",
+            &restored,
+        )?;
+        let evidence = oracle_line(
+            cli,
+            directory,
+            &second,
+            "file-run-evidence",
+            restored.as_str(),
+            "CONTINUATION ",
+        )?;
+        if evidence != expected {
+            return Err(format!(
+                "{restored} from the file differs from source {id}: {evidence} != {expected}"
+            ));
+        }
+        Ok(())
+    })();
+    drop(server);
+    result.map_err(|error| {
+        let retained = empty.keep();
+        format!(
+            "{error}\nretained empty server state: {}",
+            retained.display()
+        )
+    })
 }
 
 /// Run a disk workload (durability.yaml, two-crash.yaml) under the torn-write

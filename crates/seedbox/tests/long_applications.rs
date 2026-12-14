@@ -66,6 +66,7 @@ derived! {
     checkpoint_tcp_branches => checkpoint_branches("checkpoint-tcp"),
     checkpoint_throttle_branches => checkpoint_branches("checkpoint-throttle"),
     checkpoint_waits_branches => checkpoint_branches("checkpoint-waits"),
+    checkpoint_tcp_file_on_empty_server => checkpoint_file_on_empty_server("checkpoint-tcp"),
     durability_torn_writes => torn_writes("durability"),
     two_crash_torn_writes => torn_writes("two-crash"),
     stale_ack_crash_while_stop_held => crashed_pending_stop("stale-ack"),
