@@ -1620,7 +1620,7 @@ pub(crate) fn serve() -> Result<()> {
                     let saved = read_snapshot(&path, &inputs)?;
                     restore_machine(images, &inputs, saved)?
                 } else {
-                    let mut vm = Machine::<Native>::boot_loaded(
+                    let (mut vm, _) = Machine::<Native>::boot_loaded(
                         images,
                         seed,
                         &inputs.command_line,
