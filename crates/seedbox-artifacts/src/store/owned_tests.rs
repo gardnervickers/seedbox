@@ -122,3 +122,37 @@ fn a_lookup_across_a_promotion_finds_the_object() {
         ]
     );
 }
+
+/// An attempt input links an owned object from where it was found: no
+/// promotion can move it between the choice and the link, and the input is
+/// the object.
+#[test]
+fn an_owned_object_is_linked_as_an_input_where_it_was_found() {
+    let root = tempfile::tempdir().unwrap();
+    let store =
+        ContentStore::new(root.path().join("cache")).with_owned_objects(root.path().join("owned"));
+    let digest = store.put_reader_owned(&b"owned input"[..]).unwrap();
+    let owned = store.owned.clone().unwrap();
+    let held = Rc::new(Cell::new(false));
+    let seen = held.clone();
+    let checked = owned.clone();
+    set_hook(move |at| {
+        assert_eq!(at, Hook::Sourced);
+        seen.set(matches!(
+            checked.lock.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+    });
+    let inputs = root.path().join("inputs");
+    let input = store.materialize_input(&digest, &inputs);
+    HOOK.with(|slot| slot.borrow_mut().take());
+    let input = input.unwrap();
+    assert!(held.get());
+    let linked = fs::metadata(&input).unwrap();
+    let object = fs::metadata(owned.path(&digest)).unwrap();
+    assert_eq!((linked.dev(), linked.ino()), (object.dev(), object.ino()));
+    // Promoted while linked, the object keeps its trust when the input goes.
+    store.promote_owned().unwrap();
+    store.remove_inputs(&inputs).unwrap();
+    assert!(store.lock().contains_key(&digest));
+}

@@ -930,8 +930,13 @@ impl ContentStore {
         self.verify(digest)?;
         let path = directory.join(digest.hex());
         fs::create_dir_all(directory)?;
-        let source = self.object_path(digest);
         {
+            // An owned object stays where it is found until it is linked: a
+            // promotion moves it into the cache under this lock.
+            let _owned = self.owned_lock();
+            let source = self.object_path(digest);
+            #[cfg(test)]
+            hook(Hook::Sourced);
             // Held from the stamp check until the new stamp is recorded, so
             // concurrent links do not see each other's ctime change as a write.
             let mut verified = self.lock();
@@ -978,6 +983,9 @@ impl ContentStore {
             else {
                 continue;
             };
+            // As in `materialize_input`: the object stays put while its
+            // stamp is read again.
+            let _owned = self.owned_lock();
             let mut verified = self.lock();
             let Some(stamp) = verified.get(&digest).cloned() else {
                 continue;
@@ -1196,6 +1204,8 @@ enum Hook {
     Promoted,
     /// `copy_to` saw only a ctime change and is about to wait for promotions.
     Rechecking,
+    /// `materialize_input` has chosen the file it links.
+    Sourced,
 }
 
 #[cfg(test)]
