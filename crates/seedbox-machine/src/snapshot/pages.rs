@@ -99,10 +99,20 @@ impl Runs {
         let mut digest = Sha256::new();
         digest.update(count.to_le_bytes());
         let mut previous = None;
+        // Runs are read a block at a time: a restore reads the list from an
+        // unbuffered file section.
+        let mut block = vec![0u8; RUN_BYTES as usize * 4096];
+        let (mut at, mut end, mut left) = (0, 0, count);
         for _ in 0..count {
-            let mut run = [0u8; RUN_BYTES as usize];
-            exact(input, &mut run)?;
-            digest.update(run);
+            if at == end {
+                end = (left.min(4096) * RUN_BYTES) as usize;
+                exact(input, &mut block[..end])?;
+                digest.update(&block[..end]);
+                left -= end as u64 / RUN_BYTES;
+                at = 0;
+            }
+            let run = &block[at..at + RUN_BYTES as usize];
+            at += RUN_BYTES as usize;
             let kind = match run[0] {
                 ZERO => Kind::Zero,
                 REPEAT => Kind::Repeat,
