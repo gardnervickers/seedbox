@@ -25,7 +25,10 @@ fn single_archive(
     }
     let nodes = filesystem(&application.filesystem.bytes)?;
     let recipe = recipe(&application.launch, prefix)?;
-    let mut archive = Newc::default();
+    let mut archive = Newc::new(
+        bootstrap.base_initramfs.len().next_multiple_of(4),
+        ALIGNED_FILE_BYTES,
+    );
     for name in [b"dev".as_slice(), b"proc", b"sys", b"seedbox"] {
         archive.owned(name, 0o40755, &[])?;
     }
@@ -450,7 +453,8 @@ fn segments_are_aligned_whole_archives_whose_links_stay_inside() {
     .unwrap();
     let mut names = BTreeSet::new();
     for part in segments.parts() {
-        assert!(part.len().is_multiple_of(4));
+        // Whole pages, so the next segment starts on a page of the archive.
+        assert!(part.len().is_multiple_of(SEGMENT_ALIGN));
         assert!(part.starts_with(b"070701"));
         let trailer = b"TRAILER!!!";
         let end = part.len() - part.iter().rev().take_while(|b| **b == 0).count();
@@ -535,4 +539,48 @@ fn machines_of_one_view_and_runtime_share_the_image_segment() {
     .unwrap();
     assert_eq!(unformatted.image, first.image);
     assert_ne!(unformatted.runtime, first.runtime);
+}
+
+#[test]
+fn every_segment_is_whole_pages_and_large_files_start_on_a_page_of_the_archive() {
+    // An opaque base of 22 bytes starts the machine segment's own entries at
+    // offset 24; the segment still ends on a segment boundary.
+    let large = vec![7u8; ALIGNED_FILE_BYTES];
+    let view = tar_of(&[("big", tar::EntryType::Regular, 0o644, &large, None)]);
+    for base in [vec![], b"opaque backend archive".to_vec()] {
+        let start = base.len().next_multiple_of(4);
+        let segments = boot_runtime_configured(
+            &PreparedApplication {
+                filesystem: view.clone(),
+                ..application()
+            },
+            &runtime_with(&[(
+                "seedbox/progress/lib/big",
+                tar::EntryType::Regular,
+                0o644,
+                &large,
+                None,
+            )]),
+            &drrun("32"),
+            &bootstrap(base),
+            &environment("db"),
+            None,
+        )
+        .unwrap();
+        let mut at = 0;
+        let mut aligned = vec![];
+        for part in segments.parts() {
+            assert!(part.len().is_multiple_of(SEGMENT_ALIGN));
+            assert!(at % SEGMENT_ALIGN == 0);
+            at += part.len();
+        }
+        let bytes = segments.concat();
+        for entry in crate::test_support::boot_archive::entries(&bytes[start..]) {
+            if entry.mode() & 0o170000 == 0o100000 && entry.size() >= ALIGNED_FILE_BYTES {
+                assert_eq!((start + entry.data) % ARCHIVE_PAGE, 0, "{entry:?}");
+                aligned.push(String::from_utf8(entry.name).unwrap());
+            }
+        }
+        assert_eq!(aligned, ["seedbox/progress/lib/big", "rootfs/big"]);
+    }
 }

@@ -82,7 +82,7 @@
 + * Each kick runs synchronously in the vCPU thread at the guest's MMIO write
 + * (Seedbox sets virtio-mmio.ioeventfd=off): every available request executes
 + * in ring order and completes before the instruction retires. Request
-+ * semantics, overlays and their SBXSTOR1 encoding belong to the shared Rust
++ * semantics, overlays and their SBXSTOR2 encoding belong to the shared Rust
 + * store; this file only moves descriptors, used entries and interrupts. A
 + * malformed request or ring, including a buffer outside guest RAM, stops
 + * bounded execution with an error, after the requests completed before it. Migration carries the overlays, never the
@@ -457,7 +457,7 @@
 +# @seedbox-disk-export:
 +#
 +# Write the Seedbox block device's durable and unflushed overlays, in
-+# the private SBXSTOR1 encoding, to a new file.  The machine must be
++# the private SBXSTOR2 encoding, to a new file.  The machine must be
 +# stopped; exporting never flushes or changes the disk.
 +#
 +# @path: Destination file; it is replaced.

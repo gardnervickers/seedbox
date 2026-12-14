@@ -522,12 +522,60 @@ fn recipe(launch: &Launch, prefix: &[String]) -> Result<Vec<u8>, DefinitionError
     text(&mut out, &launch.user)?;
     Ok(out)
 }
-#[derive(Default)]
+/// A regular file of at least this many bytes has its data at a page offset of
+/// the boot archive, so a guest kernel can take the archive's pages as the
+/// file's pages instead of copying them. Files this size and larger hold over
+/// 90 % of an image's bytes; below it the padding outweighs the copy it saves.
+const ALIGNED_FILE_BYTES: usize = 16 * 1024;
+/// The guest page the data is aligned to (4 KiB on every guest kernel).
+const ARCHIVE_PAGE: usize = 4096;
+/// Linux's PATH_MAX: the kernel skips an entry whose name, with its NUL, is
+/// longer, so padding never takes a name past it.
+const NEWC_NAME_LIMIT: usize = 4096;
+/// Every boot segment is a whole number of these, padded with NULs after its
+/// trailer, so each segment starts on a page of the archive and of guest RAM:
+/// 16 KiB is the host page of Apple Silicon, so a worker can map each stored
+/// segment at its place. Linux and the engine's reader skip NULs between
+/// newc archives.
+pub const SEGMENT_ALIGN: usize = 16 * 1024;
 struct Newc {
     output: Vec<u8>,
     next: u32,
+    /// Where `output` starts in the boot archive: alignment is relative to
+    /// the archive, and so to guest RAM, where the archive starts on a page.
+    start: usize,
+    /// Smallest regular file whose data is page-aligned.
+    aligned_from: usize,
 }
 impl Newc {
+    /// An empty archive that starts `start` bytes into the boot archive.
+    fn new(start: usize, aligned_from: usize) -> Self {
+        Self {
+            output: Vec::new(),
+            next: 0,
+            start,
+            aligned_from,
+        }
+    }
+    /// The name field for an entry, NUL-terminated. A regular file of at least
+    /// `aligned_from` bytes gets more NULs, up to where its data starts on a
+    /// page of the archive. Linux reads the name as a C string (it takes the
+    /// field's length only to find the data and requires its last byte to be
+    /// NUL), so the path is unchanged; a name that would pass `NEWC_NAME_LIMIT`
+    /// stays as it is and its file unaligned.
+    fn name_field(&self, name: &[u8], mode: u32, size: usize) -> usize {
+        let plain = name.len() + 1;
+        if size < self.aligned_from || mode & 0o170000 != 0o100000 {
+            return plain;
+        }
+        let end = self.start + self.output.len() + 110 + plain;
+        let padded = plain + (ARCHIVE_PAGE - end % ARCHIVE_PAGE) % ARCHIVE_PAGE;
+        if padded <= NEWC_NAME_LIMIT {
+            padded
+        } else {
+            plain
+        }
+    }
     fn inode(&mut self) -> Result<u32, DefinitionError> {
         self.next = self
             .next
@@ -544,22 +592,34 @@ impl Newc {
         data: &[u8],
     ) -> Result<(), DefinitionError> {
         let size = narrow(data.len() as u64, "newc file")?;
-        let namesize = narrow(name.len() as u64 + 1, "newc name")?;
+        let field = self.name_field(name, node.mode, data.len());
+        let namesize = narrow(field as u64, "newc name")?;
         let (major, minor) = match node.kind {
             Kind::Character(a, b) | Kind::Block(a, b) => (a, b),
             _ => (0, 0),
         };
         write!(self.output,"070701{inode:08x}{:08x}{:08x}{:08x}{nlink:08x}{:08x}{size:08x}{:08x}{:08x}{major:08x}{minor:08x}{namesize:08x}{:08x}",node.mode,node.uid,node.gid,node.mtime,0,0,0).map_err(|e|invalid(e.to_string()))?;
         self.output.extend(name);
-        self.output.push(0);
-        while !self.output.len().is_multiple_of(4) {
-            self.output.push(0);
-        }
+        self.output
+            .resize(self.output.len() + field - name.len(), 0);
+        self.pad();
         self.output.extend(data);
-        while !self.output.len().is_multiple_of(4) {
+        self.pad();
+        Ok(())
+    }
+    /// Pad to the archive's next 4-byte boundary.
+    fn pad(&mut self) {
+        while !(self.start + self.output.len()).is_multiple_of(4) {
             self.output.push(0);
         }
-        Ok(())
+    }
+    /// End the segment: its trailer, then NULs to the next [`SEGMENT_ALIGN`]
+    /// boundary of the boot archive.
+    fn finish(mut self) -> Result<Vec<u8>, DefinitionError> {
+        self.owned(b"TRAILER!!!", 0, &[])?;
+        let end = (self.start + self.output.len()).next_multiple_of(SEGMENT_ALIGN);
+        self.output.resize(end - self.start, 0);
+        Ok(self.output)
     }
     fn owned(&mut self, name: &[u8], mode: u32, data: &[u8]) -> Result<(), DefinitionError> {
         let inode = self.inode()?;
@@ -579,10 +639,14 @@ impl Newc {
     }
 }
 /// A boot archive as ordered newc segments. Linux unpacks concatenated newc
-/// archives in order: each starts 4-byte aligned and ends with its own
-/// trailer, which also ends its hard-link table. [`Self::concat`] is
-/// therefore the initramfs a machine boots. Each segment is a whole archive,
-/// no hard link crosses two, and each names the directories its entries need.
+/// archives in order: each ends with its own trailer, which also ends its
+/// hard-link table, and NULs up to a [`SEGMENT_ALIGN`] boundary, which the
+/// unpacker skips. [`Self::concat`] is therefore the initramfs a machine
+/// boots, and every segment starts on a page of it. Each segment is a whole
+/// archive, no hard link crosses two, and each names the directories its
+/// entries need. Large files are page-aligned within the boot archive
+/// ([`ALIGNED_FILE_BYTES`]), counted from the segment's start, which is a
+/// page of the archive.
 // Split by what each part depends on, so machines of one image and engine
 // share the image segment byte for byte, and those that also need the same
 // formatter share the runtime segment. Sharing is by identical bytes only:
@@ -622,7 +686,16 @@ pub fn boot_archive(
     application: &PreparedApplication,
     bootstrap: &GuestBootstrap,
 ) -> Result<Vec<u8>, DefinitionError> {
-    package(application, bootstrap, &[], None, None, None).map(|segments| segments.concat())
+    package(
+        application,
+        bootstrap,
+        &[],
+        None,
+        None,
+        None,
+        ALIGNED_FILE_BYTES,
+    )
+    .map(|segments| segments.concat())
 }
 /// Owned workload/runtime tree and execution prefix derived for boot packaging.
 /// The original prepared application remains independent and reusable. The
@@ -646,6 +719,7 @@ pub fn boot_derived(
         None,
         None,
         None,
+        ALIGNED_FILE_BYTES,
     )
     .map(|segments| segments.concat())
 }
@@ -669,6 +743,7 @@ pub fn boot_archive_configured(
         Some(environment),
         formatter,
         None,
+        ALIGNED_FILE_BYTES,
     )
 }
 /// Package a derived runtime and explicit setup, without mutating either.
@@ -691,6 +766,7 @@ pub fn boot_derived_configured(
         Some(environment),
         formatter,
         None,
+        ALIGNED_FILE_BYTES,
     )
 }
 /// Package a workload, a separately supplied runtime tree and explicit setup.
@@ -722,6 +798,7 @@ pub fn boot_runtime_configured(
         Some(environment),
         formatter,
         Some(runtime),
+        ALIGNED_FILE_BYTES,
     )
 }
 const PROTECTED: &[u8] = b"seedbox/progress";
@@ -806,6 +883,7 @@ fn package(
     environment: Option<&GuestEnvironment>,
     formatter: Option<&[u8]>,
     runtime: Option<&FilesystemArchive>,
+    aligned_from: usize,
 ) -> Result<BootSegments, DefinitionError> {
     let setup = environment
         .map(|e| environment::recipe(e, prefix))
@@ -857,7 +935,7 @@ fn package(
     }
     let recipe = recipe(&application.launch, prefix)?;
     Ok(BootSegments {
-        machine: machine_segment(bootstrap, &recipe, setup.as_deref())?,
+        machine: machine_segment(bootstrap, &recipe, setup.as_deref(), aligned_from)?,
         runtime: runtime_segment(
             &bootstrap.init,
             formatter,
@@ -866,14 +944,14 @@ fn package(
                 (None, true) => Some(&nodes),
                 (None, false) => None,
             },
+            aligned_from,
         )?,
         image: {
-            let mut archive = Newc::default();
+            let mut archive = Newc::new(0, aligned_from);
             tree(&mut archive, &nodes, |name| {
                 (!protected_runtime || !protected(name)).then(|| rootfs(name))
             })?;
-            archive.owned(b"TRAILER!!!", 0, &[])?;
-            archive.output
+            archive.finish()?
         },
     })
 }
@@ -895,8 +973,11 @@ fn machine_segment(
     bootstrap: &GuestBootstrap,
     recipe: &[u8],
     setup: Option<&[u8]>,
+    aligned_from: usize,
 ) -> Result<Vec<u8>, DefinitionError> {
-    let mut archive = Newc::default();
+    let mut out = bootstrap.base_initramfs.clone();
+    out.resize(out.len().next_multiple_of(4), 0);
+    let mut archive = Newc::new(out.len(), aligned_from);
     for name in [b"dev".as_slice(), b"proc", b"sys", b"seedbox"] {
         archive.owned(name, 0o40755, &[])?;
     }
@@ -925,20 +1006,18 @@ fn machine_segment(
     let mut clock = b"SBXCLK1\0".to_vec();
     clock.extend(bootstrap.epoch_seconds.to_le_bytes());
     archive.owned(b"seedbox/clock.bin", 0o100400, &clock)?;
-    archive.owned(b"TRAILER!!!", 0, &[])?;
-    let mut out = bootstrap.base_initramfs.clone();
-    while !out.len().is_multiple_of(4) {
-        out.push(0);
-    }
-    out.extend(archive.output);
+    out.extend(archive.finish()?);
     Ok(out)
 }
 fn runtime_segment(
     init: &[u8],
     formatter: Option<&[u8]>,
     protected_tree: Option<&BTreeMap<Vec<u8>, Node>>,
+    aligned_from: usize,
 ) -> Result<Vec<u8>, DefinitionError> {
-    let mut archive = Newc::default();
+    // Starts on a segment boundary, so alignment within it is alignment in
+    // the boot archive.
+    let mut archive = Newc::new(0, aligned_from);
     // The machine segment made /seedbox already; naming it again when this
     // segment puts files beneath it keeps the segment whole. Linux keeps an
     // existing directory and applies the entry's (identical) owner and mode.
@@ -954,8 +1033,7 @@ fn runtime_segment(
             protected(name).then(|| name.to_vec())
         })?;
     }
-    archive.owned(b"TRAILER!!!", 0, &[])?;
-    Ok(archive.output)
+    archive.finish()
 }
 /// Derive a complete runtime tree and argv wrapper in a protected namespace.
 /// The caller supplies every runtime file (loader/libraries/client), not just a
