@@ -52,8 +52,10 @@ We do not need to support every possible application. If someone intentionally t
   simulation-ID dependency. Oracle observations are not replay override inputs.
   Host execution limits are request options, not definition fields; see
   `crates/seedbox-spec/src/project.rs` and its sibling `definition.rs`.
-- The catalogue/scratch are session-scoped; never reload old catalogues or delete
-  unrelated offline data. Imports are non-idempotent; do not retry uncertain uploads.
+- The catalogue/scratch are session-scoped (the engine copy in `cache/executables`
+  is cache, kept across sessions and pruned at server start); never reload old
+  catalogues or delete unrelated offline data. Imports are non-idempotent; do not
+  retry uncertain uploads.
 
 ## Tests and CLI
 
