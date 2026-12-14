@@ -92,8 +92,12 @@
               init = "${guest}/bin/init";
               # Avoid a second, smaller tmpfs quota during initramfs unpacking;
               # the VM's configured physical RAM remains the memory limit.
+              # ARM: virtio-net without TX NAPI asks for no used-buffer
+              # interrupt after a transmit. The device completes frames inside
+              # the kick, and every interrupt it then raised cost two more
+              # trapped MMIO accesses (status, acknowledge).
               commandLine = if arm
-                then "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init rootfstype=ramfs nokaslr nosmp maxcpus=1 random.trust_cpu=off random.trust_bootloader=on mitigations=off panic=-1 loglevel=4"
+                then "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init rootfstype=ramfs nokaslr nosmp maxcpus=1 random.trust_cpu=off random.trust_bootloader=on mitigations=off panic=-1 loglevel=4 virtio_net.napi_tx=0"
                 else "console=ttyS0 rdinit=/init rootfstype=ramfs random.trust_cpu=off random.trust_bootloader=on panic=-1 loglevel=4";
             };
             testFixtures = import ./crates/seedbox-machine/pv-test-fixtures.nix { inherit pkgs guest; };

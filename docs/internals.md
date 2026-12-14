@@ -159,6 +159,15 @@ last change is two seconds older than the hash: every change sets ctime to the c
 time, which ordinary writes and timestamp calls cannot set back
 ([settled files](../crates/seedbox-driver-execution/src/settled.rs)).
 
+## Page-aligned boot archive files
+
+The boot archive [renderer](../crates/seedbox-machine/src/application.rs) starts the data of each regular
+file of 16 KiB or more on a 4 KiB page of the archive, by padding the entry's name with NULs. Linux reads a
+name as a C string and skips an entry whose name field is longer than PATH_MAX, so a file whose padding would
+not fit stays unaligned. Tree, entry order and inode numbers are the unaligned archive's, and any newc reader
+unpacks it; Seedbox's readers take a name up to its first NUL ([engine](../crates/seedbox-driver-execution/src/driver_world/boot.rs)).
+The archive starts on a page of guest RAM, so such a file's whole pages lie on guest pages.
+
 ## PV round execution
 
 Every machine runs on the thread that steps the Driver. A TCG world runs its
@@ -480,6 +489,13 @@ Unchanged bundles reuse `build/assets`; changed bundles retain the previous gene
 for concurrent builds. With all Cargo builds stopped, `cargo xtask clean-assets`
 removes old generations while keeping the current bundle. Built executables embed
 their own assets. See [xtask](../crates/xtask/src/main.rs).
+
+Rebuilding the same commit gives the same bundle bytes, so equal commits run equal
+trajectories. The Mac builder runs Nix without a sandbox, in a random build directory
+under a random container hostname. So the kernel recipes pin the kernel's builder user,
+host and date, C builds map the build directory to the sandbox's `/build`, and the guest
+helpers drop zig's libc debug information, which records that directory. The runtime
+archive records only member paths, sizes and executable bits.
 
 ## Whole-run determinism oracles
 
