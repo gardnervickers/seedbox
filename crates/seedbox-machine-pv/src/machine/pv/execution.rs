@@ -57,9 +57,16 @@ impl PVMachine {
             .policy
             .as_ref()
             .is_some_and(|p| p.settings.torn_writes);
-        let disk = match self.disk.as_ref().map(|disk| disk.store.as_ref()) {
+        let stopped = match &mut self.disk {
             None => None,
-            Some(Some(store)) => Some(evidence::disk_digest(store, torn)?),
+            Some(disk) => Some(match disk.stopped()? {
+                Some(store) => Some(evidence::disk_digest(store, torn)?),
+                None => None,
+            }),
+        };
+        let disk = match stopped {
+            None => None,
+            Some(Some(digest)) => Some(digest),
             Some(None) => Some(self.worker_disk_digest(torn)?),
         };
         let result = ExecutionEvidence {
