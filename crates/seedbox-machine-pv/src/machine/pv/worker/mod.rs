@@ -59,6 +59,11 @@ const SYSCALL_COST: usize = 48;
 // kernel's syscall hook reads; zero is off. See docs/faults.md.
 const PREEMPT_PPM: usize = 88;
 const PREEMPT_SEED: usize = 96;
+// The machine's own next wake (timer deadline or disk completion), or MAX. The
+// bound is the earlier of it and the run's end; the ARM guest's EL0 clock fast
+// path yields past only the run's end and leaves a read past the wake to the
+// syscall.
+const WAKE: usize = 104;
 // Bytes 128..192 hold the name of a breakpoint write; the event register at
 // BREAK_EVENT carries its length (guest/kernel/*/seedbox.c).
 const BREAK_NAME: usize = 128;
@@ -171,6 +176,7 @@ impl<B: Backend> Machine<B> {
             boot::RAM_BYTES as u64,
         )
     }
+    #[cfg(test)]
     fn boot_with_memory(
         kernel: &[u8],
         initrd: &[u8],
@@ -180,21 +186,42 @@ impl<B: Backend> Machine<B> {
         network: Option<[u8; 6]>,
         memory_bytes: u64,
     ) -> Result<Self> {
+        Self::boot_loaded(
+            Loaded::new(kernel.to_vec(), initrd, memory_bytes)?,
+            seed,
+            command_line,
+            disk,
+            network,
+        )
+    }
+    /// Boot the images `loaded` placed in RAM with this seed, command line
+    /// and devices: write what depends on them and create the VM.
+    fn boot_loaded(
+        loaded: Loaded,
+        seed: u64,
+        command_line: &str,
+        disk: Option<Store>,
+        network: Option<[u8; 6]>,
+    ) -> Result<Self> {
         boot::arguments(command_line)?;
-        let layout = boot::RamLayout::native(memory_bytes)?;
-        boot::layout_for(&layout, kernel, initrd.len() as u64)?;
-        let mut ram = Memory::ram(layout)?;
-        let page = Rc::new(Memory::new(PAGE_BYTES)?);
-        let entry = arch::load(
-            &mut ram,
+        let Loaded {
             kernel,
-            initrd,
+            mut ram,
+            images,
+            ..
+        } = loaded;
+        let page = Rc::new(Memory::new(PAGE_BYTES)?);
+        let entry = arch::load_boot(
+            &mut ram,
+            &kernel,
+            &images,
             seed,
             command_line,
             disk.is_some(),
             network.is_some(),
         )?;
         page.set_word(BOUND, u64::MAX);
+        page.set_word(WAKE, u64::MAX);
         page.set_word(VERSION, ABI);
         page.set_word(SYSCALL_COST, 1000);
         let ram = Rc::new(ram);
@@ -241,6 +268,7 @@ impl<B: Backend> Machine<B> {
         self.page.set_word(NOW, self.state.now);
         self.page
             .set_word(BOUND, self.wake().map_or(upto, |d| d.min(upto)));
+        self.page.set_word(WAKE, self.wake().unwrap_or(u64::MAX));
         self.page.set_word(VERSION, ABI);
         self.page
             .set_word(IRQ_DEFERRED, self.state.devices.deferred() as u64);
@@ -497,6 +525,7 @@ impl<B: Backend> Machine<B> {
     ) -> Result<Stop> {
         let stop = self.run_until(now, upto, syscall_cost_ns, shutdown, input, frames, breaks)?;
         self.page.set_word(BOUND, self.wake().unwrap_or(u64::MAX));
+        self.page.set_word(WAKE, self.wake().unwrap_or(u64::MAX));
         Ok(stop)
     }
     /// [`Machine::run`] with a timed inbox: each of `timed`, a frame and its
@@ -1049,12 +1078,33 @@ struct Saved {
     data_start: u64,
     overlays: Vec<u8>,
 }
-/// Owned inputs for initial Boot or its staged native restoration.
+/// A machine's kernel and initrd in new guest RAM ([`Request::Load`]): the
+/// part of a boot that draws on none of its seed, command line or devices.
+struct Loaded {
+    memory_bytes: u64,
+    /// The boot step reads the x86 setup header from it.
+    kernel: Vec<u8>,
+    ram: Memory,
+    images: arch::Images,
+}
+impl Loaded {
+    fn new(kernel: Vec<u8>, initrd: &[u8], memory_bytes: u64) -> Result<Self> {
+        let layout = boot::RamLayout::native(memory_bytes)?;
+        boot::layout_for(&layout, &kernel, initrd.len() as u64)?;
+        let mut ram = Memory::ram(layout)?;
+        let images = arch::load_images(&mut ram, &kernel, initrd)?;
+        Ok(Self {
+            memory_bytes,
+            kernel,
+            ram,
+            images,
+        })
+    }
+}
+/// Owned inputs for a Boot of [`Loaded`] images or its native restoration.
 struct BootInputs {
     witness: protocol::BootWitness,
     memory_bytes: u64,
-    kernel: Vec<u8>,
-    initrd: memory::Mapped,
     seed: u64,
     command_line: String,
     /// The disk base with empty overlays.
@@ -1133,11 +1183,12 @@ fn read_snapshot(path: &Path, inputs: &BootInputs) -> Result<Saved> {
     })
 }
 
-/// Restore into an unpublished target, reading mapped segments directly into
-/// native backing. Failure drops the complete temporary VM; it is not resumable.
+/// Restore into an unpublished target booted from `loaded`, reading mapped
+/// segments directly into native backing. Failure drops the complete
+/// temporary VM; it is not resumable.
 // Reading segments straight from the file avoids a multi-GiB intermediate RAM
-// copy and keeps resource/layout validation ahead of native allocation.
-fn restore_machine(inputs: &BootInputs, mut saved: Saved) -> Result<Machine> {
+// copy and keeps resource/layout validation ahead of VM creation.
+fn restore_machine(loaded: Loaded, inputs: &BootInputs, mut saved: Saved) -> Result<Machine> {
     let block = match (saved.capture.block.take(), &inputs.disk) {
         (Some(transport), Some(base)) => {
             let mut store = base.clone();
@@ -1154,14 +1205,12 @@ fn restore_machine(inputs: &BootInputs, mut saved: Saved) -> Result<Machine> {
         (None, None) => None,
         _ => return Err("PV snapshot disk differs from boot disk".into()),
     };
-    let mut vm = Machine::<Native>::boot_with_memory(
-        &inputs.kernel,
-        &inputs.initrd,
+    let mut vm = Machine::<Native>::boot_loaded(
+        loaded,
         inputs.seed,
         &inputs.command_line,
         inputs.disk.clone(),
         inputs.network,
-        inputs.memory_bytes,
     )?;
     saved
         .file
@@ -1196,6 +1245,7 @@ pub(crate) fn serve() -> Result<()> {
         Some(_) => return Err("PV request before transport attach".into()),
     };
     let mut io = std::io::BufReader::new(super::shm::accept(capacity, input, stdout.lock())?);
+    let mut loaded: Option<Loaded> = None;
     let mut machine: Option<Machine> = None;
     while let Some((request, frames)) = super::shm::receive(&mut io, &[], |request, body| {
         let frames = match &request {
@@ -1207,13 +1257,35 @@ pub(crate) fn serve() -> Result<()> {
         let mut writes = None;
         let result: Result<Response> = (|| match request {
             Request::Attach { .. } => Err("PV transport already attached".into()),
-            Request::Boot {
-                witness,
+            Request::Load {
                 memory_bytes,
                 layout_version,
-                restore,
                 kernel,
                 initrd,
+            } => {
+                if loaded.is_some() || machine.is_some() {
+                    return Err("PV repeated load".into());
+                }
+                if layout_version != boot::LAYOUT_VERSION {
+                    return Err("PV boot layout version".into());
+                }
+                boot::RamLayout::native(memory_bytes)?;
+                let kernel = std::fs::read(kernel).map_err(|e| format!("PV kernel read: {e}"))?;
+                // The boot archive is hundreds of MB that only guest RAM needs:
+                // map it, so loading copies it once instead of reading it first.
+                // SAFETY: the archive is written once before the first worker
+                // starts and never again: either into this machine's own
+                // directory, or (booting from a retained archive) as the
+                // attempt's input, a link to the immutable store object or a
+                // copy of it, which nothing writes.
+                let initrd = unsafe { memory::Mapped::open(&initrd) }
+                    .map_err(|e| format!("PV initrd map: {e}"))?;
+                loaded = Some(Loaded::new(kernel, &initrd, memory_bytes)?);
+                Ok(Response::Loaded)
+            }
+            Request::Boot {
+                witness,
+                restore,
                 command_line,
                 seed,
                 now,
@@ -1226,25 +1298,12 @@ pub(crate) fn serve() -> Result<()> {
                 if machine.is_some() {
                     return Err("PV repeated boot".into());
                 }
-                if layout_version != boot::LAYOUT_VERSION {
-                    return Err("PV boot layout version".into());
-                }
-                boot::RamLayout::native(memory_bytes)?;
-                let kernel = std::fs::read(kernel).map_err(|e| format!("PV kernel read: {e}"))?;
-                // The boot archive is hundreds of MB that only guest RAM needs:
-                // map it, so loading copies it once instead of reading it first.
-                // SAFETY: the archive is written once before the first worker
-                // starts and never again: either into this machine's own
-                // directory, or (booting from a retained archive) as the
-                // attempt's private input copy, which nothing writes.
-                let initrd = unsafe { memory::Mapped::open(&initrd) }
-                    .map_err(|e| format!("PV initrd map: {e}"))?;
+                let images = loaded.take().ok_or("PV boot before load")?;
+                let memory_bytes = images.memory_bytes;
                 let (store, base) = disk.as_ref().map(open_disk).transpose()?.unzip();
                 let inputs = BootInputs {
                     witness: (*witness).clone(),
                     memory_bytes,
-                    kernel,
-                    initrd,
                     seed,
                     command_line,
                     disk: base,
@@ -1253,16 +1312,14 @@ pub(crate) fn serve() -> Result<()> {
                 };
                 let vm = if let Some(path) = restore {
                     let saved = read_snapshot(&path, &inputs)?;
-                    restore_machine(&inputs, saved)?
+                    restore_machine(images, &inputs, saved)?
                 } else {
-                    let mut vm = Machine::<Native>::boot_with_memory(
-                        &inputs.kernel,
-                        &inputs.initrd,
+                    let mut vm = Machine::<Native>::boot_loaded(
+                        images,
                         seed,
                         &inputs.command_line,
                         store,
                         network,
-                        memory_bytes,
                     )?;
                     vm.state.witness = witness.initial;
                     vm.state.witness_origin = witness.initial;
