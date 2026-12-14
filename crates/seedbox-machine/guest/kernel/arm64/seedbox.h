@@ -22,4 +22,10 @@ void __efistub_seedbox_fast_yield(void);
 struct timespec64;
 /* kernel/time/timekeeping.c: a clock's syscall value for a claimed PV cycle. */
 bool __efistub_seedbox_fast_timespec(int which, u64 cycles, struct timespec64 *ts);
+/* seedbox.c: log a NIC transmit notify of this available index instead of
+ * trapping, if nothing would interrupt or stop the guest at it. */
+bool __efistub_seedbox_log_transmit(u16 avail);
+struct virtqueue;
+/* drivers/virtio/virtio_mmio.c: every virtqueue's notify. */
+bool __efistub_seedbox_vm_notify(struct virtqueue *vq);
 #endif
