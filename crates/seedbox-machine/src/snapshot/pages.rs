@@ -1,11 +1,14 @@
 //! Page runs: a memory image cut into 4 KiB units on every architecture.
 //! Each unit is zero, a repeat of the last stored unit, or stored. A run list
-//! is a LE u64 run count, then one `(kind u8, count LE u32)` pair per run;
-//! the stored units follow it, concatenated, in order.
+//! is a LE u64 run count, then one `(kind u8, count LE u32)` pair per run,
+//! then the SHA-256 of the count and runs; the stored units follow it,
+//! concatenated, in order. The digest covers what the zstd frame's checksum
+//! does not: a changed run would otherwise rearrange restored memory.
 //!
-//! A run list is validated whole, against the image's unit count, before any
-//! unit is written.
+//! A run list is validated whole, against the image's unit count and its
+//! digest, before any unit is written.
 use super::{CodecError, Result};
+use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 
 /// Bytes in one unit.
@@ -15,6 +18,8 @@ const REPEAT: u8 = 1;
 const STORED: u8 = 2;
 /// Bytes of one encoded run.
 pub const RUN_BYTES: u64 = 5;
+/// Bytes of a run list without its runs: the count and the digest.
+pub const LIST_BYTES: u64 = 8 + 32;
 
 /// What a run of units holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,42 +59,50 @@ impl Runs {
     }
     /// The encoded run list's length.
     pub fn encoded_len(&self) -> u64 {
-        8 + RUN_BYTES * self.runs.len() as u64
+        LIST_BYTES + RUN_BYTES * self.runs.len() as u64
     }
     pub fn write(&self, out: &mut impl io::Write) -> io::Result<()> {
-        out.write_all(&(self.runs.len() as u64).to_le_bytes())?;
+        let mut digest = Sha256::new();
+        let mut put = |bytes: &[u8]| {
+            digest.update(bytes);
+            out.write_all(bytes)
+        };
+        put(&(self.runs.len() as u64).to_le_bytes())?;
         for &(kind, count) in &self.runs {
-            out.write_all(&[kind.tag()])?;
-            out.write_all(&count.to_le_bytes())?;
+            put(&[kind.tag()])?;
+            put(&count.to_le_bytes())?;
         }
-        Ok(())
+        out.write_all(&digest.finalize())
     }
     /// Read the run count of a list of at most `limit` encoded bytes for
     /// `units` units: no more runs than either allows. The caller charges
     /// the count, as items and storage, before [`Runs::read`] reserves it.
     pub fn count(input: &mut impl Read, limit: u64, units: u64) -> Result<u64> {
-        if limit < 8 {
+        if limit < LIST_BYTES {
             return Err(CodecError::Invalid("page run count"));
         }
         let mut count = [0u8; 8];
         exact(input, &mut count)?;
         let count = u64::from_le_bytes(count);
-        if count > (limit - 8) / RUN_BYTES || count > units {
+        if count > (limit - LIST_BYTES) / RUN_BYTES || count > units {
             return Err(CodecError::Invalid("page run count"));
         }
         Ok(count)
     }
     /// Read the `count` runs after [`Runs::count`], which must cover exactly
-    /// `units` units.
+    /// `units` units, and the list's digest.
     pub fn read(input: &mut impl Read, count: u64, units: u64) -> Result<Self> {
         let mut runs = Runs::default();
         runs.runs
             .try_reserve_exact(count as usize)
             .map_err(|_| CodecError::Limit("allocation failed"))?;
+        let mut digest = Sha256::new();
+        digest.update(count.to_le_bytes());
         let mut previous = None;
         for _ in 0..count {
             let mut run = [0u8; RUN_BYTES as usize];
             exact(input, &mut run)?;
+            digest.update(run);
             let kind = match run[0] {
                 ZERO => Kind::Zero,
                 REPEAT => Kind::Repeat,
@@ -114,6 +127,11 @@ impl Runs {
         }
         if runs.units != units {
             return Err(CodecError::Invalid("page runs do not cover the body"));
+        }
+        let mut expected = [0u8; 32];
+        exact(input, &mut expected)?;
+        if digest.finalize()[..] != expected {
+            return Err(CodecError::Invalid("page run list digest"));
         }
         Ok(runs)
     }

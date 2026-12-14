@@ -121,7 +121,7 @@ fn a_fixed_input_encodes_to_its_checked_in_digest() {
     );
     assert_eq!(
         digest(&Encoded::new(&bytes, Frame::Pages).unwrap()),
-        "d7bd1f3900b7d6c487a12136263913882b80d79c880ada1dd10950ebcbc804c1"
+        "7b74fc26fc9d5f072e36d13e6ae3fe0dd77b2e1ddc5ba05ecbb24e29ed572281"
     );
 }
 

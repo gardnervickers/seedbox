@@ -15,7 +15,7 @@
 //! fixed parameters, with zstd pinned by `Cargo.lock`, so equal snapshots
 //! encode to equal bytes on every host.
 use super::{
-    pages::{Runs, Scanner, RUN_BYTES, UNIT},
+    pages::{Runs, Scanner, LIST_BYTES, RUN_BYTES, UNIT},
     CodecError, Reader, Result, Writer,
 };
 use std::io::{self, Read, Write};
@@ -127,7 +127,7 @@ impl Encoded {
     fn pages(bytes: &[u8]) -> io::Result<Self> {
         // The run list goes in front of the frame once it is known, moved
         // within the same buffer: at most one run per unit.
-        let runs = 8 + RUN_BYTES as usize * (bytes.len() / UNIT);
+        let runs = LIST_BYTES as usize + RUN_BYTES as usize * (bytes.len() / UNIT);
         let window = page_window_log(bytes.len() as u64);
         let mut frame = encoder(Frame::Pages, window, None, bytes.len(), runs)?;
         let mut scanner = Scanner::new();
