@@ -41,6 +41,26 @@ pub const SECTOR: usize = 512;
 /// captures may share them.
 type Sector = Arc<[u8; SECTOR]>;
 
+/// The sector holding `data`. Every all-zero sector is one shared allocation:
+/// a guest that preallocates its files writes zero sectors by the hundred
+/// thousand, and each would otherwise be allocated, copied and freed wherever
+/// a store is written, decoded or dropped.
+fn shared(data: &[u8; SECTOR]) -> Sector {
+    if *data == [0; SECTOR] {
+        ZERO.clone()
+    } else {
+        Arc::new(*data)
+    }
+}
+static ZERO: std::sync::LazyLock<Sector> = std::sync::LazyLock::new(|| Arc::new([0; SECTOR]));
+
+/// Whether `sector` is the shared all-zero sector. A zero sector some other
+/// way is not, so this only ever spares work.
+#[cfg(not(seedbox_disk_abi))]
+fn shared_zero(sector: &Sector) -> bool {
+    Arc::ptr_eq(sector, &ZERO)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The request reaches past the last sector.
@@ -155,8 +175,7 @@ impl Store {
     pub fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
         self.check(sector, data.len())?;
         for (offset, chunk) in data.as_chunks::<SECTOR>().0.iter().enumerate() {
-            self.unflushed
-                .insert(sector + offset as u64, Arc::new(*chunk));
+            self.unflushed.insert(sector + offset as u64, shared(chunk));
         }
         Ok(())
     }
@@ -177,18 +196,25 @@ impl Store {
     /// also permit stopped disk evidence without hashing a snapshot encoding.
     // Boot-end loss needs this ordered selection: cloning and reading alone
     // cannot observe an unflushed overwrite equal to durable bytes.
-    pub fn crashed_keeping(&self, mut survives: impl FnMut(u64, &[u8]) -> bool) -> (Self, u64) {
+    pub fn crashed_keeping(&self, survives: impl FnMut(u64, &[u8]) -> bool) -> (Self, u64) {
         let mut next = self.clone();
-        next.unflushed.clear();
+        let lost = next.crash_keeping(survives);
+        (next, lost)
+    }
+
+    /// [`Store::crashed_keeping`] on this store itself, returning how many
+    /// unflushed sectors were lost. A store that is discarded afterwards
+    /// need not be copied to lose its unflushed writes.
+    pub fn crash_keeping(&mut self, mut survives: impl FnMut(u64, &[u8]) -> bool) -> u64 {
         let mut lost = 0;
-        for (&sector, bytes) in &self.unflushed {
+        for (sector, bytes) in std::mem::take(&mut self.unflushed) {
             if survives(sector, &bytes[..]) {
-                next.durable.insert(sector, bytes.clone());
+                self.durable.insert(sector, bytes);
             } else {
                 lost += 1;
             }
         }
-        (next, lost)
+        lost
     }
 
     /// Drop every unflushed write; durable data and the base are kept.
