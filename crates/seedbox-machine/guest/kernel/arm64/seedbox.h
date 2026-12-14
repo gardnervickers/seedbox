@@ -11,4 +11,15 @@ struct pt_regs;
 void seedbox_syscall_progress(struct pt_regs *regs, unsigned int scno);
 /* The current tick interrupted a progress charge: user time. */
 bool seedbox_user_tick(void);
+/* &page->exclusive_epoch, published at clock setup (seedbox.c). */
+extern u64 *seedbox_exclusive_epoch;
+/* EL0 clock fast path (seedbox_vector.S, seedbox_fast.c): zero when handled.
+ * Its symbols carry the __efistub_ prefix, which scripts/mksysmap drops, so
+ * kallsyms and every existing kernel address stay as they are. */
+int __efistub_seedbox_fast_syscall(u64 a0, u64 a1, u64 nr);
+/* seedbox.c: a masked yield at the run's bound, as seedbox_read makes one. */
+void __efistub_seedbox_fast_yield(void);
+struct timespec64;
+/* kernel/time/timekeeping.c: a clock's syscall value for a claimed PV cycle. */
+bool __efistub_seedbox_fast_timespec(int which, u64 cycles, struct timespec64 *ts);
 #endif
