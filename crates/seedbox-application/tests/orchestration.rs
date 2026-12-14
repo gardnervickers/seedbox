@@ -1012,6 +1012,51 @@ fn oversized_logs_are_explicitly_omitted_from_store_and_preserved_in_attempt() {
 }
 
 #[test]
+fn checkpoint_bodies_are_not_retained_or_listed_as_logs() {
+    let mut fixture = Fixture::new();
+    fixture.backend.extra_logs = BTreeMap::from([
+        ("machines/checkpoint-saved.json".into(), b"{}".to_vec()),
+        (
+            "machines/checkpoint-saved-bodies-x/machine-0.bin".into(),
+            vec![0; 40],
+        ),
+        // Only directories directly under `machines` are bodies: the manifest
+        // of a checkpoint whose ID contains `-bodies-`, and the same name
+        // anywhere else in the output, are logs.
+        (
+            "machines/checkpoint-save-bodies-now.json".into(),
+            b"{}".to_vec(),
+        ),
+        (
+            "machines/spawn/checkpoint-a-bodies-b/log".into(),
+            b"spawn".to_vec(),
+        ),
+        ("checkpoint-a-bodies-b/log".into(), b"top".to_vec()),
+    ]);
+    let run = fixture.run();
+    assert_eq!(run.record.outcome, Outcome::Pass);
+    for log in [
+        "machines/checkpoint-saved.json",
+        "machines/checkpoint-save-bodies-now.json",
+        "machines/spawn/checkpoint-a-bodies-b/log",
+        "checkpoint-a-bodies-b/log",
+    ] {
+        assert!(run.record.logs.contains_key(log), "{log}");
+    }
+    assert!(!run
+        .record
+        .logs
+        .keys()
+        .chain(run.record.omitted_logs.keys())
+        .any(|name| name.contains("checkpoint-saved-bodies-")));
+    // A fetch removes them from the attempt; until then they are there.
+    assert!(run
+        .directory
+        .join("output/machines/checkpoint-saved-bodies-x/machine-0.bin")
+        .is_file());
+}
+
+#[test]
 fn early_termination_preserves_reason_and_specific_fault_error() {
     let mut fixture = Fixture::new();
     for (reason, outcome) in [
@@ -1278,6 +1323,42 @@ fn runs_with_an_executables_directory_share_one_engine_path() {
     }
     let engine = executables.join(inputs.executable().unwrap().hex());
     assert_eq!(backend.1.into_inner().unwrap(), [engine.clone(), engine]);
+}
+
+#[test]
+fn guest_inputs_are_links_to_their_objects_until_removed() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let run = fixture
+        .orchestrator
+        .run(
+            &fixture.simulation,
+            RunOptions::default(),
+            &fixture.preparer,
+            &fixture.backend,
+        )
+        .unwrap();
+    assert_eq!(run.record.outcome, Outcome::Pass);
+    let kernel = &fixture.preparer.inputs.auxiliary["fixture/kernel"];
+    let input = run.directory.join("inputs").join(kernel.hex());
+    let object = fixture
+        .directory
+        .path()
+        .join("store/sha256")
+        .join(kernel.hex());
+    let inode = |path: &std::path::Path| fs::metadata(path).unwrap().ino();
+    assert_eq!(inode(&input), inode(&object), "one file, one page cache");
+    let runs = run.directory.parent().unwrap();
+    // A store that has not hashed the object leaves the link to the caller's
+    // removal of the attempt; one that has removes it.
+    let store = ContentStore::new(fixture.directory.path().join("store"));
+    Orchestrator::remove_inputs(&store, runs).unwrap();
+    assert!(input.exists());
+    store.verify(kernel).unwrap();
+    Orchestrator::remove_inputs(&store, runs).unwrap();
+    assert!(!input.exists());
+    assert_eq!(fs::metadata(&object).unwrap().nlink(), 1);
+    Orchestrator::remove_inputs(&store, &runs.join("missing")).unwrap();
 }
 
 #[test]

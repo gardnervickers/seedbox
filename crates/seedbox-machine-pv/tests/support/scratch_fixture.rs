@@ -1,6 +1,7 @@
 //! Host-only process fixture for named PV boot/capture/restore files. No native VM.
 //! An explicit flag is mandatory; Cargo bin-target invocations are benign.
 mod policy_fixture;
+use seedbox_machine::machine::disk::Store;
 use seedbox_machine_pv::test_support::worker_entry::FixtureTransport;
 use serde_json::{json, Value};
 use std::{
@@ -47,27 +48,33 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         seedbox_machine_pv::test_support::worker_entry::accept_transport(capacity, input, output)?;
     let mut root = None::<PathBuf>;
     let mut overlays = Vec::new();
+    let mut disk = None::<(Option<PathBuf>, u64)>;
     let mut now = 0;
     let mut policy = Value::Null;
     let mut memory = 0;
+    let mut layout = Value::Null;
     let mut native_chain = Value::Null;
     while let Some(command) = receive(&mut io)? {
         log(&record, json!({"kind":"command", "command":command}))?;
-        let response = if let Some(boot) = command.get("Boot") {
-            native_chain = boot["witness"]["initial"].clone();
-            let kernel = PathBuf::from(boot["kernel"].as_str().unwrap());
-            let directory = kernel.parent().unwrap().to_owned();
+        let response = if let Some(load) = command.get("Load") {
+            let kernel = PathBuf::from(load["kernel"].as_str().unwrap());
             assert!(fs::read(&kernel)?.len() >= 64);
-            assert!(!fs::read(boot["initrd"].as_str().unwrap())?.is_empty());
-            if let Some(disk) = boot.get("disk").filter(|v| !v.is_null()) {
-                if let Some(base) = disk["base"].as_str() {
+            assert!(!fs::read(load["initrd"].as_str().unwrap())?.is_empty());
+            root = Some(kernel.parent().unwrap().to_owned());
+            memory = load["memory_bytes"].as_u64().unwrap();
+            layout = load["layout_version"].clone();
+            json!("Loaded")
+        } else if let Some(boot) = command.get("Boot") {
+            native_chain = boot["witness"]["initial"].clone();
+            let directory = root.clone().expect("PV fixture boot before load");
+            if let Some(boot_disk) = boot.get("disk").filter(|v| !v.is_null()) {
+                let sectors = boot_disk["sectors"].as_u64().unwrap();
+                if let Some(base) = boot_disk["base"].as_str() {
                     assert!(Path::new(base).starts_with(&directory));
-                    assert_eq!(
-                        fs::metadata(base)?.len(),
-                        disk["sectors"].as_u64().unwrap() * 512
-                    );
+                    assert_eq!(fs::metadata(base)?.len(), sectors * 512);
                 }
-                overlays = match disk["overlay"].as_str() {
+                disk = Some((boot_disk["base"].as_str().map(PathBuf::from), sectors));
+                overlays = match boot_disk["overlay"].as_str() {
                     Some(path) => {
                         assert!(Path::new(path).starts_with(&directory));
                         fs::read(path)?
@@ -81,14 +88,12 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
                 assert_eq!(saved["fixture"], "pv-scratch-NOT-native");
                 overlays = serde_json::from_value(saved["overlays"].clone())?;
             }
-            root = Some(directory);
             policy = boot.get("policy").cloned().unwrap_or(Value::Null);
-            memory = boot["memory_bytes"].as_u64().unwrap();
             now = boot["now"].as_u64().unwrap();
             if mode == "boot-error" {
                 json!({"Error":"scratch fixture boot error"})
             } else {
-                let mut response = json!({"Ready":{"witness":boot["witness"],"memory_bytes":boot["memory_bytes"],"layout_version":boot["layout_version"]}});
+                let mut response = json!({"Ready":{"witness":boot["witness"],"memory_bytes":memory,"layout_version":layout}});
                 if !policy.is_null() {
                     response["Ready"]["policy"] = policy.clone();
                 }
@@ -147,6 +152,26 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 json!("Exported")
             }
+        } else if let Some(request) = command.get("DiskDigest") {
+            // The digest a real worker computes: its base with the overlays.
+            let (base, sectors) = disk
+                .as_ref()
+                .expect("PV fixture disk digest without a disk");
+            let mut store = match base {
+                Some(path) => Store::from_image(fs::read(path)?),
+                None => Store::zeroed(*sectors),
+            }
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+            if !overlays.is_empty() {
+                store
+                    .replace_overlays(&overlays)
+                    .map_err(|e| io::Error::other(format!("{e:?}")))?;
+            }
+            let torn = request["torn"].as_bool().unwrap();
+            let digest = store
+                .state_digest(torn)
+                .map_err(|e| io::Error::other(format!("{e:?}")))?;
+            json!({ "DiskDigest": digest })
         } else {
             panic!("unexpected PV fixture command {command}");
         };

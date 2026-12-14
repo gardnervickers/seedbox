@@ -67,10 +67,62 @@ fn drive(
         Err(TryLockError::WouldBlock) => return Ok(()),
         Err(TryLockError::Poisoned(_)) => return Err(Error::StorageFailed),
     };
-    if worker.is_retired() {
-        return Ok(());
+    drive_locked(manager, id, &mut worker, |worker| {
+        drive_worker(manager, id, request, worker)
+    })
+}
+
+/// How long one playback request keeps reading a worker that has not
+/// answered. Each read is one bounded transport attempt; a healthy worker's
+/// first reply can land just after one, and a client makes one request.
+const INSPECTION_WINDOW: Duration = Duration::from_secs(5);
+
+/// Sample a running simulation's worker now, waiting for its gate. The
+/// periodic driver samples each worker at most every 250 ms, so a run that
+/// has just started executing can have no playback observation yet; a
+/// playback request reads the worker instead of refusing. A read that times
+/// out is retried, with the same wire request, until the window closes; the
+/// gate is released between attempts so pending mutations keep their turn.
+pub(crate) fn inspect_now(manager: &Manager, id: &SimulationId) -> Result<(), Error> {
+    let started = std::time::Instant::now();
+    loop {
+        let Some(worker) = manager.worker(id)? else {
+            return Ok(());
+        };
+        let mut worker = worker.lock().map_err(|_| Error::StorageFailed)?;
+        // The periodic driver may have published while this waited for the gate.
+        let resource = manager.describe(id)?;
+        if resource.status.playback.is_some()
+            || resource.status.phase != seedbox_api::Phase::Running
+        {
+            return Ok(());
+        }
+        let missed = drive_locked(manager, id, &mut worker, |worker| {
+            sample(manager, id, worker)
+        })?;
+        if !missed {
+            return Ok(());
+        }
+        #[cfg(test)]
+        worker.report_missed_inspection();
+        if started.elapsed() >= INSPECTION_WINDOW {
+            return Ok(());
+        }
     }
-    match drive_worker(manager, id, request, &mut worker) {
+}
+
+/// Run one step on a live worker. A protocol failure is recorded, cancels the
+/// simulation and retires the worker; the step then yields its default.
+fn drive_locked<T: Default>(
+    manager: &Manager,
+    id: &SimulationId,
+    worker: &mut crate::worker::Worker,
+    step: impl FnOnce(&mut crate::worker::Worker) -> Result<T, Error>,
+) -> Result<T, Error> {
+    if worker.is_retired() {
+        return Ok(T::default());
+    }
+    match step(worker) {
         Err(Error::WorkerControl(message)) => {
             #[cfg(test)]
             worker.await_failure_publication();
@@ -78,10 +130,28 @@ fn drive(
             // deletion cannot retire this connection and overtake the error.
             manager.record_worker_control_failure(id, message)?;
             worker.retire();
-            Ok(())
+            Ok(T::default())
         }
         result => result,
     }
+}
+
+/// Read the worker's status once and publish it. Returns whether the read
+/// timed out, leaving its wire request pending for the next attempt.
+fn sample(
+    manager: &Manager,
+    id: &SimulationId,
+    worker: &mut crate::worker::Worker,
+) -> Result<bool, Error> {
+    match worker.inspect() {
+        Ok(status) => manager.observe_playback(id, status)?,
+        Err(error @ (ClientError::Protocol(_) | ClientError::Exhausted)) => {
+            return Err(Error::WorkerControl(error.to_string()));
+        }
+        Err(ClientError::Timeout { .. }) => return Ok(true),
+        Err(_) => {}
+    }
+    Ok(false)
 }
 
 fn drive_worker(
@@ -91,14 +161,7 @@ fn drive_worker(
     worker: &mut crate::worker::Worker,
 ) -> Result<(), Error> {
     let Some(request) = request else {
-        match worker.inspect() {
-            Ok(status) => manager.observe_playback(id, status)?,
-            Err(error @ (ClientError::Protocol(_) | ClientError::Exhausted)) => {
-                return Err(Error::WorkerControl(error.to_string()));
-            }
-            Err(_) => {}
-        }
-        return Ok(());
+        return sample(manager, id, worker).map(|_| ());
     };
     let result = worker.apply(&request);
     let receipt = match result {
@@ -123,7 +186,7 @@ fn drive_worker(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use seedbox_api::{
         ControlCommand, EventKind, ExecutionTermination, InputSource, Phase, SimulationSpec,
@@ -132,14 +195,112 @@ mod tests {
     use seedbox_engine_protocol::host_control::{
         BoundaryPosition, PlaybackRate, Reply, Request, MAX_DATAGRAM,
     };
+    use seedbox_test_time::HangGuard;
     use std::{
         fs,
-        os::unix::net::UnixDatagram,
+        os::unix::net::{SocketAddr, UnixDatagram},
+        path::{Path, PathBuf},
         sync::atomic::{AtomicBool, Ordering},
     };
 
+    /// Submit a simulation named `name` and mark it running, with no worker.
+    pub(crate) fn running(manager: &Manager, name: &str) -> (SimulationId, CancellationToken) {
+        let configuration = seedbox_application::config::parse(
+            "name: test\nmachines: {}\noracle:\n  image: example/oracle\n",
+            Path::new("/project/seedbox.yaml"),
+            &Default::default(),
+        )
+        .unwrap();
+        let id = manager
+            .submit(SubmitRequest {
+                metadata: Default::default(),
+                options: Default::default(),
+                request_id: name.into(),
+                spec: SimulationSpec {
+                    program: Vec::new(),
+                    seed: Some(1),
+                    inputs: InputSource::Project,
+                    configuration,
+                },
+            })
+            .unwrap()
+            .0
+            .metadata
+            .id;
+        let (_, cancellation) = manager.begin(&id).unwrap().unwrap();
+        manager
+            .update(&id, |resource| resource.status.phase = Phase::Running)
+            .unwrap();
+        (id, cancellation)
+    }
+
+    /// Attach a fake worker to `id`: a nonblocking socket the test answers,
+    /// and the endpoint path it is bound to.
+    pub(crate) fn attach(
+        manager: &Manager,
+        directory: &Path,
+        id: &SimulationId,
+        name: &str,
+    ) -> (UnixDatagram, PathBuf) {
+        let run = directory.join(name);
+        fs::create_dir_all(run.join("output")).unwrap();
+        let endpoint = directory.join(format!("{name}.sock"));
+        let socket = UnixDatagram::bind(&endpoint).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        fs::write(
+            run.join("output/host-control"),
+            endpoint.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        manager.attach_worker(id, &run).unwrap();
+        (socket, endpoint)
+    }
+
+    /// The fake worker's next datagram, or `None` once `stop` is set.
+    pub(crate) fn receive(
+        guard: &HangGuard,
+        socket: &UnixDatagram,
+        stop: &AtomicBool,
+        buffer: &mut [u8],
+    ) -> Option<(usize, SocketAddr)> {
+        guard
+            .wait_for(|| {
+                if stop.load(Ordering::Acquire) {
+                    return Some(None);
+                }
+                match socket.recv_from(buffer) {
+                    Ok(received) => Some(Some(received)),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
+                    Err(error) => panic!("fake worker: {error}"),
+                }
+            })
+            .unwrap()
+    }
+
+    /// A ready, unlimited reply to wire request `id`, with nothing else to report.
+    pub(crate) fn reply(id: u64) -> Reply {
+        Reply {
+            id,
+            position: BoundaryPosition::default(),
+            terminal: false,
+            application_ready: true,
+            rate: PlaybackRate::Unlimited,
+            achieved_rate: None,
+            stepping: false,
+            before_next_fault: false,
+            checkpoint: None,
+            error: None,
+            detail: None,
+            intervention: None,
+        }
+    }
+
     #[tokio::test]
     async fn malformed_worker_reply_cancels_only_its_simulation_and_preserves_oracle() {
+        let guard = HangGuard::new(
+            "wait for the fixture cancellation or socket signal",
+            Duration::from_secs(60),
+        );
         let directory = tempfile::tempdir().unwrap();
         let manager = Arc::new(Manager::new(crate::catalogue::Catalogue::in_memory()));
         let shutdown = CancellationToken::default();
@@ -150,66 +311,14 @@ mod tests {
         let mut peers = Vec::new();
         let mut simulations = Vec::new();
         for (name, malformed) in [("broken", true), ("healthy", false)] {
-            let configuration = seedbox_application::config::parse(
-                "name: test\nmachines: {}\noracle:\n  image: example/oracle\n",
-                std::path::Path::new("/project/seedbox.yaml"),
-                &Default::default(),
-            )
-            .unwrap();
-            let resource = manager
-                .submit(SubmitRequest {
-                    metadata: Default::default(),
-                    options: Default::default(),
-                    request_id: name.into(),
-                    spec: SimulationSpec {
-                        program: Vec::new(),
-                        seed: Some(1),
-                        inputs: InputSource::Project,
-                        configuration,
-                    },
-                })
-                .unwrap()
-                .0;
-            let id = resource.metadata.id;
-            let (_, cancellation) = manager.begin(&id).unwrap().unwrap();
-            manager
-                .update(&id, |resource| resource.status.phase = Phase::Running)
-                .unwrap();
-            let run = directory.path().join(name);
-            fs::create_dir_all(run.join("output")).unwrap();
-            let endpoint = directory.path().join(format!("{name}.sock"));
-            let socket = UnixDatagram::bind(&endpoint).unwrap();
-            socket.set_nonblocking(true).unwrap();
-            fs::write(
-                run.join("output/host-control"),
-                endpoint.as_os_str().as_encoded_bytes(),
-            )
-            .unwrap();
-            manager.attach_worker(&id, &run).unwrap();
-            let stop = stop_peers.clone();
+            let (id, cancellation) = running(&manager, name);
+            let (socket, _) = attach(&manager, directory.path(), &id, name);
+            let (stop, guard) = (stop_peers.clone(), guard.clone());
             let request_seen = request_seen.clone();
             let mut gate = if malformed { reply_gate.take() } else { None };
             peers.push(std::thread::spawn(move || {
                 let mut buffer = [0; MAX_DATAGRAM + 1];
-                while !stop.load(Ordering::Acquire) {
-                    let received = seedbox_test_time::HangGuard::new(
-                        "wait for the fixture cancellation or socket signal",
-                        Duration::from_secs(60),
-                    )
-                    .wait_for(|| {
-                        if stop.load(Ordering::Acquire) {
-                            return Some(None);
-                        }
-                        match socket.recv_from(&mut buffer) {
-                            Ok(received) => Some(Some(received)),
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
-                            Err(error) => panic!("fake worker: {error}"),
-                        }
-                    })
-                    .unwrap();
-                    let Some((count, peer)) = received else {
-                        break;
-                    };
+                while let Some((count, peer)) = receive(&guard, &socket, &stop, &mut buffer) {
                     let request: Request = serde_json::from_slice(&buffer[..count]).unwrap();
                     let bytes = if malformed {
                         if let Some(gate) = gate.take() {
@@ -219,18 +328,8 @@ mod tests {
                         b"malformed reply".to_vec()
                     } else {
                         serde_json::to_vec(&Reply {
-                            id: request.id,
-                            position: BoundaryPosition::default(),
-                            terminal: false,
                             application_ready: false,
-                            rate: PlaybackRate::Unlimited,
-                            achieved_rate: None,
-                            stepping: false,
-                            before_next_fault: false,
-                            checkpoint: None,
-                            error: None,
-                            detail: None,
-                            intervention: None,
+                            ..reply(request.id)
                         })
                         .unwrap()
                     };
@@ -411,49 +510,14 @@ mod tests {
             },
             Marker,
         }
-        let guard = seedbox_test_time::HangGuard::new(
+        let guard = HangGuard::new(
             "the fake worker and the control driver make progress",
             Duration::from_secs(60),
         );
         let directory = tempfile::tempdir().unwrap();
         let manager = Arc::new(Manager::new(crate::catalogue::Catalogue::in_memory()));
-        let configuration = seedbox_application::config::parse(
-            "name: test\nmachines: {}\noracle:\n  image: example/oracle\n",
-            std::path::Path::new("/project/seedbox.yaml"),
-            &Default::default(),
-        )
-        .unwrap();
-        let id = manager
-            .submit(SubmitRequest {
-                metadata: Default::default(),
-                options: Default::default(),
-                request_id: "ordered".into(),
-                spec: SimulationSpec {
-                    program: Vec::new(),
-                    seed: Some(1),
-                    inputs: InputSource::Project,
-                    configuration,
-                },
-            })
-            .unwrap()
-            .0
-            .metadata
-            .id;
-        manager.begin(&id).unwrap().unwrap();
-        manager
-            .update(&id, |resource| resource.status.phase = Phase::Running)
-            .unwrap();
-        let run_dir = directory.path().join("run");
-        fs::create_dir_all(run_dir.join("output")).unwrap();
-        let endpoint = directory.path().join("worker.sock");
-        let socket = UnixDatagram::bind(&endpoint).unwrap();
-        socket.set_nonblocking(true).unwrap();
-        fs::write(
-            run_dir.join("output/host-control"),
-            endpoint.as_os_str().as_encoded_bytes(),
-        )
-        .unwrap();
-        manager.attach_worker(&id, &run_dir).unwrap();
+        let (id, _) = running(&manager, "ordered");
+        let (socket, endpoint) = attach(&manager, directory.path(), &id, "ordered");
 
         // The fake worker withholds every reply until released, then answers
         // each command, including retransmissions of the withheld status.
@@ -471,24 +535,7 @@ mod tests {
                 };
                 let mut rate = PlaybackRate::Unlimited;
                 let mut proposal = None;
-                loop {
-                    let received = guard
-                        .wait_for(|| {
-                            if stop.load(Ordering::Acquire) {
-                                return Some(None);
-                            }
-                            match socket.recv_from(&mut buffer) {
-                                Ok(received) => Some(Some(received)),
-                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                    None
-                                }
-                                Err(error) => panic!("fake worker: {error}"),
-                            }
-                        })
-                        .unwrap();
-                    let Some((count, from)) = received else {
-                        break;
-                    };
+                while let Some((count, from)) = receive(&guard, &socket, &stop, &mut buffer) {
                     if &buffer[..count] == b"marker" {
                         arrived.send(Arrival::Marker).unwrap();
                         continue;
@@ -516,18 +563,9 @@ mod tests {
                         continue;
                     }
                     let mut reply = Reply {
-                        id: request.id,
                         position,
-                        terminal: false,
-                        application_ready: true,
                         rate,
-                        achieved_rate: None,
-                        stepping: false,
-                        before_next_fault: false,
-                        checkpoint: None,
-                        error: None,
-                        detail: None,
-                        intervention: None,
+                        ..reply(request.id)
                     };
                     match request.command {
                         Command::SetRate { rate: requested } => {
@@ -741,49 +779,14 @@ mod tests {
             CheckpointState, CheckpointStatus, Command, ControlError,
         };
         const REFUSAL: &str = "checkpoint refused: no space left on device";
-        let guard = seedbox_test_time::HangGuard::new(
+        let guard = HangGuard::new(
             "the fake worker and the control driver make progress",
             Duration::from_secs(60),
         );
         let directory = tempfile::tempdir().unwrap();
         let manager = Arc::new(Manager::new(crate::catalogue::Catalogue::in_memory()));
-        let configuration = seedbox_application::config::parse(
-            "name: test\nmachines: {}\noracle:\n  image: example/oracle\n",
-            std::path::Path::new("/project/seedbox.yaml"),
-            &Default::default(),
-        )
-        .unwrap();
-        let id = manager
-            .submit(SubmitRequest {
-                metadata: Default::default(),
-                options: Default::default(),
-                request_id: "refused".into(),
-                spec: SimulationSpec {
-                    program: Vec::new(),
-                    seed: Some(1),
-                    inputs: InputSource::Project,
-                    configuration,
-                },
-            })
-            .unwrap()
-            .0
-            .metadata
-            .id;
-        let (_, cancellation) = manager.begin(&id).unwrap().unwrap();
-        manager
-            .update(&id, |resource| resource.status.phase = Phase::Running)
-            .unwrap();
-        let run_dir = directory.path().join("run");
-        fs::create_dir_all(run_dir.join("output")).unwrap();
-        let endpoint = directory.path().join("worker.sock");
-        let socket = UnixDatagram::bind(&endpoint).unwrap();
-        socket.set_nonblocking(true).unwrap();
-        fs::write(
-            run_dir.join("output/host-control"),
-            endpoint.as_os_str().as_encoded_bytes(),
-        )
-        .unwrap();
-        manager.attach_worker(&id, &run_dir).unwrap();
+        let (id, cancellation) = running(&manager, "refused");
+        let (socket, _) = attach(&manager, directory.path(), &id, "refused");
 
         // The fake worker arms the first checkpoint wire request, then refuses
         // its capture: any later wire request for it receives the refusal.
@@ -794,38 +797,11 @@ mod tests {
             std::thread::spawn(move || {
                 let mut buffer = [0; MAX_DATAGRAM + 1];
                 let mut armed = None;
-                loop {
-                    let received = guard
-                        .wait_for(|| {
-                            if stop.load(Ordering::Acquire) {
-                                return Some(None);
-                            }
-                            match socket.recv_from(&mut buffer) {
-                                Ok(received) => Some(Some(received)),
-                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                    None
-                                }
-                                Err(error) => panic!("fake worker: {error}"),
-                            }
-                        })
-                        .unwrap();
-                    let Some((count, from)) = received else {
-                        break;
-                    };
+                while let Some((count, from)) = receive(&guard, &socket, &stop, &mut buffer) {
                     let request: Request = serde_json::from_slice(&buffer[..count]).unwrap();
                     let mut reply = Reply {
-                        id: request.id,
-                        position: BoundaryPosition::default(),
-                        terminal: false,
-                        application_ready: true,
                         rate: PlaybackRate::Paused,
-                        achieved_rate: None,
-                        stepping: false,
-                        before_next_fault: false,
-                        checkpoint: None,
-                        error: None,
-                        detail: None,
-                        intervention: None,
+                        ..reply(request.id)
                     };
                     let kind = match request.command {
                         Command::Status => "status",

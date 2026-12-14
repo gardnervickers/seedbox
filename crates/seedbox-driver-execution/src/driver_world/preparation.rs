@@ -51,7 +51,10 @@ impl RuntimeDigests {
     /// files as well as the package: Inputs exposes their paths, and factories
     /// consume those files rather than rereading the package.
     pub fn new(engine: ContentDigest, runtime: &Inputs, store: &ContentStore) -> Result<Self> {
-        let mut files = BTreeMap::from([("package".into(), store.put_file(&runtime.archive())?)]);
+        let mut files = BTreeMap::from([(
+            "package".into(),
+            crate::settled::store_file(store, &runtime.archive())?,
+        )]);
         for name in [
             "kernel",
             "init",
@@ -64,19 +67,22 @@ impl RuntimeDigests {
         ] {
             files.insert(
                 name.into(),
-                store.put_file(&runtime.guest_assets.join(name))?,
+                crate::settled::store_file(store, &runtime.guest_assets.join(name))?,
             );
         }
         let formatter = runtime.guest_assets.join("mke2fs");
         match fs::metadata(&formatter) {
             Ok(_) => {
-                files.insert("mke2fs".into(), store.put_file(&formatter)?);
+                files.insert(
+                    "mke2fs".into(),
+                    crate::settled::store_file(store, &formatter)?,
+                );
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         if let Some(qemu) = &runtime.qemu {
-            files.insert("qemu".into(), store.put_file(qemu)?);
+            files.insert("qemu".into(), crate::settled::store_file(store, qemu)?);
         }
         Ok(Self {
             engine,

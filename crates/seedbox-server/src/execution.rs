@@ -96,6 +96,8 @@ pub struct ExecutionService {
     /// (`content.rs`).
     references: RwLock<()>,
     pins: Mutex<content::Pins>,
+    /// Signalled with `pins` each time a streaming checkpoint file drops its pin.
+    transfer_ended: std::sync::Condvar,
     admission: Mutex<(usize, BTreeMap<tokio::task::Id, SimulationId>)>,
 }
 
@@ -139,6 +141,7 @@ impl ExecutionService {
             evidence: Mutex::new(()),
             references: RwLock::new(()),
             pins: Mutex::default(),
+            transfer_ended: std::sync::Condvar::new(),
             admission: Mutex::new((0, BTreeMap::new())),
         })
     }
@@ -185,6 +188,12 @@ impl ExecutionService {
             .unwrap_or_default();
         // Paths are derived from validated IDs, never from retained metadata.
         let directory = self.root.join("runs").join(id.as_str());
+        // Unlinking an attempt's linked inputs through the store keeps the
+        // server's trust in those objects, so later runs do not hash them.
+        seedbox_application::orchestration::Orchestrator::remove_inputs(
+            &self.store,
+            &directory.join("attempts"),
+        )?;
         match fs::remove_dir_all(directory) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             result => result?,
@@ -348,13 +357,28 @@ impl ExecutionService {
             .references
             .read()
             .map_err(|_| catalogue::Error::StorageFailed)?;
-        definition.start = seedbox_application::definition::capture_start_observed(
+        let (start, bodies) = seedbox_application::definition::capture_start_observed(
             &path,
             &attempt,
             &self.store,
             progress,
         )?;
+        definition.start = start;
         self.pin_export(id, name, &definition.start)?;
+        // Pinned while the source remains, so the worker's copies of the
+        // checkpoint's bodies can go: a later fetch finds the objects. Before
+        // the pin they stay, for a retry to copy again; a failed removal only
+        // leaves a second copy. The source's log retention skips bodies
+        // directories, so it never walks what this removes.
+        let mut directories = BTreeSet::new();
+        for file in bodies {
+            let _ = fs::remove_file(&file);
+            directories.extend(file.parent().map(Path::to_path_buf));
+        }
+        for directory in directories {
+            // Only an emptied directory goes.
+            let _ = fs::remove_dir(directory);
+        }
         progress(0)?;
         resource
             .metadata

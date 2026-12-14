@@ -2,6 +2,7 @@
 //! integration tests and the CLI's server-backed tests.
 // Feature-gated rather than cfg(test): integration tests are separate crates.
 pub mod case_cleanup;
+pub mod checkpoint;
 
 use seedbox_api::{InputSource, SimulationSpec, SubmitRequest};
 

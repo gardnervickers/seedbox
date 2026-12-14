@@ -22,6 +22,8 @@ seedbox-driver = { path = "crates/seedbox-driver" }
 seedbox-branch = { path = "crates/seedbox-branch" }
 bollard = { version = "0.21", features = ["buildkit", "chrono"] }
 hex = "0.4"
+# DWARF reading for guest kernel inspection tests.
+gimli = { version = "0.31", default-features = false, features = ["read", "std"] }
 seedbox-artifacts = { path = "crates/seedbox-artifacts" }
 seedbox-exec = { path = "crates/seedbox-exec" }
 seedbox-test = { path = "crates/seedbox-test" }
@@ -45,6 +47,9 @@ seedbox-engine-core = { path = "crates/seedbox-engine-core" }
 seedbox-guest = { path = "crates/seedbox-guest" }
 serde = { version = "1", features = ["derive"] }
 libc = "0.2"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
 serde_json = "1"
 sha2 = "0.11"
 

@@ -293,3 +293,29 @@ pub fn write_pages(path: &std::path::Path, record: &mut sb::record::RunRecord, p
         sb::store::ContentDigest::of(&bytes),
     );
 }
+
+/// Rewrite a file in place with other bytes of the same length, then give it
+/// an mtime it did not have. A same-length rewrite alone may leave the stamp a
+/// `ContentStore` trusts unchanged on a coarse-timestamp filesystem; this
+/// models a change the store is meant to notice.
+pub fn rewrite_in_place(path: &std::path::Path, bytes: &[u8]) {
+    use std::time::{Duration, UNIX_EPOCH};
+    let before = std::fs::metadata(path).unwrap();
+    assert_eq!(
+        before.len(),
+        bytes.len() as u64,
+        "the rewrite keeps the length"
+    );
+    std::fs::write(path, bytes).unwrap();
+    let modified = if before.modified().unwrap() == UNIX_EPOCH {
+        UNIX_EPOCH + Duration::from_secs(86_400)
+    } else {
+        UNIX_EPOCH
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}

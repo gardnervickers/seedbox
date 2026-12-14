@@ -33,15 +33,21 @@ pub(super) enum Request {
     Attach {
         capacity: u64,
     },
+    /// Read the kernel, map the initrd and copy both into new guest RAM of
+    /// this size: the part of a boot that depends on none of its seed,
+    /// command line or devices. Answered with [`Response::Loaded`]; the
+    /// worker's one `Boot` starts from it.
+    Load {
+        memory_bytes: u64,
+        layout_version: u32,
+        kernel: PathBuf,
+        initrd: PathBuf,
+    },
     Boot {
         /// Required structural resource contract; old fixed-size workers cannot acknowledge it.
         witness: Box<BootWitness>,
-        memory_bytes: u64,
-        layout_version: u32,
         /// Restore into a newly staged worker after validating the native file.
         restore: Option<PathBuf>,
-        kernel: PathBuf,
-        initrd: PathBuf,
         command_line: String,
         seed: u64,
         now: u64,
@@ -89,6 +95,12 @@ pub(super) enum Request {
     /// new file. Allowed after the guest ended its boot; it never flushes or
     /// discards, and leaves the boot-end policy to the client.
     ExportDisk(PathBuf),
+    /// Digest the stopped disk as [`seedbox_machine::machine::disk::Store::state_digest`]
+    /// does with this torn-write setting; answered with [`Response::DiskDigest`].
+    /// Like `ExportDisk` it never flushes or discards.
+    DiskDigest {
+        torn: bool,
+    },
     /// Change the stopped boot's device faults; answered with [`Response::Faults`].
     Fault(FaultChange),
     /// Keep the stopped machine in the worker's memory as a retained
@@ -168,10 +180,24 @@ pub(super) struct BootDisk {
     pub(super) base: Option<PathBuf>,
     /// Encoded overlays over that base; `None` is empty layers.
     pub(super) overlay: Option<PathBuf>,
+    /// The overlays are an ended boot's export, from before its boot-end
+    /// loss: apply this loss to them first.
+    pub(super) loss: Option<DiskLoss>,
+}
+/// A boot-end loss the client decided, for the next boot's worker to apply to
+/// the ended boot's exported overlays.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct DiskLoss {
+    /// The unflushed sectors that survived, ascending; the others were lost.
+    pub(super) survivors: Vec<u64>,
+    /// How many unflushed sectors were lost, which the worker checks.
+    pub(super) lost: u64,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Response {
     Attached,
+    Loaded,
+    /// The booted machine's resources, the size it was loaded with included.
     Ready {
         witness: BootWitness,
         memory_bytes: u64,
@@ -192,6 +218,7 @@ pub(super) enum Response {
     ExecutionEvidence(NativeExecution),
     Captured,
     Exported,
+    DiskDigest(String),
     Evidence(NativeEvidence),
     Faults(FaultReport),
     /// Retained snapshot `id` copied `pages` RAM pages; the worker's

@@ -1,5 +1,6 @@
-//! Disk-spooled portable checkpoint transfers. These endpoints use binary
-//! bodies, not JSON arrays or client-supplied server filesystem paths.
+//! Portable checkpoint transfers, streamed by the server in both directions.
+//! These endpoints use binary bodies, not JSON arrays or client-supplied
+//! server filesystem paths.
 use serde::{Deserialize, Serialize};
 
 pub const BUNDLE_MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;

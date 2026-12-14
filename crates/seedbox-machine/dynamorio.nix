@@ -13,6 +13,11 @@ pkgs.stdenv.mkDerivation {
     filter = path: type:
       path != toString (source + "/seedbox-tests") && pkgs.lib.cleanSourceFilter path type;
   };
+  # Builds outside a Nix sandbox (the Mac builder) run in a random directory,
+  # which DR's __FILE__ strings and debug information would otherwise record.
+  preConfigure = ''
+    export NIX_CFLAGS_COMPILE="''${NIX_CFLAGS_COMPILE-} -ffile-prefix-map=$NIX_BUILD_TOP=/build"
+  '';
   # Export the public SDK and runtime from one configuration. drsyms needs
   # optional elfutils sources and is not used by the packaged clients.
   postPatch = ''
@@ -24,6 +29,11 @@ pkgs.stdenv.mkDerivation {
     patchShebangs make core/ir/aarch64
   '';
   nativeBuildInputs = with pkgs.buildPackages; [ cmake ninja perl python3 ];
+  # Block building calls small exported IR queries for every instruction.
+  # GCC will not inline an exported function of a PIC library under its
+  # default semantic interposition, but the core links -Bsymbolic, so none
+  # of them can be interposed.
+  env.NIX_CFLAGS_COMPILE = "-fno-semantic-interposition";
   cmakeFlags = [
     "-DCMAKE_BUILD_TYPE=${if debug then "Debug" else "RelWithDebInfo"}"
     "-DREADELF_EXECUTABLE=${pkgs.stdenv.cc.bintools}/bin/${pkgs.stdenv.cc.targetPrefix}readelf"

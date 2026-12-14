@@ -11,13 +11,17 @@ seedbox-spec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "net"] }
 futures-util.workspace = true
 getrandom.workspace = true
 tempfile.workspace = true
 sha2.workspace = true
 hex.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 seedbox-test-time.workspace = true

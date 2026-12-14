@@ -1,5 +1,5 @@
-//! One typed walk of every external future-factory artifact. Preparation and
-//! checkpoint publication use the same closure boundary, including config data.
+//! One typed walk of every external future-factory artifact, including config
+//! data, for preparation to bind the closure boundary.
 use crate::Result;
 use seedbox_engine_protocol::driver_world::{Artifact, Inventory};
 

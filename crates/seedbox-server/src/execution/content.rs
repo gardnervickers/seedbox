@@ -3,7 +3,8 @@
 //! Captured checkpoint state and imported binaries are owned cache objects
 //! (`ContentStore::put_*_owned`). After a deletion, every owned object that no
 //! remaining resource, retained input file, checkpoint exported from a remaining
-//! source or unreleased checkpoint upload names is removed. Reusable inputs
+//! source, unreleased checkpoint upload or checkpoint file still streaming
+//! names is removed. Reusable inputs
 //! (kernels, prepared images and guests) are never owned, so this is not cache
 //! pruning. The catalogue remembers what a deletion reclaimed, so a later
 //! submission that names it fails at admission; an upload or export that puts
@@ -42,6 +43,26 @@ pub(super) struct Pins {
     /// The latest exported checkpoint that named each digest, for the error a
     /// submission gets after deletion reclaims it.
     exported: BTreeMap<ContentDigest, (SimulationId, String)>,
+    /// Objects of checkpoint files being streamed, by transfer, until each
+    /// stream ends.
+    transfers: BTreeMap<u64, BTreeSet<ContentDigest>>,
+    next_transfer: u64,
+    /// Set by `finish_transfers`: no new checkpoint file may stream.
+    transfers_finished: bool,
+}
+
+/// Keeps a streaming checkpoint file's objects until it is dropped.
+pub(super) struct TransferPin<'a> {
+    service: &'a ExecutionService,
+    id: u64,
+}
+
+impl Drop for TransferPin<'_> {
+    fn drop(&mut self) {
+        let mut pins = self.service.pins.lock().unwrap_or_else(|e| e.into_inner());
+        pins.transfers.remove(&self.id);
+        self.service.transfer_ended.notify_all();
+    }
 }
 
 /// Every digest a JSON document names, as `sha256:<hex>` or `<hex>`. Roots may
@@ -165,6 +186,7 @@ impl ExecutionService {
                 .flat_map(|(_, digests)| digests)
                 .cloned(),
         );
+        roots.extend(pins.transfers.values().flatten().cloned());
         let removed = self.store.reclaim_owned(&roots)?;
         let records: Vec<_> = removed
             .iter()
@@ -208,6 +230,48 @@ impl ExecutionService {
             .entry(id.clone())
             .or_default()
             .insert(name.to_owned(), digests);
+        Ok(())
+    }
+
+    /// Pin a checkpoint file's objects while it streams. Reclamation keeps
+    /// them; once the pin drops, the next one may remove what nothing else names.
+    pub(super) fn pin_transfer(
+        &self,
+        digests: BTreeSet<ContentDigest>,
+    ) -> Result<TransferPin<'_>, Error> {
+        let mut pins = self
+            .pins
+            .lock()
+            .map_err(|_| catalogue::Error::StorageFailed)?;
+        if pins.transfers_finished {
+            return Err(Error::Bundle(
+                "checkpoint export cancelled: the server is stopping".into(),
+            ));
+        }
+        let id = pins.next_transfer;
+        pins.next_transfer += 1;
+        pins.transfers.insert(id, digests);
+        Ok(TransferPin { service: self, id })
+    }
+
+    /// Refuse new checkpoint file exports, then wait until every one still
+    /// streaming has dropped its pin. A writer outlives its HTTP request when
+    /// the client goes away, so shutdown calls this after the HTTP server has
+    /// stopped and before the final reclamation; otherwise a pin dropped after
+    /// that sweep would leave its objects in the cache for good. Shutdown has
+    /// cancelled the writers, so the wait is for each to notice.
+    pub fn finish_transfers(&self) -> Result<(), Error> {
+        let mut pins = self
+            .pins
+            .lock()
+            .map_err(|_| catalogue::Error::StorageFailed)?;
+        pins.transfers_finished = true;
+        while !pins.transfers.is_empty() {
+            pins = self
+                .transfer_ended
+                .wait(pins)
+                .map_err(|_| catalogue::Error::StorageFailed)?;
+        }
         Ok(())
     }
 

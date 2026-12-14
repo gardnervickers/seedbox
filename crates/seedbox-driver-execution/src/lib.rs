@@ -12,6 +12,7 @@ pub mod host_control;
 pub mod process_lifetime;
 mod readiness;
 pub mod runtime_assets;
+pub mod settled;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod worker_process;

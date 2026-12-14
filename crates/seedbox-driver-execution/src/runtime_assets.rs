@@ -142,7 +142,7 @@ impl Runtime {
     }
     /// Retain all host libraries and guest inputs as one verified content asset.
     pub fn retain(&self, store: &ContentStore) -> Result<ContentDigest> {
-        store.put_file(&self.archive())
+        crate::settled::store_file(store, &self.archive())
     }
     /// Select inputs by requested backend and guest ISA, never blindly by host ISA.
     /// PV requires the native guest ISA; TCG accepts only x86-64 on every host.

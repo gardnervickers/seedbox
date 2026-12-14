@@ -44,12 +44,15 @@ fn cheap_output_and_identity_refusals_precede_drain_and_native_capture() {
     }
 }
 #[test]
-fn missing_factory_authority_is_a_benign_pre_drain_refusal() {
+fn invalid_factory_reference_is_a_benign_pre_drain_refusal() {
     let root = tempfile::tempdir().unwrap();
-    let inventory = fixture_inventory(&root.path().join("authority"));
+    let mut inventory = fixture_inventory(&root.path().join("authority"));
     let output = root.path().join("output");
     fs::create_dir(&output).unwrap();
-    fs::remove_file(&inventory.artifacts()[0].artifact).unwrap();
+    let wire::Inventory::Pv { kernel, .. } = &mut inventory else {
+        unreachable!()
+    };
+    kernel.sha256 = "not a digest".into();
     let mut driver = driver(1, Arc::default(), Arc::default(), None);
     let mut state = state(1);
     let error = capture(
