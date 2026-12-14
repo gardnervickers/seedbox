@@ -597,7 +597,7 @@ fn inputs(vm: &Machine, kernel: &[u8]) -> BootInputs {
         },
         memory_bytes: MEMORY,
         kernel: kernel.to_vec(),
-        initrd: INITRD.to_vec(),
+        initrd: INITRD.to_vec().into(),
         seed: 1,
         command_line: String::new(),
         disk: None,

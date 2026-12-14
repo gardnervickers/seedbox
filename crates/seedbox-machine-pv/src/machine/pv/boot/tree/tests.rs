@@ -31,9 +31,10 @@ fn only_a_boot_with_a_nic_describes_its_network_device() {
     let both = build(0x42000000, 512, 7, "", true, true).unwrap();
     assert!(has(&both));
     assert!(has(&build(0x42000000, 512, 7, "", false, true).unwrap()));
-    // SPI 12 (GIC interrupt 44) follows the console's 10 and the disk's 11.
+    // SPI 12 (GIC interrupt 44) follows the console's 10 and the disk's 11,
+    // edge-triggered as they are.
     let at = both.windows(node.len()).position(|w| w == node).unwrap();
-    let spi = [0u32, 12, 4]
+    let spi = [0u32, 12, 1]
         .iter()
         .flat_map(|cell| cell.to_be_bytes())
         .collect::<Vec<_>>();
