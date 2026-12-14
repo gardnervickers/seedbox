@@ -1565,6 +1565,11 @@ fn server_start_reports_a_failed_cache_cleanup() {
     assert!(!dead.exists());
     let status = cli(&["server", "status"]);
     assert!(status.status.success(), "{}", stderr(&status));
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("RUNNING"),
+        "{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
 }
 
 /// Runs the CLI in `root` alone, with its server state in `state`.

@@ -713,6 +713,19 @@ impl ContentStore {
             });
         };
         for directory in [self.root.join("sha256"), self.root.join("records")] {
+            // Not through a link: what it names is not this cache's.
+            match fs::symlink_metadata(&directory) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    fail(&directory, io::Error::from_raw_os_error(libc::ENOTDIR));
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    fail(&directory, e);
+                    continue;
+                }
+            }
             let entries = match fs::read_dir(&directory) {
                 Ok(entries) => entries,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,

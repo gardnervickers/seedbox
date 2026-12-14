@@ -628,6 +628,28 @@ fn unfinished_writes_are_removed_and_everything_else_kept() {
 /// A file that cannot be removed fails the pass with its path, but the
 /// others still go.
 #[test]
+fn a_cache_directory_that_is_a_link_is_not_cleaned() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("cache");
+    let store = ContentStore::new(&root);
+    store.put(b"an object").unwrap();
+    // Another store's objects, linked in place of this one's records.
+    let elsewhere = directory.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let theirs = elsewhere.join(".tmpTheirs");
+    fs::write(&theirs, b"being written").unwrap();
+    let records = root.join("records");
+    let _ = fs::remove_dir_all(&records);
+    std::os::unix::fs::symlink(&elsewhere, &records).unwrap();
+    let ours = root.join("sha256/.tmpOurs");
+    fs::write(&ours, b"half written").unwrap();
+    let error = store.remove_unfinished_writes().unwrap_err().to_string();
+    assert!(error.contains(&records.display().to_string()), "{error}");
+    assert!(theirs.exists());
+    assert!(!ours.exists());
+}
+
+#[test]
 fn an_unfinished_write_that_cannot_be_removed_keeps_no_other() {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
@@ -643,6 +665,11 @@ fn an_unfinished_write_that_cannot_be_removed_keeps_no_other() {
     fs::write(&removable, b"half written").unwrap();
     let objects = root.join("sha256");
     fs::set_permissions(&objects, fs::Permissions::from_mode(0o500)).unwrap();
+    // A privileged user writes there anyway: nothing to test.
+    if fs::write(objects.join(".probe"), b"").is_ok() {
+        fs::set_permissions(&objects, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
     let result = store.remove_unfinished_writes();
     fs::set_permissions(&objects, fs::Permissions::from_mode(0o700)).unwrap();
     let error = result.unwrap_err().to_string();

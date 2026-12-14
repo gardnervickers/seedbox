@@ -14,6 +14,7 @@ use seedbox_server::{
 };
 use std::{
     fs,
+    io::Write,
     num::NonZeroUsize,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -304,7 +305,8 @@ fn serve_inner(
             "cache cleanup {}: {error}; unfinished writes kept",
             root.join("cache").display()
         );
-        eprintln!("{warning}");
+        // A warning: a failed write of it fails nothing.
+        let _ = writeln!(std::io::stderr(), "{warning}");
         warnings.push(warning);
     }
     let manager = Arc::new(Manager::new(catalogue));

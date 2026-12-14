@@ -23,10 +23,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 enum Handshake {
     /// Listening. A background server's stderr is discarded, so its starter
     /// prints the diagnostics it wrote there during startup.
-    Ready {
-        #[serde(default)]
-        warnings: Vec<String>,
-    },
+    Ready { warnings: Vec<String> },
     Error {
         message: String,
     },
@@ -177,8 +174,9 @@ fn start(root: &Path, inputs: crate::RuntimeInputs, deadline: Instant) -> Result
                     if bytes.contains(&b'\n') {
                         return match serde_json::from_slice::<Handshake>(&bytes)? {
                             Handshake::Ready { warnings } => {
+                                // Warnings: a failed write of one fails nothing.
                                 for warning in warnings {
-                                    eprintln!("{warning}");
+                                    let _ = writeln!(std::io::stderr(), "{warning}");
                                 }
                                 Ok(())
                             }
