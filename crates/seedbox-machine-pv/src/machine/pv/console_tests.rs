@@ -15,7 +15,7 @@ _start:
  movz x21, #0xa01, lsl #16
  movz x22, #0x900, lsl #16
  movz x23, #0xb01, lsl #16
- mov x0, #3
+ mov x0, #4
  str x0, [x21, #32]
  // Two TX descriptors, made available separately around a UART write.
  adr x9, descriptors
