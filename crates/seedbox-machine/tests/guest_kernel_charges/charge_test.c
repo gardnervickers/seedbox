@@ -170,10 +170,12 @@ int main(void)
 	storage.preempt_seed = 1;
 	u64 stream = preempt_state;
 	regs.regs[7] = SEEDBOX_TRANSLATOR_MARK;
-	seedbox_syscall_progress(&regs, SEEDBOX_MPROTECT_NR);
-	seedbox_syscall_progress(&regs, SEEDBOX_MMAP_NR);
-	seedbox_syscall_progress(&regs, SEEDBOX_MUNMAP_NR);
-	seedbox_syscall_progress(&regs, SEEDBOX_GETTID_NR);
+	/* arm64 mprotect, mmap, munmap and gettid, spelled out rather than taken
+	 * from the kernel's constants. */
+	seedbox_syscall_progress(&regs, 226);
+	seedbox_syscall_progress(&regs, 222);
+	seedbox_syscall_progress(&regs, 215);
+	seedbox_syscall_progress(&regs, 178);
 	assert(storage.last == 0 && writes == 0 && yields == 0);
 	/* Any other marked syscall costs a tenth without a draw: a futex wait,
 	 * the mremap with which the translator grows an emulated application
@@ -190,9 +192,9 @@ int main(void)
 	assert(preempt_state == stream);
 	/* The same syscalls without the mark are application work. */
 	regs.regs[7] = 0;
-	seedbox_syscall_progress(&regs, SEEDBOX_MPROTECT_NR);
+	seedbox_syscall_progress(&regs, 226);
 	assert(storage.last == 1400 && yields == 1);
-	seedbox_syscall_progress(&regs, SEEDBOX_GETTID_NR);
+	seedbox_syscall_progress(&regs, 178);
 	assert(storage.last == 2400 && yields == 2);
 
 	/* The progress client does not set x7, so a stale mark can reach its

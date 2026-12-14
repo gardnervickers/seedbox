@@ -202,10 +202,10 @@ bool seedbox_user_tick(void)
  * application work. No translator loop is made only of these, so the clock
  * cannot stall in one. Futex, yield, sleep and signal syscalls are not here:
  * the translator waits in loops made of them. Nor is mremap: the translator
- * emulates the application's brk, and grows the break with a marked mremap of
- * its own. It shrinks the break with a marked munmap, which cannot be told
- * from the translator's own, so an application brk shrink is free and never a
- * preemption point.
+ * emulates the application's brk, and grows the break past its reservation
+ * with a marked mremap of its own. It shrinks the break with a marked munmap,
+ * which cannot be told from the translator's own, so an application brk shrink
+ * is free and never a preemption point.
  */
 static bool seedbox_translator_free(unsigned int scno)
 {
