@@ -460,12 +460,14 @@ fn a_deletion_during_an_export_neither_waits_for_it_nor_shortens_it() {
     let digest = ContentDigest::of(&ram);
     target.verify(&digest).unwrap();
     store.verify(&digest).unwrap();
-    assert_eq!(execution.reclaim_content().unwrap(), vec![digest.clone()]);
+    // Nothing names it once the stream ends: a graceful stop reclaims it
+    // rather than promoting it.
+    assert!(execution.promote_named_content().unwrap().is_empty());
     assert!(store.verify(&digest).is_err());
 }
 
-/// Shutdown's final reclamation waits for a checkpoint file still streaming
-/// from a deleted source, so its objects go instead of outliving the pin.
+/// A graceful stop's reclamation waits for a checkpoint file still streaming
+/// from a deleted source, so its objects go instead of being promoted.
 #[test]
 fn finishing_transfers_waits_for_a_streaming_export_and_refuses_new_ones() {
     struct Held {
@@ -496,7 +498,7 @@ fn finishing_transfers_waits_for_a_streaming_export_and_refuses_new_ones() {
     }
     let ram = large_ram();
     let source = tempfile::tempdir().unwrap();
-    let (_manager, execution, _store, id) =
+    let (_manager, execution, store, id) =
         test_support::checkpoint::captured_source(source.path(), &ram);
     let (started, export_started) = std::sync::mpsc::channel();
     let (release, held) = std::sync::mpsc::channel();
@@ -516,7 +518,7 @@ fn finishing_transfers_waits_for_a_streaming_export_and_refuses_new_ones() {
         let shutdown = scope.spawn(|| {
             execution.finish_transfers().unwrap();
             let released = released.load(std::sync::atomic::Ordering::Acquire);
-            (released, execution.reclaim_content().unwrap())
+            (released, execution.promote_named_content().unwrap())
         });
         // Once finishing has begun, a new export is refused.
         let refused = loop {
@@ -533,9 +535,10 @@ fn finishing_transfers_waits_for_a_streaming_export_and_refuses_new_ones() {
         execution.delete(&id).unwrap();
         release.send(()).unwrap();
         export.join().unwrap().unwrap();
-        let (released, reclaimed) = shutdown.join().unwrap();
+        let (released, promoted) = shutdown.join().unwrap();
         assert!(released, "finishing returned while the export still wrote");
-        assert_eq!(reclaimed, vec![ContentDigest::of(&ram)]);
+        assert!(promoted.is_empty(), "{promoted:?}");
+        assert!(store.verify(&ContentDigest::of(&ram)).is_err());
     });
 }
 

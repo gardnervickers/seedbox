@@ -139,8 +139,9 @@ fn file_digest_at(
 
 /// Store the file at `path` as `ContentStore::put_file` does, without
 /// hashing it again while its identity is unchanged and the store's cache
-/// still holds its object intact. Reusing the object adopts it as an ordinary
-/// put would, so an object some resource owned becomes a reusable input.
+/// still holds its object intact. Reusing the object promotes it as an
+/// ordinary put would, so an object some resource owned becomes a reusable
+/// input.
 pub fn store_file(store: &ContentStore, path: &Path) -> Result<ContentDigest> {
     store_file_at(store, path, SystemTime::now(), &mut |_| Ok(()))
 }

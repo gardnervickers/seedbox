@@ -42,7 +42,7 @@ pub fn captured_source(
     ram: &[u8],
 ) -> (Arc<Manager>, ExecutionService, ContentStore, SimulationId) {
     let store = ContentStore::with_ephemeral_evidence(root.join("cache"), root.join("evidence"))
-        .with_owned_objects();
+        .with_owned_objects(root.join("owned"));
     // Inputs the cache already holds are never reclaimed.
     store.put(b"catalogue-only-binary").unwrap();
     let mut catalogue = Catalogue::in_memory();

@@ -44,7 +44,7 @@ impl SessionDirectory {
             }
         }
     }
-    #[cfg(test)]
+    /// Leave the session for the next start to remove.
     pub(super) fn keep(mut self) -> PathBuf {
         self.lease.take();
         self.directory.take().expect("owned session").keep()
