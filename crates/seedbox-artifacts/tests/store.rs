@@ -625,8 +625,8 @@ fn unfinished_writes_are_removed_and_everything_else_kept() {
     empty.remove_unfinished_writes().unwrap();
 }
 
-/// A file that cannot be removed fails the pass with its path, but the
-/// others still go.
+/// A cache directory that is a link fails the pass and is not listed: what
+/// it names is not this cache's.
 #[test]
 fn a_cache_directory_that_is_a_link_is_not_cleaned() {
     let directory = tempfile::tempdir().unwrap();
@@ -649,6 +649,8 @@ fn a_cache_directory_that_is_a_link_is_not_cleaned() {
     assert!(!ours.exists());
 }
 
+/// A file that cannot be removed fails the pass with its path, but the
+/// others still go.
 #[test]
 fn an_unfinished_write_that_cannot_be_removed_keeps_no_other() {
     use std::os::unix::fs::PermissionsExt;
