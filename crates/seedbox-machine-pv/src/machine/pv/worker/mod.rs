@@ -1370,7 +1370,11 @@ impl Loaded {
     /// Nothing may write or shorten the files at `initrd` while the result
     /// lives.
     #[cfg(target_arch = "aarch64")]
-    unsafe fn map(kernel: Vec<u8>, initrd: &[std::path::PathBuf], memory_bytes: u64) -> Result<Self> {
+    unsafe fn map(
+        kernel: Vec<u8>,
+        initrd: &[std::path::PathBuf],
+        memory_bytes: u64,
+    ) -> Result<Self> {
         let mut files = Vec::with_capacity(initrd.len());
         let mut length = 0usize;
         for path in initrd {

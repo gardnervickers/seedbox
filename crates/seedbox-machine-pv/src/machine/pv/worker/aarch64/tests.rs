@@ -1934,10 +1934,24 @@ fn segments_map_at_their_places_and_read_as_their_concatenation() {
     // Whole host pages holding an aligned file; a segment of partial pages
     // holding another; and a third, which so starts off a host page.
     let mut first = vec![];
-    newc_entry(&mut first, b"070701", 0o100644, "big", Some(4096), 3 * 4096 + 10);
+    newc_entry(
+        &mut first,
+        b"070701",
+        0o100644,
+        "big",
+        Some(4096),
+        3 * 4096 + 10,
+    );
     first.resize(first.len().next_multiple_of(GRANULE), 0);
     let mut second = vec![];
-    newc_entry(&mut second, b"070701", 0o100644, "next", Some(4096), 2 * 4096);
+    newc_entry(
+        &mut second,
+        b"070701",
+        0o100644,
+        "next",
+        Some(4096),
+        2 * 4096,
+    );
     second.resize(second.len() + 100, 0);
     let third: Vec<u8> = (0..5000).map(|i| i as u8 | 1).collect();
     let directory = tempfile::tempdir().unwrap();

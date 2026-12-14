@@ -714,8 +714,13 @@ mod tests {
         std::fs::write(&second, b"image segment").unwrap();
         let sha256 = ContentDigest::of(b"image segment").hex().to_string();
         let manifest = owned.join("checkpoint.json");
-        std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"machines":[
-            {"artifact":first,"sha256":sha256},{"artifact":second,"sha256":sha256}]})).unwrap()).unwrap();
+        std::fs::write(
+            &manifest,
+            serde_json::to_vec(&serde_json::json!({"machines":[
+            {"artifact":first,"sha256":sha256},{"artifact":second,"sha256":sha256}]}))
+            .unwrap(),
+        )
+        .unwrap();
         definition.start = capture_start(&manifest, &owned, &store).unwrap();
         let Start::Checkpoint { assets, .. } = &definition.start else {
             panic!("checkpoint start")
@@ -727,7 +732,12 @@ mod tests {
                 .unwrap();
         let value: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(restored).unwrap()).unwrap();
-        let path = |index: usize| value["machines"][index]["artifact"].as_str().unwrap().to_owned();
+        let path = |index: usize| {
+            value["machines"][index]["artifact"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
         assert_eq!(path(0), path(1));
         assert_eq!(std::fs::read(path(0)).unwrap(), b"image segment");
     }
