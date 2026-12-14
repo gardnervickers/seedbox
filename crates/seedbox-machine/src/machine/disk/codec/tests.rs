@@ -130,3 +130,45 @@ fn layers_may_share_sectors_and_empty_overlays_are_minimal() {
     restored.replace_overlays(&store.encode_overlays()).unwrap();
     assert_eq!(view(&restored), (vec![0, 6], vec![0, 4]));
 }
+
+#[test]
+fn the_written_encoding_is_the_encoded_one() {
+    let source = sample();
+    let mut written = Vec::new();
+    source.write_overlays(&mut written).unwrap();
+    assert_eq!(written, source.encode_overlays());
+}
+
+#[test]
+fn the_unflushed_layer_alone_decides_the_same_loss() {
+    let source = sample();
+    let bytes = source.encode_overlays();
+    let unflushed = base()
+        .unflushed_layer(&mut std::io::Cursor::new(&bytes))
+        .unwrap();
+    // Sample's unflushed writes are sectors 0 and 3; its durable ones are not here.
+    assert_eq!(unflushed.overlay_sectors(), 2);
+    for torn in [None, Some((7, "store"))] {
+        let (next, lost, survivors) = source.crash_survivors(torn, 3).unwrap();
+        let (_, alone_lost, alone_survivors) = unflushed.crash_survivors(torn, 3).unwrap();
+        assert_eq!((lost, &survivors), (alone_lost, &alone_survivors));
+        // The survivors select that loss again, in place, on a decoded copy.
+        let mut again = base();
+        again.replace_overlays(&bytes).unwrap();
+        let again_lost = again.crash_keeping(|sector, _| survivors.binary_search(&sector).is_ok());
+        assert_eq!(again_lost, lost);
+        assert_eq!(view(&again), view(&next));
+        assert!(again.encode_overlays() == next.encode_overlays());
+    }
+    // A wrong capacity, a truncated layer and trailing bytes are refused.
+    let other = Store::zeroed(9).unwrap();
+    assert!(other.unflushed_layer(&mut std::io::Cursor::new(&bytes)).is_err());
+    assert!(base()
+        .unflushed_layer(&mut std::io::Cursor::new(&bytes[..bytes.len() - 1]))
+        .is_err());
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(base()
+        .unflushed_layer(&mut std::io::Cursor::new(&trailing))
+        .is_err());
+}
