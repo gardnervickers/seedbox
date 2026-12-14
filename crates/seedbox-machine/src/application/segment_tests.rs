@@ -633,7 +633,10 @@ fn a_hard_link_across_the_runtime_and_image_segments_is_refused() {
         let error = boot_derived_configured(&linked(from, to), &boot, &env, Some(&elf(62)))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("hard link joins the protected runtime"), "{error}");
+        assert!(
+            error.contains("hard link joins the protected runtime"),
+            "{error}"
+        );
     }
     // Links within one side stay one group.
     let within = boot_derived_configured(

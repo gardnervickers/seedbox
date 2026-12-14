@@ -142,7 +142,11 @@ fn cpio_member<'a>(bytes: &'a [u8], expected: &[u8]) -> (u32, &'a [u8]) {
         while bytes.get(offset) == Some(&0) {
             offset += 1;
         }
-        assert!(offset < bytes.len(), "no member {}", String::from_utf8_lossy(expected));
+        assert!(
+            offset < bytes.len(),
+            "no member {}",
+            String::from_utf8_lossy(expected)
+        );
         assert_eq!(&bytes[offset..offset + 6], b"070701");
         let field = |index: usize| {
             u32::from_str_radix(
