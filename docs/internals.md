@@ -129,7 +129,8 @@ The [projection](../crates/seedbox-driver/src/clock/projection.rs) belongs to th
 
 ## Wall time across reboots
 
-Fresh execution derives its epoch from image creation times, not the host clock, with an 86400-second floor.
+Fresh execution derives its epoch from the newest image creation time, not the host clock, with an 86400-second floor,
+so rebuilding an image moves simulated time; replay keeps the epoch.
 Every boot adds the machine counter and its own offset to that epoch; kernel monotonic time alone would restart at reboot.
 The offset, within ±5 ms, [derives](../crates/seedbox-machine/src/clock.rs) from the boot seed and reaches the guest as `seedbox.clock_offset_ns`;
 machines sharing one wall clock would seed clock-based randomness identically.
@@ -284,6 +285,16 @@ DynamoRIO's AArch64 default instead write-protects code pages and sandboxes self
 That mode grew a Kafka broker to about 2 GB until it was killed, against about 250 MB with `IC IVAU`.
 HotSpot null checks in inline-cache code (the fork's `suite/tests/jvm` IcNull) also crashed there at pc 0.
 The [options](../crates/seedbox-machine-pv/src/machine/pv/factory.rs) apply to every application.
+
+## Translator code layout
+
+A guest page fault returns through the guest kernel like any other exception, so it reaches simulated time.
+A process faults the first time it runs each page of DynamoRIO's own code, at points set by where each
+function lands: an unused function added to the translator moved NATS simulated time by one or two faults
+per process. Start-up therefore reads every page of the library's executable segments
+(`find_dynamo_library_vm_areas` in `core/unix/os.c`), which puts those faults at one fixed point.
+First touches of DynamoRIO's stacks and heap, and the syscalls it makes for itself, still reach simulated
+time, so a translator change that alters them moves it.
 
 ## Editing DynamoRIO
 
@@ -460,6 +471,20 @@ Making an interrupt pending while idle has interrupts masked can slide delivery 
 That changes saved kernel state and entropy even when application output looks identical.
 The patched idle path unmasks before the stopped PV rendezvous, then restores the caller's mask on return.
 The [kernel hook](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c) lets the VMM assert the line at that exact boundary.
+
+## ARM transmit notify log
+
+The ARM guest logs a NIC transmit notify in the PV page instead of trapping when the trap would deliver and
+stop nothing: transmit interrupts suppressed, fewer than 64 chains outstanding, its clock before the bound, no
+deferred interrupt, room in the log ([guest](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c)). The
+worker reads the log at the guest's next exit, stamping each frame with its notify's clock, and completes the
+chains at the next semantic exit that is not a transmit notify, as it does for a notify that traps under the
+same conditions ([worker](../crates/seedbox-machine-pv/src/machine/pv/worker/mod.rs)). A notify that would
+interrupt the guest completes every chain at once, and so does one that would leave 64 outstanding: the
+guest's ring never looks fuller than with each chain completed at its notify. At the run's end the notify
+traps, so the next run's inputs reach the guest where they reached it before, and the worker treats it as a
+bound yield. A trapped notify still stores in `vm_notify`, so it takes interrupts at the same address; the
+hook sits in `.seedbox.text`, as the clock fast path does.
 
 ## Canonical saved vector state
 
