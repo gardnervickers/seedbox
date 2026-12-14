@@ -530,7 +530,7 @@ fn live_ram_is_compressed_and_decodes_into_the_exact_retained_body() {
 fn overlay_geometry_and_base_ownership_copy_are_preflighted_before_raw_body_reads() {
     let mut m = machine(2 << 20, Some(DiskImage::zeroed(512).unwrap()));
     let c = metadata(&m.capture().unwrap());
-    let bad_len = 33 + 2 * 520;
+    let bad_len = 49 + 2 * 520;
     let wire = unchecked(
         &c,
         None,
@@ -553,9 +553,9 @@ fn overlay_geometry_and_base_ownership_copy_are_preflighted_before_raw_body_read
         &c,
         None,
         Some(&disk),
-        [kernel().len() as u64, INITRD_LEN, 0, 0, 32, 1 << 20],
+        [kernel().len() as u64, INITRD_LEN, 0, 0, 48, 1 << 20],
         &[],
-        kernel().len() as u64 + INITRD_LEN + 32 + (1 << 20),
+        kernel().len() as u64 + INITRD_LEN + 48 + (1 << 20),
     );
     let mut reader = BeforeBodies {
         input: io::Cursor::new(wire),
