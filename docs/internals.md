@@ -453,6 +453,13 @@ for concurrent builds. With all Cargo builds stopped, `cargo xtask clean-assets`
 removes old generations while keeping the current bundle. Built executables embed
 their own assets. See [xtask](../crates/xtask/src/main.rs).
 
+Rebuilding the same commit gives the same bundle bytes, so equal commits run equal
+trajectories. The Mac builder runs Nix without a sandbox, in a random build directory
+under a random container hostname. So the kernel recipes pin the kernel's builder user,
+host and date, C builds map the build directory to the sandbox's `/build`, and the guest
+helpers drop zig's libc debug information, which records that directory. The runtime
+archive records only member paths, sizes and executable bits.
+
 ## Whole-run determinism oracles
 
 [The oracles](../crates/seedbox/tests/determinism/main.rs) (`*-apps-long` suites) resolve

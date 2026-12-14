@@ -177,7 +177,7 @@ impl<B: Backend> Machine<B> {
     ) -> Result<Self> {
         boot::arguments(command_line)?;
         let layout = boot::RamLayout::native(memory_bytes)?;
-        boot::layout_for(&layout, kernel, initrd)?;
+        boot::layout_for(&layout, kernel, initrd.len() as u64)?;
         let mut ram = Memory::ram(layout)?;
         let page = Rc::new(Memory::new(PAGE_BYTES)?);
         let entry = arch::load(
@@ -1225,8 +1225,10 @@ pub(crate) fn serve() -> Result<()> {
                 let kernel = std::fs::read(kernel).map_err(|e| format!("PV kernel read: {e}"))?;
                 // The boot archive is hundreds of MB that only guest RAM needs:
                 // map it, so loading copies it once instead of reading it first.
-                // SAFETY: the client writes the archive once, into this
-                // machine's own directory, before its first worker starts.
+                // SAFETY: the archive is written once before the first worker
+                // starts and never again: either into this machine's own
+                // directory, or (booting from a retained archive) as the
+                // attempt's private input copy, which nothing writes.
                 let initrd = unsafe { memory::Mapped::open(&initrd) }
                     .map_err(|e| format!("PV initrd map: {e}"))?;
                 let (store, base) = disk.as_ref().map(open_disk).transpose()?.unzip();
