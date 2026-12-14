@@ -290,7 +290,7 @@ pub struct Snapshot {
     writes: Vec<seedbox_machine::pv::transport::GuestWrite>,
     input: Vec<u8>,
     guest: seedbox_machine::pv::bridge::GuestBridge,
-    /// SBXSTOR1 overlays of a disk no QEMU process owns; with a live process
+    /// SBXSTOR2 overlays of a disk no QEMU process owns; with a live process
     /// its migration `image` carries them instead.
     disk: Option<Vec<u8>>,
     policy: Option<PolicyState>,

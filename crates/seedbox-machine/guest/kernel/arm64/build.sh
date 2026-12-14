@@ -8,6 +8,9 @@ mkdir source build "$output"
 tar -xf "$archive" -C source --strip-components=1
 python3 "$inputs/apply.py" source
 export ARCH=arm64
+# Rebuilding the same inputs gives the same kernel: no builder user, host or date.
+export KBUILD_BUILD_USER=seedbox KBUILD_BUILD_HOST=seedbox KBUILD_BUILD_VERSION=1
+export KBUILD_BUILD_TIMESTAMP='Thu Jan 1 00:00:00 UTC 1970'
 make -s -C source O="$PWD/build" HOSTCC="$HOST_CC" HOSTCXX="$HOST_CXX" RUSTC=false allnoconfig
 source/scripts/kconfig/merge_config.sh -m -O "$PWD/build" build/.config "$inputs/config.fragment"
 make -s -C source O="$PWD/build" HOSTCC="$HOST_CC" HOSTCXX="$HOST_CXX" RUSTC=false olddefconfig
