@@ -1874,6 +1874,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "seedbox-bench"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "flate2",
+ "getrandom 0.4.3",
+ "hex",
+ "libc",
+ "seedbox-exec",
+ "seedbox-machine",
+ "seedbox-machine-pv",
+ "seedbox-spec",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
 name = "seedbox-branch"
 version = "0.1.0"
 dependencies = [
