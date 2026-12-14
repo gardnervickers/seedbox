@@ -141,6 +141,15 @@ last change is two seconds older than the hash: every change sets ctime to the c
 time, which ordinary writes and timestamp calls cannot set back
 ([settled files](../crates/seedbox-driver-execution/src/settled.rs)).
 
+## Page-aligned boot archive files
+
+The boot archive [renderer](../crates/seedbox-machine/src/application.rs) starts the data of each regular
+file of 16 KiB or more on a 4 KiB page of the archive, by padding the entry's name with NULs. Linux reads a
+name as a C string and skips an entry whose name field is longer than PATH_MAX, so a file whose padding would
+not fit stays unaligned. Tree, entry order and inode numbers are the unaligned archive's, and any newc reader
+unpacks it; Seedbox's readers take a name up to its first NUL ([engine](../crates/seedbox-driver-execution/src/driver_world/boot.rs)).
+The archive starts on a page of guest RAM, so such a file's whole pages lie on guest pages.
+
 ## PV round execution
 
 Every machine runs on the thread that steps the Driver. A TCG world runs its
