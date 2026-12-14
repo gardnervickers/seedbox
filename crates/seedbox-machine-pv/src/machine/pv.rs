@@ -49,6 +49,10 @@ mod retained;
 mod shm;
 #[cfg(feature = "transport-bench")]
 pub use shm::bench::run as benchmark_transport;
+#[cfg(target_arch = "aarch64")]
+mod vmcore;
+#[cfg(target_arch = "aarch64")]
+pub use vmcore::{CoreInfo, Kernel};
 mod wire;
 mod worker;
 use client::Occupant;
@@ -269,6 +273,20 @@ const RETAINS: bool = cfg!(all(target_arch = "aarch64", target_os = "macos"));
 /// The machine's disk: its immutable base and, between boots, its store.
 // Exactly one owner at a time (the worker during a boot, this machine between
 // boots) keeps boot-end loss a single client decision.
+/// Free a store whose disk a worker now owns. A written disk holds one
+/// allocation per sector, and returning a few hundred thousand of them takes
+/// tens of milliseconds that the Driver's thread would spend with every other
+/// machine waiting. No result depends on when the memory is returned, so
+/// another thread frees a store of any size worth a thread; a small one, or
+/// any when no thread can start, is freed here.
+fn discard(store: Option<Store>) {
+    const WORTH_A_THREAD: usize = 4096;
+    if let Some(store) = store.filter(|store| store.overlay_sectors() >= WORTH_A_THREAD) {
+        let _ = std::thread::Builder::new()
+            .name("pv-store-drop".into())
+            .spawn(move || drop(store));
+    }
+}
 struct Disk {
     base: DiskImage,
     /// A store over the base with empty overlays; clones share its base.
@@ -732,6 +750,19 @@ impl PVMachine {
     fn boot(&mut self, seed: u64, now: u64) -> Result<(), String> {
         self.boot_restore(seed, now, None)
     }
+    /// What every worker of this machine loads before its boot: the staged
+    /// kernel and the initrd, in RAM of the machine's size.
+    fn load_request(&self) -> Request {
+        Request::Load {
+            memory_bytes: self.memory_bytes,
+            layout_version: boot::LAYOUT_VERSION,
+            kernel: self.directory.path().join("kernel"),
+            initrd: match &self.initrd {
+                Initrd::Bytes(_) => self.directory.path().join("initrd"),
+                Initrd::File { path, .. } => path.to_path_buf(),
+            },
+        }
+    }
     fn boot_restore(
         &mut self,
         seed: u64,
@@ -768,18 +799,11 @@ impl PVMachine {
         };
         let selected = self.aux.policy.as_ref().map(|p| p.setup(owner));
         let witness = self.witness_setup(owner)?;
-        let mut worker = Occupant::spawn(&self.executable, &self.directory)?;
+        let mut worker = load(&self.executable, &self.directory, self.load_request())?;
         protocol::ready(
             worker.call(Request::Boot {
                 witness: Box::new(witness.clone()),
-                memory_bytes: self.memory_bytes,
-                layout_version: boot::LAYOUT_VERSION,
                 restore,
-                kernel: self.directory.path().join("kernel"),
-                initrd: match &self.initrd {
-                    Initrd::Bytes(_) => self.directory.path().join("initrd"),
-                    Initrd::File { path, .. } => path.to_path_buf(),
-                },
                 seed,
                 now,
                 // The boot's realtime offset derives from its seed, like
@@ -798,7 +822,7 @@ impl PVMachine {
         self.aux.active = Some(owner);
         self.seed = seed;
         if let Some(disk) = &mut self.disk {
-            disk.store = None;
+            discard(disk.store.take());
         }
         Ok(())
     }
@@ -1497,6 +1521,16 @@ impl PVMachine {
 /// Validate the effective path, not just the supplied spelling: an ASCII relative
 /// root or TMPDIR can resolve beneath a non-UTF-8 working directory. No cwd/env
 /// mutation or lossy substitution is allowed in this host authority.
+/// Start a worker in `directory` (a machine's scratch) and have it load the
+/// boot images `request` ([`Request::Load`]) names, ready for its boot.
+fn load(executable: &Path, directory: &Arc<TempDir>, request: Request) -> Result<Occupant, String> {
+    let mut worker = Occupant::spawn(executable, directory)?;
+    match worker.call(request)? {
+        Response::Loaded => Ok(worker),
+        _ => Err("PV worker returned unexpected load response".into()),
+    }
+}
+
 fn scratch_directory(root: Option<&Path>) -> Result<TempDir, String> {
     let requested = root
         .map(Path::to_owned)
