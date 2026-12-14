@@ -242,7 +242,7 @@ fn nonzero_status_clearing_driver_ok_keeps_reachable_backlog_and_private_reader_
         },
         memory_bytes: memory,
         kernel: vec![],
-        initrd: vec![],
+        initrd: vec![].into(),
         seed: 0,
         command_line: String::new(),
         policy: None,

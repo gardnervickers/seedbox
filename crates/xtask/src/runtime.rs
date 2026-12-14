@@ -428,40 +428,36 @@ fn macho_rpaths(commands: &str) -> Vec<&str> {
         .collect()
 }
 
-pub(super) fn archive(root: &Path, input: &Path, output: &Path) -> Result<()> {
+pub(super) fn archive(input: &Path, output: &Path) -> Result<()> {
     // Directory entries are omitted. All links have already been dereferenced
     // while constructing the package, so the runtime reader accepts files only.
-    // POSIX pax is supported by GNU tar and BSD tar, including long library
-    // names. Suppress Darwin AppleDouble sidecars, not ordinary file bytes.
+    // Members are sorted and record only path, size and executable bit (the
+    // reader's modes): no owner, time or gzip name, so equal packages give
+    // equal bytes. GNU long-name records carry long library paths.
     let mut files = Vec::new();
     collect(input, input, &mut files)?;
     files.sort();
-    let mut list = Vec::new();
-    use std::os::unix::ffi::OsStrExt;
+    let gzip = flate2::GzBuilder::new()
+        .mtime(0)
+        .write(fs::File::create(output)?, flate2::Compression::default());
+    let mut builder = tar::Builder::new(gzip);
     for file in files {
-        list.extend_from_slice(file.as_os_str().as_bytes());
-        list.push(0);
+        let source = fs::File::open(input.join(&file))?;
+        let metadata = source.metadata()?;
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(metadata.len());
+        header.set_mode(if metadata.permissions().mode() & 0o111 != 0 {
+            0o755
+        } else {
+            0o644
+        });
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        builder.append_data(&mut header, &file, source)?;
     }
-    let mut command = command("tar", root);
-    command
-        .args(["--format=pax", "-czf"])
-        .env("COPYFILE_DISABLE", "1")
-        .arg(output)
-        .arg("-C")
-        .arg(input)
-        .args(["--null", "-T", "-"]);
-    command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
-    let mut child = seedbox_exec::spawn(&mut command)?;
-    use std::io::Write;
-    let result = child.stdin.take().ok_or("tar stdin")?.write_all(&list);
-    let status = child.wait()?;
-    result?;
-    if !status.success() {
-        return Err(format!("runtime tar: {status}").into());
-    }
+    builder.into_inner()?.finish()?.sync_all()?;
     Ok(())
 }
 fn collect(root: &Path, directory: &Path, output: &mut Vec<PathBuf>) -> Result<()> {
@@ -687,7 +683,7 @@ mod tests {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(input.join("tcg/x86_64/command-line"), b"").unwrap();
         let output = directory.path().join("runtime.tar.gz");
-        archive(directory.path(), &input, &output).unwrap();
+        archive(&input, &output).unwrap();
         fs::remove_dir_all(&input).unwrap();
         let decompressed = crate::guarded_output(
             Command::new("gzip")
@@ -723,18 +719,42 @@ mod tests {
     }
 
     #[test]
+    fn equal_packages_archive_to_equal_bytes_wherever_and_whenever_built() {
+        let directory = tempfile::tempdir().unwrap();
+        let build = |name: &str, mode: u32, time: i64| {
+            let input = directory.path().join(name).join("package");
+            let long = "lib/".to_owned() + &"x".repeat(120) + ".so";
+            for (path, bytes) in [("pv/aarch64/init", &b"init"[..]), (long.as_str(), b"lib")] {
+                let file = input.join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, bytes).unwrap();
+                fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+                let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(time as u64);
+                fs::File::options()
+                    .write(true)
+                    .open(&file)
+                    .unwrap()
+                    .set_modified(time)
+                    .unwrap();
+            }
+            let output = directory.path().join(name).join("runtime.tar.gz");
+            archive(&input, &output).unwrap();
+            fs::read(output).unwrap()
+        };
+        let first = build("first", 0o755, 1);
+        assert_eq!(first, build("second-checkout", 0o700, 1_800_000_000));
+        assert_ne!(first, build("plain", 0o644, 1));
+        assert_eq!(build("plain", 0o644, 1), build("private", 0o600, 2));
+    }
+
+    #[test]
     fn package_source_links_and_special_files_are_not_followed() {
         let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("input");
         fs::create_dir(&input).unwrap();
         fs::write(directory.path().join("outside"), b"not owned").unwrap();
         std::os::unix::fs::symlink("../outside", input.join("link")).unwrap();
-        assert!(archive(
-            directory.path(),
-            &input,
-            &directory.path().join("runtime.tar.gz")
-        )
-        .is_err());
+        assert!(archive(&input, &directory.path().join("runtime.tar.gz")).is_err());
         assert_eq!(
             fs::read(directory.path().join("outside")).unwrap(),
             b"not owned"
