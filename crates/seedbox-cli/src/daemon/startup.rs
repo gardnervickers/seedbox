@@ -23,7 +23,9 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 enum Handshake {
     /// Listening. A background server's stderr is discarded, so its starter
     /// prints the diagnostics it wrote there during startup.
-    Ready { warnings: Vec<String> },
+    Ready {
+        warnings: Vec<String>,
+    },
     Error {
         message: String,
     },
