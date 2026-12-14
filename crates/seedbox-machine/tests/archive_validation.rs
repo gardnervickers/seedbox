@@ -169,6 +169,10 @@ fn bounded_validation_does_not_discard_payload_when_packaging_later() {
     .unwrap();
     let mut at = 0;
     loop {
+        // Each segment ends with NULs up to a 16 KiB boundary.
+        while bytes[at] == 0 {
+            at += 1;
+        }
         assert_eq!(&bytes[at..at + 6], b"070701");
         let number = |field: usize| {
             usize::from_str_radix(

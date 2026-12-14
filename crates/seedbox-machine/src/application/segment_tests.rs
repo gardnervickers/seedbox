@@ -174,7 +174,9 @@ fn unpack(bytes: &[u8]) -> BTreeMap<Vec<u8>, Unpacked> {
         };
         let (ino, mode, nlink, size) = (field(0), field(1), field(4), field(6) as usize);
         let name_end = at + 110 + field(11) as usize;
-        let name = bytes[at + 110..name_end - 1].to_vec();
+        // Up to the first NUL: a page-aligned file's name is padded with NULs.
+        let padded = &bytes[at + 110..name_end];
+        let name = padded[..padded.iter().position(|b| *b == 0).unwrap()].to_vec();
         let data_at = (name_end + 3) & !3;
         let data = bytes[data_at..data_at + size].to_vec();
         let entry = Unpacked {
@@ -258,6 +260,8 @@ fn application() -> PreparedApplication {
             ("application", Regular, 0o755, &[0, 255, 3], None),
             ("etc", Directory, 0o750, b"", None),
             ("etc/conf", Regular, 0o640, b"conf", None),
+            // Large enough to be page-aligned.
+            ("etc/large", Regular, 0o644, &[9; ALIGNED_FILE_BYTES], None),
             (&long, Regular, 0o600, b"long", None),
             ("hard", Link, 0o755, b"", Some("application")),
             ("sym", Symlink, 0o777, b"", Some("application")),
@@ -547,12 +551,18 @@ fn every_segment_is_whole_pages_and_large_files_start_on_a_page_of_the_archive()
     // offset 24; the segment still ends on a segment boundary.
     let large = vec![7u8; ALIGNED_FILE_BYTES];
     let view = tar_of(&[("big", tar::EntryType::Regular, 0o644, &large, None)]);
+    // A launch environment this large makes the machine segment's
+    // application record a large file too.
+    let mut launch = application().launch;
+    launch
+        .environment
+        .insert("LARGE".into(), "x".repeat(ALIGNED_FILE_BYTES));
     for base in [vec![], b"opaque backend archive".to_vec()] {
         let start = base.len().next_multiple_of(4);
         let segments = boot_runtime_configured(
             &PreparedApplication {
                 filesystem: view.clone(),
-                ..application()
+                launch: launch.clone(),
             },
             &runtime_with(&[(
                 "seedbox/progress/lib/big",
@@ -581,6 +591,61 @@ fn every_segment_is_whole_pages_and_large_files_start_on_a_page_of_the_archive()
                 aligned.push(String::from_utf8(entry.name).unwrap());
             }
         }
-        assert_eq!(aligned, ["seedbox/progress/lib/big", "rootfs/big"]);
+        assert_eq!(
+            aligned,
+            [
+                "seedbox/application.bin",
+                "seedbox/progress/lib/big",
+                "rootfs/big"
+            ]
+        );
     }
+}
+
+/// The protected runtime and the image are separate segments, and a hard
+/// link cannot cross a trailer: a derived tree that links across is refused.
+#[test]
+fn a_hard_link_across_the_runtime_and_image_segments_is_refused() {
+    use tar::EntryType::*;
+    let linked = |from: &str, to: &str| DerivedApplication {
+        application: PreparedApplication {
+            filesystem: tar_of(&[
+                (
+                    "seedbox/progress/bin64/drrun",
+                    Regular,
+                    0o755,
+                    b"drrun",
+                    None,
+                ),
+                (to, Regular, 0o644, b"shared", None),
+                (from, Link, 0o644, b"", Some(to)),
+            ]),
+            ..application()
+        },
+        execution_prefix: drrun("32"),
+    };
+    let boot = bootstrap(vec![]);
+    let env = environment("db");
+    for (from, to) in [
+        ("seedbox/progress/lib/shared", "lib/shared"),
+        ("lib/shared", "seedbox/progress/lib/shared"),
+    ] {
+        let error = boot_derived_configured(&linked(from, to), &boot, &env, Some(&elf(62)))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("hard link joins the protected runtime"), "{error}");
+    }
+    // Links within one side stay one group.
+    let within = boot_derived_configured(
+        &linked("seedbox/progress/lib/two", "seedbox/progress/lib/one"),
+        &boot,
+        &env,
+        Some(&elf(62)),
+    )
+    .unwrap();
+    let runtime = unpack(&within.runtime);
+    assert_eq!(
+        runtime[b"seedbox/progress/lib/two".as_slice()].group,
+        Some(b"seedbox/progress/lib/one".to_vec())
+    );
 }

@@ -30,6 +30,11 @@ fn entries(bytes: &[u8]) -> BTreeMap<String, Entry> {
     let mut out = BTreeMap::new();
     let mut at = 0;
     while at < bytes.len() {
+        // Each segment ends with NULs up to a 16 KiB boundary.
+        if bytes[at] == 0 {
+            at += 1;
+            continue;
+        }
         assert_eq!(&bytes[at..at + 6], b"070701");
         let number = |field: usize| {
             u32::from_str_radix(

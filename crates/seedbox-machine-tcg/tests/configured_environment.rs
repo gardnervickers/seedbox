@@ -40,10 +40,15 @@ fn entries(wire: &[u8]) -> BTreeMap<String, Vec<u8>> {
         let size = n(6);
         out.insert(name.clone(), bytes[data..data + size].to_vec());
         at = (data + size + 3) & !3;
-        // The initrd's segments abut; the first non-header after a
-        // trailer ends it.
-        if name == "TRAILER!!!" && bytes.get(at..at + 6) != Some(b"070701") {
-            break;
+        // Each segment ends with NULs up to a 16 KiB boundary; the first
+        // non-header after a trailer and its NULs ends the initrd.
+        if name == "TRAILER!!!" {
+            while bytes.get(at) == Some(&0) {
+                at += 1;
+            }
+            if bytes.get(at..at + 6) != Some(b"070701") {
+                break;
+            }
         }
     }
     out
