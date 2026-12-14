@@ -1,4 +1,5 @@
 use super::*;
+use sha2::Digest;
 fn architecture() -> Architecture {
     // Pure shape-valid placeholder; never restored or executed.
     snapshot::fixture_architecture()
@@ -47,11 +48,14 @@ fn file(header: &Capture, stored: u32, delta: i64) -> tempfile::NamedTempFile {
     let units = ((header.page_bytes + header.memory_bytes) / 4096) as u32;
     let mut runs = vec![(2u8, stored), (0, units - stored)];
     runs.retain(|&(_, count)| count != 0);
-    file.write_all(&(runs.len() as u64).to_le_bytes()).unwrap();
+    let mut list = (runs.len() as u64).to_le_bytes().to_vec();
     for (kind, count) in runs {
-        file.write_all(&[kind]).unwrap();
-        file.write_all(&count.to_le_bytes()).unwrap();
+        list.push(kind);
+        list.extend(count.to_le_bytes());
     }
+    let digest = sha2::Sha256::digest(&list);
+    list.extend(digest);
+    file.write_all(&list).unwrap();
     for _ in 0..stored {
         file.write_all(&[0x5a; 4096]).unwrap();
     }

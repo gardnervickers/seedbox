@@ -72,7 +72,30 @@ fn list(runs: &[(u8, u32)]) -> Vec<u8> {
         out.push(kind);
         out.extend_from_slice(&count.to_le_bytes());
     }
+    let digest = Sha256::digest(&out);
+    out.extend_from_slice(&digest);
     out
+}
+
+#[test]
+fn a_changed_run_fails_the_list_digest() {
+    // [stored, zero, stored] read as [stored, repeat, stored] would restore
+    // the first unit in the second's place.
+    let good = list(&[(STORED, 1), (ZERO, 1), (STORED, 1)]);
+    Runs::read_list(&mut &good[..], good.len() as u64, 3).unwrap();
+    let mut flipped = good.clone();
+    assert_eq!(flipped[8 + 5], ZERO);
+    flipped[8 + 5] = REPEAT;
+    assert!(matches!(
+        Runs::read_list(&mut &flipped[..], flipped.len() as u64, 3),
+        Err(CodecError::Invalid("page run list digest"))
+    ));
+    let mut digest = good.clone();
+    *digest.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        Runs::read_list(&mut &digest[..], digest.len() as u64, 3),
+        Err(CodecError::Invalid("page run list digest"))
+    ));
 }
 
 #[test]
@@ -115,15 +138,16 @@ fn run_lists_that_do_not_cover_the_body_or_break_the_rules_are_refused() {
 fn partial_units_are_refused() {
     let mut scanner = Scanner::new();
     assert!(scanner.push(&[1; UNIT + 1], |_| Ok(())).is_err());
-    let runs = Runs::read_list(&mut &list(&[(ZERO, 1)])[..], 13, 1).unwrap();
+    let runs = Runs::read_list(&mut &list(&[(ZERO, 1)])[..], 45, 1).unwrap();
     assert!(runs.expand(&mut &[][..], &mut [0; UNIT + 1]).is_err());
 }
 
 #[test]
 fn a_truncated_run_list_is_invalid_and_other_read_errors_stay_io() {
     let whole = list(&[(STORED, 1), (ZERO, 1)]);
-    // Cut inside the count, at a run boundary and inside a run.
-    for cut in [3, 8, 13, 15] {
+    // Cut inside the count, at a run boundary, inside a run and inside the
+    // digest.
+    for cut in [3, 8, 13, 15, 20] {
         assert!(
             matches!(
                 Runs::read_list(&mut &whole[..cut], whole.len() as u64, 2),
