@@ -57,6 +57,27 @@ def fixture_errors(actual):
             if actual.get(key) != "y"]
 
 
+# The EL0 clock fast path (seedbox_vector.S, seedbox_fast.c) answers a time
+# syscall without kernel_entry/kernel_exit and returns the syscall's value and
+# charge. It is equivalent only while these stay off: entry/exit work it skips
+# (shadow call stack, PAC keys, MTE, software PAN, pseudo-NMI priority, the
+# A55 speculative-load TLBI), and clock reads or accounting the syscall path
+# would add (time namespaces, user context tracking, native vtime, a random
+# kernel stack offset drawn per syscall).
+FAST_PATH_OFF = (
+    "CONFIG_SHADOW_CALL_STACK", "CONFIG_ARM64_PTR_AUTH", "CONFIG_ARM64_MTE",
+    "CONFIG_ARM64_SW_TTBR0_PAN", "CONFIG_ARM64_PSEUDO_NMI", "CONFIG_ARM64_ERRATUM_2441009",
+    "CONFIG_TIME_NS", "CONFIG_CONTEXT_TRACKING_USER", "CONFIG_VIRT_CPU_ACCOUNTING_GEN",
+    "CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT",
+)
+
+
+def fast_path_errors(actual, defined):
+    return [f"{key}: not defined in arm64 Kconfig sources" if key not in defined
+            else f"{key}: the EL0 clock fast path requires it off"
+            for key in FAST_PATH_OFF if key not in defined or actual.get(key, "n") != "n"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -65,8 +86,10 @@ def main():
     args = parser.parse_args()
     requested = settings(args.fragment.read_text())
     actual = settings(args.config.read_text())
-    failures = errors(requested, actual, defined_symbols(args.source))
+    defined = defined_symbols(args.source)
+    failures = errors(requested, actual, defined)
     failures.extend(fixture_errors(actual))
+    failures.extend(fast_path_errors(actual, defined))
     if failures:
         raise SystemExit("configuration check failed:\n" + "\n".join(failures))
     print(f"verified {len(requested)} arm64 Kconfig symbols and resolved values")

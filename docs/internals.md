@@ -34,6 +34,22 @@ The fork asks a freshly exec'd process's thread id once, at early injection,
 instead of once per lock DynamoRIO takes before the thread's TLS exists: that
 was about 7,600 `gettid` calls in every process start (0.76 ms simulated on ARM).
 
+On ARM the guest kernel serves `clock_gettime` and `gettimeofday` in its EL0
+synchronous vector, before the generic syscall entry
+([vector](../crates/seedbox-machine/guest/kernel/arm64/seedbox_vector.S),
+[fast path](../crates/seedbox-machine/guest/kernel/arm64/seedbox_fast.c)): the
+syscall's one clock read, the timekeeper readers' arithmetic and a store through
+the exception table. It declines without changing anything whenever the syscall
+could behave differently: a read past the machine's own wake (the worker publishes
+it beside the bound) or with a deferred interrupt, syscall work (seccomp, tracing,
+single-step), pending return work, another clock, a timezone or a faulting store.
+A read past only the run's bound yields there, masked, and goes on: declining
+would leave a different kernel stack wherever the host ended a run. An interrupt
+raised at that yield is deferred, and the syscall takes it. Values and charges are
+the syscall's, so simulated time does not change. Interrupted kernel PCs feed the guest
+RNG, so the code sits in the padding before the end of kernel text and its symbols
+are left out of kallsyms: no existing kernel address moves.
+
 Guest time advances only inside the kernel, so every timer tick interrupts kernel
 mode and tick accounting would charge all translated compute as system time
 (`utime` zero, `ITIMER_VIRTUAL` never firing). The progress client passes a fixed
@@ -492,6 +508,38 @@ A held, admitted fault is capturable; a prepared but uncommitted intervention re
 Capture needs paused, application-ready execution at a committed boundary with no outstanding I/O cost.
 It consumes the required commit handoff before optional publication, without waiting for observers or releasing held effects.
 The [service envelope](../crates/seedbox-driver-execution/src/driver_world/checkpoint.rs) retains input authority, not observation history.
+
+## Guest kernel cores
+
+An ARM64 PV snapshot (a checkpoint body, or `Barrier::snapshot` in a host
+program) can be written as an ELF core for drgn, crash or gdb. In-guest
+tools would add guest instructions; reading a snapshot changes nothing.
+
+```sh
+cargo run --release -p seedbox-machine-pv --example vmcore -- run.seedbox KERNEL_DIR cores/
+tools/guest-inspect/drgn.sh KERNEL_DIR cores/n1.core tasks.py --stacks
+```
+
+`KERNEL_DIR` is `machinePvKernelDebug`, an `aarch64-linux` package (on a Mac,
+build it in the Linux container `cargo xtask build-assets` uses and copy it
+out). It holds the shipped Image, and the shipped kernel's source and config
+built with `-g`, accepted only if it loads as the shipped Image byte for byte.
+A snapshot that booted another Image is refused.
+Its System.map and `.text` must match, and only the kernel's and the vDSO's
+GNU build IDs may differ, since the linker hashes debug sections too; the
+shipped IDs are written into the vmlinux. stdenv links with `-rpath $out/lib`,
+which the embedded vDSO records, so the debug build links with the shipped
+kernel's output path.
+
+The kernel has no crash support, so the [exporter](../crates/seedbox-machine-pv/src/machine/pv/vmcore.rs)
+writes the VMCOREINFO itself. The kernel is built for 52-bit addresses (LPA2)
+and runs with the 48 that TCR_EL1 enables, so its linear map stays at the
+52-bit PAGE_OFFSET with a lowered `memstart_addr`; the core reports that as
+PHYS_OFFSET, as the kernel's own vmcoreinfo would. The kernel's
+`kimage_voffset` must match where the PV loader put the Image, and a snapshot
+before the kernel set up its mappings is refused. The vCPU's NT_PRSTATUS
+note has the pid CPU + 1, which drgn expects of a hypervisor's core.
+[drgn.nix](../tools/guest-inspect/drgn.nix) packages drgn, which nixpkgs lacks.
 
 ## Owned cache objects
 
