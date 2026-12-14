@@ -283,6 +283,12 @@ impl Mapped {
         if pointer == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
+        // The whole file is copied into guest RAM next, and a retained input
+        // copy is usually not in the page cache yet: ask for read-ahead of
+        // all of it instead of faulting it in page by page. Advice only, so
+        // its result is ignored.
+        // SAFETY: advice on the mapping just made, over its whole length.
+        unsafe { libc::madvise(pointer, length, libc::MADV_WILLNEED) };
         Ok(Self {
             pointer: NonNull::new(pointer.cast()),
             length,
