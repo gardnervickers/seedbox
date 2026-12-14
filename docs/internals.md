@@ -30,6 +30,25 @@ stubs put a fixed mark in x7, which arm64 syscalls leave unused, and the kernel
 charges a marked syscall a tenth of a syscall. A JVM makes millions of these while
 it starts, and at full price they dominated simulated startup time. x86 has no such
 mark yet and charges translator syscalls in full, as system time.
+The fork asks a freshly exec'd process's thread id once, at early injection,
+instead of once per lock DynamoRIO takes before the thread's TLS exists: that
+was about 7,600 `gettid` calls in every process start (0.76 ms simulated on ARM).
+
+On ARM the guest kernel serves `clock_gettime` and `gettimeofday` in its EL0
+synchronous vector, before the generic syscall entry
+([vector](../crates/seedbox-machine/guest/kernel/arm64/seedbox_vector.S),
+[fast path](../crates/seedbox-machine/guest/kernel/arm64/seedbox_fast.c)): the
+syscall's one clock read, the timekeeper readers' arithmetic and a store through
+the exception table. It declines without changing anything whenever the syscall
+could behave differently: a read past the machine's own wake (the worker publishes
+it beside the bound) or with a deferred interrupt, syscall work (seccomp, tracing,
+single-step), pending return work, another clock, a timezone or a faulting store.
+A read past only the run's bound yields there, masked, and goes on: declining
+would leave a different kernel stack wherever the host ended a run. An interrupt
+raised at that yield is deferred, and the syscall takes it. Values and charges are
+the syscall's, so simulated time does not change. Interrupted kernel PCs feed the guest
+RNG, so the code sits in the padding before the end of kernel text and its symbols
+are left out of kallsyms: no existing kernel address moves.
 
 Guest time advances only inside the kernel, so every timer tick interrupts kernel
 mode and tick accounting would charge all translated compute as system time
@@ -40,41 +59,55 @@ kernel mode, and the charge itself is unchanged.
 The exclusives workload's [CPU-time check](../harness/acceptance/images/exclusives/cputime.c)
 requires compute to accrue user time and fire `ITIMER_VIRTUAL`, and syscalls to stay system time.
 
-Progress instrumentation saves a scratch register in thread-local storage and
-decrements the block budget in it without changing application flags. x86-64
-always uses RCX and restores it before application execution. ARM picks a
-register per block: one the block overwrites before reading it is never
-restored, which keeps a reload off the block's first instructions; otherwise it
-restores a register the block names last or not at all. Every block still
-charges once. The choice must not change simulated time in other ways either:
-DynamoRIO's own syscalls are charged, so the instrumentation keeps the same
-length (a NOP replaces the skipped reload), which keeps code-cache growth the
-same, and it marks instructions with notes rather than allocating labels,
-which keeps DynamoRIO's heap growth the same.
+Progress instrumentation decrements a per-thread block budget without changing
+application flags. x86-64 keeps the budget in thread-local storage and charges
+through RCX, saved there and restored before application execution. Every block
+charges once, and the instrumentation keeps one length, so DynamoRIO's charged
+syscalls for code-cache growth stay the same.
+
+ARM keeps the budget in X18 (the fork's `dr_reserve_x18()`): each block charges
+with `sub x18, x18, #1; cbz x18, tail`, no memory access. DynamoRIO treats X18
+as an application register, so cache exits, clean calls, syscalls and signal
+interruptions carry the budget for free. The application's own X18 lives in a
+client slot. A block whose application instructions name X18 renames it there to
+a register the block is about to overwrite, or else saves one, loads the
+application's value into it and puts both back after the last user. A branch on
+X18, a syscall between users or an instruction DynamoRIO rewrites instead swaps
+the application's value into X18 around those instructions, never across a
+syscall or the block's last instruction. The fork takes `br`/`blr`/`ret` targets
+on X18 from the slot, shows the slot in signal frames, restores it from
+`rt_sigreturn` frames while the register keeps the current budget (no refund for
+the handler's blocks), and starts new threads with the full budget and the
+parent's slot. The client's restore-state event repairs X18, the slot and a
+borrowed register for a fault or suspension anywhere in a block, from the
+instruction list or, for stored translations, from the fragment's own code.
+The charge goes in as raw words, encoded once by DynamoRIO's encoder: process
+start-up is mostly block building. The fork keeps such raw meta instructions'
+notes and NULL translations if it ever decodes them, and its flags scan stops at
+them rather than decoding.
+The exhaustion stub is the block's cold tail: the fork puts the block's final
+exit before the client's `DR_NOTE_COLD_TAIL` label, so the charge's branch falls
+through on every entry but the exhausting one. Fragments are smaller than with a
+padded inline stub, which changes DynamoRIO's charged cache-growth syscalls once.
 
 Exhaustion branches to one shared routine instead of emitting a context-save
-sequence in every block. The routine first puts the scratch register's saved
-value back. On ARM it has one entry per register, each reached through its own
-thread-local word, so the register is known from the entry a block took and
-never from register values, which the application controls. Its clean call
-then charges progress and resumes the block from its start, refunding the
-repeated charge. A pending signal, JIT synchronization or flush completes in
-DynamoRIO's dispatcher, so the client redirects through it. On ARM, when the
-dispatcher would do nothing but look the block up, the fork's
-`dr_redirect_entry()` finds the block's cache entry instead, and the clean call
-returns into a routine DynamoRIO wrote at the end of the client's page, which
-enters it, or leaves for the dispatcher after all if a signal has arrived since.
-The routine is not among DynamoRIO's generated routines, whose size decides how
-many pages it keeps committed. `dr_redirect_entry()` never waits: it tries the
-locks the lookup needs and refuses when one is held, as the dispatcher would
-wait for it. Neither path makes a syscall of its own, short of waking a thread
-that began to wait for one of those locks, so the guest sees the same charges.
-x86-64 always redirects through the dispatcher.
-Charge instructions have no application translation and cannot be
-relocation points. Until a dead register is overwritten, a fault in an
-application instruction must still report its saved value. Reconstructed
-instruction lists let the client restore it in reported contexts; stored
-translation tables alone do not, and the client never asks for them.
+sequence in every block. On x86-64 it first puts RCX back; on ARM it reloads X18
+with the budget plus one. Its clean call then charges progress and resumes the
+block from its start, refunding the repeated charge. A pending signal, JIT
+synchronization or flush completes in DynamoRIO's dispatcher, so the client
+redirects through it. On ARM, when the dispatcher would do nothing but look the
+block up, the fork's `dr_redirect_entry()` finds the block's cache entry
+instead, and the clean call returns into a routine DynamoRIO wrote at the end of
+the client's page, which enters it, or leaves for the dispatcher after all if a
+signal has arrived since. The routine is not among DynamoRIO's generated
+routines, whose size decides how many pages it keeps committed.
+`dr_redirect_entry()` never waits: it tries the locks the lookup needs and
+refuses when one is held, as the dispatcher would wait for it. Neither path
+makes a syscall of its own, short of waking a thread that began to wait for one
+of those locks, so the guest sees the same charges. x86-64 always redirects
+through the dispatcher.
+Charge instructions have no application translation and cannot be relocation
+points.
 
 A syscall that DynamoRIO can ignore, and whose number its block sets, runs in
 the code cache. By default DynamoRIO keeps such a block in the thread's private
@@ -113,7 +146,8 @@ The [projection](../crates/seedbox-driver/src/clock/projection.rs) belongs to th
 
 ## Wall time across reboots
 
-Fresh execution derives its epoch from image creation times, not the host clock, with an 86400-second floor.
+Fresh execution derives its epoch from the newest image creation time, not the host clock, with an 86400-second floor,
+so rebuilding an image moves simulated time; replay keeps the epoch.
 Every boot adds the machine counter and its own offset to that epoch; kernel monotonic time alone would restart at reboot.
 The offset, within ±5 ms, [derives](../crates/seedbox-machine/src/clock.rs) from the boot seed and reaches the guest as `seedbox.clock_offset_ns`;
 machines sharing one wall clock would seed clock-based randomness identically.
@@ -140,6 +174,26 @@ length, times) has changed since it last did, and remembers a file only once its
 last change is two seconds older than the hash: every change sets ctime to the current
 time, which ordinary writes and timestamp calls cannot set back
 ([settled files](../crates/seedbox-driver-execution/src/settled.rs)).
+
+## Page-aligned boot archive files
+
+The boot archive [renderer](../crates/seedbox-machine/src/application.rs) starts the data of each regular
+file of 16 KiB or more on a 4 KiB page of the archive, by padding the entry's name with NULs. Linux reads a
+name as a C string and skips an entry whose name field is longer than PATH_MAX, so a file whose padding would
+not fit stays unaligned. Tree, entry order and inode numbers are the unaligned archive's, and any newc reader
+unpacks it; Seedbox's readers take a name up to its first NUL ([engine](../crates/seedbox-driver-execution/src/driver_world/boot.rs)).
+The archive starts on a page of guest RAM, so such a file's whole pages lie on guest pages.
+
+The ARM PV kernel's unpacker takes those pages in place: each whole page of a page-aligned file becomes that
+ramfs file's page, as a write would leave it, and only tails, small and unaligned files are copied
+([`initramfs_adopt.c`](../crates/seedbox-machine/guest/kernel/arm64/initramfs_adopt.c), spliced into
+`init/initramfs.c` by `apply.py`). The pages no file took are freed without the 0xcc fill. The code is inlined
+into `__init` functions and adds no symbol, and its one string is init data, so no kernel text or data address
+moves (kallsyms lists init symbols too, and a new string literal is not shared with an identical one elsewhere);
+`System.map` outside the init sections stays the same. The root the
+guest sees is the same (contents, inode numbers, times, directory order, `statfs`). `MemFree` and `MemAvailable`
+read higher after boot: the kernel frees fewer archive pages one by one, so fewer stay on the per-CPU free lists,
+which those counters leave out; total free memory is the same.
 
 ## PV round execution
 
@@ -259,6 +313,16 @@ DynamoRIO's AArch64 default instead write-protects code pages and sandboxes self
 That mode grew a Kafka broker to about 2 GB until it was killed, against about 250 MB with `IC IVAU`.
 HotSpot null checks in inline-cache code (the fork's `suite/tests/jvm` IcNull) also crashed there at pc 0.
 The [options](../crates/seedbox-machine-pv/src/machine/pv/factory.rs) apply to every application.
+
+## Translator code layout
+
+A guest page fault returns through the guest kernel like any other exception, so it reaches simulated time.
+A process faults the first time it runs each page of DynamoRIO's own code, at points set by where each
+function lands: an unused function added to the translator moved NATS simulated time by one or two faults
+per process. Start-up therefore reads every page of the library's executable segments
+(`find_dynamo_library_vm_areas` in `core/unix/os.c`), which puts those faults at one fixed point.
+First touches of DynamoRIO's stacks and heap, and the syscalls it makes for itself, still reach simulated
+time, so a translator change that alters them moves it.
 
 ## Editing DynamoRIO
 
@@ -387,12 +451,80 @@ parent that has not already delegated `pids` is a setup failure; the helper neve
 changes shared controllers, global sysctls or unrelated process membership.
 Ordinary `dynamorio` remains accessible without these isolated-fixture prerequisites.
 
+## Performance A/B runner
+
+`seedbox-bench` (crates/seedbox-bench) is an internal runner, not a user
+interface. It compares two *variants* (JSON files naming a worker, a PV asset
+directory, a progress.tar, a `seedbox` binary with its `SEEDBOX_ASSET_DIR`, the
+budget, extra translator options and the epoch) on fixed-work benches at three
+tiers: C runs a fixture under `drrun` and the progress client in Colima, P runs
+it in one PV machine through `Factory` (no server or images), and J runs a
+pinned project (`bench/projects`) through the CLI with one server per variant.
+
+Before any launch the runner hashes every input the tier reads, including each
+member of a driver runtime, and refuses a pair that differs outside the
+declared `--subject` (for example `progress.tar,options`). Guest assets from
+two checkouts of one commit can differ, so P and J pairs share one kernel and
+init and differ in what is under test.
+
+The guest clock is simulated, so P times a window on the host: a fixture
+writes `bench.start` and `bench.end` to `/dev/seedbox/break`, the machine holds
+at each write, and the runner resumes it. The window includes the transport.
+The same fixtures time themselves with `CLOCK_MONOTONIC` in Colima, where the
+device does not exist. On macOS the worker's `proc_pid_rusage` counters count
+guest execution, including the guest kernel, so the report carries window
+instructions and cycles as attribution, never as the verdict.
+
+A session is fixed N: one discarded warm-up per variant, then blocks of four
+launches (ABBA or BAAB at random) with A/A blocks interleaved, and the block
+datum `½ Σ ln(B/A)`. The verdict is equivalent, benefit, harm or inconclusive
+against a margin, and on a shared host the A/A interval must support it. P and
+J hold `~/seedbox-campaigns/locks/macsuite` for one block of one bench at a
+time. Timing never enters tests: fixtures are measurement-only programs in
+`bench/fixtures` (flake output `benchFixtures`), and the crate's tests check
+statistics, scheduling and the gate. `seedbox-bench guard g1` runs the budget-1
+exclusive-update guard at budgets 1, 97 and 10,000. `seedbox-bench native`
+alternates launches with and without the translator (C: the fixture as the
+container entrypoint; P: the same boot archive with no prefix) and reports
+time per operation of the start-up benches and their ratio to native.
+
+```sh
+seedbox-bench ab --tier p --a A.json --b B.json --subject progress.tar \
+  --bench fib,exec,flush-empty-1 --fixtures <benchFixtures> --out <dir>
+```
+
 ## ARM idle rendezvous
 
 Making an interrupt pending while idle has interrupts masked can slide delivery past a later unmask.
 That changes saved kernel state and entropy even when application output looks identical.
 The patched idle path unmasks before the stopped PV rendezvous, then restores the caller's mask on return.
 The [kernel hook](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c) lets the VMM assert the line at that exact boundary.
+
+## ARM transmit notify log
+
+The ARM guest logs a NIC transmit notify in the PV page instead of trapping when the trap would deliver and
+stop nothing: transmit interrupts suppressed, fewer than 64 chains outstanding, its clock before the bound, no
+deferred interrupt, room in the log ([guest](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c)). The
+worker reads the log at the guest's next exit, stamping each frame with its notify's clock, and completes the
+chains at the next semantic exit that is not a transmit notify, as it does for a notify that traps under the
+same conditions ([worker](../crates/seedbox-machine-pv/src/machine/pv/worker/mod.rs)). A notify that would
+interrupt the guest completes every chain at once, and so does one that would leave 64 outstanding: the
+guest's ring never looks fuller than with each chain completed at its notify. At the run's end the notify
+traps, so the next run's inputs reach the guest where they reached it before, and the worker treats it as a
+bound yield. A trapped notify still stores in `vm_notify`, so it takes interrupts at the same address; the
+hook sits in `.seedbox.text`, as the clock fast path does.
+
+## ARM timer arm in the PV page
+
+The ARM guest arms its clockevent without a trap: with interrupts masked and none deferred, it stores the
+deadline in the PV page and lowers its own bound and wake to it, from host words that leave the timer out
+([guest](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c)). The worker takes the deadline at the guest's
+next exit, before anything else there, and pulses the timer line, an edge like the virtio lines, when it is due;
+the pulse is acknowledged at the guest's next exit ([worker](../crates/seedbox-machine-pv/src/machine/pv/worker/mod.rs)).
+A trapped arm there would have delivered nothing: the guest is masked, so where a run ends inside its kernel
+code changes no interrupt it takes. An arm traps as before while an interrupt is deferred (it drops a tick it
+replaces), with interrupts enabled (`next_event` itself), and for every arm while a timer policy draws per arm.
+The clock fast path installs the hook on its first call, so no existing kernel address moves.
 
 ## Canonical saved vector state
 
@@ -415,6 +547,38 @@ It consumes the required commit handoff before optional publication, without wai
 The [service envelope](../crates/seedbox-driver-execution/src/driver_world/checkpoint.rs) retains input authority, not observation history.
 Each nonempty native snapshot body is one zstd frame ([framing](../crates/seedbox-machine/src/snapshot/body.rs)), except PV RAM: a [page run](../crates/seedbox-machine/src/snapshot/pages.rs) list, then one frame of the stored units. Frames are made on one thread with fixed parameters (a page frame's window is a function of the body's length) by the zstd that `Cargo.lock` pins, so equal body bytes encoded with the same frame kind give equal bytes on either architecture.
 A zstd upgrade changes the digests of new captures; a test checks a fixed input's encoded digest so that the change shows in review.
+
+## Guest kernel cores
+
+An ARM64 PV snapshot (a checkpoint body, or `Barrier::snapshot` in a host
+program) can be written as an ELF core for drgn, crash or gdb. In-guest
+tools would add guest instructions; reading a snapshot changes nothing.
+
+```sh
+cargo run --release -p seedbox-machine-pv --example vmcore -- run.seedbox KERNEL_DIR cores/
+tools/guest-inspect/drgn.sh KERNEL_DIR cores/n1.core tasks.py --stacks
+```
+
+`KERNEL_DIR` is `machinePvKernelDebug`, an `aarch64-linux` package (on a Mac,
+build it in the Linux container `cargo xtask build-assets` uses and copy it
+out). It holds the shipped Image, and the shipped kernel's source and config
+built with `-g`, accepted only if it loads as the shipped Image byte for byte.
+A snapshot that booted another Image is refused.
+Its System.map and `.text` must match, and only the kernel's and the vDSO's
+GNU build IDs may differ, since the linker hashes debug sections too; the
+shipped IDs are written into the vmlinux. stdenv links with `-rpath $out/lib`,
+which the embedded vDSO records, so the debug build links with the shipped
+kernel's output path.
+
+The kernel has no crash support, so the [exporter](../crates/seedbox-machine-pv/src/machine/pv/vmcore.rs)
+writes the VMCOREINFO itself. The kernel is built for 52-bit addresses (LPA2)
+and runs with the 48 that TCR_EL1 enables, so its linear map stays at the
+52-bit PAGE_OFFSET with a lowered `memstart_addr`; the core reports that as
+PHYS_OFFSET, as the kernel's own vmcoreinfo would. The kernel's
+`kimage_voffset` must match where the PV loader put the Image, and a snapshot
+before the kernel set up its mappings is refused. The vCPU's NT_PRSTATUS
+note has the pid CPU + 1, which drgn expects of a hypervisor's core.
+[drgn.nix](../tools/guest-inspect/drgn.nix) packages drgn, which nixpkgs lacks.
 
 ## Owned objects
 
@@ -455,6 +619,13 @@ Unchanged bundles reuse `build/assets`; changed bundles retain the previous gene
 for concurrent builds. With all Cargo builds stopped, `cargo xtask clean-assets`
 removes old generations while keeping the current bundle. Built executables embed
 their own assets. See [xtask](../crates/xtask/src/main.rs).
+
+Rebuilding the same commit gives the same bundle bytes, so equal commits run equal
+trajectories. The Mac builder runs Nix without a sandbox, in a random build directory
+under a random container hostname. So the kernel recipes pin the kernel's builder user,
+host and date, C builds map the build directory to the sandbox's `/build`, and the guest
+helpers drop zig's libc debug information, which records that directory. The runtime
+archive records only member paths, sizes and executable bits.
 
 ## Whole-run determinism oracles
 

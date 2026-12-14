@@ -81,6 +81,8 @@
           machinePv = rec {
             arm = pkgs.stdenv.hostPlatform.isAarch64;
             kernel = import ./crates/seedbox-machine/pv-kernel.nix { inherit pkgs; };
+            # Host-side inspection only: never part of the guest assets.
+            kernelDebug = import ./crates/seedbox-machine/pv-kernel.nix { inherit pkgs; debug = true; };
             progress = import ./crates/seedbox-machine/progress.nix { inherit pkgs; };
             guest = (import ./crates/seedbox-machine/guest.nix {
               inherit pkgs;
@@ -92,8 +94,12 @@
               init = "${guest}/bin/init";
               # Avoid a second, smaller tmpfs quota during initramfs unpacking;
               # the VM's configured physical RAM remains the memory limit.
+              # ARM: virtio-net without TX NAPI asks for no used-buffer
+              # interrupt after a transmit. The device completes frames inside
+              # the kick, and every interrupt it then raised cost two more
+              # trapped MMIO accesses (status, acknowledge).
               commandLine = if arm
-                then "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init rootfstype=ramfs nokaslr nosmp maxcpus=1 random.trust_cpu=off random.trust_bootloader=on mitigations=off panic=-1 loglevel=4"
+                then "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init rootfstype=ramfs nokaslr nosmp maxcpus=1 random.trust_cpu=off random.trust_bootloader=on mitigations=off panic=-1 loglevel=4 virtio_net.napi_tx=0"
                 else "console=ttyS0 rdinit=/init rootfstype=ramfs random.trust_cpu=off random.trust_bootloader=on panic=-1 loglevel=4";
             };
             testFixtures = import ./crates/seedbox-machine/pv-test-fixtures.nix { inherit pkgs guest; };
@@ -107,6 +113,8 @@
           machineTcgTestFixtures = machineTcg.testFixtures;
           # These executables run INSIDE the configured Linux guest. TCG always
           # needs x86-64, including when its QEMU host is AArch64.
+          # Host-side guest kernel analyzer for tools/guest-inspect.
+          drgn = import ./tools/guest-inspect/drgn.nix { inherit pkgs; };
           machineGuestFormatter = (import ./nix/filesystem-tools.nix { inherit pkgs; }).filesystemTools.bin;
           machineGuestFormatterX86 = (import ./nix/filesystem-tools.nix {
             pkgs = if pkgs.stdenv.hostPlatform.isx86_64 then pkgs else pkgs.pkgsCross.gnu64;
@@ -115,6 +123,11 @@
           # seedbox-machine's own native PV guest inputs, for this host's architecture.
           machinePvAssets = machinePv.assets;
           machinePvTestFixtures = machinePv.testFixtures;
+          # seedbox-bench's measurement-only guest programs (bench/fixtures).
+          benchFixtures = import ./bench/fixtures.nix { inherit pkgs; };
+        } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isAarch64) {
+          # The shipped PV kernel's vmlinux with DWARF, for tools/guest-inspect.
+          machinePvKernelDebug = machinePv.kernelDebug;
         }
         );
     };
