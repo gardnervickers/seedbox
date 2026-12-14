@@ -28,14 +28,19 @@ mod export {
     type Error = Box<dyn std::error::Error>;
     const MAGIC: &[u8] = b"SBXPVS01";
 
+    /// Compressed bodies decode to far more than the file holds, so the
+    /// decoded quotas do not follow its length: a local diagnostic decodes a
+    /// guest of up to 1 TiB, and the host's memory is the real bound.
+    const DECODED_BYTES: u64 = 1 << 40;
+
     fn limits(length: u64) -> DecodeLimits {
         DecodeLimits {
             encoded_bytes: length,
-            allocation_bytes: length.saturating_mul(2).saturating_add(1 << 30),
+            allocation_bytes: DECODED_BYTES,
             collection_items: 1 << 24,
             total_items: 1 << 26,
             string_bytes: 1 << 24,
-            blob_bytes: length,
+            blob_bytes: DECODED_BYTES,
         }
     }
 

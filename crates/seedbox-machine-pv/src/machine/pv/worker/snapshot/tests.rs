@@ -1,4 +1,5 @@
 use super::*;
+use sha2::Digest;
 
 pub(in crate::machine::pv) fn fixture(
     memory: u64,
@@ -233,11 +234,13 @@ fn nonzero_status_clearing_driver_ok_keeps_reachable_backlog_and_private_reader_
         .unwrap();
     let mut file = tempfile::NamedTempFile::new().unwrap();
     protocol::send(&mut file, &h.0).unwrap();
-    // All-zero RAM in run form: one zero run.
-    file.write_all(&1u64.to_le_bytes()).unwrap();
-    file.write_all(&[0]).unwrap();
-    file.write_all(&((16384 + memory as u32) / 4096).to_le_bytes())
-        .unwrap();
+    // All-zero RAM in run form: one zero run, then the list's digest.
+    let mut list = 1u64.to_le_bytes().to_vec();
+    list.push(0);
+    list.extend(((16384 + memory as u32) / 4096).to_le_bytes());
+    let digest = sha2::Sha256::digest(&list);
+    list.extend(digest);
+    file.write_all(&list).unwrap();
     let inputs = BootInputs {
         witness: protocol::BootWitness {
             mark: None,
