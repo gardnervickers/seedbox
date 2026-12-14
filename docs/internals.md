@@ -28,11 +28,22 @@ The translator also makes syscalls for itself: suspending threads to flush rewri
 code, returning from its signal handler and waiting on futexes. On ARM its syscall
 stubs put a fixed mark in x7, which arm64 syscalls leave unused, and the kernel
 charges a marked syscall a tenth of a syscall. A JVM makes millions of these while
-it starts, and at full price they dominated simulated startup time. x86 has no such
-mark yet and charges translator syscalls in full, as system time.
+it starts, and at full price they dominated simulated startup time. Marked `mmap`,
+`munmap`, `mprotect` and `gettid` cost nothing: they commit the translator's heap
+and code-cache pages and look up a thread's id before its TLS exists, so their
+count follows the translator's own layout. Futex, yield and signal syscalls keep
+the tenth, since the translator waits in loops of them. Some application requests
+arrive as marked syscalls too, since the translator carries them out with its own
+stubs: signal actions and masks, interval timers, `close_range`, and the
+application's `brk`, which it emulates in a 4 MiB marked `mmap`. Growth short of
+that mapping's end makes no syscall, growth to or past it is a marked `mremap`,
+which keeps the tenth, and a shrink is a marked `munmap`, which the kernel cannot tell from the
+translator's own, so it is free. No marked syscall takes a preempt fault draw.
+The progress call is recognised first, whatever x7 holds. x86 has no such mark yet
+and charges translator syscalls in full, as system time.
 The fork asks a freshly exec'd process's thread id once, at early injection,
-instead of once per lock DynamoRIO takes before the thread's TLS exists: that
-was about 7,600 `gettid` calls in every process start (0.76 ms simulated on ARM).
+instead of once per lock DynamoRIO takes before the thread's TLS exists: on both
+architectures, about 7,600 fewer `gettid` calls in every process start.
 
 On ARM the guest kernel serves `clock_gettime` and `gettimeofday` in its EL0
 synchronous vector, before the generic syscall entry
@@ -88,7 +99,7 @@ them rather than decoding.
 The exhaustion stub is the block's cold tail: the fork puts the block's final
 exit before the client's `DR_NOTE_COLD_TAIL` label, so the charge's branch falls
 through on every entry but the exhausting one. Fragments are smaller than with a
-padded inline stub, which changes DynamoRIO's charged cache-growth syscalls once.
+padded inline stub, which changes the code cache's growth.
 
 Exhaustion branches to one shared routine instead of emitting a context-save
 sequence in every block. On x86-64 it first puts RCX back; on ARM it reloads X18
@@ -118,8 +129,8 @@ pass it. Syscalls DynamoRIO must see (signal masks and waits, memory maps,
 descriptors, process control), and those whose number the block does not set,
 still go through the dispatcher. The option is part of execution semantics: a
 thread that builds no private syscall block does not commit its private code
-cache or that cache's heap pages, and DynamoRIO's own syscalls for them are
-charged.
+cache or that cache's heap pages. DynamoRIO's memory syscalls for those pages
+are free, but the option still moves multi-threaded runs.
 
 ## Reference TCG machine
 
