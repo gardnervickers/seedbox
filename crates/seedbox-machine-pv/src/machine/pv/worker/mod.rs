@@ -175,7 +175,7 @@ impl<B: Backend> Machine<B> {
     ) -> Result<Self> {
         boot::arguments(command_line)?;
         let layout = boot::RamLayout::native(memory_bytes)?;
-        boot::layout_for(&layout, kernel, initrd)?;
+        boot::layout_for(&layout, kernel, initrd.len() as u64)?;
         let mut ram = Memory::ram(layout)?;
         let page = Rc::new(Memory::new(PAGE_BYTES)?);
         let entry = arch::load(
@@ -692,7 +692,11 @@ impl<B: Backend> Machine<B> {
                 self.consume_irq_update()?;
                 self.record_exit(&exit)?;
             }
-            self.complete_disk()?;
+            // A yield completes what is due itself, once it has chosen the
+            // time it advances to (`clock_event`).
+            if !yielded {
+                self.complete_disk()?;
+            }
             // Any other yield happens on every schedule; its record does not
             // hold the bound.
             if yielded && !bound {
@@ -856,13 +860,19 @@ impl<B: Backend> Machine<B> {
             }
             24 => {
                 // The run loop recorded the yield unless it was a bound yield.
+                // The guest yielded for its wake: advance to it, or to the
+                // run's horizon, before completing anything. A disk request
+                // due now is that wake, so time stays here and the guest takes
+                // its interrupt now. Completing it first would make the next
+                // wake the target, and the interrupt would come at that wake
+                // or at the horizon, wherever the run happens to end (C3).
                 if !self.state.devices.deferred() {
                     self.state.now = self
                         .wake()
                         .map_or(upto, |d| d.min(upto))
                         .max(self.state.now);
-                    self.complete_disk()?;
                 }
+                self.complete_disk()?;
             }
             32 => {
                 if value != ABI || self.state.ready {
@@ -1021,7 +1031,7 @@ struct BootInputs {
     witness: protocol::BootWitness,
     memory_bytes: u64,
     kernel: Vec<u8>,
-    initrd: Vec<u8>,
+    initrd: memory::Mapped,
     seed: u64,
     command_line: String,
     /// The disk base with empty overlays.
@@ -1198,7 +1208,14 @@ pub(crate) fn serve() -> Result<()> {
                 }
                 boot::RamLayout::native(memory_bytes)?;
                 let kernel = std::fs::read(kernel).map_err(|e| format!("PV kernel read: {e}"))?;
-                let initrd = std::fs::read(initrd).map_err(|e| format!("PV initrd read: {e}"))?;
+                // The boot archive is hundreds of MB that only guest RAM needs:
+                // map it, so loading copies it once instead of reading it first.
+                // SAFETY: the archive is written once before the first worker
+                // starts and never again: either into this machine's own
+                // directory, or (booting from a retained archive) as the
+                // attempt's private input copy, which nothing writes.
+                let initrd = unsafe { memory::Mapped::open(&initrd) }
+                    .map_err(|e| format!("PV initrd map: {e}"))?;
                 let (store, base) = disk.as_ref().map(open_disk).transpose()?.unzip();
                 let inputs = BootInputs {
                     witness: (*witness).clone(),
