@@ -345,10 +345,13 @@ impl ContentStore {
     }
 
     /// Trust `digest` at `before`, the stamp `file` had when its bytes were
-    /// hashed, if it still has it. The look and the record are one step
-    /// under the verified lock, so a reader never replaces a newer record,
-    /// such as the one a promotion leaves, with a stamp the file no longer
-    /// has. Returns whether it trusted it.
+    /// hashed, if it still has it and is still the file reads of `digest`
+    /// are served from. The look and the record are one step under the
+    /// verified lock, so a reader never replaces a newer record, such as the
+    /// one a promotion leaves, with a stamp the file no longer has, or with
+    /// another file's: one stamp per digest is trusted, and session evidence
+    /// can hold the same bytes as a cache or owned object. Returns whether it
+    /// trusted it.
     fn trust_if_unchanged(
         &self,
         digest: &ContentDigest,
@@ -358,11 +361,24 @@ impl ContentStore {
         #[cfg(test)]
         hook(Hook::Hashed);
         let mut verified = self.lock();
-        if Stamp::of(file)? != before {
+        if Stamp::of(file)? != before || !self.serves(digest, &before)? {
             return Ok(false);
         }
         verified.insert(digest.clone(), before);
         Ok(true)
+    }
+
+    /// Whether reads of `digest` are served from the file `stamp` describes
+    /// (`served`).
+    fn serves(&self, digest: &ContentDigest, stamp: &Stamp) -> io::Result<bool> {
+        let Some(path) = self.served(digest)? else {
+            return Ok(false);
+        };
+        Ok(match fs::symlink_metadata(path) {
+            Ok(metadata) => (metadata.dev(), metadata.ino()) == (stamp.dev, stamp.ino),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        })
     }
 
     /// The owned lock, if this store owns objects.
@@ -602,7 +618,8 @@ impl ContentStore {
         // Read under the lock: once it is released, a promotion may move an
         // owned object out of `path`. Only the file reads are served from
         // counts: an evidence object shadowed by a cache or owned one is
-        // verified through that one.
+        // verified through that one. Looked at under the verified lock too,
+        // since an evidence publication holds no owned lock.
         //
         // A new object holds the bytes that were hashed as they were staged:
         // trust it, as long as only the rename changed it (its ctime), rather
@@ -610,16 +627,20 @@ impl ContentStore {
         // looked at under the verified lock, so no promotion's newer record
         // is replaced. Verify an existing entry; never repair corruption
         // implicitly.
-        let trusted = if published && self.served(&digest)?.as_ref() == Some(&path) {
+        let trusted = published && {
             let mut verified = self.lock();
-            let named = Stamp::of_metadata(&fs::metadata(&path)?);
-            let trust = unchanged && named.same_unmodified_file(&stamp);
-            if trust {
-                verified.insert(digest.clone(), named);
+            let named = if unchanged && self.served(&digest)?.as_ref() == Some(&path) {
+                Some(Stamp::of_metadata(&fs::metadata(&path)?))
+            } else {
+                None
+            };
+            match named {
+                Some(named) if named.same_unmodified_file(&stamp) => {
+                    verified.insert(digest.clone(), named);
+                    true
+                }
+                _ => false,
             }
-            trust
-        } else {
-            false
         };
         drop(lock);
         if trusted {
