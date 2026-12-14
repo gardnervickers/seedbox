@@ -206,6 +206,22 @@ guest sees is the same (contents, inode numbers, times, directory order, `statfs
 read higher after boot: the kernel frees fewer archive pages one by one, so fewer stay on the per-CPU free lists,
 which those counters leave out; total free memory is the same.
 
+## Boot segments
+
+A machine's initramfs is three newc archives one after another
+([`BootSegments`](../crates/seedbox-machine/src/application.rs)): the machine's
+recipe, setup and clock; the backend's init, its formatter for a machine with named
+volumes and, on PV, the protected runtime tree at `/seedbox/progress`; and the image's
+`rootfs`. Linux unpacks each in turn; a trailer ends its hard-link table, so no link
+crosses segments. Each segment ends with NULs up to a 16 KiB boundary, which Linux and the
+engine skip, so every segment starts on a page of the archive and of guest RAM, and a
+page-aligned file (above) aligns within its own segment. A runtime segment that puts files under `/seedbox` names it again,
+which Linux keeps, applying the same owner and mode. A view without its own `/seedbox`
+takes the runtime's directory, so the image segment depends on the runtime as well as
+the view. Machines of one image and engine share the image segment byte for byte, and
+machines of one engine with the same need for a formatter share the runtime segment;
+sharing is by content digest only, never by the view or engine a segment came from.
+
 ## PV round execution
 
 Every machine runs on the thread that steps the Driver. A TCG world runs its

@@ -333,7 +333,7 @@ impl OciBootFactory {
                 })
                 .collect();
             environment.configs = request.configs.clone();
-            let bytes = match &self.factory {
+            let segments = match &self.factory {
                 BootFactory::Pv(factory) => {
                     factory.boot_archive_configured(&definition, &environment)?
                 }
@@ -342,7 +342,7 @@ impl OciBootFactory {
                     .map_err(|error| Error::Execution(format!("TCG boot preparation: {error}")))?,
             };
             Ok(BootArchive {
-                bytes,
+                bytes: segments.concat(),
                 filesystem: request.filesystem,
             })
         }
