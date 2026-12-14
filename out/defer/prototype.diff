@@ -1,0 +1,426 @@
+diff --git a/crates/seedbox-driver-execution/src/driver_world/results/witness.rs b/crates/seedbox-driver-execution/src/driver_world/results/witness.rs
+index 019821a8..b4f30afa 100644
+--- a/crates/seedbox-driver-execution/src/driver_world/results/witness.rs
++++ b/crates/seedbox-driver-execution/src/driver_world/results/witness.rs
+@@ -99,6 +99,8 @@ impl Frame {
+         native
+             .validate()
+             .map_err(|error| Error::Integrity(error.into()))?;
++        // TEMPORARY simulation-speed investigation: per-machine native evidence.
++        eprintln!("SEEDBOX-PERF witness machine={name} evidence={native:?} state={state:?}");
+         if name.is_empty() || self.names.contains(name) {
+             return Err(Error::Integrity(
+                 "native witness has an empty/duplicate machine name".into(),
+diff --git a/crates/seedbox-driver/src/driver.rs b/crates/seedbox-driver/src/driver.rs
+index 2ea7c886..952ba9e2 100644
+--- a/crates/seedbox-driver/src/driver.rs
++++ b/crates/seedbox-driver/src/driver.rs
+@@ -116,6 +116,9 @@ struct Entry<M> {
+     /// when their round commits.
+     stopped: StopReason,
+     inbox: VecDeque<Input>,
++    /// TEMPORARY defer-wake experiment: a Blocked machine with inbox frames
++    /// deferred from a zero-budget admission run is runnable at this time.
++    wake: Option<Timestamp>,
+     staged: Vec<MachineResponse>,
+     /// Greatest ended ordinal accepted into retained staging/publication.
+     /// None is distinct from logical boot zero; no unbounded boot registry.
+@@ -181,6 +184,7 @@ impl<M> Entry<M> {
+             reached: at,
+             stopped: StopReason::BoundaryReached,
+             inbox: VecDeque::new(),
++            wake: None,
+             staged: Vec::new(),
+             last_ended_published: None,
+         }
+@@ -209,7 +213,10 @@ impl<M> Entry<M> {
+         }
+         match self.stopped {
+             StopReason::BoundaryReached => Some(self.reached),
+-            StopReason::Blocked { deadline, .. } => deadline,
++            StopReason::Blocked { deadline, .. } => match (self.wake, deadline) {
++                (Some(wake), Some(deadline)) => Some(wake.min(deadline)),
++                (wake, deadline) => wake.or(deadline),
++            },
+             StopReason::Exited { .. } => None,
+         }
+     }
+@@ -1438,10 +1445,13 @@ where
+             .machines
+             .iter()
+             .filter(|entry| !entry.lifecycle.paused())
++            // A deferred receiver is runnable now, as after its admission run.
++            .filter(|entry| entry.wake.is_none())
+             .filter_map(|entry| match entry.stopped {
+                 StopReason::Blocked { deadline, .. } => deadline,
+                 _ => None,
+             })
++            .filter(|&at| !crate::perf::defer_wakes() || at > self.now())
+             .chain(self.execution.events.first_key_value().map(|(&at, _)| at))
+             .chain(
+                 self.execution
+@@ -1455,6 +1465,9 @@ where
+ 
+         let initial = self.now();
+         let mut ran = false;
++        crate::perf::round_end(0, 0);
++        let perf_actual0 = crate::perf::C.run_ns_max_sum.load(std::sync::atomic::Ordering::Relaxed);
++        let perf_batches0 = crate::perf::C.batches.load(std::sync::atomic::Ordering::Relaxed);
+         while let Some((_, now)) = self.next() {
+             if now >= boundary {
+                 break;
+@@ -1480,6 +1493,10 @@ where
+             ran = true;
+         }
+ 
++        crate::perf::round_end(
++            crate::perf::C.batches.load(std::sync::atomic::Ordering::Relaxed) - perf_batches0,
++            crate::perf::C.run_ns_max_sum.load(std::sync::atomic::Ordering::Relaxed) - perf_actual0,
++        );
+         // Finish early if all machines exited or became indefinitely blocked.
+         // A queued input still keeps time moving toward its own barrier.
+         let at = if self.is_quiescent() && !external_work {
+@@ -1552,8 +1569,23 @@ where
+         if receivers.is_empty() {
+             return Ok(true);
+         }
+-        let receivers: Vec<_> = receivers.into_iter().collect();
+-        crate::perf::add(&crate::perf::C.frame_batches, 1);
++        let mut receivers: Vec<_> = receivers.into_iter().collect();
++        if crate::perf::defer_wakes() && !crate::perf::defer_held() {
++            // Paused receivers keep the zero-budget adoption run; others take
++            // their frames in the next positive run at this same time.
++            receivers.retain(|id| {
++                let entry = &mut self.execution.machines[id.0];
++                if entry.lifecycle.paused() {
++                    return true;
++                }
++                if matches!(entry.stopped, StopReason::Blocked { .. }) {
++                    entry.wake = Some(now);
++                }
++                crate::perf::add(&crate::perf::C.deferred_frame_machines, 1);
++                false
++            });
++        }
++        crate::perf::add(&crate::perf::C.frame_batches, u64::from(!receivers.is_empty()));
+         if let Err(error) = self.run_batch(&receivers, now) {
+             self.uncertain_failure();
+             return Err(error);
+diff --git a/crates/seedbox-driver/src/driver/batch.rs b/crates/seedbox-driver/src/driver/batch.rs
+index 04e7deb3..80cc3603 100644
+--- a/crates/seedbox-driver/src/driver/batch.rs
++++ b/crates/seedbox-driver/src/driver/batch.rs
+@@ -211,6 +211,8 @@ where
+         let perf_sum: u64 = results.iter().map(|r| r.5 .1).sum();
+         crate::perf::add(&crate::perf::C.run_ns_max_sum, perf_max);
+         crate::perf::add(&crate::perf::C.run_ns_sum, perf_sum);
++        for r in &results { crate::perf::round_add(r.0 .0, r.5 .1); crate::perf::add(&crate::perf::C.round_machine_runs, 1); }
++        crate::perf::add(&crate::perf::C.round_actual_ns, 0);
+         let mut reports = Vec::with_capacity(results.len());
+         for (id, machine, rng, remaining, outputs, (stopped, _)) in results {
+             let entry = &mut self.execution.machines[id.0];
+@@ -393,6 +395,7 @@ where
+             }
+             entry.reached = reached;
+             entry.stopped = stopped;
++            entry.wake = None;
+             entry.position = position;
+             entry.timer = timer;
+             entry.last_ended_published = last_ended;
+diff --git a/crates/seedbox-driver/src/driver/checkpoint.rs b/crates/seedbox-driver/src/driver/checkpoint.rs
+index bd4666bf..776ea491 100644
+--- a/crates/seedbox-driver/src/driver/checkpoint.rs
++++ b/crates/seedbox-driver/src/driver/checkpoint.rs
+@@ -112,6 +112,7 @@ impl<T> Entry<T> {
+             reached: self.reached,
+             stopped: self.stopped,
+             inbox: self.inbox.clone(),
++            wake: self.wake,
+             staged: self.staged.clone(),
+             last_ended_published: self.last_ended_published,
+         }
+diff --git a/crates/seedbox-driver/src/driver/checkpoint/codec.rs b/crates/seedbox-driver/src/driver/checkpoint/codec.rs
+index f764ef28..b1ef8ffd 100644
+--- a/crates/seedbox-driver/src/driver/checkpoint/codec.rs
++++ b/crates/seedbox-driver/src/driver/checkpoint/codec.rs
+@@ -55,6 +55,7 @@ impl<S> Checkpoint<S> {
+                     reached,
+                     stopped,
+                     inbox,
++                    wake,
+                     staged,
+                     last_ended_published,
+                 } = entry;
+@@ -69,6 +70,7 @@ impl<S> Checkpoint<S> {
+                     reached,
+                     stopped,
+                     inbox,
++                    wake,
+                     staged,
+                     last_ended_published,
+                 })
+@@ -669,6 +671,8 @@ impl<T: Wire> Wire for Entry<T> {
+                 reached: Wire::get(d)?,
+                 stopped: Wire::get(d)?,
+                 inbox: Wire::get(d)?,
++                // TEMPORARY defer-wake experiment: not captured.
++                wake: None,
+                 staged: Wire::get(d)?,
+                 last_ended_published: Wire::get(d)?,
+             })
+diff --git a/crates/seedbox-driver/src/driver/due.rs b/crates/seedbox-driver/src/driver/due.rs
+index 18e5a31e..bc2e487b 100644
+--- a/crates/seedbox-driver/src/driver/due.rs
++++ b/crates/seedbox-driver/src/driver/due.rs
+@@ -80,7 +80,9 @@ where
+         host_now: Instant,
+         hold_paused: bool,
+     ) -> Result<Option<FaultRecord>, Error<M::Error>> {
++        crate::perf::DEFER_HOLD.store(hold_paused, std::sync::atomic::Ordering::Relaxed);
+         let result = self.apply_due_inner(host_now, hold_paused);
++        crate::perf::DEFER_HOLD.store(false, std::sync::atomic::Ordering::Relaxed);
+         // Facts of a final uncommitted item belong to the current barrier.
+         let flushed = self.flush_events();
+         let result = result?;
+@@ -869,6 +871,7 @@ where
+             }
+             if matches!(stopped,
+                 StopReason::Blocked { deadline: Some(at), .. } if at == now)
++                && (!crate::perf::defer_wakes() || crate::perf::defer_held())
+             {
+                 // Let the machine observe the new clock and deliver its timer,
+                 // without executing beyond this barrier.
+@@ -878,6 +881,13 @@ where
+         if !waking.is_empty() {
+             crate::perf::add(&crate::perf::C.timer_wake_batches, 1);
+         }
++        if crate::perf::defer_wakes() && !crate::perf::defer_held() {
++            let due = self.execution.machines.iter().filter(|entry| {
++                !entry.lifecycle.paused()
++                    && matches!(entry.stopped, StopReason::Blocked { deadline: Some(at), .. } if at == now)
++            }).count();
++            crate::perf::add(&crate::perf::C.deferred_timer_machines, due as u64);
++        }
+         self.run_batch(&waking, now)?;
+         if !waking.is_empty() {
+             self.commit_boundary()?;
+diff --git a/crates/seedbox-driver/src/driver/evidence.rs b/crates/seedbox-driver/src/driver/evidence.rs
+index fd1db490..13f1ce1c 100644
+--- a/crates/seedbox-driver/src/driver/evidence.rs
++++ b/crates/seedbox-driver/src/driver/evidence.rs
+@@ -86,6 +86,7 @@ impl<M> ExecutionState<M> {
+                 reached,
+                 stopped,
+                 inbox,
++                wake: _,
+                 staged,
+                 last_ended_published,
+             } = entry;
+diff --git a/crates/seedbox-driver/src/perf.rs b/crates/seedbox-driver/src/perf.rs
+index fc83fe07..dae937fb 100644
+--- a/crates/seedbox-driver/src/perf.rs
++++ b/crates/seedbox-driver/src/perf.rs
+@@ -36,8 +36,32 @@ counters!(
+     sim_ns,
+     frames_routed,
+     outputs,
++    rounds,
++    round_batches,
++    round_distinct,
++    multi_batch_rounds,
++    round_actual_ns,
++    round_ideal_ns,
++    round_machine_runs,
++    deferred_frame_machines,
++    deferred_timer_machines,
++    defer_mode,
+ );
+ 
++/// TEMPORARY experiment (not for merge): skip zero-budget admission runs for
++/// frame arrivals and due timers when this file exists at Driver start.
++pub fn defer_wakes() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::path::Path::new(
++            "out/defer-wake.on",
++        )
++        .exists();
++        C.defer_mode.store(u64::from(on), Relaxed);
++        on
++    })
++}
++
+ pub fn add(counter: &AtomicU64, value: u64) {
+     counter.fetch_add(value, Relaxed);
+ }
+@@ -52,7 +76,7 @@ pub(crate) fn maybe_dump() {
+     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+     let now = Instant::now();
+     match *last {
+-        Some(at) if now.duration_since(at).as_secs() < 2 => {}
++        Some(at) if now.duration_since(at).as_millis() < 200 => {}
+         _ => {
+             *last = Some(now);
+             dump("periodic");
+@@ -79,3 +103,30 @@ pub fn grid(at: u64) -> u64 {
+         _ => at,
+     }
+ }
++
++/// Per-round accumulation of each machine's run time (temporary).
++pub static ROUND: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++pub fn round_add(id: usize, ns: u64) {
++    let mut r = ROUND.lock().unwrap_or_else(|e| e.into_inner());
++    if r.len() <= id { r.resize(id + 1, 0); }
++    r[id] = r[id].saturating_add(ns.max(1));
++}
++pub fn round_end(batches: u64, actual: u64) {
++    let mut r = ROUND.lock().unwrap_or_else(|e| e.into_inner());
++    if batches > 0 {
++        add(&C.rounds, 1);
++        add(&C.round_batches, batches);
++        let distinct = r.iter().filter(|&&v| v > 0).count() as u64;
++        add(&C.round_distinct, distinct);
++        if batches > 1 { add(&C.multi_batch_rounds, 1); }
++        add(&C.round_actual_ns, actual);
++        add(&C.round_ideal_ns, r.iter().copied().max().unwrap_or(0));
++    }
++    r.iter_mut().for_each(|v| *v = 0);
++}
++
++/// TEMPORARY: the service's zero-time dispatch path keeps admission runs.
++pub static DEFER_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++pub fn defer_held() -> bool {
++    DEFER_HOLD.load(Relaxed)
++}
+diff --git a/crates/seedbox-machine-pv/src/machine/pv/perf.rs b/crates/seedbox-machine-pv/src/machine/pv/perf.rs
+index 61e7452c..46256cce 100644
+--- a/crates/seedbox-machine-pv/src/machine/pv/perf.rs
++++ b/crates/seedbox-machine-pv/src/machine/pv/perf.rs
+@@ -64,7 +64,7 @@ pub(crate) fn maybe_dump(kind: &str) {
+     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+     let now = Instant::now();
+     match *last {
+-        Some(at) if now.duration_since(at).as_secs() < 2 => {}
++        Some(at) if now.duration_since(at).as_millis() < 200 => {}
+         _ => {
+             *last = Some(now);
+             dump(kind);
+diff --git a/crates/seedbox-machine-pv/src/machine/pv/worker/aarch64/backend/hvf.rs b/crates/seedbox-machine-pv/src/machine/pv/worker/aarch64/backend/hvf.rs
+index 3c159b0e..59fe9d00 100644
+--- a/crates/seedbox-machine-pv/src/machine/pv/worker/aarch64/backend/hvf.rs
++++ b/crates/seedbox-machine-pv/src/machine/pv/worker/aarch64/backend/hvf.rs
+@@ -30,6 +30,7 @@ unsafe extern "C" {
+     fn hv_vcpu_create(cpu: *mut u64, exit: *mut *const Landing, config: *mut c_void) -> i32;
+     fn hv_vcpu_destroy(cpu: u64) -> i32;
+     fn hv_vcpu_run(cpu: u64) -> i32;
++    fn hv_vcpus_exit(cpus: *const u64, count: u32) -> i32;
+     fn hv_vcpu_get_reg(cpu: u64, register: u32, value: *mut u64) -> i32;
+     fn hv_vcpu_set_reg(cpu: u64, register: u32, value: u64) -> i32;
+     fn hv_vcpu_get_sys_reg(cpu: u64, register: u16, value: *mut u64) -> i32;
+@@ -297,11 +298,20 @@ impl Backend for Native {
+             return Err("HVF entry with poisoned or incomplete state".into());
+         }
+         self.entered = true;
+-        unsafe {
+-            checked("HVF run", hv_vcpu_run(self.cpu()?))?;
+-        }
++        prof::start(self.cpu()?);
++        prof::IN_RUN.store(true, std::sync::atomic::Ordering::SeqCst);
++        let status = unsafe { hv_vcpu_run(self.cpu()?) };
++        prof::IN_RUN.store(false, std::sync::atomic::Ordering::SeqCst);
++        checked("HVF run", status)?;
+         let landing = unsafe { *self.landing };
+         if landing.reason == 0 {
++            if prof::ENABLED {
++                let pc = self.core(32)?;
++                let cpsr = self.core(33)?;
++                let ttbr0 = self.system(0xc100).unwrap_or(0);
++                let lr = self.core(30).unwrap_or(0);
++                prof::record(pc, cpsr, ttbr0, lr);
++            }
+             return Ok(Exit::Interrupted);
+         }
+         if landing.reason != 1 {
+@@ -572,3 +582,41 @@ mod tests {
+         }
+     }
+ }
++
++/// TEMPORARY guest PC sampling profiler (not for merge). Built in only with
++/// SEEDBOX_PERF_PCPROF set at build time.
++mod prof {
++    use std::io::Write;
++    use std::sync::atomic::{AtomicBool, Ordering};
++    use std::sync::{Mutex, Once};
++    pub const ENABLED: bool = option_env!("SEEDBOX_PERF_PCPROF").is_some();
++    pub static IN_RUN: AtomicBool = AtomicBool::new(false);
++    static START: Once = Once::new();
++    static OUT: Mutex<Option<(std::fs::File, Vec<u8>)>> = Mutex::new(None);
++    pub fn start(cpu: u64) {
++        if !ENABLED { return; }
++        START.call_once(|| {
++            let path = format!("/tmp/seedbox-pcprof-{}.bin", std::process::id());
++            if let Ok(file) = std::fs::File::create(&path) {
++                *OUT.lock().unwrap() = Some((file, Vec::with_capacity(1 << 16)));
++            }
++            std::thread::spawn(move || loop {
++                std::thread::sleep(std::time::Duration::from_micros(97));
++                if IN_RUN.load(Ordering::SeqCst) {
++                    unsafe { super::hv_vcpus_exit(&cpu, 1) };
++                }
++            });
++        });
++    }
++    pub fn record(pc: u64, cpsr: u64, ttbr0: u64, lr: u64) {
++        let mut out = OUT.lock().unwrap();
++        if let Some((file, buffer)) = out.as_mut() {
++            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
++            for v in [pc, cpsr, ttbr0, lr, t] { buffer.extend_from_slice(&v.to_le_bytes()); }
++            if buffer.len() >= 40 * 256 {
++                let _ = file.write_all(buffer);
++                buffer.clear();
++            }
++        }
++    }
++}
+diff --git a/crates/seedbox-machine-pv/src/machine/pv/worker/mod.rs b/crates/seedbox-machine-pv/src/machine/pv/worker/mod.rs
+index 0145e558..fc43e922 100644
+--- a/crates/seedbox-machine-pv/src/machine/pv/worker/mod.rs
++++ b/crates/seedbox-machine-pv/src/machine/pv/worker/mod.rs
+@@ -782,6 +782,11 @@ fn restore_machine(inputs: &BootInputs, mut saved: Saved) -> Result<Machine> {
+     Ok(vm)
+ }
+ pub(crate) fn serve() -> Result<()> {
++    #[cfg(target_os = "macos")]
++    if std::env::var_os("SEEDBOX_PERF_NO_QOS").is_none() && option_env!("SEEDBOX_PERF_QOS").is_some() {
++        // TEMPORARY experiment: keep the vCPU thread on performance cores.
++        unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
++    }
+     let stdin = std::io::stdin();
+     let stdout = std::io::stdout();
+     let mut input = stdin.lock();
+diff --git a/crates/seedbox-machine/guest/progress/progress.c b/crates/seedbox-machine/guest/progress/progress.c
+index ddfd63c7..f6f77152 100644
+--- a/crates/seedbox-machine/guest/progress/progress.c
++++ b/crates/seedbox-machine/guest/progress/progress.c
+@@ -63,6 +63,19 @@ static uint slot(uint word)
+ 
+ static void checkpoint_and_dispatch(void)
+ {
++    {   /* TEMPORARY measurement (not for merge): DR stats every 2000 checkpoints. */
++        static volatile unsigned long perf_calls;
++        if ((++perf_calls % 100) == 0) {
++            dr_stats_t stats = { sizeof(stats) };
++            if (dr_get_stats(&stats))
++                dr_fprintf(STDERR, "SEEDBOX-DRSTATS calls=%lu bbs=%llu exits=%llu signals=%llu threads=%llu peak=%llu\n",
++                           perf_calls, (unsigned long long)stats.basic_block_count,
++                           (unsigned long long)stats.num_cache_exits,
++                           (unsigned long long)stats.num_native_signals,
++                           (unsigned long long)stats.num_threads_created,
++                           (unsigned long long)stats.peak_num_threads);
++        }
++    }
+     byte *base = dr_get_dr_segment_base(budget_segment);
+     app_pc resume = *(app_pc *)(base + slot(RESUME));
+     *budget() = block_budget;

@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn hv_vcpu_create(cpu: *mut u64, exit: *mut *const Landing, config: *mut c_void) -> i32;
     fn hv_vcpu_destroy(cpu: u64) -> i32;
     fn hv_vcpu_run(cpu: u64) -> i32;
+    fn hv_vcpus_exit(cpus: *const u64, count: u32) -> i32;
     fn hv_vcpu_get_reg(cpu: u64, register: u32, value: *mut u64) -> i32;
     fn hv_vcpu_set_reg(cpu: u64, register: u32, value: u64) -> i32;
     fn hv_vcpu_get_sys_reg(cpu: u64, register: u16, value: *mut u64) -> i32;
@@ -297,11 +298,20 @@ impl Backend for Native {
             return Err("HVF entry with poisoned or incomplete state".into());
         }
         self.entered = true;
-        unsafe {
-            checked("HVF run", hv_vcpu_run(self.cpu()?))?;
-        }
+        prof::start(self.cpu()?);
+        prof::IN_RUN.store(true, std::sync::atomic::Ordering::SeqCst);
+        let status = unsafe { hv_vcpu_run(self.cpu()?) };
+        prof::IN_RUN.store(false, std::sync::atomic::Ordering::SeqCst);
+        checked("HVF run", status)?;
         let landing = unsafe { *self.landing };
         if landing.reason == 0 {
+            if prof::ENABLED {
+                let pc = self.core(32)?;
+                let cpsr = self.core(33)?;
+                let ttbr0 = self.system(0xc100).unwrap_or(0);
+                let lr = self.core(30).unwrap_or(0);
+                prof::record(pc, cpsr, ttbr0, lr);
+            }
             return Ok(Exit::Interrupted);
         }
         if landing.reason != 1 {
@@ -569,6 +579,44 @@ mod tests {
             restored.irq(number, false).unwrap();
             assert_eq!(restored.capture().unwrap(), low);
             assert!(restored.irq(0, false).is_err());
+        }
+    }
+}
+
+/// TEMPORARY guest PC sampling profiler (not for merge). Built in only with
+/// SEEDBOX_PERF_PCPROF set at build time.
+mod prof {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, Once};
+    pub const ENABLED: bool = option_env!("SEEDBOX_PERF_PCPROF").is_some();
+    pub static IN_RUN: AtomicBool = AtomicBool::new(false);
+    static START: Once = Once::new();
+    static OUT: Mutex<Option<(std::fs::File, Vec<u8>)>> = Mutex::new(None);
+    pub fn start(cpu: u64) {
+        if !ENABLED { return; }
+        START.call_once(|| {
+            let path = format!("/tmp/seedbox-pcprof-{}.bin", std::process::id());
+            if let Ok(file) = std::fs::File::create(&path) {
+                *OUT.lock().unwrap() = Some((file, Vec::with_capacity(1 << 16)));
+            }
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_micros(97));
+                if IN_RUN.load(Ordering::SeqCst) {
+                    unsafe { super::hv_vcpus_exit(&cpu, 1) };
+                }
+            });
+        });
+    }
+    pub fn record(pc: u64, cpsr: u64, ttbr0: u64, lr: u64) {
+        let mut out = OUT.lock().unwrap();
+        if let Some((file, buffer)) = out.as_mut() {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+            for v in [pc, cpsr, ttbr0, lr, t] { buffer.extend_from_slice(&v.to_le_bytes()); }
+            if buffer.len() >= 40 * 256 {
+                let _ = file.write_all(buffer);
+                buffer.clear();
+            }
         }
     }
 }

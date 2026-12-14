@@ -80,7 +80,9 @@ where
         host_now: Instant,
         hold_paused: bool,
     ) -> Result<Option<FaultRecord>, Error<M::Error>> {
+        crate::perf::DEFER_HOLD.store(hold_paused, std::sync::atomic::Ordering::Relaxed);
         let result = self.apply_due_inner(host_now, hold_paused);
+        crate::perf::DEFER_HOLD.store(false, std::sync::atomic::Ordering::Relaxed);
         // Facts of a final uncommitted item belong to the current barrier.
         let flushed = self.flush_events();
         let result = result?;
@@ -869,11 +871,22 @@ where
             }
             if matches!(stopped,
                 StopReason::Blocked { deadline: Some(at), .. } if at == now)
+                && (!crate::perf::defer_wakes() || crate::perf::defer_held())
             {
                 // Let the machine observe the new clock and deliver its timer,
                 // without executing beyond this barrier.
                 waking.push(MachineId(index));
             }
+        }
+        if !waking.is_empty() {
+            crate::perf::add(&crate::perf::C.timer_wake_batches, 1);
+        }
+        if crate::perf::defer_wakes() && !crate::perf::defer_held() {
+            let due = self.execution.machines.iter().filter(|entry| {
+                !entry.lifecycle.paused()
+                    && matches!(entry.stopped, StopReason::Blocked { deadline: Some(at), .. } if at == now)
+            }).count();
+            crate::perf::add(&crate::perf::C.deferred_timer_machines, due as u64);
         }
         self.run_batch(&waking, now)?;
         if !waking.is_empty() {

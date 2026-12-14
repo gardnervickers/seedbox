@@ -116,6 +116,9 @@ struct Entry<M> {
     /// when their round commits.
     stopped: StopReason,
     inbox: VecDeque<Input>,
+    /// TEMPORARY defer-wake experiment: a Blocked machine with inbox frames
+    /// deferred from a zero-budget admission run is runnable at this time.
+    wake: Option<Timestamp>,
     staged: Vec<MachineResponse>,
     /// Greatest ended ordinal accepted into retained staging/publication.
     /// None is distinct from logical boot zero; no unbounded boot registry.
@@ -181,6 +184,7 @@ impl<M> Entry<M> {
             reached: at,
             stopped: StopReason::BoundaryReached,
             inbox: VecDeque::new(),
+            wake: None,
             staged: Vec::new(),
             last_ended_published: None,
         }
@@ -209,7 +213,10 @@ impl<M> Entry<M> {
         }
         match self.stopped {
             StopReason::BoundaryReached => Some(self.reached),
-            StopReason::Blocked { deadline, .. } => deadline,
+            StopReason::Blocked { deadline, .. } => match (self.wake, deadline) {
+                (Some(wake), Some(deadline)) => Some(wake.min(deadline)),
+                (wake, deadline) => wake.or(deadline),
+            },
             StopReason::Exited { .. } => None,
         }
     }
@@ -958,6 +965,8 @@ where
         external_work: bool,
     ) -> Result<StepOutcome, Error<M::Error>> {
         self.check_valid()?;
+        let perf_start = Instant::now();
+        let perf_at = self.now();
         let result = (|| {
             if upto < self.now() {
                 return Err(Error::PastTime {
@@ -995,7 +1004,20 @@ where
             }
             Ok(outcome)
         })();
-        self.finish_execution(result)
+        let result = self.finish_execution(result);
+        crate::perf::add(&crate::perf::C.steps, 1);
+        crate::perf::add(&crate::perf::C.step_ns, crate::perf::since(perf_start));
+        crate::perf::add(
+            &crate::perf::C.sim_ns,
+            self.now().as_nanos().saturating_sub(perf_at.as_nanos()),
+        );
+        match &result {
+            Ok(StepOutcome::Finished { .. } | StepOutcome::Stopped { .. }) | Err(_) => {
+                crate::perf::final_dump()
+            }
+            _ => crate::perf::maybe_dump(),
+        }
+        result
     }
 
     /// Share the confirmed-prefix and poisoning policy with due-only admission.
@@ -1025,6 +1047,14 @@ where
     }
 
     fn commit_boundary(&mut self) -> Result<(), Error<M::Error>> {
+        let perf_start = Instant::now();
+        let result = self.commit_boundary_inner();
+        crate::perf::add(&crate::perf::C.commits, 1);
+        crate::perf::add(&crate::perf::C.commit_ns, crate::perf::since(perf_start));
+        result
+    }
+
+    fn commit_boundary_inner(&mut self) -> Result<(), Error<M::Error>> {
         self.execution.boundary_index = self
             .execution
             .boundary_index
@@ -1046,6 +1076,14 @@ where
         }
         // Stable sorting preserves each machine's emission order at one time.
         outputs.sort_by_key(|output| (output.at, output.machine));
+        crate::perf::add(&crate::perf::C.outputs, outputs.len() as u64);
+        crate::perf::add(
+            &crate::perf::C.frames_routed,
+            outputs
+                .iter()
+                .filter(|o| matches!(o.payload, Response::TransmitFrame { .. }))
+                .count() as u64,
+        );
         self.route_frames(&outputs)?;
         let terminal = self.oracle_terminal(&outputs);
         for output in &outputs {
@@ -1407,10 +1445,13 @@ where
             .machines
             .iter()
             .filter(|entry| !entry.lifecycle.paused())
+            // A deferred receiver is runnable now, as after its admission run.
+            .filter(|entry| entry.wake.is_none())
             .filter_map(|entry| match entry.stopped {
                 StopReason::Blocked { deadline, .. } => deadline,
                 _ => None,
             })
+            .filter(|&at| !crate::perf::defer_wakes() || at > self.now())
             .chain(self.execution.events.first_key_value().map(|(&at, _)| at))
             .chain(
                 self.execution
@@ -1424,6 +1465,9 @@ where
 
         let initial = self.now();
         let mut ran = false;
+        crate::perf::round_end(0, 0);
+        let perf_actual0 = crate::perf::C.run_ns_max_sum.load(std::sync::atomic::Ordering::Relaxed);
+        let perf_batches0 = crate::perf::C.batches.load(std::sync::atomic::Ordering::Relaxed);
         while let Some((_, now)) = self.next() {
             if now >= boundary {
                 break;
@@ -1449,6 +1493,10 @@ where
             ran = true;
         }
 
+        crate::perf::round_end(
+            crate::perf::C.batches.load(std::sync::atomic::Ordering::Relaxed) - perf_batches0,
+            crate::perf::C.run_ns_max_sum.load(std::sync::atomic::Ordering::Relaxed) - perf_actual0,
+        );
         // Finish early if all machines exited or became indefinitely blocked.
         // A queued input still keeps time moving toward its own barrier.
         let at = if self.is_quiescent() && !external_work {
@@ -1504,6 +1552,7 @@ where
                 );
                 continue;
             }
+            crate::perf::classify_frame(delivery.from.0, delivery.to.0, &delivery.bytes);
             offered.push((
                 delivery.from,
                 delivery.to,
@@ -1521,7 +1570,23 @@ where
         if receivers.is_empty() {
             return Ok(true);
         }
-        let receivers: Vec<_> = receivers.into_iter().collect();
+        let mut receivers: Vec<_> = receivers.into_iter().collect();
+        if crate::perf::defer_wakes() && !crate::perf::defer_held() {
+            // Paused receivers keep the zero-budget adoption run; others take
+            // their frames in the next positive run at this same time.
+            receivers.retain(|id| {
+                let entry = &mut self.execution.machines[id.0];
+                if entry.lifecycle.paused() {
+                    return true;
+                }
+                if matches!(entry.stopped, StopReason::Blocked { .. }) {
+                    entry.wake = Some(now);
+                }
+                crate::perf::add(&crate::perf::C.deferred_frame_machines, 1);
+                false
+            });
+        }
+        crate::perf::add(&crate::perf::C.frame_batches, u64::from(!receivers.is_empty()));
         if let Err(error) = self.run_batch(&receivers, now) {
             self.uncertain_failure();
             return Err(error);
@@ -2500,6 +2565,9 @@ mod break_tests;
 mod external_work_tests;
 #[cfg(test)]
 mod network_tests;
+// TEMPORARY round-overhead microbenchmark (not for merge).
+#[cfg(test)]
+mod perf_bench_tests;
 #[cfg(test)]
 mod queue_tests;
 #[cfg(test)]

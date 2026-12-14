@@ -86,6 +86,7 @@ impl<M> ExecutionState<M> {
                 reached,
                 stopped,
                 inbox,
+                wake: _,
                 staged,
                 last_ended_published,
             } = entry;

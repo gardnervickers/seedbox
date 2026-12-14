@@ -63,6 +63,19 @@ static uint slot(uint word)
 
 static void checkpoint_and_dispatch(void)
 {
+    {   /* TEMPORARY measurement (not for merge): DR stats every 2000 checkpoints. */
+        static volatile unsigned long perf_calls;
+        if ((++perf_calls % 100) == 0) {
+            dr_stats_t stats = { sizeof(stats) };
+            if (dr_get_stats(&stats))
+                dr_fprintf(STDERR, "SEEDBOX-DRSTATS calls=%lu bbs=%llu exits=%llu signals=%llu threads=%llu peak=%llu\n",
+                           perf_calls, (unsigned long long)stats.basic_block_count,
+                           (unsigned long long)stats.num_cache_exits,
+                           (unsigned long long)stats.num_native_signals,
+                           (unsigned long long)stats.num_threads_created,
+                           (unsigned long long)stats.peak_num_threads);
+        }
+    }
     byte *base = dr_get_dr_segment_base(budget_segment);
     app_pc resume = *(app_pc *)(base + slot(RESUME));
     *budget() = block_budget;

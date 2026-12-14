@@ -99,6 +99,8 @@ impl Frame {
         native
             .validate()
             .map_err(|error| Error::Integrity(error.into()))?;
+        // TEMPORARY simulation-speed investigation: per-machine native evidence.
+        eprintln!("SEEDBOX-PERF witness machine={name} evidence={native:?} state={state:?}");
         if name.is_empty() || self.names.contains(name) {
             return Err(Error::Integrity(
                 "native witness has an empty/duplicate machine name".into(),

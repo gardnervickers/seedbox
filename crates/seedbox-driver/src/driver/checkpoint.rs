@@ -112,6 +112,7 @@ impl<T> Entry<T> {
             reached: self.reached,
             stopped: self.stopped,
             inbox: self.inbox.clone(),
+            wake: self.wake,
             staged: self.staged.clone(),
             last_ended_published: self.last_ended_published,
         }

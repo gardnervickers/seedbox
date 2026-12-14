@@ -1,0 +1,119 @@
+Deferral-only prototype, against claude/project-thread-i7j8lw (0948e54). Measurement
+counters removed. The temporary switch is crate::perf::defer_wakes(); defer_held()
+is true inside apply_due_now's dispatch (hold_paused), which keeps the old admission runs.
+
+--- a/crates/seedbox-driver/src/driver.rs
++++ b/crates/seedbox-driver/src/driver.rs
+@@ struct Entry<M> {
+     stopped: StopReason,
+     inbox: VecDeque<Input>,
++    /// A Blocked machine whose inbox frames were deferred from a zero-budget
++    /// admission run is runnable at this time.
++    wake: Option<Timestamp>,
+     staged: Vec<MachineResponse>,
+@@ impl<M> Entry<M> { fn new
+             inbox: VecDeque::new(),
++            wake: None,
+             staged: Vec::new(),
+@@ impl<M> Entry<M> { fn next
+         match self.stopped {
+             StopReason::BoundaryReached => Some(self.reached),
+-            StopReason::Blocked { deadline, .. } => deadline,
++            StopReason::Blocked { deadline, .. } => match (self.wake, deadline) {
++                (Some(wake), Some(deadline)) => Some(wake.min(deadline)),
++                (wake, deadline) => wake.or(deadline),
++            },
+             StopReason::Exited { .. } => None,
+@@ fn step_inner: round boundary
+             .filter(|entry| !entry.lifecycle.paused())
++            // A deferred receiver is runnable now, as after its admission run.
++            .filter(|entry| entry.wake.is_none())
+             .filter_map(|entry| match entry.stopped {
+                 StopReason::Blocked { deadline, .. } => deadline,
+                 _ => None,
+             })
++            // A timer due now runs from its deadline in the loop below.
++            .filter(|&at| !crate::perf::defer_wakes() || at > self.now())
+             .chain(self.execution.events.first_key_value().map(|(&at, _)| at))
+@@ fn deliver_frames
+-        let receivers: Vec<_> = receivers.into_iter().collect();
++        let mut receivers: Vec<_> = receivers.into_iter().collect();
++        if crate::perf::defer_wakes() && !crate::perf::defer_held() {
++            // Paused receivers keep the zero-budget adoption run; others take
++            // their frames in the next positive run at this same time.
++            receivers.retain(|id| {
++                let entry = &mut self.execution.machines[id.0];
++                if entry.lifecycle.paused() {
++                    return true;
++                }
++                if matches!(entry.stopped, StopReason::Blocked { .. }) {
++                    entry.wake = Some(now);
++                }
++                false
++            });
++        }
+         if let Err(error) = self.run_batch(&receivers, now) {
+             self.uncertain_failure();
+(delivery_result bookkeeping and commit_boundary after it are unchanged;
+run_batch returns at once for an empty list.)
+
+--- a/crates/seedbox-driver/src/driver/batch.rs
++++ b/crates/seedbox-driver/src/driver/batch.rs
+@@ fn commit_runs
+             entry.reached = reached;
+             entry.stopped = stopped;
++            entry.wake = None;
+             entry.position = position;
+
+--- a/crates/seedbox-driver/src/driver/due.rs
++++ b/crates/seedbox-driver/src/driver/due.rs
+@@ fn apply_due_mode
+         hold_paused: bool,
+     ) -> Result<Option<FaultRecord>, Error<M::Error>> {
++        crate::perf::DEFER_HOLD.store(hold_paused, std::sync::atomic::Ordering::Relaxed);
+         let result = self.apply_due_inner(host_now, hold_paused);
++        crate::perf::DEFER_HOLD.store(false, std::sync::atomic::Ordering::Relaxed);
+@@ fn wake_due_timers
+             if matches!(stopped,
+                 StopReason::Blocked { deadline: Some(at), .. } if at == now)
++                && (!crate::perf::defer_wakes() || crate::perf::defer_held())
+             {
+
+--- a/crates/seedbox-driver/src/driver/checkpoint.rs
++++ b/crates/seedbox-driver/src/driver/checkpoint.rs
+@@ fn with_machine
+             inbox: self.inbox.clone(),
++            wake: self.wake,
+             staged: self.staged.clone(),
+
+--- a/crates/seedbox-driver/src/driver/checkpoint/codec.rs
++++ b/crates/seedbox-driver/src/driver/checkpoint/codec.rs
+@@ Checkpoint::map_snapshots: destructure and rebuild Entry
+                     inbox,
++                    wake,
+                     staged,
+ (same in the Ok(Entry { .. }) rebuild)
+@@ impl<T: Wire> Wire for Entry<T> { fn get
+                 inbox: Wire::get(d)?,
++                wake: None, // prototype: not captured (gap 3)
+                 staged: Wire::get(d)?,
+
+--- a/crates/seedbox-driver/src/driver/evidence.rs
++++ b/crates/seedbox-driver/src/driver/evidence.rs
+@@ policy evidence Entry destructure
+                 inbox,
++                wake: _,
+                 staged,
+
+--- a/crates/seedbox-driver/src/perf.rs   (temporary switch)
++++ b/crates/seedbox-driver/src/perf.rs
++pub fn defer_wakes() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::path::Path::new(
++        "out/defer-wake.on",
++    ).exists())
++}
++pub static DEFER_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++pub fn defer_held() -> bool {
++    DEFER_HOLD.load(std::sync::atomic::Ordering::Relaxed)
++}

@@ -55,6 +55,7 @@ impl<S> Checkpoint<S> {
                     reached,
                     stopped,
                     inbox,
+                    wake,
                     staged,
                     last_ended_published,
                 } = entry;
@@ -69,6 +70,7 @@ impl<S> Checkpoint<S> {
                     reached,
                     stopped,
                     inbox,
+                    wake,
                     staged,
                     last_ended_published,
                 })
@@ -669,6 +671,8 @@ impl<T: Wire> Wire for Entry<T> {
                 reached: Wire::get(d)?,
                 stopped: Wire::get(d)?,
                 inbox: Wire::get(d)?,
+                // TEMPORARY defer-wake experiment: not captured.
+                wake: None,
                 staged: Wire::get(d)?,
                 last_ended_published: Wire::get(d)?,
             })
