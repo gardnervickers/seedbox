@@ -36,7 +36,11 @@ pub fn definition(archive: Vec<u8>, memory_bytes: u64) -> MachineDefinition {
                 offset += 1;
                 continue;
             }
-            if archive[name_end - 1] == 0 && &archive[name_start..name_end - 1] == wanted.as_bytes()
+            // Up to the first NUL: a page-aligned file's name is padded.
+            let name = &archive[name_start..name_end];
+            let plain = name.iter().position(|b| *b == 0);
+            if archive[name_end - 1] == 0
+                && plain.map(|end| &name[..end]) == Some(wanted.as_bytes())
             {
                 found = Some(archive[data_start..data_end].to_vec());
             }

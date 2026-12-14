@@ -1,5 +1,5 @@
 //! Raw boot images for native PV worker tests. Each fixture performs the same
-//! PV ABI 3 operations on every architecture; only the encoding differs.
+//! PV ABI 4 operations on every architecture; only the encoding differs.
 //! ARM64 fixtures are Linux Images; x86-64 fixtures are minimal 64-bit
 //! bzImages entered in long mode at the protected-mode payload + 0x200.
 #![allow(dead_code)]
@@ -8,7 +8,7 @@ use seedbox_exec::Guarded;
 /// PV operations used by raw-image fixtures, in execution order.
 #[derive(Clone, Copy)]
 pub(super) enum Op {
-    /// Publish the ABI 3 ready handshake.
+    /// Publish the ABI 4 ready handshake.
     Ready,
     /// Arm the PV timer at an absolute deadline.
     Timer(u8),
@@ -41,8 +41,8 @@ pub(super) fn program(ops: &[Op]) -> Vec<u8> {
     let mut words = Vec::new();
     for op in ops {
         words.extend_from_slice(match op {
-            // MOV X1,#0x0a010000; MOV X0,#3; STR X0,[X1,#32].
-            Op::Ready => &[0xd2a1_4021, 0xd280_0060, 0xf900_1020][..],
+            // MOV X1,#0x0a010000; MOV X0,#4; STR X0,[X1,#32].
+            Op::Ready => &[0xd2a1_4021, 0xd280_0080, 0xf900_1020][..],
             // MOV X0,#n; STR X0,[X1].
             Op::Timer(5) => &[0xd280_00a0, 0xf900_0020],
             Op::Timer(_) => unimplemented!("fixture timer"),
@@ -81,9 +81,9 @@ pub(super) fn program(ops: &[Op]) -> Vec<u8> {
     let mut code = Vec::new();
     for op in ops {
         match *op {
-            // MOV EBX,0x0a010000; MOV EAX,3; MOV [RBX+32],RAX.
+            // MOV EBX,0x0a010000; MOV EAX,4; MOV [RBX+32],RAX.
             Op::Ready => code.extend_from_slice(&[
-                0xbb, 0x00, 0x00, 0x01, 0x0a, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x48, 0x89, 0x43, 0x20,
+                0xbb, 0x00, 0x00, 0x01, 0x0a, 0xb8, 0x04, 0x00, 0x00, 0x00, 0x48, 0x89, 0x43, 0x20,
             ]),
             // MOV EAX,n; MOV [RBX],RAX.
             Op::Timer(n) => {
