@@ -117,8 +117,12 @@ fn a_privatized_page_keeps_its_bytes_and_leaves_the_file_alone() {
     ram.privatize(2 * PAGE + 5);
     // SAFETY: no other borrow of the mapping.
     assert_eq!(&unsafe { ram.bytes() }[PAGE..3 * PAGE], &bytes[..]);
-    // A write is recorded for each page, as the guest's would be.
-    assert_eq!(ram.take_dirty(), [1, 2]);
+    // A write is recorded for each tracked page, as the guest's would be.
+    let granule = |offset: usize| (offset / super::GRANULE) as u32;
+    assert_eq!(
+        ram.take_dirty(),
+        [granule(PAGE + 100), granule(2 * PAGE + 5)]
+    );
     let mut on_disk = vec![0; bytes.len()];
     std::os::unix::fs::FileExt::read_exact_at(&file, &mut on_disk, 0).unwrap();
     assert_eq!(on_disk, bytes);
