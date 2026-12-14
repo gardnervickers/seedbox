@@ -555,7 +555,7 @@ fn native_restore_writes_zero_where_the_boot_loaded_and_recaptures_the_same_byte
     // loads the initrd again before the saved pages, so those zero units must
     // be written, not skipped.
     let cleared = rewrite_ram(&captured, |layout, kernel, initrd, raw| {
-        let (_, address) = boot::layout_for(layout, kernel, initrd).unwrap();
+        let (_, address) = boot::layout_for(layout, kernel, initrd.len() as u64).unwrap();
         let start = image_offset(layout, address);
         raw[start..start + initrd.len()].fill(0);
     });
