@@ -277,8 +277,8 @@ impl Snapshot {
         // form: expanded here, for inspection only.
         let (runs, mut stored) =
             Runs::split(parts.ram).map_err(|e| format!("PV snapshot page runs: {e}"))?;
-        let length = usize::try_from(runs.units() * UNIT as u64)
-            .map_err(|_| "PV snapshot RAM length")?;
+        let length =
+            usize::try_from(runs.units() * UNIT as u64).map_err(|_| "PV snapshot RAM length")?;
         let mut dense = Vec::new();
         dense
             .try_reserve_exact(length)

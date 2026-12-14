@@ -321,10 +321,10 @@ fn page_bodies_check_their_runs_and_frame() {
         decode::<1>(&wire(&[&truncated]), &limits()),
         Err(CodecError::Invalid(_))
     ));
-    // Shorter than a run count and one run: refused from its descriptor,
-    // before any body byte is read.
+    // Shorter than a run list with its digest and one run: refused from its
+    // descriptor, before any body byte is read.
     let short = Encoded {
-        bytes: pages.bytes[..12].to_vec(),
+        bytes: pages.bytes[..(LIST_BYTES + RUN_BYTES - 1) as usize].to_vec(),
         ..pages.clone()
     };
     let short = wire(&[&short]);
@@ -426,16 +426,24 @@ fn a_frame_that_asks_for_a_larger_window_is_refused() {
     encoder.window_log(WINDOW_LOG_MAX + 1).unwrap();
     encoder.long_distance_matching(true).unwrap();
     encoder.write_all(&bytes).unwrap();
+    let mut frame = encoder.finish().unwrap();
+    // Declare the body's length too (an 8-byte content size after the window
+    // descriptor), so only the window refuses it.
+    assert_eq!(frame[4], 0x04, "checksum only, no content size");
+    frame[4] = 0xC4;
+    frame.splice(6..6, (bytes.len() as u64).to_le_bytes());
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(&frame).ok(),
+        Some(Some(bytes.len() as u64))
+    );
     let wide = Encoded {
         kind: ZSTD,
         decoded: bytes.len() as u64,
-        bytes: encoder.finish().unwrap(),
+        bytes: frame,
     };
-    // Its header asks for more than WINDOW_LOG_MAX and, with no length, is
-    // refused before zstd sees it.
     assert!(matches!(
         decode::<1>(&wire(&[&wide]), &limits()),
-        Err(CodecError::Invalid("compressed body without its length"))
+        Err(CodecError::Invalid(_) | CodecError::Limit(_))
     ));
 }
 
