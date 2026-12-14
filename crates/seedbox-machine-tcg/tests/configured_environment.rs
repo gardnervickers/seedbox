@@ -25,7 +25,9 @@ fn entries(wire: &[u8]) -> BTreeMap<String, Vec<u8>> {
             .unwrap() as usize
         };
         let end = at + 110 + n(11);
-        let name = std::str::from_utf8(&bytes[at + 110..end - 1])
+        // Up to the first NUL: a page-aligned file's name is padded with NULs.
+        let field = &bytes[at + 110..end];
+        let name = std::str::from_utf8(&field[..field.iter().position(|b| *b == 0).unwrap()])
             .unwrap()
             .to_owned();
         let data = (end + 3) & !3;
