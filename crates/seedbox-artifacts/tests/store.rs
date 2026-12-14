@@ -139,22 +139,16 @@ fn session_copy_cannot_hide_a_corrupt_persistent_binary() {
     assert!(store.put(bytes).is_err());
 }
 
-#[test]
-fn cached_verification_rejects_same_length_edits_and_replaced_objects() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = ContentStore::new(directory.path());
-    let digest = store.put(b"original").unwrap();
-    let object = directory.path().join("sha256").join(digest.hex());
-    let original = fs::metadata(&object).unwrap();
+/// Write `bytes` over the file at `path` in place, then put back its
+/// modification time: only its ctime shows the edit. Some filesystems update
+/// ctime on coarse ticks, so this observes the change before returning.
+fn edit_keeping_length_and_mtime(path: &std::path::Path, bytes: &[u8]) {
+    let original = fs::metadata(path).unwrap();
+    assert_eq!(original.len(), bytes.len() as u64);
     let original_modified = original.modified().unwrap();
     let original_changed = (original.ctime(), original.ctime_nsec());
-    store.clone().verify(&digest).unwrap();
-
-    // Exercise ctime invalidation with mtime and length unchanged. Some
-    // filesystems update ctime on coarse ticks, so observe the change before
-    // checking the shared cache populated by put().
-    fs::write(&object, b"modified").unwrap();
-    let file = fs::File::options().write(true).open(&object).unwrap();
+    fs::write(path, bytes).unwrap();
+    let file = fs::File::options().write(true).open(path).unwrap();
     HangGuard::new(
         "content-store corruption changes ctime",
         Duration::from_secs(30),
@@ -166,6 +160,19 @@ fn cached_verification_rejects_same_length_edits_and_replaced_objects() {
         ((changed.ctime(), changed.ctime_nsec()) != original_changed).then_some(())
     })
     .unwrap();
+}
+
+#[test]
+fn cached_verification_rejects_same_length_edits_and_replaced_objects() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ContentStore::new(directory.path());
+    let digest = store.put(b"original").unwrap();
+    let object = directory.path().join("sha256").join(digest.hex());
+    store.clone().verify(&digest).unwrap();
+
+    // Exercise ctime invalidation with mtime and length unchanged, checking
+    // the shared cache populated by put().
+    edit_keeping_length_and_mtime(&object, b"modified");
     assert!(store.verify(&digest).is_err());
 
     fs::write(&object, b"original").unwrap();
@@ -307,7 +314,6 @@ fn owned_objects_go_with_their_owners_directory() {
 /// and leaves it owned.
 #[test]
 fn promotion_makes_owned_objects_cache_content() {
-    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");
     let session = directory.path().join("session");
@@ -333,11 +339,12 @@ fn promotion_makes_owned_objects_cache_content() {
     assert_eq!(next.read(&both).unwrap(), b"also an input");
     assert!(next.reclaim_owned(&Default::default()).unwrap().is_empty());
 
+    // A directory in the object's place fails its link, whoever runs this.
     let stuck = next.put_reader_owned(&b"cannot move"[..]).unwrap();
     let objects_directory = cache.join("sha256");
-    fs::set_permissions(&objects_directory, fs::Permissions::from_mode(0o500)).unwrap();
+    fs::create_dir(objects_directory.join(stuck.hex())).unwrap();
     let error = next.promote_owned().unwrap_err().to_string();
-    fs::set_permissions(&objects_directory, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(objects_directory.join(stuck.hex())).unwrap();
     assert!(
         error.contains(&format!("promoting owned object {}", stuck.hex())),
         "{error}"
@@ -384,6 +391,43 @@ fn promotion_makes_owned_objects_cache_content() {
     assert_eq!(
         ContentStore::new(&cache).read(&guarded).unwrap(),
         b"guarded state"
+    );
+}
+
+/// An owned object edited in place, keeping its length and modification
+/// time, is not promoted on the trust it had: the promotion hashes it again,
+/// refuses it and keeps it owned, so the edited bytes never become the
+/// cache's copy and no read or put accepts them.
+#[test]
+fn a_promotion_hashes_an_owned_object_edited_in_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let session = directory.path().join("session");
+    let store = ContentStore::new(&cache).with_owned_objects(&session);
+    let digest = store.put_reader_owned(&b"original"[..]).unwrap();
+    store.verify(&digest).unwrap();
+    edit_keeping_length_and_mtime(&session.join("sha256").join(digest.hex()), b"modified");
+    // An ordinary put of the original bytes promotes the object first.
+    let error = store.put(b"original").unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("promoting owned object {}", digest.hex()))
+            && error.contains("corrupt"),
+        "{error}"
+    );
+    assert_eq!(store.owned_objects().unwrap(), [digest.clone()].into());
+    assert!(!cache.join("sha256").join(digest.hex()).exists());
+    assert!(store.promote_owned().is_err());
+    assert!(store.copy_to(&digest, &mut Vec::new()).is_err());
+    assert!(store.read(&digest).is_err());
+    // Removing the edited copy lets the original bytes in.
+    assert_eq!(
+        store.reclaim_owned(&Default::default()).unwrap(),
+        std::slice::from_ref(&digest)
+    );
+    assert_eq!(store.put(b"original").unwrap(), digest);
+    assert_eq!(
+        ContentStore::new(&cache).read(&digest).unwrap(),
+        b"original"
     );
 }
 
@@ -456,12 +500,14 @@ fn a_copy_survives_a_promotion_of_its_object() {
                 (metadata.ctime(), metadata.ctime_nsec())
             };
             let before = ctime(&path);
-            for mode in [0o400, 0o600].into_iter().cycle() {
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-                if ctime(&path) != before {
-                    break;
-                }
-            }
+            let mut modes = [0o400, 0o600].into_iter().cycle();
+            HangGuard::new("a mode change moves the ctime", Duration::from_secs(30))
+                .wait_for(|| {
+                    let mode = modes.next().unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                    (ctime(&path) != before).then_some(())
+                })
+                .unwrap();
         }),
     };
     let error = store
