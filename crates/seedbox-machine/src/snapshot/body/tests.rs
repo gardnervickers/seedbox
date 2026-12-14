@@ -241,20 +241,17 @@ fn a_page_body_is_charged_its_runs_as_items_and_its_window_within_its_length() {
 }
 
 #[test]
-fn frames_that_yield_more_or_less_than_declared_are_refused() {
+fn frames_that_declare_more_or_less_than_their_descriptor_are_refused() {
     let bytes = fixture();
     let body = Encoded::new(&bytes, Frame::Long).unwrap();
-    for (decoded, expected) in [
-        (bytes.len() + 4096, "compressed body shorter than declared"),
-        (bytes.len() - 4096, "compressed body longer than declared"),
-    ] {
+    for decoded in [bytes.len() + 4096, bytes.len() - 4096] {
         let lying = Encoded {
             decoded: decoded as u64,
             ..body.clone()
         };
         assert!(matches!(
             decode::<1>(&wire(&[&lying]), &limits()),
-            Err(CodecError::Invalid(found)) if found == expected
+            Err(CodecError::Invalid("compressed body without its length"))
         ));
     }
 }
@@ -350,10 +347,45 @@ fn a_frame_that_asks_for_a_larger_window_is_refused() {
         decoded: bytes.len() as u64,
         bytes: encoder.finish().unwrap(),
     };
+    // Its header asks for more than WINDOW_LOG_MAX and, with no length, is
+    // refused before zstd sees it.
     assert!(matches!(
         decode::<1>(&wire(&[&wide]), &limits()),
-        Err(CodecError::Invalid("compressed body"))
+        Err(CodecError::Invalid("compressed body without its length"))
     ));
+}
+
+#[test]
+fn a_frame_that_does_not_declare_the_body_length_is_refused() {
+    // A small body whose frame keeps a 128 MiB window and declares no
+    // content size: zstd would size its window by the header, far beyond
+    // the charge for a 4 MiB body.
+    let bytes = fixture();
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    encoder.include_checksum(true).unwrap();
+    encoder.window_log(WINDOW_LOG_MAX).unwrap();
+    encoder.write_all(&bytes).unwrap();
+    let frame = encoder.finish().unwrap();
+    assert!(matches!(
+        zstd::zstd_safe::get_frame_content_size(&frame),
+        Ok(None)
+    ));
+    let undeclared = Encoded {
+        kind: ZSTD,
+        decoded: bytes.len() as u64,
+        bytes: frame,
+    };
+    let tight = DecodeLimits {
+        allocation_bytes: 2 * bytes.len() as u64 + DECODER_SCRATCH,
+        ..limits()
+    };
+    assert!(matches!(
+        decode::<1>(&wire(&[&undeclared]), &tight),
+        Err(CodecError::Invalid("compressed body without its length"))
+    ));
+    // The writer's own frames declare it.
+    let body = Encoded::new(&bytes, Frame::Plain).unwrap();
+    assert_eq!(decode::<1>(&wire(&[&body]), &tight).unwrap()[0], bytes);
 }
 
 #[test]
