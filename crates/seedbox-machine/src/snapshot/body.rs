@@ -15,7 +15,7 @@
 //! fixed parameters, with zstd pinned by `Cargo.lock`, so equal snapshots
 //! encode to equal bytes on every host.
 use super::{
-    pages::{Runs, RUN_BYTES, UNIT},
+    pages::{Runs, LIST_BYTES, RUN_BYTES, UNIT},
     CodecError, Reader, Result, Writer,
 };
 use std::io::{self, Read, Write};
