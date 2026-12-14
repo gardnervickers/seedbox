@@ -31,6 +31,22 @@ charges a marked syscall a tenth of a syscall. A JVM makes millions of these whi
 it starts, and at full price they dominated simulated startup time. x86 has no such
 mark yet and charges translator syscalls in full, as system time.
 
+On ARM the guest kernel serves `clock_gettime` and `gettimeofday` in its EL0
+synchronous vector, before the generic syscall entry
+([vector](../crates/seedbox-machine/guest/kernel/arm64/seedbox_vector.S),
+[fast path](../crates/seedbox-machine/guest/kernel/arm64/seedbox_fast.c)): the
+syscall's one clock read, the timekeeper readers' arithmetic and a store through
+the exception table. It declines without changing anything whenever the syscall
+could behave differently: a read past the machine's own wake (the worker publishes
+it beside the bound) or with a deferred interrupt, syscall work (seccomp, tracing,
+single-step), pending return work, another clock, a timezone or a faulting store.
+A read past only the run's bound yields there, masked, and goes on: declining
+would leave a different kernel stack wherever the host ended a run. An interrupt
+raised at that yield is deferred, and the syscall takes it. Values and charges are
+the syscall's, so simulated time does not change. Interrupted kernel PCs feed the guest
+RNG, so the code sits in the padding before the end of kernel text and its symbols
+are left out of kallsyms: no existing kernel address moves.
+
 Guest time advances only inside the kernel, so every timer tick interrupts kernel
 mode and tick accounting would charge all translated compute as system time
 (`utime` zero, `ITIMER_VIRTUAL` never firing). The progress client passes a fixed
@@ -140,6 +156,15 @@ length, times) has changed since it last did, and remembers a file only once its
 last change is two seconds older than the hash: every change sets ctime to the current
 time, which ordinary writes and timestamp calls cannot set back
 ([settled files](../crates/seedbox-driver-execution/src/settled.rs)).
+
+## Page-aligned boot archive files
+
+The boot archive [renderer](../crates/seedbox-machine/src/application.rs) starts the data of each regular
+file of 16 KiB or more on a 4 KiB page of the archive, by padding the entry's name with NULs. Linux reads a
+name as a C string and skips an entry whose name field is longer than PATH_MAX, so a file whose padding would
+not fit stays unaligned. Tree, entry order and inode numbers are the unaligned archive's, and any newc reader
+unpacks it; Seedbox's readers take a name up to its first NUL ([engine](../crates/seedbox-driver-execution/src/driver_world/boot.rs)).
+The archive starts on a page of guest RAM, so such a file's whole pages lie on guest pages.
 
 ## PV round execution
 
@@ -387,6 +412,48 @@ parent that has not already delegated `pids` is a setup failure; the helper neve
 changes shared controllers, global sysctls or unrelated process membership.
 Ordinary `dynamorio` remains accessible without these isolated-fixture prerequisites.
 
+## Performance A/B runner
+
+`seedbox-bench` (crates/seedbox-bench) is an internal runner, not a user
+interface. It compares two *variants* (JSON files naming a worker, a PV asset
+directory, a progress.tar, a `seedbox` binary with its `SEEDBOX_ASSET_DIR`, the
+budget, extra translator options and the epoch) on fixed-work benches at three
+tiers: C runs a fixture under `drrun` and the progress client in Colima, P runs
+it in one PV machine through `Factory` (no server or images), and J runs a
+pinned project (`bench/projects`) through the CLI with one server per variant.
+
+Before any launch the runner hashes every input the tier reads, including each
+member of a driver runtime, and refuses a pair that differs outside the
+declared `--subject` (for example `progress.tar,options`). Guest assets from
+two checkouts of one commit can differ, so P and J pairs share one kernel and
+init and differ in what is under test.
+
+The guest clock is simulated, so P times a window on the host: a fixture
+writes `bench.start` and `bench.end` to `/dev/seedbox/break`, the machine holds
+at each write, and the runner resumes it. The window includes the transport.
+The same fixtures time themselves with `CLOCK_MONOTONIC` in Colima, where the
+device does not exist. On macOS the worker's `proc_pid_rusage` counters count
+guest execution, including the guest kernel, so the report carries window
+instructions and cycles as attribution, never as the verdict.
+
+A session is fixed N: one discarded warm-up per variant, then blocks of four
+launches (ABBA or BAAB at random) with A/A blocks interleaved, and the block
+datum `½ Σ ln(B/A)`. The verdict is equivalent, benefit, harm or inconclusive
+against a margin, and on a shared host the A/A interval must support it. P and
+J hold `~/seedbox-campaigns/locks/macsuite` for one block of one bench at a
+time. Timing never enters tests: fixtures are measurement-only programs in
+`bench/fixtures` (flake output `benchFixtures`), and the crate's tests check
+statistics, scheduling and the gate. `seedbox-bench guard g1` runs the budget-1
+exclusive-update guard at budgets 1, 97 and 10,000. `seedbox-bench native`
+alternates launches with and without the translator (C: the fixture as the
+container entrypoint; P: the same boot archive with no prefix) and reports
+time per operation of the start-up benches and their ratio to native.
+
+```sh
+seedbox-bench ab --tier p --a A.json --b B.json --subject progress.tar \
+  --bench fib,exec,flush-empty-1 --fixtures <benchFixtures> --out <dir>
+```
+
 ## ARM idle rendezvous
 
 Making an interrupt pending while idle has interrupts masked can slide delivery past a later unmask.
@@ -413,6 +480,38 @@ A held, admitted fault is capturable; a prepared but uncommitted intervention re
 Capture needs paused, application-ready execution at a committed boundary with no outstanding I/O cost.
 It consumes the required commit handoff before optional publication, without waiting for observers or releasing held effects.
 The [service envelope](../crates/seedbox-driver-execution/src/driver_world/checkpoint.rs) retains input authority, not observation history.
+
+## Guest kernel cores
+
+An ARM64 PV snapshot (a checkpoint body, or `Barrier::snapshot` in a host
+program) can be written as an ELF core for drgn, crash or gdb. In-guest
+tools would add guest instructions; reading a snapshot changes nothing.
+
+```sh
+cargo run --release -p seedbox-machine-pv --example vmcore -- run.seedbox KERNEL_DIR cores/
+tools/guest-inspect/drgn.sh KERNEL_DIR cores/n1.core tasks.py --stacks
+```
+
+`KERNEL_DIR` is `machinePvKernelDebug`, an `aarch64-linux` package (on a Mac,
+build it in the Linux container `cargo xtask build-assets` uses and copy it
+out). It holds the shipped Image, and the shipped kernel's source and config
+built with `-g`, accepted only if it loads as the shipped Image byte for byte.
+A snapshot that booted another Image is refused.
+Its System.map and `.text` must match, and only the kernel's and the vDSO's
+GNU build IDs may differ, since the linker hashes debug sections too; the
+shipped IDs are written into the vmlinux. stdenv links with `-rpath $out/lib`,
+which the embedded vDSO records, so the debug build links with the shipped
+kernel's output path.
+
+The kernel has no crash support, so the [exporter](../crates/seedbox-machine-pv/src/machine/pv/vmcore.rs)
+writes the VMCOREINFO itself. The kernel is built for 52-bit addresses (LPA2)
+and runs with the 48 that TCR_EL1 enables, so its linear map stays at the
+52-bit PAGE_OFFSET with a lowered `memstart_addr`; the core reports that as
+PHYS_OFFSET, as the kernel's own vmcoreinfo would. The kernel's
+`kimage_voffset` must match where the PV loader put the Image, and a snapshot
+before the kernel set up its mappings is refused. The vCPU's NT_PRSTATUS
+note has the pid CPU + 1, which drgn expects of a hypervisor's core.
+[drgn.nix](../tools/guest-inspect/drgn.nix) packages drgn, which nixpkgs lacks.
 
 ## Owned cache objects
 

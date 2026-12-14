@@ -1326,6 +1326,42 @@ fn runs_with_an_executables_directory_share_one_engine_path() {
 }
 
 #[test]
+fn guest_inputs_are_links_to_their_objects_until_removed() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let run = fixture
+        .orchestrator
+        .run(
+            &fixture.simulation,
+            RunOptions::default(),
+            &fixture.preparer,
+            &fixture.backend,
+        )
+        .unwrap();
+    assert_eq!(run.record.outcome, Outcome::Pass);
+    let kernel = &fixture.preparer.inputs.auxiliary["fixture/kernel"];
+    let input = run.directory.join("inputs").join(kernel.hex());
+    let object = fixture
+        .directory
+        .path()
+        .join("store/sha256")
+        .join(kernel.hex());
+    let inode = |path: &std::path::Path| fs::metadata(path).unwrap().ino();
+    assert_eq!(inode(&input), inode(&object), "one file, one page cache");
+    let runs = run.directory.parent().unwrap();
+    // A store that has not hashed the object leaves the link to the caller's
+    // removal of the attempt; one that has removes it.
+    let store = ContentStore::new(fixture.directory.path().join("store"));
+    Orchestrator::remove_inputs(&store, runs).unwrap();
+    assert!(input.exists());
+    store.verify(kernel).unwrap();
+    Orchestrator::remove_inputs(&store, runs).unwrap();
+    assert!(!input.exists());
+    assert_eq!(fs::metadata(&object).unwrap().nlink(), 1);
+    Orchestrator::remove_inputs(&store, &runs.join("missing")).unwrap();
+}
+
+#[test]
 fn put_file_of_a_retained_object_reads_it_without_rewriting_it() {
     use std::os::unix::fs::MetadataExt;
     use std::time::{Duration, UNIX_EPOCH};

@@ -10,15 +10,59 @@ struct Scripted {
     core: [u64; 34],
     system: BTreeMap<u16, u64>,
     exits: VecDeque<Exit>,
+    /// What the guest does once `exits` is empty, between its exits.
+    program: VecDeque<Step>,
+    /// The size of the NIC transmit queue the program sends on.
+    transmit: u16,
+    ram: Rc<Memory>,
+    page: Rc<Memory>,
     entries: usize,
     irqs: Vec<(u32, bool)>,
 }
+/// One step of a scripted guest's program.
+#[derive(Clone, Debug)]
+enum Step {
+    /// Read the clock at this time, as `seedbox_read` does: past the
+    /// published bound it yields, and reads again when next entered.
+    Clock(u64),
+    /// Make one frame with this tag available on the NIC's transmit queue
+    /// ([`transmitting`]) and notify the queue.
+    Send(u8),
+    /// Exit so.
+    Exit(Exit),
+}
+impl Scripted {
+    /// The next exit of the guest's program, having done what comes before it.
+    fn run_program(&mut self) -> Result<Exit> {
+        while let Some(step) = self.program.pop_front() {
+            match step {
+                Step::Clock(time) => {
+                    if time > self.page.word(BOUND) {
+                        self.program.push_front(step);
+                        return Ok(clock_yield());
+                    }
+                    self.page.set_word(LAST, time.max(self.page.word(LAST)));
+                }
+                Step::Send(tag) => {
+                    offer_frame(&self.ram, self.transmit, tag);
+                    return Ok(transmit_notify());
+                }
+                Step::Exit(exit) => return Ok(exit),
+            }
+        }
+        Err("unexpected scripted entry".into())
+    }
+}
 impl Backend for Scripted {
-    fn create(_: Rc<Memory>, _: Rc<Memory>) -> Result<Self> {
+    fn create(ram: Rc<Memory>, page: Rc<Memory>) -> Result<Self> {
         Ok(Self {
             core: [0; 34],
             system: BTreeMap::new(),
             exits: VecDeque::new(),
+            program: VecDeque::new(),
+            transmit: 0,
+            ram,
+            page,
             entries: 0,
             irqs: Vec::new(),
         })
@@ -39,9 +83,10 @@ impl Backend for Scripted {
     }
     fn enter(&mut self) -> Result<Exit> {
         self.entries += 1;
-        self.exits
-            .pop_front()
-            .ok_or("unexpected scripted entry".into())
+        match self.exits.pop_front() {
+            Some(exit) => Ok(exit),
+            None => self.run_program(),
+        }
     }
     fn complete(&mut self, _: Option<u64>) -> Result<()> {
         Ok(())
@@ -60,8 +105,9 @@ impl Backend for Scripted {
             &(&self.core[..], &self.system),
         )?])
     }
-    // Retained snapshots keep no native state of the script; guest writes are
-    // never scripted, so there is nothing to track, collect or reset.
+    // Retained snapshots keep no native state of the script, and no test
+    // snapshots a machine whose program writes guest RAM, so there is
+    // nothing to track, collect or reset.
     fn capture(&self) -> Result<Architecture> {
         Ok(Architecture {
             core: Vec::new(),
@@ -95,7 +141,7 @@ fn ready() -> Exit {
         address: 0x0a01_0020,
         width: 8,
         write: true,
-        value: 3,
+        value: 4,
     }
 }
 fn idle() -> Exit {
@@ -524,7 +570,7 @@ fn psci_system_off_and_reset_end_the_boot_only_after_handshake() {
             8,
             0,
             super::super::EVENT_MMIO + 32,
-            3,
+            4,
         );
         assert_eq!(vm.state.witness, chain::record(&h, b'k', 0, 0, function, 0));
         assert_eq!(vm.native.entries, 2);
@@ -894,4 +940,420 @@ fn live_disk_digests_like_its_exported_overlays_over_its_base() {
         machine().disk_digest(false).unwrap_err(),
         "PV disk digest without a disk"
     );
+}
+
+/// Where the NIC's two split rings and its receive buffers sit in guest RAM.
+const RINGS: [[usize; 3]; 2] = [
+    [0x100_0000, 0x100_1000, 0x100_2000],
+    [0x100_3000, 0x100_4000, 0x100_5000],
+];
+const BUFFERS: usize = 0x101_0000;
+/// Where [`offer_frame`] puts each transmit descriptor's frame.
+const TRANSMIT_BUFFERS: usize = 0x102_0000;
+/// A networked guest that negotiated its NIC as Linux does and posted four
+/// receive buffers, with interrupts unmasked: each frame delivered fills one
+/// and sets the NIC's used-ring status.
+fn receiving() -> Machine<Scripted> {
+    negotiated(4)
+}
+/// [`receiving`], with a transmit queue of `transmit` descriptors.
+fn negotiated(transmit: u16) -> Machine<Scripted> {
+    use super::super::boot::RAM_BASE;
+    use super::super::virtio::*;
+    let mut vm = networked();
+    vm.native.core[PSTATE as usize] &= !PSTATE_I;
+    let net = vm.state.net.as_mut().unwrap();
+    let mut registers = vec![(STATUS, 3), (DRIVER_FEATURES_SEL, 0)];
+    registers.extend([
+        (DRIVER_FEATURES, (1 << 3) | (1 << 5)),
+        (DRIVER_FEATURES_SEL, 1),
+    ]);
+    registers.extend([(DRIVER_FEATURES, 1), (STATUS, 3 | STATUS_FEATURES_OK)]);
+    for (queue, rings) in RINGS.iter().enumerate() {
+        let size = if queue == 0 { 4 } else { transmit.into() };
+        registers.extend([(QUEUE_SEL, queue as u32), (QUEUE_NUM, size)]);
+        for (&ring, (low, high)) in rings.iter().zip([
+            (QUEUE_DESC_LOW, QUEUE_DESC_HIGH),
+            (QUEUE_AVAIL_LOW, QUEUE_AVAIL_HIGH),
+            (QUEUE_USED_LOW, QUEUE_USED_HIGH),
+        ]) {
+            let address = RAM_BASE + ring as u64;
+            registers.extend([(low, address as u32), (high, (address >> 32) as u32)]);
+        }
+        registers.push((QUEUE_READY, 1));
+    }
+    registers.push((STATUS, 3 | STATUS_FEATURES_OK | STATUS_DRIVER_OK));
+    for (offset, value) in registers {
+        unsafe { vm.ram.guest(|ram| net.write(ram, offset, 4, value, 0)) }.unwrap();
+    }
+    unsafe {
+        vm.ram.modify(|ram| {
+            let [descriptors, available, _] = RINGS[0];
+            for index in 0..4u16 {
+                let at = descriptors + 16 * index as usize;
+                let buffer = RAM_BASE + (BUFFERS + 2048 * index as usize) as u64;
+                ram[at..at + 8].copy_from_slice(&buffer.to_le_bytes());
+                ram[at + 8..at + 12].copy_from_slice(&2048u32.to_le_bytes());
+                ram[at + 12..at + 14].copy_from_slice(&DESCRIPTOR_WRITE.to_le_bytes());
+                let slot = available + 4 + 2 * index as usize;
+                ram[slot..slot + 2].copy_from_slice(&index.to_le_bytes());
+            }
+            ram[available + 2..available + 4].copy_from_slice(&4u16.to_le_bytes());
+        })
+    };
+    vm.native.transmit = transmit;
+    vm
+}
+/// Make one frame tagged `tag` available on a transmit queue of `size`
+/// descriptors, as the guest driver does: one descriptor per frame, in slot
+/// order, holding the virtio-net header and the frame.
+fn offer_frame(ram: &Memory, size: u16, tag: u8) {
+    use super::super::boot::RAM_BASE;
+    unsafe {
+        ram.modify(|ram| {
+            let [descriptors, available, _] = RINGS[1];
+            let index = u16::from_le_bytes([ram[available + 2], ram[available + 3]]);
+            let slot = index % size;
+            let buffer = TRANSMIT_BUFFERS + 128 * slot as usize;
+            let mut packet = vec![0; 12];
+            packet.extend(broadcast(tag));
+            ram[buffer..buffer + packet.len()].copy_from_slice(&packet);
+            let at = descriptors + 16 * slot as usize;
+            ram[at..at + 8].copy_from_slice(&(RAM_BASE + buffer as u64).to_le_bytes());
+            ram[at + 8..at + 12].copy_from_slice(&(packet.len() as u32).to_le_bytes());
+            ram[at + 12..at + 16].fill(0);
+            let entry = available + 4 + 2 * slot as usize;
+            ram[entry..entry + 2].copy_from_slice(&slot.to_le_bytes());
+            ram[available + 2..available + 4].copy_from_slice(&index.wrapping_add(1).to_le_bytes());
+        })
+    }
+}
+/// The guest's notify of the NIC's transmit queue.
+fn transmit_notify() -> Exit {
+    Exit::Mmio {
+        address: super::super::NET_MMIO + super::super::virtio::QUEUE_NOTIFY,
+        width: 4,
+        write: true,
+        value: 1,
+    }
+}
+fn broadcast(tag: u8) -> Vec<u8> {
+    let mut frame = vec![0xff; 6];
+    frame.extend([2, 0, 0, 0, 0, 2, 0x88, 0xb5, tag]);
+    frame.resize(60, 0);
+    frame
+}
+/// The receive buffers the NIC has filled.
+fn received(vm: &Machine<Scripted>) -> u16 {
+    let used = RINGS[0][2];
+    let ram = unsafe { vm.ram.bytes() };
+    u16::from_le_bytes([ram[used + 2], ram[used + 3]])
+}
+fn nic_status(vm: &Machine<Scripted>) -> bool {
+    vm.state.net.as_ref().unwrap().irq()
+}
+/// Any guest exit that is not about interrupts: a PL011 flag read.
+fn uart_flags() -> Exit {
+    Exit::Mmio {
+        address: UART_MMIO + 0x18,
+        width: 4,
+        write: false,
+        value: 0,
+    }
+}
+const PULSE: [(u32, bool); 2] = [(NET, true), (NET, false)];
+
+/// A virtio interrupt is one pulse of its edge-triggered line. The device's
+/// status stays set while the guest has not run, even across the end of a
+/// run, and the guest's next exit acknowledges it, where the guest's own
+/// acknowledge write used to arrive.
+#[test]
+fn a_virtio_interrupt_is_a_pulse_acknowledged_at_the_guests_next_exit() {
+    let mut vm = receiving();
+    // A run that ends before the guest runs: the frame arrives at its end.
+    assert_eq!(
+        vm.run(5, 5, 1000, false, &[], vec![broadcast(1)], &[])
+            .unwrap(),
+        Stop::Horizon
+    );
+    assert_eq!(vm.native.irqs, PULSE);
+    assert_eq!(received(&vm), 1);
+    assert!(nic_status(&vm));
+    assert!(vm.state.devices.pulsed.contains(&NET));
+    assert!(!vm.state.devices.quiet());
+    vm.native.exits.extend([uart_flags(), idle()]);
+    assert_eq!(
+        vm.run(5, 10, 1000, false, &[], Vec::new(), &[]).unwrap(),
+        Stop::Blocked(None)
+    );
+    assert!(!nic_status(&vm));
+    assert!(vm.state.devices.quiet());
+    assert_eq!(vm.native.irqs, PULSE);
+    assert_eq!(vm.native.entries, 2);
+}
+
+/// A frame that arrives after a pulse, before the guest has run, is covered
+/// by that pulse's pending edge: the line is neither pulsed again nor
+/// deferred for another interrupt. Acknowledging at the pulse would have
+/// cleared the status and raised a second interrupt here, which the level
+/// line never did.
+#[test]
+fn a_frame_before_the_guest_takes_a_pulse_raises_no_second_interrupt() {
+    let mut vm = receiving();
+    vm.run(5, 5, 1000, false, &[], vec![broadcast(1)], &[])
+        .unwrap();
+    vm.run(7, 7, 1000, false, &[], vec![broadcast(2)], &[])
+        .unwrap();
+    assert_eq!(received(&vm), 2);
+    assert_eq!(vm.native.irqs, PULSE);
+    assert!(!vm.state.devices.deferred());
+    assert_eq!(vm.page.word(IRQ_DEFERRED), 0);
+    vm.native.exits.extend([uart_flags(), idle()]);
+    assert_eq!(
+        vm.run(7, 10, 1000, false, &[], Vec::new(), &[]).unwrap(),
+        Stop::Blocked(None)
+    );
+    assert_eq!(vm.native.irqs, PULSE);
+    assert!(!nic_status(&vm));
+    // After the acknowledging exit, the next frame is a new interrupt.
+    vm.native.exits.extend([uart_flags(), idle()]);
+    vm.run(12, 20, 1000, false, &[], vec![broadcast(3)], &[])
+        .unwrap();
+    assert_eq!(vm.native.irqs, [PULSE, PULSE].concat());
+}
+
+/// An idle guest with a pulse pending is entered to take it: the pending
+/// edge counts as an interrupt the guest has not taken, as an asserted line
+/// does, so the machine is not blocked with it.
+#[test]
+fn an_idle_guest_is_entered_to_take_a_pulse() {
+    let mut vm = receiving();
+    vm.state.idle = true;
+    vm.native.exits.extend([uart_flags(), idle()]);
+    assert_eq!(
+        vm.run(5, 10, 1000, false, &[], vec![broadcast(1)], &[])
+            .unwrap(),
+        Stop::Blocked(None)
+    );
+    assert_eq!(vm.native.entries, 2);
+    assert_eq!(vm.native.irqs, PULSE);
+}
+
+/// A virtio interrupt that arrives while the guest masks interrupts waits in
+/// the deferred set, which the page publishes; the guest yields to take it
+/// and is pulsed at that yield.
+#[test]
+fn a_masked_virtio_interrupt_is_deferred_and_pulsed_at_the_guests_yield() {
+    let mut vm = receiving();
+    vm.native.core[PSTATE as usize] |= PSTATE_I;
+    vm.run(5, 5, 1000, false, &[], vec![broadcast(1)], &[])
+        .unwrap();
+    assert!(vm.native.irqs.is_empty());
+    assert!(vm.state.devices.deferred.contains(&NET));
+    assert_eq!(vm.page.word(IRQ_DEFERRED), 1);
+    vm.native.core[PSTATE as usize] &= !PSTATE_I;
+    vm.native
+        .exits
+        .extend([clock_yield(), uart_flags(), idle()]);
+    assert_eq!(
+        vm.run(5, 10, 1000, false, &[], Vec::new(), &[]).unwrap(),
+        Stop::Blocked(None)
+    );
+    assert_eq!(vm.native.irqs, PULSE);
+    assert!(!vm.state.devices.deferred());
+    assert_eq!(vm.page.word(IRQ_DEFERRED), 0);
+    assert!(!nic_status(&vm));
+}
+
+/// One source is admitted per rendezvous, whichever comes first: a pulse
+/// waits for an asserted timer to be lowered, and a due timer waits for the
+/// exit that takes a pulse.
+#[test]
+fn a_pulse_and_the_timer_are_admitted_one_per_rendezvous() {
+    let timer = [(TIMER, true), (TIMER, false)];
+    // The timer first: it is due when the frame arrives.
+    let mut vm = receiving();
+    vm.state.deadline = Some(5);
+    vm.native
+        .exits
+        .extend([acknowledge(), uart_flags(), idle()]);
+    assert_eq!(
+        vm.run(5, 10, 1000, false, &[], vec![broadcast(1)], &[])
+            .unwrap(),
+        Stop::Blocked(None)
+    );
+    assert_eq!(vm.native.irqs, [timer, PULSE].concat());
+    // The pulse first: the timer falls due before the guest has taken it.
+    let mut vm = receiving();
+    vm.run(3, 3, 1000, false, &[], vec![broadcast(1)], &[])
+        .unwrap();
+    vm.state.deadline = Some(5);
+    vm.native
+        .exits
+        .extend([uart_flags(), acknowledge(), idle()]);
+    assert_eq!(
+        vm.run(5, 10, 1000, false, &[], Vec::new(), &[]).unwrap(),
+        Stop::Blocked(None)
+    );
+    assert_eq!(vm.native.irqs, [PULSE, timer].concat());
+}
+
+/// A snapshot taken between a pulse and the guest's next exit keeps the
+/// pulse: its closed record carries the pulsed line, and the machine rewound
+/// to it goes on exactly as the one that was never stopped there.
+#[test]
+fn a_snapshot_between_a_pulse_and_the_next_exit_keeps_the_pulse() {
+    use seedbox_machine::snapshot::{DecodeLimits, Reader, Record, Writer};
+    let mut vm = receiving();
+    vm.run(5, 5, 1000, false, &[], vec![broadcast(1)], &[])
+        .unwrap();
+    let mut bytes = Vec::new();
+    vm.state
+        .devices
+        .encode(&mut Writer::new(&mut bytes))
+        .unwrap();
+    let limits = DecodeLimits {
+        encoded_bytes: 1 << 20,
+        allocation_bytes: 1 << 20,
+        collection_items: 1000,
+        total_items: 1000,
+        string_bytes: 1000,
+        blob_bytes: 10000,
+    };
+    let mut input = &bytes[..];
+    let mut r = Reader::new(&mut input, bytes.len() as u64, 0, &limits).unwrap();
+    let decoded = Devices::decode(&mut r).unwrap();
+    assert_eq!(decoded.pulsed, [NET].into());
+    assert_eq!(
+        serde_json::to_value(&decoded).unwrap(),
+        serde_json::to_value(&vm.state.devices).unwrap()
+    );
+    let version = vm.snapshot(u64::MAX, true).unwrap().unwrap().id;
+    let go_on = |vm: &mut Machine<Scripted>| {
+        let irqs = vm.native.irqs.len();
+        vm.native.exits.extend([uart_flags(), idle()]);
+        let stop = vm
+            .run(7, 10, 1000, false, &[], vec![broadcast(2)], &[])
+            .unwrap();
+        (
+            stop,
+            vm.native.irqs[irqs..].to_vec(),
+            received(vm),
+            look(vm).0,
+        )
+    };
+    let straight = go_on(&mut vm);
+    assert!(straight.1.is_empty());
+    vm.rewind(version, true).unwrap();
+    assert!(nic_status(&vm));
+    assert_eq!(go_on(&mut vm), straight);
+}
+
+/// A guest that has negotiated a transmit queue of 16 descriptors and will
+/// run `program`, with transmit interrupts on or suppressed.
+fn transmitting(program: &[Step], interrupts: bool) -> Machine<Scripted> {
+    use super::super::virtio::AVAILABLE_NO_INTERRUPT;
+    let mut vm = negotiated(16);
+    if !interrupts {
+        let flags = RINGS[1][1];
+        unsafe {
+            vm.ram.modify(|ram| {
+                ram[flags..flags + 2].copy_from_slice(&AVAILABLE_NO_INTERRUPT.to_le_bytes())
+            })
+        };
+    }
+    vm.native.program = program.iter().cloned().collect();
+    vm
+}
+/// The frames a machine has transmitted, as (time, tag), and the transmit
+/// chains in its used ring.
+fn transmitted(vm: &Machine<Scripted>) -> (Vec<(u64, u8)>, u16) {
+    use seedbox_machine::pv::transport::GuestWrite;
+    let frames = vm
+        .state
+        .writes
+        .iter()
+        .filter_map(|write| match write {
+            GuestWrite::Frame(frame) => Some((frame.time, frame.bytes[14])),
+            _ => None,
+        })
+        .collect();
+    let used = RINGS[1][2];
+    let ram = unsafe { vm.ram.bytes() };
+    (frames, u16::from_le_bytes([ram[used + 2], ram[used + 3]]))
+}
+/// What a stopped machine shows, entries left out: a run that ends at a
+/// bound yield enters the guest once more.
+fn shown(vm: &Machine<Scripted>) -> (String, [u64; 4], Vec<(u32, bool)>) {
+    let (state, page, _) = look(vm);
+    (state, page, vm.native.irqs.clone())
+}
+/// Run `program` from time 0 to `end`, with the run ending at each of
+/// `stops` first. Returns the last run's stop.
+fn run_stopping(vm: &mut Machine<Scripted>, stops: &[u64], end: u64) -> Stop {
+    let mut now = 0;
+    for &stop in stops.iter().chain([&end]) {
+        let result = vm
+            .run(now, stop, 1000, false, &[], Vec::new(), &[])
+            .unwrap();
+        if result != Stop::Horizon || stop == end {
+            return result;
+        }
+        now = stop;
+    }
+    unreachable!()
+}
+/// A guest that sends between clock reads and other exits.
+const SENDS: &[Step] = &[
+    Step::Clock(3),
+    Step::Send(1),
+    Step::Clock(5),
+    Step::Send(2),
+    Step::Send(3),
+    Step::Clock(9),
+    Step::Exit(Exit::Mmio {
+        address: UART_MMIO + 0x18,
+        width: 4,
+        write: false,
+        value: 0,
+    }),
+    Step::Clock(12),
+    Step::Send(4),
+    Step::Clock(15),
+    Step::Exit(Exit::Mmio {
+        address: 0x0a01_0010,
+        width: 8,
+        write: true,
+        value: 0,
+    }),
+];
+
+/// C3 for transmission: wherever runs end, before, at or after any exit or
+/// clock read, the guest's frames carry the same times, their chains reach
+/// the used ring at the same exits, and the stopped machine is the one that
+/// ran straight through. With transmit interrupts on, each completion pulses
+/// the NIC at the same exits.
+#[test]
+fn transmission_is_the_same_wherever_runs_end() {
+    for interrupts in [false, true] {
+        let mut straight = transmitting(SENDS, interrupts);
+        assert_eq!(run_stopping(&mut straight, &[], 20), Stop::Blocked(None));
+        assert_eq!(
+            transmitted(&straight),
+            (vec![(3, 1), (5, 2), (5, 3), (12, 4)], 4)
+        );
+        assert_eq!(straight.native.irqs.is_empty(), !interrupts);
+        let expected = shown(&straight);
+        let mut schedules: Vec<Vec<u64>> = (0..=16).map(|stop| vec![stop]).collect();
+        schedules.push((1..20).collect());
+        for stops in schedules {
+            let mut vm = transmitting(SENDS, interrupts);
+            assert_eq!(
+                run_stopping(&mut vm, &stops, 20),
+                Stop::Blocked(None),
+                "{stops:?}"
+            );
+            assert_eq!(shown(&vm), expected, "stops {stops:?}");
+        }
+    }
 }
