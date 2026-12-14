@@ -33,7 +33,7 @@ fn inputs(memory: u64) -> BootInputs {
         },
         memory_bytes: memory,
         kernel: vec![],
-        initrd: vec![],
+        initrd: vec![].into(),
         seed: 1,
         command_line: String::new(),
         policy: None,

@@ -142,6 +142,15 @@ last change is two seconds older than the hash: every change sets ctime to the c
 time, which ordinary writes and timestamp calls cannot set back
 ([settled files](../crates/seedbox-driver-execution/src/settled.rs)).
 
+## Page-aligned boot archive files
+
+The boot archive [renderer](../crates/seedbox-machine/src/application.rs) starts the data of each regular
+file of 16 KiB or more on a 4 KiB page of the archive, by padding the entry's name with NULs. Linux reads a
+name as a C string and skips an entry whose name field is longer than PATH_MAX, so a file whose padding would
+not fit stays unaligned. Tree, entry order and inode numbers are the unaligned archive's, and any newc reader
+unpacks it; Seedbox's readers take a name up to its first NUL ([engine](../crates/seedbox-driver-execution/src/driver_world/boot.rs)).
+The archive starts on a page of guest RAM, so such a file's whole pages lie on guest pages.
+
 ## PV round execution
 
 Every machine runs on the thread that steps the Driver. A TCG world runs its
@@ -398,6 +407,48 @@ parent that has not already delegated `pids` is a setup failure; the helper neve
 changes shared controllers, global sysctls or unrelated process membership.
 Ordinary `dynamorio` remains accessible without these isolated-fixture prerequisites.
 
+## Performance A/B runner
+
+`seedbox-bench` (crates/seedbox-bench) is an internal runner, not a user
+interface. It compares two *variants* (JSON files naming a worker, a PV asset
+directory, a progress.tar, a `seedbox` binary with its `SEEDBOX_ASSET_DIR`, the
+budget, extra translator options and the epoch) on fixed-work benches at three
+tiers: C runs a fixture under `drrun` and the progress client in Colima, P runs
+it in one PV machine through `Factory` (no server or images), and J runs a
+pinned project (`bench/projects`) through the CLI with one server per variant.
+
+Before any launch the runner hashes every input the tier reads, including each
+member of a driver runtime, and refuses a pair that differs outside the
+declared `--subject` (for example `progress.tar,options`). Guest assets from
+two checkouts of one commit can differ, so P and J pairs share one kernel and
+init and differ in what is under test.
+
+The guest clock is simulated, so P times a window on the host: a fixture
+writes `bench.start` and `bench.end` to `/dev/seedbox/break`, the machine holds
+at each write, and the runner resumes it. The window includes the transport.
+The same fixtures time themselves with `CLOCK_MONOTONIC` in Colima, where the
+device does not exist. On macOS the worker's `proc_pid_rusage` counters count
+guest execution, including the guest kernel, so the report carries window
+instructions and cycles as attribution, never as the verdict.
+
+A session is fixed N: one discarded warm-up per variant, then blocks of four
+launches (ABBA or BAAB at random) with A/A blocks interleaved, and the block
+datum `½ Σ ln(B/A)`. The verdict is equivalent, benefit, harm or inconclusive
+against a margin, and on a shared host the A/A interval must support it. P and
+J hold `~/seedbox-campaigns/locks/macsuite` for one block of one bench at a
+time. Timing never enters tests: fixtures are measurement-only programs in
+`bench/fixtures` (flake output `benchFixtures`), and the crate's tests check
+statistics, scheduling and the gate. `seedbox-bench guard g1` runs the budget-1
+exclusive-update guard at budgets 1, 97 and 10,000. `seedbox-bench native`
+alternates launches with and without the translator (C: the fixture as the
+container entrypoint; P: the same boot archive with no prefix) and reports
+time per operation of the start-up benches and their ratio to native.
+
+```sh
+seedbox-bench ab --tier p --a A.json --b B.json --subject progress.tar \
+  --bench fib,exec,flush-empty-1 --fixtures <benchFixtures> --out <dir>
+```
+
 ## ARM idle rendezvous
 
 Making an interrupt pending while idle has interrupts masked can slide delivery past a later unmask.
@@ -463,6 +514,13 @@ Unchanged bundles reuse `build/assets`; changed bundles retain the previous gene
 for concurrent builds. With all Cargo builds stopped, `cargo xtask clean-assets`
 removes old generations while keeping the current bundle. Built executables embed
 their own assets. See [xtask](../crates/xtask/src/main.rs).
+
+Rebuilding the same commit gives the same bundle bytes, so equal commits run equal
+trajectories. The Mac builder runs Nix without a sandbox, in a random build directory
+under a random container hostname. So the kernel recipes pin the kernel's builder user,
+host and date, C builds map the build directory to the sandbox's `/build`, and the guest
+helpers drop zig's libc debug information, which records that directory. The runtime
+archive records only member paths, sizes and executable bits.
 
 ## Whole-run determinism oracles
 
