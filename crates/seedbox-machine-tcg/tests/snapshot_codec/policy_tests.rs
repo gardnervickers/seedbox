@@ -450,7 +450,7 @@ mod process {
                         < 0.5
                 });
                 let bytes = encode(&m.snapshot().unwrap());
-                let at = bytes.windows(8).position(|v| v == b"SBXSTOR1").unwrap();
+                let at = bytes.windows(8).position(|v| v == b"SBXSTOR2").unwrap();
                 expected.replace_overlays(&bytes[at..]).unwrap();
                 for sector in 0..4 {
                     let mut a = [0; 512];
