@@ -81,6 +81,8 @@
           machinePv = rec {
             arm = pkgs.stdenv.hostPlatform.isAarch64;
             kernel = import ./crates/seedbox-machine/pv-kernel.nix { inherit pkgs; };
+            # Host-side inspection only: never part of the guest assets.
+            kernelDebug = import ./crates/seedbox-machine/pv-kernel.nix { inherit pkgs; debug = true; };
             progress = import ./crates/seedbox-machine/progress.nix { inherit pkgs; };
             guest = (import ./crates/seedbox-machine/guest.nix {
               inherit pkgs;
@@ -111,6 +113,8 @@
           machineTcgTestFixtures = machineTcg.testFixtures;
           # These executables run INSIDE the configured Linux guest. TCG always
           # needs x86-64, including when its QEMU host is AArch64.
+          # Host-side guest kernel analyzer for tools/guest-inspect.
+          drgn = import ./tools/guest-inspect/drgn.nix { inherit pkgs; };
           machineGuestFormatter = (import ./nix/filesystem-tools.nix { inherit pkgs; }).filesystemTools.bin;
           machineGuestFormatterX86 = (import ./nix/filesystem-tools.nix {
             pkgs = if pkgs.stdenv.hostPlatform.isx86_64 then pkgs else pkgs.pkgsCross.gnu64;
@@ -121,6 +125,9 @@
           machinePvTestFixtures = machinePv.testFixtures;
           # seedbox-bench's measurement-only guest programs (bench/fixtures).
           benchFixtures = import ./bench/fixtures.nix { inherit pkgs; };
+        } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isAarch64) {
+          # The shipped PV kernel's vmlinux with DWARF, for tools/guest-inspect.
+          machinePvKernelDebug = machinePv.kernelDebug;
         }
         );
     };

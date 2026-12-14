@@ -36,6 +36,8 @@ use std::{
     rc::Rc,
 };
 #[cfg(test)]
+mod disk_tests;
+#[cfg(test)]
 mod resource_tests;
 #[cfg(test)]
 mod timed_tests;
@@ -59,10 +61,48 @@ const SYSCALL_COST: usize = 48;
 // kernel's syscall hook reads; zero is off. See docs/faults.md.
 const PREEMPT_PPM: usize = 88;
 const PREEMPT_SEED: usize = 96;
+// The machine's own next wake (timer deadline or disk completion), or MAX. The
+// bound is the earlier of it and the run's end; the ARM guest's EL0 clock fast
+// path yields past only the run's end and leaves a read past the wake to the
+// syscall.
+const WAKE: usize = 104;
+// The ARM guest's clockevent (guest/kernel/arm64/seedbox.c). Word 112 is its
+// deadline, zero for none. While word 120 is set (host-owned) the guest arms
+// with interrupts masked and none waiting without a trap: it stores the
+// deadline here and makes it its own limit, the earlier of it and words 1232
+// and 1240, the bound and the wake without the timer, which the worker
+// publishes beside BOUND and WAKE. The worker reads the deadline at the
+// guest's next exit (`adopt_deadline`), writes it at a trapped arm and clears
+// it when it fires. Word 120 is zero on x86, which traps every arm, and while
+// a timer policy draws for every arm.
+const TIMER_DEADLINE: usize = 112;
+const TIMER_ENABLE: usize = 120;
+const HOST_BOUND: usize = 1232;
+const HOST_WAKE: usize = 1240;
+/// Whether the guest may arm its timer without a trap: the ARM guest.
+const TIMER_WORD: bool = cfg!(target_arch = "aarch64");
 // Bytes 128..192 hold the name of a breakpoint write; the event register at
 // BREAK_EVENT carries its length (guest/kernel/*/seedbox.c).
 const BREAK_NAME: usize = 128;
 const BREAK_EVENT: u64 = 48;
+// The ARM guest's transmit notify log (guest/kernel/arm64/seedbox.c): word 192
+// is its capacity in entries (host-owned; zero, as on x86, means no log), word
+// 200 the guest's count, and from byte 208 each entry is the guest's clock
+// (LAST) and the TX available index of one notify that it logged instead of
+// trapping. The worker empties it at every guest exit (`read_transmit_log`).
+const TRANSMIT_LOG_CAPACITY: usize = 192;
+const TRANSMIT_LOG_COUNT: usize = 200;
+const TRANSMIT_LOG_ENTRIES: usize = 208;
+const TRANSMIT_LOG_ENTRY: usize = 16;
+/// Whether the guest logs transmit notifies: the ARM guest does, and every
+/// NIC transmit notify there completes its chains later
+/// ([`net::Net::transmit_later`]). The x86 guest traps each, and completes
+/// its chains at it.
+const TRANSMIT_LOG: bool = cfg!(target_arch = "aarch64");
+/// Entries in the transmit log: at most [`net::UNFINISHED_LIMIT`] chains are
+/// outstanding at a logged notify, so it fills only with notifies that make
+/// no new chain available.
+const TRANSMIT_LOG_ENTRIES_MAX: u64 = net::UNFINISHED_LIMIT as u64;
 const EVENT_MMIO: u64 = 0x0a01_0000;
 const EVENT_END: u64 = EVENT_MMIO + PAGE_BYTES as u64 - 1;
 const LIFECYCLE_MMIO: u64 = 0x0b01_0000;
@@ -171,6 +211,7 @@ impl<B: Backend> Machine<B> {
             boot::RAM_BYTES as u64,
         )
     }
+    #[cfg(test)]
     fn boot_with_memory(
         kernel: &[u8],
         initrd: &[u8],
@@ -180,23 +221,52 @@ impl<B: Backend> Machine<B> {
         network: Option<[u8; 6]>,
         memory_bytes: u64,
     ) -> Result<Self> {
+        Self::boot_loaded(
+            Loaded::new(kernel.to_vec(), initrd, memory_bytes)?,
+            seed,
+            command_line,
+            disk,
+            network,
+        )
+    }
+    /// Boot the images `loaded` placed in RAM with this seed, command line
+    /// and devices: write what depends on them and create the VM.
+    fn boot_loaded(
+        loaded: Loaded,
+        seed: u64,
+        command_line: &str,
+        disk: Option<Store>,
+        network: Option<[u8; 6]>,
+    ) -> Result<Self> {
         boot::arguments(command_line)?;
-        let layout = boot::RamLayout::native(memory_bytes)?;
-        boot::layout_for(&layout, kernel, initrd.len() as u64)?;
-        let mut ram = Memory::ram(layout)?;
-        let page = Rc::new(Memory::new(PAGE_BYTES)?);
-        let entry = arch::load(
-            &mut ram,
+        let Loaded {
             kernel,
-            initrd,
+            mut ram,
+            images,
+            ..
+        } = loaded;
+        let page = Rc::new(Memory::new(PAGE_BYTES)?);
+        let entry = arch::load_boot(
+            &mut ram,
+            &kernel,
+            &images,
             seed,
             command_line,
             disk.is_some(),
             network.is_some(),
         )?;
         page.set_word(BOUND, u64::MAX);
+        page.set_word(WAKE, u64::MAX);
+        if TIMER_WORD {
+            page.set_word(HOST_BOUND, u64::MAX);
+            page.set_word(HOST_WAKE, u64::MAX);
+            page.set_word(TIMER_ENABLE, 1);
+        }
         page.set_word(VERSION, ABI);
         page.set_word(SYSCALL_COST, 1000);
+        if TRANSMIT_LOG {
+            page.set_word(TRANSMIT_LOG_CAPACITY, TRANSMIT_LOG_ENTRIES_MAX);
+        }
         let ram = Rc::new(ram);
         let mut native = B::create(ram.clone(), page.clone())?;
         arch::reset(&mut native, &entry)?;
@@ -229,18 +299,34 @@ impl<B: Backend> Machine<B> {
     /// When the machine next has work of its own: its timer, or a pending
     /// disk completion. The guest stops there and an idle guest wakes there.
     fn wake(&self) -> Option<u64> {
-        let disk = self.block.as_ref().and_then(block::Block::next_due);
+        let disk = self.disk_wake();
         match (self.state.deadline, disk) {
             (Some(timer), Some(disk)) => Some(timer.min(disk)),
             (timer, disk) => timer.or(disk),
+        }
+    }
+    /// The machine's next disk completion: its wake without the timer.
+    fn disk_wake(&self) -> Option<u64> {
+        self.block.as_ref().and_then(block::Block::next_due)
+    }
+    /// Publish the bound (the earlier of the wake and `upto`) and the wake,
+    /// each also without the timer for a guest that arms it in the page.
+    fn publish_bound(&self, upto: u64) {
+        self.page
+            .set_word(BOUND, self.wake().map_or(upto, |d| d.min(upto)));
+        self.page.set_word(WAKE, self.wake().unwrap_or(u64::MAX));
+        if TIMER_WORD {
+            self.page
+                .set_word(HOST_BOUND, self.disk_wake().map_or(upto, |d| d.min(upto)));
+            self.page
+                .set_word(HOST_WAKE, self.disk_wake().unwrap_or(u64::MAX));
         }
     }
     fn publish(&self, upto: u64) {
         #[cfg(target_arch = "x86_64")]
         self.publish_virtio_irq();
         self.page.set_word(NOW, self.state.now);
-        self.page
-            .set_word(BOUND, self.wake().map_or(upto, |d| d.min(upto)));
+        self.publish_bound(upto);
         self.page.set_word(VERSION, ABI);
         self.page
             .set_word(IRQ_DEFERRED, self.state.devices.deferred() as u64);
@@ -496,7 +582,7 @@ impl<B: Backend> Machine<B> {
         breaks: &[String],
     ) -> Result<Stop> {
         let stop = self.run_until(now, upto, syscall_cost_ns, shutdown, input, frames, breaks)?;
-        self.page.set_word(BOUND, self.wake().unwrap_or(u64::MAX));
+        self.publish_bound(u64::MAX);
         Ok(stop)
     }
     /// [`Machine::run`] with a timed inbox: each of `timed`, a frame and its
@@ -586,6 +672,86 @@ impl<B: Backend> Machine<B> {
             _ => false,
         }
     }
+    /// Whether `exit` is the guest's notify of the NIC's transmit queue.
+    fn is_transmit_notify(&self, exit: &Exit) -> bool {
+        matches!(*exit, Exit::Mmio { address, width: 4, write: true, value: 1 }
+            if self.state.net.is_some() && address == NET_MMIO + virtio::QUEUE_NOTIFY)
+    }
+    /// Whether `exit` is a transmit notify that nothing interrupts or stops
+    /// there, which the ARM guest logs instead of trapping
+    /// (`read_transmit_log`): the guest suppresses TX interrupts, no
+    /// interrupt waits for it, its clock is before its own wake, and it
+    /// leaves fewer than [`net::UNFINISHED_LIMIT`] chains outstanding. The
+    /// guest traps such a notify only when its log is full, `Some(false)`, or
+    /// at the run's end, `Some(true)`: then it stopped where its clock
+    /// reached `upto`, as a bound yield, and the next run's inputs land there.
+    fn quiet_transmit_notify(&self, exit: &Exit, upto: u64) -> Option<bool> {
+        if !TRANSMIT_LOG || !self.is_transmit_notify(exit) {
+            return None;
+        }
+        let net = self.state.net.as_ref()?;
+        // The guest is stopped; RAM is only read here.
+        let ram = unsafe { self.ram.bytes() };
+        let last = self.page.word(LAST);
+        let quiet = net.transmit_quiet(ram)
+            && net.transmit_outstanding(ram, None) < net::UNFINISHED_LIMIT
+            && !self.state.devices.deferred()
+            && self.wake().is_none_or(|wake| last < wake)
+            && last <= upto;
+        quiet.then_some(last == upto)
+    }
+    /// Read the transmit notifies the ARM guest logged since its last exit,
+    /// in order, as their trapped notifies would have been read: each frame
+    /// stamped with the guest's clock at its notify, and no chain completed.
+    /// Empties the log. The guest logs only a notify that nothing interrupts
+    /// or stops there (`quiet_transmit_notify`); what of that the worker can
+    /// still see is checked.
+    fn read_transmit_log(&mut self) -> Result<()> {
+        let count = self.page.word(TRANSMIT_LOG_COUNT);
+        if count == 0 {
+            return Ok(());
+        }
+        if count > self.page.word(TRANSMIT_LOG_CAPACITY) {
+            return Err("PV transmit log overflow".into());
+        }
+        let net = self
+            .state
+            .net
+            .as_mut()
+            .ok_or("PV transmit log without a NIC")?;
+        // The guest is stopped; RAM is only read here.
+        let ram = unsafe { self.ram.bytes() };
+        let bound = self.page.word(BOUND);
+        let mut previous = self.state.now;
+        for entry in 0..count as usize {
+            let at = TRANSMIT_LOG_ENTRIES + entry * TRANSMIT_LOG_ENTRY;
+            let last = self.page.word(at);
+            let until = u16::try_from(self.page.word(at + 8))
+                .map_err(|_| "PV transmit log available index")?;
+            if last < previous
+                || last >= bound
+                || self.state.devices.deferred()
+                || net.transmit_outstanding(ram, Some(until)) >= net::UNFINISHED_LIMIT
+            {
+                return Err("PV guest logged a transmit notify it had to trap".into());
+            }
+            net.read_transmitted(ram, Some(until), last)?;
+            previous = last;
+        }
+        if previous > self.page.word(LAST) {
+            return Err("PV guest logged a transmit notify past its clock".into());
+        }
+        self.page.set_word(TRANSMIT_LOG_COUNT, 0);
+        self.collect_network();
+        Ok(())
+    }
+    /// Complete the NIC's transmit chains read and not yet completed.
+    fn finish_transmitted(&mut self) -> Result<()> {
+        match &mut self.state.net {
+            Some(net) => unsafe { self.ram.guest(|ram| net.finish_transmitted(ram)) },
+            None => Ok(()),
+        }
+    }
     /// Whether a yield is a bound yield: the guest stopped only for this
     /// run's bound, which is before its own next wake, and takes no deferred
     /// interrupt there. Whether it happens depends on where the host ends the
@@ -594,6 +760,36 @@ impl<B: Backend> Machine<B> {
     /// stopped.
     fn bound_yield(&mut self, upto: u64) -> Result<bool> {
         Ok(self.wake().is_none_or(|wake| upto < wake) && !self.takes_deferred()?)
+    }
+    /// Arm the timer as a trapped arm would, word and all.
+    #[cfg(all(test, target_arch = "aarch64"))]
+    fn set_deadline(&mut self, deadline: Option<u64>) {
+        self.state.deadline = deadline;
+        if TIMER_WORD {
+            self.page.set_word(TIMER_DEADLINE, deadline.unwrap_or(0));
+        }
+    }
+    /// Take the deadline the ARM guest armed in the page since its last exit
+    /// (`TIMER_DEADLINE`), as if its arm had trapped there. It arms in the
+    /// page only past its clock, with interrupts masked and none waiting, so
+    /// a trap there would deliver nothing: a tick it replaces was pulsed and
+    /// is acknowledged at this exit. Its own limit already stopped it at the
+    /// deadline, or at the run's end or a disk completion before it, as the
+    /// trapped arm's bound would have. Before anything else at every guest
+    /// exit.
+    fn adopt_deadline(&mut self) -> Result<()> {
+        if !TIMER_WORD {
+            return Ok(());
+        }
+        let word = self.page.word(TIMER_DEADLINE);
+        if word == self.state.deadline.unwrap_or(0) {
+            return Ok(());
+        }
+        if word == 0 || word <= self.state.now || self.page.word(TIMER_ENABLE) == 0 {
+            return Err("PV guest armed its timer in the page where it had to trap".into());
+        }
+        self.state.deadline = Some(word);
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     fn run_until(
@@ -686,15 +882,42 @@ impl<B: Backend> Machine<B> {
             if self.maintenance(&exit)? {
                 continue;
             }
+            // The guest stopped of its own accord, outside its log's append
+            // and its timer's arm.
+            self.adopt_deadline()?;
+            if TRANSMIT_LOG {
+                self.read_transmit_log()?;
+            }
+            // A transmit notify the guest would have logged, but for a full
+            // log, is read as a logged one and leaves no trace.
+            let quiet_notify = self.quiet_transmit_notify(&exit, upto);
+            if quiet_notify == Some(false) {
+                let now = self.state.now.max(self.page.word(LAST));
+                let net = self.state.net.as_mut().expect("NIC window mapped");
+                net.read_transmitted(unsafe { self.ram.bytes() }, None, now)?;
+                self.collect_network();
+                self.native.complete(None)?;
+                continue;
+            }
             // The guest took the virtio interrupts pulsed before it ran; this
             // exit stands where their handler's acknowledge write stood.
             #[cfg(target_arch = "aarch64")]
             self.acknowledge_pulsed();
             // Only a real semantic guest rendezvous invalidates reservations.
             // Maintenance exits above, host interruptions and a yield only
-            // for this run's bound do not.
+            // for this run's bound do not, nor does a quiet transmit notify
+            // at it.
             let yielded = Self::is_yield(&exit);
-            let bound = yielded && self.bound_yield(upto)?;
+            let bound = yielded && self.bound_yield(upto)? || quiet_notify == Some(true);
+            // Transmit chains read at quiet notifies, logged or not, complete
+            // at the next semantic exit that is not a transmit notify: what
+            // the guest sees of them first there, with whatever interrupt
+            // they raise. A transmit notify completes them itself if its
+            // completion would interrupt the guest or too many are
+            // outstanding (`transmit_later`).
+            if TRANSMIT_LOG && !bound && !self.is_transmit_notify(&exit) {
+                self.finish_transmitted()?;
+            }
             if !bound {
                 self.boundary()?;
             }
@@ -790,9 +1013,18 @@ impl<B: Backend> Machine<B> {
                     let net = self.state.net.as_mut().expect("NIC window mapped");
                     if write {
                         let now = self.state.now;
+                        let later = TRANSMIT_LOG
+                            && offset == virtio::QUEUE_NOTIFY
+                            && width == 4
+                            && value == 1;
                         unsafe {
-                            self.ram
-                                .guest(|ram| net.write(ram, offset, width, value as u32, now))
+                            self.ram.guest(|ram| {
+                                if later {
+                                    net.transmit_later(ram, now)
+                                } else {
+                                    net.write(ram, offset, width, value as u32, now)
+                                }
+                            })
                         }?;
                         self.collect_network();
                     } else {
@@ -869,6 +1101,10 @@ impl<B: Backend> Machine<B> {
                             Some(value)
                         }
                     }
+                };
+                if TIMER_WORD {
+                    self.page
+                        .set_word(TIMER_DEADLINE, self.state.deadline.unwrap_or(0));
                 }
             }
             8 => {
@@ -945,6 +1181,12 @@ impl<B: Backend> Machine<B> {
         if self.block.as_ref().is_some_and(block::Block::held) {
             return Err("PV capture while a guest disk request is held".into());
         }
+        if self.page.word(TRANSMIT_LOG_COUNT) != 0 {
+            return Err("PV capture with unread logged transmit notifies".into());
+        }
+        if TIMER_WORD && self.page.word(TIMER_DEADLINE) != self.state.deadline.unwrap_or(0) {
+            return Err("PV capture with an unread timer deadline".into());
+        }
         let layout = self.ram.layout()?;
         Ok(Capture {
             memory_bytes: layout.capacity,
@@ -981,7 +1223,11 @@ impl<B: Backend> Machine<B> {
             .write(true)
             .create_new(true)
             .open(path)
-            .and_then(|mut file| file.write_all(&block.store().encode_overlays()))
+            .and_then(|file| {
+                let mut file = std::io::BufWriter::with_capacity(1 << 20, file);
+                block.store().write_overlays(&mut file)?;
+                file.flush()
+            })
             .map_err(|e| format!("PV disk export: {e}"))
     }
     fn disk_digest(&self, torn: bool) -> Result<String> {
@@ -1035,10 +1281,23 @@ fn open_disk(disk: &BootDisk) -> Result<(Store, Store)> {
     .map_err(|e| format!("PV disk base: {e:?}"))?;
     let mut store = base.clone();
     if let Some(path) = &disk.overlay {
-        let bytes = std::fs::read(path).map_err(|e| format!("PV disk overlay read: {e}"))?;
+        // SAFETY: the client writes this file, or keeps the ended boot's
+        // export there, before it sends this boot and leaves it alone until
+        // the worker answers; the mapping ends with this function.
+        let bytes = unsafe { memory::Mapped::open(path) }
+            .map_err(|e| format!("PV disk overlay map: {e}"))?;
         store
             .replace_overlays(&bytes)
             .map_err(|e| format!("PV disk overlay: {e:?}"))?;
+        if let Some(loss) = &disk.loss {
+            // The file is the ended boot's export. The client decided what
+            // that boot's end lost; a different result is not its disk.
+            let lost =
+                store.crash_keeping(|sector, _| loss.survivors.binary_search(&sector).is_ok());
+            if lost != loss.lost {
+                return Err("PV disk overlay differs from the ended boot's disk".into());
+            }
+        }
     }
     Ok((store, base))
 }
@@ -1049,12 +1308,33 @@ struct Saved {
     data_start: u64,
     overlays: Vec<u8>,
 }
-/// Owned inputs for initial Boot or its staged native restoration.
+/// A machine's kernel and initrd in new guest RAM ([`Request::Load`]): the
+/// part of a boot that draws on none of its seed, command line or devices.
+struct Loaded {
+    memory_bytes: u64,
+    /// The boot step reads the x86 setup header from it.
+    kernel: Vec<u8>,
+    ram: Memory,
+    images: arch::Images,
+}
+impl Loaded {
+    fn new(kernel: Vec<u8>, initrd: &[u8], memory_bytes: u64) -> Result<Self> {
+        let layout = boot::RamLayout::native(memory_bytes)?;
+        boot::layout_for(&layout, &kernel, initrd.len() as u64)?;
+        let mut ram = Memory::ram(layout)?;
+        let images = arch::load_images(&mut ram, &kernel, initrd)?;
+        Ok(Self {
+            memory_bytes,
+            kernel,
+            ram,
+            images,
+        })
+    }
+}
+/// Owned inputs for a Boot of [`Loaded`] images or its native restoration.
 struct BootInputs {
     witness: protocol::BootWitness,
     memory_bytes: u64,
-    kernel: Vec<u8>,
-    initrd: memory::Mapped,
     seed: u64,
     command_line: String,
     /// The disk base with empty overlays.
@@ -1133,11 +1413,12 @@ fn read_snapshot(path: &Path, inputs: &BootInputs) -> Result<Saved> {
     })
 }
 
-/// Restore into an unpublished target, reading mapped segments directly into
-/// native backing. Failure drops the complete temporary VM; it is not resumable.
+/// Restore into an unpublished target booted from `loaded`, reading mapped
+/// segments directly into native backing. Failure drops the complete
+/// temporary VM; it is not resumable.
 // Reading segments straight from the file avoids a multi-GiB intermediate RAM
-// copy and keeps resource/layout validation ahead of native allocation.
-fn restore_machine(inputs: &BootInputs, mut saved: Saved) -> Result<Machine> {
+// copy and keeps resource/layout validation ahead of VM creation.
+fn restore_machine(loaded: Loaded, inputs: &BootInputs, mut saved: Saved) -> Result<Machine> {
     let block = match (saved.capture.block.take(), &inputs.disk) {
         (Some(transport), Some(base)) => {
             let mut store = base.clone();
@@ -1154,14 +1435,12 @@ fn restore_machine(inputs: &BootInputs, mut saved: Saved) -> Result<Machine> {
         (None, None) => None,
         _ => return Err("PV snapshot disk differs from boot disk".into()),
     };
-    let mut vm = Machine::<Native>::boot_with_memory(
-        &inputs.kernel,
-        &inputs.initrd,
+    let mut vm = Machine::<Native>::boot_loaded(
+        loaded,
         inputs.seed,
         &inputs.command_line,
         inputs.disk.clone(),
         inputs.network,
-        inputs.memory_bytes,
     )?;
     saved
         .file
@@ -1196,6 +1475,7 @@ pub(crate) fn serve() -> Result<()> {
         Some(_) => return Err("PV request before transport attach".into()),
     };
     let mut io = std::io::BufReader::new(super::shm::accept(capacity, input, stdout.lock())?);
+    let mut loaded: Option<Loaded> = None;
     let mut machine: Option<Machine> = None;
     while let Some((request, frames)) = super::shm::receive(&mut io, &[], |request, body| {
         let frames = match &request {
@@ -1207,13 +1487,35 @@ pub(crate) fn serve() -> Result<()> {
         let mut writes = None;
         let result: Result<Response> = (|| match request {
             Request::Attach { .. } => Err("PV transport already attached".into()),
-            Request::Boot {
-                witness,
+            Request::Load {
                 memory_bytes,
                 layout_version,
-                restore,
                 kernel,
                 initrd,
+            } => {
+                if loaded.is_some() || machine.is_some() {
+                    return Err("PV repeated load".into());
+                }
+                if layout_version != boot::LAYOUT_VERSION {
+                    return Err("PV boot layout version".into());
+                }
+                boot::RamLayout::native(memory_bytes)?;
+                let kernel = std::fs::read(kernel).map_err(|e| format!("PV kernel read: {e}"))?;
+                // The boot archive is hundreds of MB that only guest RAM needs:
+                // map it, so loading copies it once instead of reading it first.
+                // SAFETY: the archive is written once before the first worker
+                // starts and never again: either into this machine's own
+                // directory, or (booting from a retained archive) as the
+                // attempt's input, a link to the immutable store object or a
+                // copy of it, which nothing writes.
+                let initrd = unsafe { memory::Mapped::open(&initrd) }
+                    .map_err(|e| format!("PV initrd map: {e}"))?;
+                loaded = Some(Loaded::new(kernel, &initrd, memory_bytes)?);
+                Ok(Response::Loaded)
+            }
+            Request::Boot {
+                witness,
+                restore,
                 command_line,
                 seed,
                 now,
@@ -1226,25 +1528,12 @@ pub(crate) fn serve() -> Result<()> {
                 if machine.is_some() {
                     return Err("PV repeated boot".into());
                 }
-                if layout_version != boot::LAYOUT_VERSION {
-                    return Err("PV boot layout version".into());
-                }
-                boot::RamLayout::native(memory_bytes)?;
-                let kernel = std::fs::read(kernel).map_err(|e| format!("PV kernel read: {e}"))?;
-                // The boot archive is hundreds of MB that only guest RAM needs:
-                // map it, so loading copies it once instead of reading it first.
-                // SAFETY: the archive is written once before the first worker
-                // starts and never again: either into this machine's own
-                // directory, or (booting from a retained archive) as the
-                // attempt's private input copy, which nothing writes.
-                let initrd = unsafe { memory::Mapped::open(&initrd) }
-                    .map_err(|e| format!("PV initrd map: {e}"))?;
+                let images = loaded.take().ok_or("PV boot before load")?;
+                let memory_bytes = images.memory_bytes;
                 let (store, base) = disk.as_ref().map(open_disk).transpose()?.unzip();
                 let inputs = BootInputs {
                     witness: (*witness).clone(),
                     memory_bytes,
-                    kernel,
-                    initrd,
                     seed,
                     command_line,
                     disk: base,
@@ -1253,16 +1542,14 @@ pub(crate) fn serve() -> Result<()> {
                 };
                 let vm = if let Some(path) = restore {
                     let saved = read_snapshot(&path, &inputs)?;
-                    restore_machine(&inputs, saved)?
+                    restore_machine(images, &inputs, saved)?
                 } else {
-                    let mut vm = Machine::<Native>::boot_with_memory(
-                        &inputs.kernel,
-                        &inputs.initrd,
+                    let mut vm = Machine::<Native>::boot_loaded(
+                        images,
                         seed,
                         &inputs.command_line,
                         store,
                         network,
-                        memory_bytes,
                     )?;
                     vm.state.witness = witness.initial;
                     vm.state.witness_origin = witness.initial;
