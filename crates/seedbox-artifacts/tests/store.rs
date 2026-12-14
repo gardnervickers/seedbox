@@ -395,9 +395,11 @@ fn an_intact_executable_another_process_left_is_kept_and_other_bytes_replaced() 
         (fs::read(&path).unwrap(), mode(&path)),
         (bytes.to_vec(), 0o500)
     );
-    // Other bytes under the name are replaced by the retained bytes.
+    // Other bytes under the name, at the published mode, are replaced by
+    // the retained bytes.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(&path, b"#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
     let replaced = ContentStore::new(directory.path().join("store"));
     assert_eq!(
         replaced.materialize_executable(&digest, &shared).unwrap(),
@@ -437,10 +439,22 @@ fn only_copies_of_held_objects_stay_in_an_executables_directory() {
     let unfinished = shared.join(".tmpAbCdEf");
     fs::write(&reclaimed, b"reclaimed").unwrap();
     fs::write(&unfinished, b"hel").unwrap();
+    // Anything this did not write stays: another file, a directory, and a
+    // digest-named directory.
+    let other = shared.join("backup.seedbox");
+    fs::write(&other, b"keep").unwrap();
+    fs::create_dir(shared.join("notes")).unwrap();
+    fs::create_dir(shared.join(ContentDigest::of(b"dir").hex())).unwrap();
     store.remove_unheld_executables(&shared).unwrap();
     assert_eq!(fs::metadata(&kept).unwrap().ino(), inode);
     assert!(!reclaimed.exists() && !unfinished.exists());
-    assert_eq!(fs::read_dir(&shared).unwrap().count(), 1);
+    assert_eq!(fs::read(&other).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 4);
+    // A link in place of the directory is refused, and what it names stays.
+    let linked = directory.path().join("linked");
+    std::os::unix::fs::symlink(&shared, &linked).unwrap();
+    assert!(store.remove_unheld_executables(&linked).is_err());
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 4);
 }
 
 #[test]

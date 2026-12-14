@@ -842,6 +842,10 @@ impl ContentStore {
     /// (0o600) in a directory it shares with this, and a writable copy is
     /// not one this wrote.
     fn intact_executable(digest: &ContentDigest, path: &Path) -> Option<Stamp> {
+        // Not a link or a FIFO, which opening would follow or block on.
+        if !fs::symlink_metadata(path).ok()?.is_file() {
+            return None;
+        }
         let mut file = fs::File::open(path).ok()?;
         let metadata = file.metadata().ok()?;
         if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o500 {
@@ -852,27 +856,40 @@ impl ContentStore {
         (hashed == *digest && Stamp::of(&file).ok()? == before).then_some(before)
     }
 
-    /// Remove each file in `directory`, a directory given to
-    /// `materialize_executable`, that is not the copy of an object the cache
-    /// holds (session evidence does not count): the copy of a reclaimed
-    /// object, or a temporary copy a killed process left. Call it only while no execution can use `directory`.
+    /// Remove each regular file in `directory`, a directory given to
+    /// `materialize_executable`, that this wrote and that is not the copy of
+    /// an object the cache holds (session evidence does not count): the copy
+    /// of a reclaimed object, named by its digest, or a temporary copy a
+    /// killed process left (`.tmp*`). Anything else stays. `directory` must
+    /// be a directory, not a link to one. Call it only while no execution can
+    /// use `directory`.
     pub fn remove_unheld_executables(&self, directory: &Path) -> Result<()> {
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
+        match fs::symlink_metadata(directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(Error::Setup(format!(
+                    "{} is not a directory",
+                    directory.display()
+                )))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
-        };
+        }
         let mut materialized = self.executables.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in entries {
-            let path = entry?.path();
-            let digest = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| ContentDigest::try_from(name.to_owned()).ok());
-            if let Some(digest) = digest {
-                if self.cached_length(&digest)?.is_some() {
-                    continue;
-                }
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            match ContentDigest::try_from(name.to_owned()) {
+                Ok(digest) if self.cached_length(&digest)?.is_some() => continue,
+                Ok(_) => {}
+                Err(_) if name.starts_with(".tmp") => {}
+                Err(_) => continue,
             }
             materialized.remove(&path);
             remove_if_present(&path).context(Error::Setup, path.display())?;
