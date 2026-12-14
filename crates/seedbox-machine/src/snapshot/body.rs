@@ -353,7 +353,9 @@ impl<R: Read> Reader<'_, R> {
             PAGES => page_window_log(descriptor.decoded as u64),
             _ => WINDOW_LOG_MAX,
         };
-        let result = start(&mut source).and_then(|fill| inflate(&mut source, window, fill));
+        let declared = (descriptor.kind != PAGES).then_some(descriptor.decoded as u64);
+        let result =
+            start(&mut source).and_then(|fill| inflate(&mut source, window, declared, fill));
         if let Some(error) = source.error.take() {
             return Err(error.into());
         }
@@ -377,17 +379,49 @@ fn runs<R: Read>(source: &mut Source<'_, '_, R>, descriptor: &Descriptor) -> Res
 }
 /// Fills a body from its frame's decoded bytes.
 type Fill<'o> = Box<dyn FnOnce(&mut dyn Read) -> Result<()> + 'o>;
-fn inflate<R: Read>(source: &mut Source<'_, '_, R>, window_log: u32, fill: Fill<'_>) -> Result<()> {
+/// `declared` is the length a whole-body frame must declare; a page frame
+/// declares none.
+fn inflate<R: Read>(
+    source: &mut Source<'_, '_, R>,
+    window_log: u32,
+    declared: Option<u64>,
+    fill: Fill<'_>,
+) -> Result<()> {
     // The format requires the frame's content checksum; zstd would decode a
     // frame without one.
-    let mut header = [0u8; 5];
+    let mut header = [0u8; 18];
     source
-        .read_exact(&mut header)
+        .read_exact(&mut header[..5])
         .map_err(|_| CodecError::Invalid("compressed body"))?;
     if header[..4] != ZSTD_MAGIC || header[4] & CONTENT_CHECKSUM == 0 {
         return Err(CodecError::Invalid("compressed body without a checksum"));
     }
-    let input = (&header[..]).chain(&mut *source);
+    // A whole-body frame must declare the body's length, as every writer
+    // does: zstd then sizes its window by that length, which the allocation
+    // charge covers, and not by the header's window, up to 128 MiB. A page
+    // frame streams its stored units, so it declares no length; its window
+    // is bounded by the body's instead (page_window_log).
+    let descriptor = header[4];
+    let single_segment = descriptor & 0x20 != 0;
+    let content_size = match descriptor >> 6 {
+        0 if single_segment => 1,
+        0 => 0,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let dictionary = [0, 1, 2, 4][usize::from(descriptor & 3)];
+    let length = 5 + usize::from(!single_segment) + dictionary + content_size;
+    source
+        .read_exact(&mut header[5..length])
+        .map_err(|_| CodecError::Invalid("compressed body"))?;
+    if declared.is_some()
+        && (content_size == 0
+            || zstd::zstd_safe::get_frame_content_size(&header[..length]).ok() != Some(declared))
+    {
+        return Err(CodecError::Invalid("compressed body without its length"));
+    }
+    let input = (&header[..length]).chain(&mut *source);
     let mut decoder = zstd::stream::read::Decoder::new(input)?.single_frame();
     decoder.window_log_max(window_log)?;
     fill(&mut decoder).map_err(|error| match error {
