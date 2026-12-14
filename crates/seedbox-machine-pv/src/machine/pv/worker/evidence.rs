@@ -18,6 +18,10 @@ impl<B: Backend> Machine<B> {
             return Err("PV policy requires untouched boot".into());
         }
         self.state.policy = setup.map(super::super::policy::Runtime::new).transpose()?;
+        // A policy that draws for every arm needs every arm to trap.
+        if setup.is_some_and(|setup| setup.timer_jitter_ns != 0) {
+            self.page.set_word(super::TIMER_ENABLE, 0);
+        }
         Ok(())
     }
     pub(super) fn policy_setup(&self) -> Option<&protocol::BootPolicy> {

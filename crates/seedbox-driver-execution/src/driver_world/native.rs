@@ -189,6 +189,19 @@ impl Native {
             Self::Tcg { name, .. } => name,
         }
     }
+    /// Have a PV machine's first worker load its boot images while nothing
+    /// waits for it ([`pv::PVMachine::load_ahead`]); TCG machines start QEMU
+    /// at their boot as before.
+    pub(super) fn load_ahead(&mut self) {
+        match self {
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            ))]
+            Self::Pv { machine, .. } => machine.load_ahead(),
+            Self::Tcg { .. } => {}
+        }
+    }
     /// The descriptor-backed branch decodes exactly one body, restores the live
     /// target, then drops the decoded Snapshot before the next Driver callback.
     pub(super) fn restore(
@@ -504,26 +517,29 @@ impl Factory {
                 all(target_os = "linux", target_arch = "x86_64"),
                 all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
             ))]
-            FactoryKind::Pv(factory) => {
-                let bytes = match &retained {
-                    Some(boot) => super::boot::compose(boot).map_err(|error| error.to_string())?,
-                    None => factory
+            FactoryKind::Pv(factory) => match &retained {
+                Some(boot) => {
+                    let bytes = super::boot::compose(boot).map_err(|error| error.to_string())?;
+                    check_boot_memory(definition, bytes.len() as u64)?;
+                    factory.create_boot_archive(definition, bytes)
+                }
+                None => {
+                    let bytes = factory
                         .boot_archive_configured(
                             definition,
                             environment.as_ref().ok_or_else(missing)?,
                         )
                         .map_err(|error| error.to_string())?
-                        .concat(),
-                };
-                check_boot_memory(definition, bytes.len() as u64)?;
-                factory
-                    .create_boot_archive(definition, bytes)
-                    .map(|machine| Native::Pv {
-                        name,
-                        machine: Box::new(machine),
-                    })
-                    .map_err(|error| error.to_string())
+                        .concat();
+                    check_boot_memory(definition, bytes.len() as u64)?;
+                    factory.create_boot_archive(definition, bytes)
+                }
             }
+            .map(|machine| Native::Pv {
+                name,
+                machine: Box::new(machine),
+            })
+            .map_err(|error| error.to_string()),
             // QEMU reads a whole retained boot archive in place. A segmented
             // one is written out once for this machine, since QEMU takes a
             // single initramfs file; the engine never holds it in memory.

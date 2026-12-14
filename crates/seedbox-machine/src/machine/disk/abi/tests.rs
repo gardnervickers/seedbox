@@ -242,7 +242,7 @@ fn streamed_overlays_reject_bad_lengths_without_change() {
         let disk = seedbox_disk_open(2, ptr::null(), 0);
         (*disk).0.write(1, &[3; SECTOR]).unwrap();
         let before = (*disk).0.encode_overlays();
-        let limit = 32 + 2 * 2 * (8 + SECTOR as u64);
+        let limit = 48 + 2 * 2 * (8 + SECTOR as u64);
         // Lengths beyond any valid encoding are refused before reading,
         // including lengths not representable in memory.
         for length in [limit + 1, u64::MAX] {
