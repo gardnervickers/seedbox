@@ -80,6 +80,7 @@ fn mandatory_runtime_derivation_owns_inputs_and_preserves_original_workload() {
     {
         assert!(first
             .initrd
+            .bytes()
             .windows(required.len())
             .any(|bytes| bytes == required));
     }
@@ -162,4 +163,68 @@ fn runtime_preload_and_executable_modes_are_required_at_load() {
             "{error}"
         );
     }
+}
+#[test]
+fn a_retained_boot_archive_file_is_read_in_place_and_only_by_a_whole_capture() {
+    use seedbox_machine::machine::Machine;
+    let directory = tempfile::tempdir().unwrap();
+    assets(directory.path());
+    let mut factory = Factory::new(
+        &std::env::current_exe().unwrap(),
+        directory.path(),
+        crate::machine::TEST_EPOCH_SECONDS,
+    )
+    .unwrap();
+    let definition = definition::definition(0);
+    let archive: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+    let length = archive.len() as u64;
+    let retained = directory.path().join("boot-archive");
+    fs::write(&retained, &archive).unwrap();
+    let mut machine = factory
+        .create_boot_archive_file(&definition, &retained, length)
+        .unwrap();
+    assert_eq!(
+        machine.initrd,
+        super::super::Initrd::File {
+            path: retained.as_path().into(),
+            length
+        }
+    );
+    // The scratch directory holds the kernel but no copy of the archive.
+    let scratch = machine.directory.path().to_owned();
+    assert!(scratch.join("kernel").exists());
+    assert!(!scratch.join("initrd").exists());
+    // A whole capture holds the file's bytes, exactly as a capture of a
+    // machine given those bytes does.
+    let mut packaged = factory
+        .create_boot_archive(&definition, archive.clone())
+        .unwrap();
+    assert!(packaged.directory.path().join("initrd").exists());
+    let capture = |machine: &mut super::super::PVMachine| {
+        let mut bytes = Vec::new();
+        machine.snapshot().unwrap().write_to(&mut bytes).unwrap();
+        bytes
+    };
+    assert!(capture(&mut machine) == capture(&mut packaged));
+    // The machine still refers to the file and never wrote it.
+    assert!(matches!(machine.initrd, super::super::Initrd::File { .. }));
+    assert_eq!(fs::read(&retained).unwrap(), archive);
+    // A file that no longer has its recorded length is not captured.
+    for changed in [&archive[1..], &[archive.as_slice(), &[0]].concat()[..]] {
+        fs::write(&retained, changed).unwrap();
+        let error = machine.snapshot().err().expect("changed file").to_string();
+        assert!(
+            error.contains(&format!("no longer {length} bytes")),
+            "{error}"
+        );
+    }
+    // Guest RAM must hold the recorded length, as it must hold packaged bytes.
+    let mut small = definition;
+    small.resources.memory_bytes = 128 << 20;
+    let error = factory
+        .create_boot_archive_file(&small, &retained, 512 << 20)
+        .err()
+        .expect("archive larger than guest RAM")
+        .to_string();
+    assert!(error.contains("initrd"), "{error}");
 }

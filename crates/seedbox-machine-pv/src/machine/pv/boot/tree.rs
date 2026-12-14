@@ -5,6 +5,9 @@ use super::super::boot::RamLayout;
 #[cfg(all(test, target_arch = "aarch64"))]
 use super::super::boot::RAM_BYTES;
 use sha2::{Digest, Sha256};
+/// Virtio lines are edge-triggered (rising): the worker pulses them and the
+/// guest's handler neither reads nor acknowledges the device's status.
+const VIRTIO_EDGE: u32 = 1;
 struct Tree {
     body: Vec<u8>,
     names: Vec<u8>,
@@ -163,7 +166,7 @@ pub(in crate::machine::pv) fn build_for(
     t.node("virtio@b010000");
     t.string("compatible", "virtio,mmio");
     t.reg(0x0b01_0000, 16384);
-    t.cells("interrupts", &[0, 10, 4]);
+    t.cells("interrupts", &[0, 10, VIRTIO_EDGE]);
     t.prop("dma-coherent", &[]);
     t.end();
     // Only a boot with a disk describes its block device.
@@ -171,7 +174,7 @@ pub(in crate::machine::pv) fn build_for(
         t.node("virtio@b020000");
         t.string("compatible", "virtio,mmio");
         t.reg(0x0b02_0000, 16384);
-        t.cells("interrupts", &[0, 11, 4]);
+        t.cells("interrupts", &[0, 11, VIRTIO_EDGE]);
         t.prop("dma-coherent", &[]);
         t.end();
     }
@@ -180,7 +183,7 @@ pub(in crate::machine::pv) fn build_for(
         t.node("virtio@b030000");
         t.string("compatible", "virtio,mmio");
         t.reg(0x0b03_0000, 4096);
-        t.cells("interrupts", &[0, 12, 4]);
+        t.cells("interrupts", &[0, 12, VIRTIO_EDGE]);
         t.prop("dma-coherent", &[]);
         t.end();
     }
