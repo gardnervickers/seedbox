@@ -273,8 +273,22 @@ impl Snapshot {
             .as_ref()
             .ok_or("PV snapshot is between boots: no guest to inspect")?;
         let (segments, cpu) = header.guest()?;
-        // The image holds the PV page, then each RAM segment in order.
-        let mut rest = &parts.ram[PAGE as usize..];
+        // The image holds the PV page, then each RAM segment in order, in run
+        // form: expanded here, for inspection only.
+        let (runs, mut stored) =
+            Runs::split(parts.ram).map_err(|e| format!("PV snapshot page runs: {e}"))?;
+        let length = usize::try_from(runs.units() * UNIT as u64)
+            .map_err(|_| "PV snapshot RAM length")?;
+        let mut dense = Vec::new();
+        dense
+            .try_reserve_exact(length)
+            .map_err(|_| "PV snapshot RAM does not fit in memory")?;
+        dense.resize(length, 0);
+        runs.expand(&mut stored, &mut dense)
+            .map_err(|e| format!("PV snapshot page runs: {e}"))?;
+        let Some(mut rest) = dense.get(PAGE as usize..) else {
+            return Err("PV snapshot RAM is shorter than its page".into());
+        };
         let mut ram = Vec::new();
         for &(base, length) in segments {
             let length = usize::try_from(length).map_err(|_| "PV RAM segment length")?;
