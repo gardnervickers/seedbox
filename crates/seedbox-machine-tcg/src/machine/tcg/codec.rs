@@ -9,7 +9,7 @@
 //! command line/epoch, reached/state/seed/pending/shutdown, empty stopped-boundary
 //! writes/input, the common closed bridge, disk base kind/capacity and client
 //! ownership. Six LE u64 lengths precede six raw bodies: kernel, initramfs,
-//! firmware, migration, client SBXSTOR1, immutable image base. Strings are
+//! firmware, migration, client SBXSTOR2, immutable image base. Strings are
 //! u64-length UTF-8; booleans/options use only 0/1; states use 0=Ready,
 //! 1=Blocked(optional deadline), 2=Shutdown, 3=Crashed. Unknown tags, reserved
 //! bits and trailing bytes reject. No host paths or executable identity occur.
@@ -382,7 +382,7 @@ impl Snapshot {
             return Err(invalid("x86 BIOS"));
         }
         if client
-            && (no < 32
+            && (no < seedbox_machine::machine::disk::codec::ENCODED_EMPTY
                 || no as u128
                     > seedbox_machine::machine::disk::codec::encoded_limit(capacity.unwrap() / 512))
         {

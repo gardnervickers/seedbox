@@ -11,11 +11,12 @@ use super::{
     boot,
     memory::{self, Memory},
     protocol::Stop,
+    virtio::USED_RING_INTERRUPT,
     Effect, Machine, Result,
 };
 pub(super) use backend::{Architecture, Backend, Exit, Native};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, rc::Rc};
 /// Guest-advanced exclusive-reservation epoch in the shared PV page.
 const EXCLUSIVE_EPOCH: usize = 40;
 pub(super) const TIMER: u32 = 40;
@@ -37,12 +38,16 @@ const UART_END: u64 = UART_MMIO + 0xfff;
 pub(super) struct Devices {
     deferred: BTreeSet<u32>,
     asserted: BTreeSet<u32>,
+    /// Virtio lines pulsed at a rendezvous the guest has not left: each edge
+    /// is pending in the interrupt controller and its device's status stays
+    /// set until the guest's next exit.
+    pulsed: BTreeSet<u32>,
     uart: [u32; 16],
 }
 impl Devices {
-    /// No interrupt is asserted or awaiting an unmasked rendezvous.
+    /// No interrupt is asserted, pending or awaiting an unmasked rendezvous.
     pub(super) fn quiet(&self) -> bool {
-        self.asserted.is_empty() && self.deferred.is_empty()
+        self.asserted.is_empty() && self.pulsed.is_empty() && self.deferred.is_empty()
     }
     /// An interrupt awaits the guest's next unmasked PV rendezvous.
     pub(super) fn deferred(&self) -> bool {
@@ -50,34 +55,50 @@ impl Devices {
     }
 }
 pub(super) struct Entry(u64, u64);
-/// Place the Image, initrd and generated device tree in guest RAM.
-pub(super) fn load(
+/// Where [`load_images`] placed the Image and initrd.
+pub(super) struct Images {
+    entry: u64,
+    initrd_address: u64,
+    initrd_length: usize,
+}
+/// Place the Image and initrd in guest RAM: everything of a boot that does not
+/// depend on its seed, command line or devices.
+pub(super) fn load_images(ram: &mut Memory, kernel: &[u8], initrd: &[u8]) -> Result<Images> {
+    let layout = ram.layout()?.clone();
+    let (entry, initrd_address) = boot::layout_for(&layout, kernel, initrd.len() as u64)?;
+    ram.write(layout.offset(entry, kernel.len())?, kernel)?;
+    ram.write(layout.offset(initrd_address, initrd.len())?, initrd)?;
+    Ok(Images {
+        entry,
+        initrd_address,
+        initrd_length: initrd.len(),
+    })
+}
+/// Place the generated device tree beside the images [`load_images`] placed.
+pub(super) fn load_boot(
     ram: &mut Memory,
-    kernel: &[u8],
-    initrd: &[u8],
+    _kernel: &[u8],
+    images: &Images,
     seed: u64,
     command_line: &str,
     disk: bool,
     network: bool,
 ) -> Result<Entry> {
     let layout = ram.layout()?.clone();
-    let (entry, initrd_address) = boot::layout_for(&layout, kernel, initrd)?;
     let dtb = layout.dtb()?;
-    ram.write(layout.offset(entry, kernel.len())?, kernel)?;
-    ram.write(layout.offset(initrd_address, initrd.len())?, initrd)?;
     ram.write(
         layout.offset(dtb, 65536)?,
         &tree::build_for(
             &layout,
-            initrd_address,
-            initrd.len(),
+            images.initrd_address,
+            images.initrd_length,
             seed,
             command_line,
             disk,
             network,
         )?,
     )?;
-    Ok(Entry(entry, dtb))
+    Ok(Entry(images.entry, dtb))
 }
 pub(super) fn reset<B: Backend>(native: &mut B, entry: &Entry) -> Result<()> {
     // No EL2, PMU or host topology belongs in the guest profile.
@@ -144,9 +165,7 @@ impl<B: Backend> Machine<B> {
         if self.state.devices.asserted.contains(&number) {
             return Ok(());
         }
-        // Admit one unmasked IRQ source at a rendezvous; a second host-pending
-        // source must not skid into a later guest instruction based on host timing.
-        if !self.state.devices.asserted.is_empty() || self.native.core(PSTATE)? & PSTATE_I != 0 {
+        if !self.admits()? {
             self.state.devices.deferred.insert(number);
             return Ok(());
         }
@@ -156,8 +175,119 @@ impl<B: Backend> Machine<B> {
         self.state.devices.asserted.insert(number);
         Ok(())
     }
+    /// Admit one unmasked IRQ source at a rendezvous; a second host-pending
+    /// source must not skid into a later guest instruction based on host timing.
+    fn admits(&mut self) -> Result<bool> {
+        let devices = &self.state.devices;
+        Ok(devices.asserted.is_empty()
+            && devices.pulsed.is_empty()
+            && self.native.core(PSTATE)? & PSTATE_I == 0)
+    }
+    /// Virtio lines and the timer are edges. The guest's virtio handler
+    /// neither reads the device's status nor acknowledges it, so the worker
+    /// pulses the line (the interrupt controller keeps the edge pending) and
+    /// acknowledges the device itself at the guest's next exit, where the
+    /// handler's acknowledge used to arrive ([`Machine::acknowledge_pulsed`]).
+    /// Until then the status stays set, and work the device completes before
+    /// the guest has run is covered by the pending edge, as the asserted level
+    /// covered it. The timer's handler writes nothing either (it arms the next
+    /// deadline in the page), and its pulse is acknowledged the same way.
+    fn edge(&mut self, number: u32, status: bool) -> Result<()> {
+        if !status {
+            self.state.devices.deferred.remove(&number);
+            return Ok(());
+        }
+        if self.state.devices.pulsed.contains(&number) {
+            return Ok(());
+        }
+        if !self.admits()? {
+            self.state.devices.deferred.insert(number);
+            return Ok(());
+        }
+        self.state.devices.deferred.remove(&number);
+        self.native.irq(number, true)?;
+        self.native.irq(number, false)?;
+        self.record_native(b'I', 0, number.into(), 0);
+        self.state.devices.pulsed.insert(number);
+        Ok(())
+    }
+    /// The guest exited after taking its pulsed interrupts: acknowledge their
+    /// devices here, as its handler's acknowledge write did.
+    pub(super) fn acknowledge_pulsed(&mut self) {
+        for number in std::mem::take(&mut self.state.devices.pulsed) {
+            match number {
+                CONSOLE => self
+                    .state
+                    .console
+                    .acknowledge_interrupt(USED_RING_INTERRUPT),
+                DISK => {
+                    if let Some(block) = &mut self.block {
+                        block.acknowledge_interrupt(USED_RING_INTERRUPT);
+                    }
+                }
+                NET => {
+                    if let Some(net) = &mut self.state.net {
+                        net.acknowledge_interrupt(USED_RING_INTERRUPT);
+                    }
+                }
+                TIMER => self.state.timer = false,
+                _ => unreachable!("only virtio lines and the timer are pulsed"),
+            }
+        }
+    }
     /// ARM asserts lines at rendezvous; nothing is injected at guest entry.
+    /// The devices' register views are brought up to date for the guest's reads.
     pub(super) fn prepare(&mut self) -> Result<()> {
+        // The registers a write to the device, a completed request, a
+        // received frame or a restored state can change. The others never
+        // change in a boot.
+        use super::virtio::{
+            DEVICE_FEATURES, INTERRUPT_STATUS, QUEUE_NUM_MAX, QUEUE_READY, STATUS,
+        };
+        const CHANGING: [u64; 5] = [
+            DEVICE_FEATURES,
+            QUEUE_NUM_MAX,
+            QUEUE_READY,
+            INTERRUPT_STATUS,
+            STATUS,
+        ];
+        if let (Some(view), Some(net)) = (&self.net_view, &self.state.net) {
+            for offset in CHANGING {
+                view.set_register(offset as usize, net.read(offset, 4)?);
+            }
+        }
+        if let (Some(view), Some(block)) = (&self.disk_view, &self.block) {
+            for offset in CHANGING {
+                view.set_register(offset as usize, block.read(offset)?);
+            }
+        }
+        Ok(())
+    }
+    /// Give the guest a page to read the NIC's registers from, and one for
+    /// the disk's, when the backend can map them: an interrupt's status read
+    /// then costs no exit. Writes still arrive as MMIO, and so does every
+    /// read where the backend cannot. A register a device refuses to read is
+    /// zero there.
+    pub(super) fn map_views(&mut self) -> Result<()> {
+        fn filled(read: impl Fn(u64) -> Result<u32>) -> Result<Rc<Memory>> {
+            let view = Rc::new(Memory::new(memory::GRANULE)?);
+            for offset in (0..0x200u64).step_by(4) {
+                view.set_register(offset as usize, read(offset).unwrap_or(0));
+            }
+            Ok(view)
+        }
+        if let Some(net) = &self.state.net {
+            let view = filled(|offset| net.read(offset, 4))?;
+            if self.native.view(super::NET_MMIO, view.clone())? {
+                self.net_view = Some(view);
+            }
+        }
+        if let Some(block) = &self.block {
+            let view = filled(|offset| block.read(offset))?;
+            if self.native.view(super::DISK_MMIO, view.clone())? {
+                self.disk_view = Some(view);
+            }
+        }
         Ok(())
     }
     pub(super) fn lower(&mut self, number: u32) -> Result<()> {
@@ -166,26 +296,31 @@ impl<B: Backend> Machine<B> {
     pub(super) fn interrupts(&mut self) -> Result<()> {
         if self.state.deadline.is_some_and(|d| d <= self.state.now) {
             self.state.deadline = None;
+            self.page.set_word(super::TIMER_DEADLINE, 0);
             self.state.timer = true;
-            self.irq(TIMER, true)?;
+            self.edge(TIMER, true)?;
         }
         let uart = &self.state.devices.uart;
         self.irq(
             UART,
             uart[0x38 / 4] & 0x20 != 0 && uart[0x30 / 4] & 0x101 == 0x101,
         )?;
-        self.irq(CONSOLE, self.state.console.irq())?;
-        if let Some(irq) = self.block.as_ref().map(|block| block.irq()) {
-            self.irq(DISK, irq)?;
-        }
-        if let Some(irq) = self.state.net.as_ref().map(|net| net.irq()) {
-            self.irq(NET, irq)?;
-        }
-        if self.state.devices.asserted.is_empty() && self.native.core(PSTATE)? & PSTATE_I == 0 {
+        self.edge(CONSOLE, self.state.console.irq())?;
+        self.edge(DISK, self.block.as_ref().is_some_and(|block| block.irq()))?;
+        self.edge(NET, self.state.net.as_ref().is_some_and(|net| net.irq()))?;
+        // Only the timer or the UART can wait here when a source is admitted:
+        // a virtio line with its status set was offered above, at this same
+        // rendezvous, and stays deferred only when none is admitted. The
+        // timer is pulsed, the UART asserted.
+        if self.admits()? {
             if let Some(number) = self.state.devices.deferred.pop_first() {
-                self.native.irq(number, true)?;
-                self.record_native(b'I', 0, number.into(), 0);
-                self.state.devices.asserted.insert(number);
+                if number == TIMER {
+                    self.edge(TIMER, true)?;
+                } else {
+                    self.native.irq(number, true)?;
+                    self.record_native(b'I', 0, number.into(), 0);
+                    self.state.devices.asserted.insert(number);
+                }
             }
         }
         Ok(())
@@ -315,6 +450,7 @@ mod tests;
 impl seedbox_machine::snapshot::Record for Devices {
     const MIN: u64 = <BTreeSet<u32> as seedbox_machine::snapshot::Record>::MIN
         + <BTreeSet<u32> as seedbox_machine::snapshot::Record>::MIN
+        + <BTreeSet<u32> as seedbox_machine::snapshot::Record>::MIN
         + <[u32; 16] as seedbox_machine::snapshot::Record>::MIN;
     fn encode<W: std::io::Write>(
         &self,
@@ -323,10 +459,12 @@ impl seedbox_machine::snapshot::Record for Devices {
         let Self {
             deferred,
             asserted,
+            pulsed,
             uart,
         } = self;
         deferred.encode(w)?;
         asserted.encode(w)?;
+        pulsed.encode(w)?;
         uart.encode(w)?;
         Ok(())
     }
@@ -336,6 +474,7 @@ impl seedbox_machine::snapshot::Record for Devices {
         Ok(Self {
             deferred: seedbox_machine::snapshot::Record::decode(r)?,
             asserted: seedbox_machine::snapshot::Record::decode(r)?,
+            pulsed: seedbox_machine::snapshot::Record::decode(r)?,
             uart: seedbox_machine::snapshot::Record::decode(r)?,
         })
     }

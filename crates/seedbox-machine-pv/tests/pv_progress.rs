@@ -155,6 +155,53 @@ fn factory_progress_preserves_live_application_and_fault_state() {
         );
     }
 }
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "requires native PV worker, factory guest assets and CPU-loop state fixture"]
+fn factory_progress_keeps_the_applications_x18_in_every_block_shape() {
+    for budget in [1, 97, 10_000] {
+        let mut factory = Factory::new(
+            &input("SEEDBOX_PV_WORKER"),
+            &input("SEEDBOX_PV_ASSETS"),
+            TEST_EPOCH_SECONDS,
+        )
+        .unwrap()
+        .with_progress_budget(std::num::NonZeroU32::new(budget).unwrap());
+        // The client keeps the budget in X18. The fixture names X18 in each
+        // shape the client renames or swaps around, faults at the
+        // instructions where a handler could see a borrowed register or a
+        // stale X18, and repeats the shapes in threads and a forked child:
+        // under a million blocks, bounded here by four. Its faults inside a
+        // flushed fragment need userfaultfd, which this guest kernel lacks:
+        // the fixture says so, and they run natively and under drrun. Last,
+        // another thread signals a thread that exhausts its budget in every
+        // block, which must keep charging for the signaller to run.
+        let stdout = run_fixture(&mut factory, "--x18".into(), 4_000_000, 1000);
+        assert_eq!(
+            stdout, "X18=OK CHECKS=57 FLUSHED=UNAVAILABLE\n",
+            "budget={budget}"
+        );
+    }
+}
+#[test]
+#[ignore = "requires native PV worker, factory guest assets and CPU-loop exclusive fixture"]
+fn factory_progress_keeps_an_exclusive_reservation_across_its_own_checkpoint() {
+    for budget in [1, 97, 10_000] {
+        let mut factory = Factory::new(
+            &input("SEEDBOX_PV_WORKER"),
+            &input("SEEDBOX_PV_ASSETS"),
+            TEST_EPOCH_SECONDS,
+        )
+        .unwrap()
+        .with_progress_budget(std::num::NonZeroU32::new(budget).unwrap());
+        // Two threads' 1,000 compare-and-swap increments, each with a block
+        // boundary between its exclusives. At budget 1 a checkpoint lands
+        // between every pair; one that cleared the reservation would retry
+        // until the simulated deadline.
+        let stdout = run_fixture(&mut factory, "--exclusive".into(), 2_000_000, 1000);
+        assert_eq!(stdout, "EXCLUSIVE=OK COUNT=2000\n", "budget={budget}");
+    }
+}
 #[test]
 #[ignore = "requires native PV worker, factory guest assets and existing CPU-loop fixture"]
 fn factory_automatically_charges_cpu_work_and_execution_rate() {

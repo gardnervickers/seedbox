@@ -189,6 +189,19 @@ impl Native {
             Self::Tcg { name, .. } => name,
         }
     }
+    /// Have a PV machine's first worker load its boot images while nothing
+    /// waits for it ([`pv::PVMachine::load_ahead`]); TCG machines start QEMU
+    /// at their boot as before.
+    pub(super) fn load_ahead(&mut self) {
+        match self {
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            ))]
+            Self::Pv { machine, .. } => machine.load_ahead(),
+            Self::Tcg { .. } => {}
+        }
+    }
     /// The descriptor-backed branch decodes exactly one body, restores the live
     /// target, then drops the decoded Snapshot before the next Driver callback.
     pub(super) fn restore(
@@ -470,29 +483,35 @@ impl Factory {
                 all(target_os = "linux", target_arch = "x86_64"),
                 all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
             ))]
-            FactoryKind::Pv(factory) => {
-                let bytes = match retained {
-                    Some(artifact) => {
-                        super::build::read_input(artifact).map_err(|error| error.to_string())?
-                    }
-                    None => factory
+            // The PV worker and QEMU read a retained boot archive in place,
+            // so the engine never holds or rewrites its hundreds of MB.
+            FactoryKind::Pv(factory) => match retained {
+                Some(artifact) => {
+                    // Checked as every input read is, but only the worker reads it.
+                    super::build::open_input(artifact).map_err(|error| error.to_string())?;
+                    check_boot_memory(definition, artifact.length)?;
+                    factory.create_boot_archive_file(
+                        definition,
+                        Path::new(&artifact.artifact),
+                        artifact.length,
+                    )
+                }
+                None => {
+                    let bytes = factory
                         .boot_archive_configured(
                             definition,
                             environment.as_ref().ok_or_else(missing)?,
                         )
-                        .map_err(|error| error.to_string())?,
-                };
-                check_boot_memory(definition, bytes.len() as u64)?;
-                factory
-                    .create_boot_archive(definition, bytes)
-                    .map(|machine| Native::Pv {
-                        name,
-                        machine: Box::new(machine),
-                    })
-                    .map_err(|error| error.to_string())
+                        .map_err(|error| error.to_string())?;
+                    check_boot_memory(definition, bytes.len() as u64)?;
+                    factory.create_boot_archive(definition, bytes)
+                }
             }
-            // QEMU reads a retained boot archive in place, so the engine
-            // never holds or rewrites its hundreds of MB.
+            .map(|machine| Native::Pv {
+                name,
+                machine: Box::new(machine),
+            })
+            .map_err(|error| error.to_string()),
             FactoryKind::Tcg(factory) => match retained {
                 Some(artifact) => {
                     // Checked as every input read is, but only QEMU reads it.
