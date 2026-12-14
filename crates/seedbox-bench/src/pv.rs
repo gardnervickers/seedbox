@@ -230,6 +230,7 @@ impl Pv {
                         &environment,
                         custom.formatter.as_deref(),
                     )
+                    .map(|segments| segments.concat())
                     .map_err(|e| e.to_string())
                 };
                 if !custom.checked {
@@ -237,7 +238,8 @@ impl Pv {
                     let expected = self
                         .factory
                         .boot_archive_configured(&definition, &environment)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| e.to_string())?
+                        .concat();
                     if archive(&base)? != expected {
                         return Err(
                             "the bench's copy of the production translator prefix no longer \
