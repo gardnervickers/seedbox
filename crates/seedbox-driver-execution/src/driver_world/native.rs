@@ -517,11 +517,19 @@ impl Factory {
                 all(target_os = "linux", target_arch = "x86_64"),
                 all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
             ))]
+            // The PV worker maps a retained boot archive's segments into guest
+            // RAM in place, so the engine never holds or rewrites their
+            // hundreds of MB.
             FactoryKind::Pv(factory) => match &retained {
                 Some(boot) => {
-                    let bytes = super::boot::compose(boot).map_err(|error| error.to_string())?;
-                    check_boot_memory(definition, bytes.len() as u64)?;
-                    factory.create_boot_archive(definition, bytes)
+                    // Checked as every input read is, but only the worker reads them.
+                    let mut files = Vec::with_capacity(boot.segments.len());
+                    for segment in &boot.segments {
+                        super::build::open_input(segment).map_err(|error| error.to_string())?;
+                        files.push((Path::new(&segment.artifact).to_owned(), segment.length));
+                    }
+                    check_boot_memory(definition, boot.composed.length)?;
+                    factory.create_boot_archive_files(definition, files)
                 }
                 None => {
                     let bytes = factory

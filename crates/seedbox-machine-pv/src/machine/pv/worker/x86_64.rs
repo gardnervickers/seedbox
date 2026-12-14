@@ -211,16 +211,22 @@ pub(super) struct Images {
     initrd_address: u64,
     initrd_length: usize,
 }
-/// Place the payload and initrd in RAM: everything of a boot that does not
-/// depend on its seed, command line or devices.
-pub(super) fn load_images(ram: &mut Memory, kernel: &[u8], initrd: &[u8]) -> Result<Images> {
-    let (setup, initrd_address) = boot::layout_for(ram.layout()?, kernel, initrd.len() as u64)?;
+/// Place the payload and the initrd, the concatenation of `initrd`, in RAM:
+/// everything of a boot that does not depend on its seed, command line or
+/// devices.
+pub(super) fn load_images(ram: &mut Memory, kernel: &[u8], initrd: &[&[u8]]) -> Result<Images> {
+    let length: usize = initrd.iter().map(|part| part.len()).sum();
+    let (setup, initrd_address) = boot::layout_for(ram.layout()?, kernel, length as u64)?;
     let setup = usize::try_from(setup).map_err(|_| "PV setup offset overflow")?;
     put(ram, boot::KERNEL, &kernel[setup..])?;
-    put(ram, initrd_address, initrd)?;
+    let mut address = initrd_address;
+    for part in initrd {
+        put(ram, address, part)?;
+        address += part.len() as u64;
+    }
     Ok(Images {
         initrd_address,
-        initrd_length: initrd.len(),
+        initrd_length: length,
     })
 }
 /// Place the boot parameters and identity page tables beside the images

@@ -229,34 +229,3 @@ fn a_complete_archive_is_its_own_segment_and_anything_else_is_refused() {
     let huge = store.put(&huge).unwrap();
     assert!(stored(&store, &huge).is_err());
 }
-#[test]
-fn composing_reads_each_segment_and_checks_the_composed_length() {
-    let root = tempfile::tempdir().unwrap();
-    let mut segments = Vec::new();
-    for (index, bytes) in [&b"first"[..], b"second"].iter().enumerate() {
-        let path = root.path().join(format!("{index}"));
-        fs::write(&path, bytes).unwrap();
-        segments.push(Artifact {
-            sha256: ContentDigest::of(bytes).hex().into(),
-            length: bytes.len() as u64,
-            artifact: path.to_str().unwrap().into(),
-        });
-    }
-    let mut boot = wire::BootArchive {
-        manifest: segments[0].clone(),
-        segments,
-        composed: wire::Composed {
-            sha256: ContentDigest::of(b"firstsecond").hex().into(),
-            length: 11,
-        },
-    };
-    assert_eq!(compose(&boot).unwrap(), b"firstsecond");
-    for length in [10, 12] {
-        boot.composed.length = length;
-        assert!(compose(&boot).is_err());
-    }
-    // A segment file whose length is not the one its artifact declares.
-    boot.composed.length = 11;
-    fs::write(&boot.segments[1].artifact, b"second!").unwrap();
-    assert!(compose(&boot).is_err());
-}

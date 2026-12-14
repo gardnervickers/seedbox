@@ -82,22 +82,28 @@ fn native_indefinite_idle_and_capture_failure_keep_valid_machine() {
 
 #[test]
 #[ignore = "requires a native PV hypervisor and SEEDBOX_PV_WORKER"]
-fn native_retained_initrd_file_boots_in_place_and_captures_like_its_bytes() {
+fn native_retained_initrd_files_boot_in_place_and_capture_like_their_bytes() {
     let executable = std::env::var_os("SEEDBOX_PV_WORKER").expect("set SEEDBOX_PV_WORKER");
     let executable = Path::new(&executable);
     let initrd: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("boot-archive");
     fs::write(&file, &initrd).unwrap();
+    // Segments: the first whole 16 KiB pages, so the second maps on a page;
+    // the second not, so the third starts off a page and is copied.
+    let cuts = [0, 64 << 10, (164 << 10) + 7, initrd.len()];
+    let mut segments = Vec::new();
+    for (index, range) in cuts.windows(2).enumerate() {
+        let path = directory.path().join(format!("segment-{index}"));
+        fs::write(&path, &initrd[range[0]..range[1]]).unwrap();
+        segments.push((path, (range[1] - range[0]) as u64));
+    }
     let mut captures = Vec::new();
-    for retained in [false, true] {
-        let input = if retained {
-            Initrd::File {
-                path: file.as_path().into(),
-                length: initrd.len() as u64,
-            }
-        } else {
-            initrd.clone().into()
+    for retained in [0, 1, 2] {
+        let input = match retained {
+            0 => initrd.clone().into(),
+            1 => Initrd::Files(vec![(file.clone(), initrd.len() as u64)].into()),
+            _ => Initrd::Files(segments.clone().into()),
         };
         let raw = super::PVMachine::construct_with_memory(
             executable,
@@ -110,7 +116,7 @@ fn native_retained_initrd_file_boots_in_place_and_captures_like_its_bytes() {
         )
         .unwrap();
         // Only a machine given bytes writes them into its scratch directory.
-        assert_eq!(raw.directory.path().join("initrd").exists(), !retained);
+        assert_eq!(raw.directory.path().join("initrd").exists(), retained == 0);
         let clock = Arc::new(crate::clock::SimulationClock::new(37));
         let mut machine = seedbox_machine::test_support::test_environment::Environment::configured(
             raw,
@@ -128,8 +134,9 @@ fn native_retained_initrd_file_boots_in_place_and_captures_like_its_bytes() {
         machine.snapshot().unwrap().write_to(&mut bytes).unwrap();
         captures.push(bytes);
     }
-    // The worker loaded the same initrd into RAM either way.
+    // The worker loaded the same initrd into RAM each way.
     assert!(captures[0] == captures[1]);
+    assert!(captures[0] == captures[2]);
     assert_eq!(fs::read(&file).unwrap(), initrd);
 }
 
@@ -147,10 +154,7 @@ fn native_machine_loaded_ahead_boots_and_fails_as_one_loaded_at_its_boot() {
         let mut raw = super::PVMachine::construct_with_memory(
             executable,
             program(&[Op::Ready, Op::Idle]),
-            Initrd::File {
-                path: path.into(),
-                length: initrd.len() as u64,
-            },
+            Initrd::Files(vec![(path.to_owned(), initrd.len() as u64)].into()),
             TEST_COMMAND_LINE.into(),
             None,
             None,

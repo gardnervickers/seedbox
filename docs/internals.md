@@ -220,8 +220,10 @@ informational, and booting does not hash the composed bytes. The retained invent
 lists the segments as artifacts, so the closure, export and reclamation carry them like
 any other input. A `bootArchive` that is a newc archive is booted whole, as its own
 only segment; one replaced with a manifest the definition did not prepare is refused,
-since its segments are outside the closure. PV reads the segments into the one buffer
-it boots. QEMU takes a single initramfs file, so TCG writes each machine's composed
+since its segments are outside the closure. The PV worker's Load maps each segment's
+input (a link to its store object) at its place in guest RAM, as it maps a whole archive,
+copying a segment only where it cannot start on a host page; machines of one image map
+one image segment file and share its page cache. QEMU takes a single initramfs file, so TCG writes each machine's composed
 archive into the run's scratch, one full-size file per machine per run; a whole archive
 is read in place. The memory floor sizes the composed length.
 

@@ -41,7 +41,9 @@ pub(super) enum Request {
         memory_bytes: u64,
         layout_version: u32,
         kernel: PathBuf,
-        initrd: PathBuf,
+        /// The initrd is these files one after another: a boot archive's
+        /// segments, or one whole archive.
+        initrd: Vec<PathBuf>,
     },
     Boot {
         /// Required structural resource contract; old fixed-size workers cannot acknowledge it.

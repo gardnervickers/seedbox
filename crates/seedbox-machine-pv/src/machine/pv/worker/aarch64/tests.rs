@@ -1926,3 +1926,61 @@ fn the_pages_the_kernel_takes_are_aligned_regular_files_whole_pages() {
     assert!(!taken_pages(&vec![7; 3 * 4096]).contains(&true));
     assert!(!taken_pages(&archive[..200]).contains(&true));
 }
+#[test]
+fn segments_map_at_their_places_and_read_as_their_concatenation() {
+    let mut image = vec![0; 64];
+    image[16..24].copy_from_slice(&4096u64.to_le_bytes());
+    image[56..60].copy_from_slice(b"ARM\x64");
+    // Whole host pages holding an aligned file; a segment of partial pages
+    // holding another; and a third, which so starts off a host page.
+    let mut first = vec![];
+    newc_entry(&mut first, b"070701", 0o100644, "big", Some(4096), 3 * 4096 + 10);
+    first.resize(first.len().next_multiple_of(GRANULE), 0);
+    let mut second = vec![];
+    newc_entry(&mut second, b"070701", 0o100644, "next", Some(4096), 2 * 4096);
+    second.resize(second.len() + 100, 0);
+    let third: Vec<u8> = (0..5000).map(|i| i as u8 | 1).collect();
+    let directory = tempfile::tempdir().unwrap();
+    let parts = [first.as_slice(), &second, &third];
+    let mut paths = vec![];
+    for (index, bytes) in parts.iter().enumerate() {
+        let path = directory.path().join(format!("segment-{index}"));
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(path);
+    }
+    let files: Vec<_> = paths
+        .iter()
+        .zip(parts)
+        .map(|(path, bytes)| {
+            (
+                path.as_path(),
+                std::fs::File::open(path).unwrap(),
+                bytes.len(),
+            )
+        })
+        .collect();
+    let layout = boot::RamLayout::native(128 << 20).unwrap();
+    let mut ram = Memory::ram(layout.clone()).unwrap();
+    // SAFETY: nothing writes the files while the mapping lives.
+    let (images, written) = ram.recording(|ram| unsafe { map_images(ram, &image, &files) });
+    let images = images.unwrap();
+    let composed = parts.concat();
+    assert_eq!(images.initrd_length, composed.len());
+    let offset = layout
+        .offset(images.initrd_address, composed.len())
+        .unwrap();
+    assert_eq!(offset % GRANULE, 0);
+    // SAFETY: no other borrow of RAM.
+    assert_eq!(
+        &unsafe { ram.bytes() }[offset..offset + composed.len()],
+        &composed[..]
+    );
+    // Every page the initrd lies on counts as loaded, mapped or copied, so a
+    // restore writes a capture's zero units there.
+    for page in offset / GRANULE..(offset + composed.len()).div_ceil(GRANULE) {
+        assert!(written.contains(&(page as u32)), "page {page}");
+    }
+    // A write to RAM stays in RAM.
+    ram.write(offset + first.len(), b"guest").unwrap();
+    assert_eq!(std::fs::read(&paths[1]).unwrap(), second);
+}
