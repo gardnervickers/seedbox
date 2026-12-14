@@ -127,7 +127,7 @@ fn initial_machines_with_a_retained_boot_skip_their_filesystem_and_spawnable_one
         unreachable!()
     };
     for name in ["z", "b", "later-a"] {
-        boot_archives.insert(name.into(), boot.clone());
+        boot_archives.insert(name.into(), wire::BootArchive::whole(boot.clone()));
     }
     input.oracle.filesystem = missing.clone();
     input.machines[1].filesystem = missing.clone();
