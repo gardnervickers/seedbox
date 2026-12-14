@@ -390,7 +390,7 @@ fn a_page_body_in_run_form_is_charged_its_run_list() {
     let needed = 2 * UNIT as u64
         + DECODER_SCRATCH
         + std::mem::size_of::<(u8, u32)>() as u64
-        + (super::super::pages::LIST_BYTES + RUN_BYTES);
+        + (LIST_BYTES + RUN_BYTES);
     let mut tight = DecodeLimits {
         allocation_bytes: needed - 1,
         ..limits()
@@ -407,7 +407,7 @@ fn a_page_body_in_run_form_is_charged_its_run_list() {
 fn an_image_of_no_units_is_an_empty_body() {
     let form = form(&[]);
     // A zero run count and its digest.
-    assert_eq!(form.len() as u64, super::super::pages::LIST_BYTES);
+    assert_eq!(form.len() as u64, LIST_BYTES);
     assert_eq!(form[..8], 0u64.to_le_bytes());
     let empty = Encoded::new(&form, Frame::Pages).unwrap();
     assert!(empty.is_empty());
