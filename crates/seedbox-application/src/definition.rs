@@ -302,16 +302,25 @@ pub fn materialize_start(
     validate_references(manifest)?;
     let mut manifest = manifest.clone();
     let mut paths = BTreeMap::new();
+    // One file per object: machines share boot segments, each under its own
+    // asset name, and the closure check hashes each file once.
+    let mut files = BTreeMap::new();
     for (name, reference) in assets {
-        // Names are logical keys; never use them as host paths.
-        let destination = directory
-            .join("checkpoint-assets")
-            .join(paths.len().to_string());
-        let file = store.materialize(&digest(reference)?, &destination)?;
-        paths.insert(
-            format!("asset:{name}"),
-            std::path::absolute(file)?.to_string_lossy().into_owned(),
-        );
+        let object = digest(reference)?;
+        let file = match files.get(&object) {
+            Some(file) => String::clone(file),
+            None => {
+                // Names are logical keys; never use them as host paths.
+                let destination = directory
+                    .join("checkpoint-assets")
+                    .join(files.len().to_string());
+                let file = store.materialize(&object, &destination)?;
+                let file = std::path::absolute(file)?.to_string_lossy().into_owned();
+                files.insert(object, file.clone());
+                file
+            }
+        };
+        paths.insert(format!("asset:{name}"), file);
     }
     fn visit(value: &mut serde_json::Value, paths: &BTreeMap<String, String>) -> Result<()> {
         match value {
@@ -694,6 +703,34 @@ mod tests {
             .is_file());
     }
 
+    #[test]
+    fn a_shared_checkpoint_object_is_one_file_however_many_names_it_has() {
+        let (temporary, store, mut definition, _) = fixture();
+        let owned = temporary.path().join("attempt");
+        std::fs::create_dir(&owned).unwrap();
+        // Two machines' boot archives share one image segment.
+        let (first, second) = (owned.join("image-a"), owned.join("image-b"));
+        std::fs::write(&first, b"image segment").unwrap();
+        std::fs::write(&second, b"image segment").unwrap();
+        let sha256 = ContentDigest::of(b"image segment").hex().to_string();
+        let manifest = owned.join("checkpoint.json");
+        std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"machines":[
+            {"artifact":first,"sha256":sha256},{"artifact":second,"sha256":sha256}]})).unwrap()).unwrap();
+        definition.start = capture_start(&manifest, &owned, &store).unwrap();
+        let Start::Checkpoint { assets, .. } = &definition.start else {
+            panic!("checkpoint start")
+        };
+        assert_eq!(assets.len(), 2);
+        let restored =
+            materialize_start(&definition, &store, &temporary.path().join("new-attempt"))
+                .unwrap()
+                .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(restored).unwrap()).unwrap();
+        let path = |index: usize| value["machines"][index]["artifact"].as_str().unwrap().to_owned();
+        assert_eq!(path(0), path(1));
+        assert_eq!(std::fs::read(path(0)).unwrap(), b"image segment");
+    }
     #[test]
     fn checkpoint_binary_closure_survives_source_deletion_and_preserves_guest_paths() {
         let (temporary, store, mut definition, _) = fixture();
