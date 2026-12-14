@@ -297,6 +297,143 @@ fn a_yield_for_the_wake_or_an_interrupt_is_recorded_without_the_bound() {
         chain::record(&h, b'w', 8, 0, EVENT_MMIO + 16, 0)
     );
 }
+/// Ready a machine's disk queue in guest RAM as a driver does, with writes
+/// delayed by `latency`, and submit one write at time 0. Returns when it is
+/// due.
+fn submit_delayed_write(vm: &mut Machine<Scripted>, latency: u64) -> u64 {
+    use super::super::virtio::*;
+    use seedbox_machine::pv::{DeviceFault, DiskOp};
+    // The ring and its buffers, in RAM past the loaded boot.
+    const RING: u64 = 64 << 20;
+    let (descriptors, available, used, buffers) =
+        (RING, RING + 0x1000, RING + 0x2000, RING + 0x4000);
+    let base = super::super::boot::RAM_BASE;
+    let ram = vm.ram.clone();
+    let block = vm.block.as_mut().unwrap();
+    block
+        .faults_mut()
+        .install(
+            1,
+            3,
+            DeviceFault::DiskLatency {
+                op: DiskOp::Write,
+                latency_ns: latency,
+                jitter_ns: 0,
+            },
+        )
+        .unwrap();
+    // One write of sector 1: its header, its data and its status byte.
+    let mut header = 1u32.to_le_bytes().to_vec();
+    header.extend([0; 4]);
+    header.extend(1u64.to_le_bytes());
+    let spans = [
+        (buffers, 16, 0),
+        (buffers + 0x100, 512, 0),
+        (buffers + 0x400, 1, DESCRIPTOR_WRITE),
+    ];
+    unsafe {
+        ram.modify(|ram| {
+            let at = |offset: u64| offset as usize;
+            ram[at(buffers)..at(buffers) + 16].copy_from_slice(&header);
+            ram[at(buffers + 0x100)..at(buffers + 0x100) + 512].fill(7);
+            for (index, &(address, length, flags)) in spans.iter().enumerate() {
+                let next = index as u16 + 1;
+                let flags = flags
+                    | if index + 1 < spans.len() {
+                        DESCRIPTOR_NEXT
+                    } else {
+                        0
+                    };
+                let entry = at(descriptors) + index * 16;
+                ram[entry..entry + 8].copy_from_slice(&(base + address).to_le_bytes());
+                ram[entry + 8..entry + 12].copy_from_slice(&(length as u32).to_le_bytes());
+                ram[entry + 12..entry + 14].copy_from_slice(&flags.to_le_bytes());
+                ram[entry + 14..entry + 16].copy_from_slice(&next.to_le_bytes());
+            }
+            // The chain at head 0 is the first available entry.
+            ram[at(available) + 2..at(available) + 4].copy_from_slice(&1u16.to_le_bytes());
+        })
+    };
+    let write = |block: &mut super::super::block::Block, offset, value| unsafe {
+        ram.guest(|ram| block.write_traced(ram, offset, value, 0, &mut |_, _, _| {}))
+            .unwrap()
+    };
+    write(block, STATUS, 1 | 2);
+    for selector in 0..2 {
+        write(block, DEVICE_FEATURES_SEL, selector);
+        let offered = block.read(DEVICE_FEATURES).unwrap();
+        write(block, DRIVER_FEATURES_SEL, selector);
+        write(block, DRIVER_FEATURES, offered);
+    }
+    write(block, STATUS, 1 | 2 | STATUS_FEATURES_OK);
+    write(block, QUEUE_SEL, 0);
+    write(block, QUEUE_NUM, 16);
+    for (low, high, address) in [
+        (QUEUE_DESC_LOW, QUEUE_DESC_HIGH, descriptors),
+        (QUEUE_AVAIL_LOW, QUEUE_AVAIL_HIGH, available),
+        (QUEUE_USED_LOW, QUEUE_USED_HIGH, used),
+    ] {
+        write(block, low, (base + address) as u32);
+        write(block, high, ((base + address) >> 32) as u32);
+    }
+    write(block, QUEUE_READY, 1);
+    write(block, STATUS, 1 | 2 | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
+    assert_eq!(write(block, QUEUE_NOTIFY, 0), None);
+    let due = block.next_due().unwrap();
+    assert_eq!(due, latency);
+    due
+}
+/// C3: a guest that yields for a disk request due now takes the request's
+/// interrupt now, wherever the run ends. The yield must not complete the
+/// request first and then run on to the next wake, the timer, or to the run's
+/// horizon: that put the interrupt wherever the run happened to end, and
+/// replays with Driver stops diverged.
+#[test]
+fn a_yield_for_a_due_disk_request_takes_its_interrupt_then_whatever_the_horizon() {
+    use seedbox_machine::machine::disk::Store;
+    let acknowledge = Exit::Mmio {
+        address: super::super::DISK_MMIO + super::super::virtio::INTERRUPT_ACK,
+        width: 4,
+        write: true,
+        value: 1,
+    };
+    let mut seen = Vec::new();
+    let mut due = 0;
+    // A horizon before the timer, at it, and past it.
+    for upto in [105, 150, 400] {
+        let mut store = Store::zeroed(16).unwrap();
+        store.flush();
+        let mut vm: Machine<Scripted> = Machine::boot(
+            &{
+                let mut image = vec![0; 64];
+                image[16..24].copy_from_slice(&4096u64.to_le_bytes());
+                image[56..60].copy_from_slice(b"ARM\x64");
+                image
+            },
+            b"initrd",
+            7,
+            "",
+            Some(store),
+            None,
+        )
+        .unwrap();
+        due = submit_delayed_write(&mut vm, 100);
+        vm.state.ready = true;
+        vm.state.deadline = Some(150);
+        // Interrupts unmasked; the guest has read up to its bound, the
+        // request's completion, and yields there.
+        vm.native.core[33] = 0;
+        vm.page.set_word(LAST, due);
+        vm.native
+            .exits
+            .extend([clock_yield(), acknowledge.clone(), idle()]);
+        let stop = vm.run(0, upto, 1000, false, &[], Vec::new(), &[]);
+        seen.push((stop, vm.state.now, vm.state.witness));
+    }
+    assert_eq!(seen[0].0, Ok(Stop::Blocked(Some(150))));
+    assert_eq!(seen[0].1, due);
+    assert!(seen.iter().all(|s| *s == seen[0]), "{seen:?}");
+}
 #[test]
 fn zero_budget_adoption_coalesces_due_timer_without_guest_entry() {
     let mut vm = machine();
