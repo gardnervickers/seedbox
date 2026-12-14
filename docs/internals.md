@@ -412,6 +412,48 @@ parent that has not already delegated `pids` is a setup failure; the helper neve
 changes shared controllers, global sysctls or unrelated process membership.
 Ordinary `dynamorio` remains accessible without these isolated-fixture prerequisites.
 
+## Performance A/B runner
+
+`seedbox-bench` (crates/seedbox-bench) is an internal runner, not a user
+interface. It compares two *variants* (JSON files naming a worker, a PV asset
+directory, a progress.tar, a `seedbox` binary with its `SEEDBOX_ASSET_DIR`, the
+budget, extra translator options and the epoch) on fixed-work benches at three
+tiers: C runs a fixture under `drrun` and the progress client in Colima, P runs
+it in one PV machine through `Factory` (no server or images), and J runs a
+pinned project (`bench/projects`) through the CLI with one server per variant.
+
+Before any launch the runner hashes every input the tier reads, including each
+member of a driver runtime, and refuses a pair that differs outside the
+declared `--subject` (for example `progress.tar,options`). Guest assets from
+two checkouts of one commit can differ, so P and J pairs share one kernel and
+init and differ in what is under test.
+
+The guest clock is simulated, so P times a window on the host: a fixture
+writes `bench.start` and `bench.end` to `/dev/seedbox/break`, the machine holds
+at each write, and the runner resumes it. The window includes the transport.
+The same fixtures time themselves with `CLOCK_MONOTONIC` in Colima, where the
+device does not exist. On macOS the worker's `proc_pid_rusage` counters count
+guest execution, including the guest kernel, so the report carries window
+instructions and cycles as attribution, never as the verdict.
+
+A session is fixed N: one discarded warm-up per variant, then blocks of four
+launches (ABBA or BAAB at random) with A/A blocks interleaved, and the block
+datum `½ Σ ln(B/A)`. The verdict is equivalent, benefit, harm or inconclusive
+against a margin, and on a shared host the A/A interval must support it. P and
+J hold `~/seedbox-campaigns/locks/macsuite` for one block of one bench at a
+time. Timing never enters tests: fixtures are measurement-only programs in
+`bench/fixtures` (flake output `benchFixtures`), and the crate's tests check
+statistics, scheduling and the gate. `seedbox-bench guard g1` runs the budget-1
+exclusive-update guard at budgets 1, 97 and 10,000. `seedbox-bench native`
+alternates launches with and without the translator (C: the fixture as the
+container entrypoint; P: the same boot archive with no prefix) and reports
+time per operation of the start-up benches and their ratio to native.
+
+```sh
+seedbox-bench ab --tier p --a A.json --b B.json --subject progress.tar \
+  --bench fib,exec,flush-empty-1 --fixtures <benchFixtures> --out <dir>
+```
+
 ## ARM idle rendezvous
 
 Making an interrupt pending while idle has interrupts masked can slide delivery past a later unmask.
@@ -452,6 +494,38 @@ A held, admitted fault is capturable; a prepared but uncommitted intervention re
 Capture needs paused, application-ready execution at a committed boundary with no outstanding I/O cost.
 It consumes the required commit handoff before optional publication, without waiting for observers or releasing held effects.
 The [service envelope](../crates/seedbox-driver-execution/src/driver_world/checkpoint.rs) retains input authority, not observation history.
+
+## Guest kernel cores
+
+An ARM64 PV snapshot (a checkpoint body, or `Barrier::snapshot` in a host
+program) can be written as an ELF core for drgn, crash or gdb. In-guest
+tools would add guest instructions; reading a snapshot changes nothing.
+
+```sh
+cargo run --release -p seedbox-machine-pv --example vmcore -- run.seedbox KERNEL_DIR cores/
+tools/guest-inspect/drgn.sh KERNEL_DIR cores/n1.core tasks.py --stacks
+```
+
+`KERNEL_DIR` is `machinePvKernelDebug`, an `aarch64-linux` package (on a Mac,
+build it in the Linux container `cargo xtask build-assets` uses and copy it
+out). It holds the shipped Image, and the shipped kernel's source and config
+built with `-g`, accepted only if it loads as the shipped Image byte for byte.
+A snapshot that booted another Image is refused.
+Its System.map and `.text` must match, and only the kernel's and the vDSO's
+GNU build IDs may differ, since the linker hashes debug sections too; the
+shipped IDs are written into the vmlinux. stdenv links with `-rpath $out/lib`,
+which the embedded vDSO records, so the debug build links with the shipped
+kernel's output path.
+
+The kernel has no crash support, so the [exporter](../crates/seedbox-machine-pv/src/machine/pv/vmcore.rs)
+writes the VMCOREINFO itself. The kernel is built for 52-bit addresses (LPA2)
+and runs with the 48 that TCR_EL1 enables, so its linear map stays at the
+52-bit PAGE_OFFSET with a lowered `memstart_addr`; the core reports that as
+PHYS_OFFSET, as the kernel's own vmcoreinfo would. The kernel's
+`kimage_voffset` must match where the PV loader put the Image, and a snapshot
+before the kernel set up its mappings is refused. The vCPU's NT_PRSTATUS
+note has the pid CPU + 1, which drgn expects of a hypervisor's core.
+[drgn.nix](../tools/guest-inspect/drgn.nix) packages drgn, which nixpkgs lacks.
 
 ## Owned cache objects
 
