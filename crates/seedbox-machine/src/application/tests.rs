@@ -65,6 +65,11 @@ fn cpio(bytes: &[u8]) -> Vec<Cpio> {
     let mut out = vec![];
     let mut at = 0;
     while at < bytes.len() {
+        // Each segment ends with NULs up to a segment boundary.
+        if bytes[at] == 0 {
+            at += 1;
+            continue;
+        }
         assert_eq!(&bytes[at..at + 6], b"070701");
         let mut fields = [0; 13];
         for (i, value) in fields.iter_mut().enumerate() {

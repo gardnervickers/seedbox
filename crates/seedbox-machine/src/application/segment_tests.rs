@@ -564,7 +564,7 @@ fn every_segment_is_whole_pages_and_large_files_start_on_a_page_of_the_archive()
             &drrun("32"),
             &bootstrap(base),
             &environment("db"),
-            None,
+            Some(&elf(62)),
         )
         .unwrap();
         let mut at = 0;
