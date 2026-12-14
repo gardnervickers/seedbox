@@ -218,24 +218,49 @@ impl<R: Read> Reader<'_, R> {
             left: descriptor.encoded,
             error: None,
         };
-        let result = inflate(&mut source, out);
+        let result = inflate(&mut source, out, descriptor.decoded as u64);
         if let Some(error) = source.error.take() {
             return Err(error.into());
         }
         result
     }
 }
-fn inflate<R: Read>(source: &mut Source<'_, '_, R>, out: &mut [u8]) -> Result<()> {
+fn inflate<R: Read>(source: &mut Source<'_, '_, R>, out: &mut [u8], decoded: u64) -> Result<()> {
     // The format requires the frame's content checksum; zstd would decode a
     // frame without one.
-    let mut header = [0u8; 5];
+    let mut header = [0u8; 18];
     source
-        .read_exact(&mut header)
+        .read_exact(&mut header[..5])
         .map_err(|_| CodecError::Invalid("compressed body"))?;
     if header[..4] != ZSTD_MAGIC || header[4] & CONTENT_CHECKSUM == 0 {
         return Err(CodecError::Invalid("compressed body without a checksum"));
     }
-    let input = (&header[..]).chain(&mut *source);
+    // The frame must declare the body's length, as every writer does: zstd
+    // then sizes its window by that length, which the allocation charge
+    // covers, and not by the header's window, up to 128 MiB.
+    let descriptor = header[4];
+    let single_segment = descriptor & 0x20 != 0;
+    let content_size = match descriptor >> 6 {
+        0 if single_segment => 1,
+        0 => 0,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let dictionary = [0, 1, 2, 4][usize::from(descriptor & 3)];
+    let length = 5 + usize::from(!single_segment) + dictionary + content_size;
+    source
+        .read_exact(&mut header[5..length])
+        .map_err(|_| CodecError::Invalid("compressed body"))?;
+    if content_size == 0
+        || !matches!(
+            zstd::zstd_safe::get_frame_content_size(&header[..length]),
+            Ok(Some(size)) if size == decoded
+        )
+    {
+        return Err(CodecError::Invalid("compressed body without its length"));
+    }
+    let input = (&header[..length]).chain(&mut *source);
     let mut decoder = zstd::stream::read::Decoder::new(input)?.single_frame();
     decoder.window_log_max(WINDOW_LOG_MAX)?;
     decoder
