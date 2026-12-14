@@ -1,4 +1,9 @@
 use super::*;
+#[cfg(any(
+    all(target_arch = "x86_64", target_os = "linux"),
+    all(target_arch = "aarch64", target_os = "macos")
+))]
+use seedbox_machine::test_support::pages::run_form;
 use std::io;
 const INITRD_LEN: u64 = b"exact-initramfs".len() as u64;
 fn limits() -> DecodeLimits {
@@ -363,7 +368,7 @@ fn live(disk: bool) -> Snapshot {
     let h = worker::snapshot::fixture(memory, disk, None, 7);
     let mut image = vec![];
     h.json_write(&mut image).unwrap();
-    image.resize(image.len() + PAGE as usize + memory as usize, 0x4a);
+    image.extend(run_form(&vec![0x4a; PAGE as usize + memory as usize]));
     if disk {
         let mut store = Store::zeroed(4).unwrap();
         store.write(1, &[3; 512]).unwrap();
@@ -402,8 +407,7 @@ fn synthetic_live_native_diskless_and_both_owned_layers_roundtrip_without_restor
         let whole = d.bytes();
         assert_eq!(whole.len(), whole.capacity());
         let p = Parts::new(&d, &whole).unwrap();
-        assert_eq!(p.ram.len(), (2 << 20) + PAGE as usize);
-        assert!(p.ram.iter().all(|b| *b == 0x4a));
+        assert_eq!(p.ram, run_form(&vec![0x4a; (2 << 20) + PAGE as usize]));
         assert!(p.client.is_empty());
     }
 }
@@ -515,13 +519,14 @@ fn live_ram_is_compressed_and_decodes_into_the_exact_retained_body() {
         wire.len()
     );
     // Round trip and size only: this does not show where the frame was
-    // decoded, just that the retained body was reserved at its exact length.
+    // decoded, just that the retained body's final capacity equals its
+    // length. It is reserved in two steps, so the peak is not shown either.
     let restored = decode(&wire).unwrap();
     let whole = restored.bytes();
     assert_eq!(
         whole.len(),
         whole.capacity(),
-        "retained body reserved exactly"
+        "retained body's final capacity equals its length"
     );
     assert_eq!(whole, s.bytes());
 }

@@ -3,12 +3,15 @@
 //! Layout: fixed host/format header, closed metadata, six body descriptors
 //! ([`seedbox_machine::snapshot::body`]), then kernel, initrd, page+mapped RAM,
 //! native overlays, client overlays, base, each empty or one zstd frame; the
-//! PV page and RAM are page runs.
-//! All decoded lengths precede the bodies, allowing one exact retained-body
-//! reservation.
+//! PV page and RAM are page runs. A snapshot holds them in run form, as the
+//! worker writes them, so no full-size RAM image is ever made.
+//! All decoded lengths precede the bodies. The retained body is reserved in
+//! two steps: everything but RAM first, then RAM's run form once its run list
+//! is read. Only the final capacity equals the body's length.
 use super::*;
 use seedbox_machine::snapshot::{
     body::{Descriptor, Encoded, Frame},
+    pages::{Runs, UNIT},
     reserve, CodecError, DecodeLimits, Reader, Record, Result, Writer,
 };
 use std::io::{Read, Write};
@@ -186,7 +189,10 @@ impl<'a> Parts<'a> {
                     .map(|p| p.setup(snapshot.aux.active.expect("validated image owner")))
                     .as_ref(),
             )?;
-            let count = host(sum(&[PAGE, capture.memory_bytes])?)?;
+            // RAM is in run form: its run list, then its stored units.
+            let units = sum(&[PAGE, capture.memory_bytes])? / UNIT as u64;
+            let runs = Runs::read_list(&mut &image[..], image.len() as u64, units)?;
+            let count = host(sum(&[runs.encoded_len(), runs.stored() * UNIT as u64])?)?;
             if image.len() < count {
                 return Err(invalid("native RAM length"));
             }
@@ -267,8 +273,22 @@ impl Snapshot {
             .as_ref()
             .ok_or("PV snapshot is between boots: no guest to inspect")?;
         let (segments, cpu) = header.guest()?;
-        // The image holds the PV page, then each RAM segment in order.
-        let mut rest = &parts.ram[PAGE as usize..];
+        // The image holds the PV page, then each RAM segment in order, in run
+        // form: expanded here, for inspection only.
+        let (runs, mut stored) =
+            Runs::split(parts.ram).map_err(|e| format!("PV snapshot page runs: {e}"))?;
+        let length =
+            usize::try_from(runs.units() * UNIT as u64).map_err(|_| "PV snapshot RAM length")?;
+        let mut dense = Vec::new();
+        dense
+            .try_reserve_exact(length)
+            .map_err(|_| "PV snapshot RAM does not fit in memory")?;
+        dense.resize(length, 0);
+        runs.expand(&mut stored, &mut dense)
+            .map_err(|e| format!("PV snapshot page runs: {e}"))?;
+        let Some(mut rest) = dense.get(PAGE as usize..) else {
+            return Err("PV snapshot RAM is shorter than its page".into());
+        };
         let mut ram = Vec::new();
         for &(base, length) in segments {
             let length = usize::try_from(length).map_err(|_| "PV RAM segment length")?;
@@ -443,24 +463,16 @@ impl Snapshot {
                 return Err(invalid("overlay length exceeds disk geometry"));
             }
         }
-        // Exact sizing before the only retained-body allocation. No later
-        // Vec growth or staging buffer can copy the full mapped RAM image.
+        // The first of two reservations: the retained body but RAM, whose run
+        // form is reserved once its run list is read, so only the final
+        // capacity equals the body's length. No staging buffer holds a RAM
+        // image.
         let outer_json = json_len(&capture)?;
         let native_json = header
             .as_ref()
             .map(|h| h.json_len())
             .transpose()?
             .unwrap_or(0);
-        let image_len = if header.is_some() {
-            sum(&[
-                4,
-                native_json as u64,
-                ram_len as u64,
-                native_overlay_len as u64,
-            ])?
-        } else {
-            0
-        };
         let structure = sum(&[
             4,
             outer_json as u64,
@@ -483,7 +495,6 @@ impl Snapshot {
             structure,
             kernel_len as u64,
             initrd_len as u64,
-            ram_len as u64,
             native_overlay_len as u64,
             client_len as u64,
         ])?;
@@ -495,14 +506,36 @@ impl Snapshot {
         // Kernel/initrd precede RAM on the wire; fail before a large RAM read.
         // Reuse the already charged layout scratch and the final-body slices.
         boot_validate(&capture, &bytes[kernel_range], &bytes[initrd_range])?;
-        bytes.extend_from_slice(&image_len.to_le_bytes());
+        // The image's length goes before it: reserved here, filled in once
+        // the image is in place.
+        let image_at = bytes.len();
+        bytes.extend_from_slice(&0u64.to_le_bytes());
         if let Some(header) = &header {
             header.json_write(&mut bytes)?;
         }
-        append(&mut r, &mut bytes, &bodies[2], false)?;
+        let mut form = 0;
+        if capture.live {
+            let image = &mut bytes;
+            r.page_body(&bodies[2], |runs| {
+                form = host(sum(&[runs.encoded_len(), runs.stored() * UNIT as u64])?)?;
+                // Charged with the RAM's decoded length, which a run form
+                // never exceeds by more than its run list.
+                let total = host(sum(&[retained, form as u64])?)?;
+                image
+                    .try_reserve_exact(total - image.len())
+                    .map_err(|_| CodecError::Limit("allocation failed"))?;
+                let start = image.len();
+                image.resize(start + form, 0);
+                Ok(&mut image[start..])
+            })?;
+        }
         let native_overlay = append(&mut r, &mut bytes, &bodies[3], false)?;
+        if header.is_some() {
+            let length = (bytes.len() - image_at - 8) as u64;
+            bytes[image_at..image_at + 8].copy_from_slice(&length.to_le_bytes());
+        }
         let client_overlay = append(&mut r, &mut bytes, &bodies[4], capacity.is_some())?;
-        if bytes.len() != host(retained)? {
+        if bytes.len() as u64 != sum(&[retained, form as u64])? {
             return Err(invalid("retained body size"));
         }
         if capture.live {

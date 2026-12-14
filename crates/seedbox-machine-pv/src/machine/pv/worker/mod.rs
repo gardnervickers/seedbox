@@ -15,6 +15,7 @@ use x86_64 as arch;
 mod block;
 mod console;
 mod evidence;
+mod image;
 mod memory;
 mod net;
 pub(super) mod snapshot;
@@ -228,33 +229,54 @@ impl<B: Backend> Machine<B> {
             disk,
             network,
         )
+        .map(|(machine, _)| machine)
     }
     /// Boot the images `loaded` placed in RAM with this seed, command line
-    /// and devices: write what depends on them and create the VM.
+    /// and devices: write what depends on them and create the VM. Returns
+    /// also the RAM pages the load and this boot wrote.
+    ///
+    /// A restore relies on those pages being every RAM byte the boot wrote:
+    /// `image::restore` zeroes a capture's zero units only there and leaves
+    /// the rest of RAM untouched, so it must still be zero. Recording covers
+    /// the Load ([`Loaded`]: `arch::load_images` or `arch::map_images`) and
+    /// `arch::load_boot` here, which write RAM through `Memory::write`, map a
+    /// file with `Memory::map_file` or touch it with `Memory::privatize`, all
+    /// of which record their pages; a raw `ptr()` write there would escape
+    /// it. `B::create` and `arch::reset` run after recording ends and must
+    /// not write RAM at all. A RAM write that escapes would leave boot bytes
+    /// where the capture had zero, and the restored machine would silently
+    /// differ from its source.
     fn boot_loaded(
         loaded: Loaded,
         seed: u64,
         command_line: &str,
         disk: Option<Store>,
         network: Option<[u8; 6]>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Vec<u32>)> {
         boot::arguments(command_line)?;
         let Loaded {
             kernel,
             mut ram,
             images,
+            written: mut wrote,
             ..
         } = loaded;
         let page = Rc::new(Memory::new(PAGE_BYTES)?);
-        let entry = arch::load_boot(
-            &mut ram,
-            &kernel,
-            &images,
-            seed,
-            command_line,
-            disk.is_some(),
-            network.is_some(),
-        )?;
+        let (entry, booted) = ram.recording(|ram| {
+            arch::load_boot(
+                ram,
+                &kernel,
+                &images,
+                seed,
+                command_line,
+                disk.is_some(),
+                network.is_some(),
+            )
+        });
+        let entry = entry?;
+        wrote.extend(booted);
+        wrote.sort_unstable();
+        wrote.dedup();
         page.set_word(BOUND, u64::MAX);
         page.set_word(WAKE, u64::MAX);
         if TIMER_WORD {
@@ -294,7 +316,7 @@ impl<B: Backend> Machine<B> {
         };
         #[cfg(target_arch = "aarch64")]
         machine.map_views()?;
-        Ok(machine)
+        Ok((machine, wrote))
     }
     /// When the machine next has work of its own: its timer, or a pending
     /// disk completion. The guest stops there and an idle guest wakes there.
@@ -1211,7 +1233,7 @@ impl<B: Backend> Machine<B> {
             &capture,
             unsafe { self.page.bytes() },
             self.ram.layout()?,
-            |file, offset, count| file.write_all(&ram[offset..offset + count]),
+            |offset, count, each| each(&ram[offset..offset + count]),
             self.block.as_ref().map(block::Block::store),
         )
     }
@@ -1235,35 +1257,31 @@ impl<B: Backend> Machine<B> {
         super::evidence::disk_digest(block.store(), torn)
     }
 }
-/// Write a new snapshot file: the header, the PV page, each RAM segment in
-/// layout order as `ram` writes it from its offset in the mapping, then the
-/// disk's encoded overlays.
+/// Write a new snapshot file: the header, the PV page and RAM segments in
+/// run form ([`image`]) with `ram` passing the mapping's bytes from an offset,
+/// then the disk's encoded overlays.
 fn write_snapshot(
     path: &Path,
     capture: &Capture,
     page: &[u8],
     layout: &boot::RamLayout,
-    mut ram: impl FnMut(&mut File, usize, usize) -> std::io::Result<()>,
+    ram: impl FnMut(usize, usize, &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()>,
     disk: Option<&Store>,
 ) -> Result<()> {
-    let mut file = File::options()
+    let file = File::options()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|e| format!("PV snapshot create: {e}"))?;
+    // Stored spans are often one unit each: write them through one buffer.
+    let mut file = std::io::BufWriter::with_capacity(1 << 20, file);
     protocol::send(&mut file, capture)?;
-    file.write_all(page)
-        .map_err(|e| format!("PV snapshot page: {e}"))?;
-    for region in &layout.segments {
-        let count = (region.end - region.start) as usize;
-        ram(&mut file, layout.offset(region.start, count)?, count)
-            .map_err(|e| format!("PV snapshot RAM: {e}"))?;
-    }
+    image::write(&mut file, page, layout, ram)?;
     if let Some(store) = disk {
         file.write_all(&store.encode_overlays())
             .map_err(|e| format!("PV snapshot disk: {e}"))?;
     }
-    Ok(())
+    file.flush().map_err(|e| format!("PV snapshot write: {e}"))
 }
 /// The boot's disk with the client's overlays applied, plus its base alone
 /// for later restores.
@@ -1301,11 +1319,13 @@ fn open_disk(disk: &BootDisk) -> Result<(Store, Store)> {
     }
     Ok((store, base))
 }
-/// A capture file's parts; `overlays` is empty without a disk.
+/// A capture file's parts: its page runs, with the stored units from
+/// `stored_start`; `overlays` is empty without a disk.
 struct Saved {
     capture: Capture,
     file: File,
-    data_start: u64,
+    runs: seedbox_machine::snapshot::pages::Runs,
+    stored_start: u64,
     overlays: Vec<u8>,
 }
 /// A machine's kernel and initrd in new guest RAM ([`Request::Load`]): the
@@ -1316,6 +1336,8 @@ struct Loaded {
     kernel: Vec<u8>,
     ram: Memory,
     images: arch::Images,
+    /// The RAM pages the load wrote or mapped ([`Machine::boot_loaded`]).
+    written: Vec<u32>,
 }
 impl Loaded {
     /// Copy the initrd bytes into RAM (x86 Load, and tests).
@@ -1324,12 +1346,13 @@ impl Loaded {
         let layout = boot::RamLayout::native(memory_bytes)?;
         boot::layout_for(&layout, &kernel, initrd.len() as u64)?;
         let mut ram = Memory::ram(layout)?;
-        let images = arch::load_images(&mut ram, &kernel, initrd)?;
+        let (images, written) = ram.recording(|ram| arch::load_images(ram, &kernel, initrd));
         Ok(Self {
             memory_bytes,
             kernel,
             ram,
-            images,
+            images: images?,
+            written,
         })
     }
     /// As [`Loaded::new`], with the initrd file mapped into RAM, not read
@@ -1350,12 +1373,14 @@ impl Loaded {
         let layout = boot::RamLayout::native(memory_bytes)?;
         boot::layout_for(&layout, &kernel, length as u64)?;
         let mut ram = Memory::ram(layout)?;
-        let images = arch::map_images(&mut ram, &kernel, initrd, &file, length)?;
+        let (images, written) =
+            ram.recording(|ram| arch::map_images(ram, &kernel, initrd, &file, length));
         Ok(Self {
             memory_bytes,
             kernel,
             ram,
-            images,
+            images: images?,
+            written,
         })
     }
 }
@@ -1396,14 +1421,24 @@ fn read_snapshot(path: &Path, inputs: &BootInputs) -> Result<Saved> {
     let data_start = file
         .stream_position()
         .map_err(|e| format!("PV snapshot position: {e}"))?;
-    let end = data_start
-        .checked_add(PAGE_BYTES as u64)
-        .and_then(|v| v.checked_add(layout.capacity))
-        .ok_or("PV snapshot length overflow")?;
     let length = file
         .metadata()
         .map_err(|e| format!("PV snapshot size: {e}"))?
         .len();
+    let rest = length
+        .checked_sub(data_start)
+        .ok_or("PV snapshot truncated RAM")?;
+    let runs = seedbox_machine::snapshot::pages::Runs::read_list(
+        &mut std::io::BufReader::new(&mut file),
+        rest,
+        image::units(layout.capacity),
+    )
+    .map_err(|e| format!("PV snapshot page runs: {e}"))?;
+    let stored_start = data_start + runs.encoded_len();
+    let end = (runs.stored())
+        .checked_mul(seedbox_machine::snapshot::pages::UNIT as u64)
+        .and_then(|v| v.checked_add(stored_start))
+        .ok_or("PV snapshot length overflow")?;
     let tail = length.checked_sub(end).ok_or("PV snapshot truncated RAM")?;
     match &inputs.disk {
         None if tail != 0 => return Err("PV snapshot trailing bytes".into()),
@@ -1436,15 +1471,16 @@ fn read_snapshot(path: &Path, inputs: &BootInputs) -> Result<Saved> {
     Ok(Saved {
         capture,
         file,
-        data_start,
+        runs,
+        stored_start,
         overlays,
     })
 }
 
-/// Restore into an unpublished target booted from `loaded`, reading mapped
-/// segments directly into native backing. Failure drops the complete
-/// temporary VM; it is not resumable.
-// Reading segments straight from the file avoids a multi-GiB intermediate RAM
+/// Restore into an unpublished target booted from `loaded`, reading stored
+/// units directly into native backing. Failure drops the complete temporary
+/// VM; it is not resumable.
+// Reading units straight from the file avoids a multi-GiB intermediate RAM
 // copy and keeps resource/layout validation ahead of VM creation.
 fn restore_machine(loaded: Loaded, inputs: &BootInputs, mut saved: Saved) -> Result<Machine> {
     let block = match (saved.capture.block.take(), &inputs.disk) {
@@ -1463,7 +1499,7 @@ fn restore_machine(loaded: Loaded, inputs: &BootInputs, mut saved: Saved) -> Res
         (None, None) => None,
         _ => return Err("PV snapshot disk differs from boot disk".into()),
     };
-    let mut vm = Machine::<Native>::boot_loaded(
+    let (mut vm, loaded) = Machine::<Native>::boot_loaded(
         loaded,
         inputs.seed,
         &inputs.command_line,
@@ -1472,20 +1508,21 @@ fn restore_machine(loaded: Loaded, inputs: &BootInputs, mut saved: Saved) -> Res
     )?;
     saved
         .file
-        .seek(SeekFrom::Start(saved.data_start))
+        .seek(SeekFrom::Start(saved.stored_start))
         .map_err(|e| format!("PV snapshot RAM position: {e}"))?;
-    unsafe { vm.page.modify(|bytes| saved.file.read_exact(bytes)) }
-        .map_err(|e| format!("PV snapshot page read: {e}"))?;
-    let layout = vm.ram.layout()?.clone();
-    for segment in &layout.segments {
-        let count = (segment.end - segment.start) as usize;
-        let offset = layout.offset(segment.start, count)?;
-        unsafe {
-            vm.ram
-                .modify(|bytes| saved.file.read_exact(&mut bytes[offset..offset + count]))
-        }
-        .map_err(|e| format!("PV snapshot RAM read: {e}"))?;
+    let mut populated = vec![false; vm.ram.pages()];
+    for page in loaded {
+        populated[page as usize] = true;
     }
+    let layout = vm.ram.layout()?.clone();
+    let mut stored = std::io::BufReader::with_capacity(1 << 20, &mut saved.file);
+    unsafe {
+        vm.page.modify(|page| {
+            vm.ram.modify(|ram| {
+                image::restore(&saved.runs, &mut stored, page, ram, &layout, &populated)
+            })
+        })
+    }?;
     vm.native.restore(&saved.capture.architecture)?;
     vm.state = saved.capture.state;
     vm.block = block;
@@ -1583,7 +1620,7 @@ pub(crate) fn serve() -> Result<()> {
                     let saved = read_snapshot(&path, &inputs)?;
                     restore_machine(images, &inputs, saved)?
                 } else {
-                    let mut vm = Machine::<Native>::boot_loaded(
+                    let (mut vm, _) = Machine::<Native>::boot_loaded(
                         images,
                         seed,
                         &inputs.command_line,

@@ -20,6 +20,7 @@ fn input(name: &str) -> PathBuf {
 #[test]
 #[ignore = "requires a native PV worker, current PV Linux kernel and fixture clang/linker"]
 fn native_linux_task_initial_fp_encoding_preserves_live_fp_components() {
+    use seedbox_machine::snapshot::pages::{Runs, UNIT};
     use std::io::Read as _;
 
     let mut machine = PVMachine::from_boot_inputs(
@@ -81,9 +82,17 @@ fn native_linux_task_initial_fp_encoding_preserves_live_fp_components() {
     let header: serde_json::Value = protocol::receive(&mut file).unwrap().unwrap();
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).unwrap();
+    // The PV page and RAM arrive in run form: expand them before slicing.
     let page = usize::try_from(header["page_bytes"].as_u64().unwrap()).unwrap();
-    let ram = &bytes[page..];
-    assert_eq!(ram.len() as u64, header["memory_bytes"].as_u64().unwrap());
+    let memory = header["memory_bytes"].as_u64().unwrap();
+    let units = (page as u64 + memory) / UNIT as u64;
+    let runs = Runs::read_list(&mut &bytes[..], bytes.len() as u64, units).unwrap();
+    let list = runs.encoded_len() as usize;
+    assert_eq!(bytes.len(), list + runs.stored() as usize * UNIT);
+    let mut dense = vec![0u8; units as usize * UNIT];
+    runs.expand(&mut &bytes[list..], &mut dense).unwrap();
+    let ram = &dense[page..];
+    assert_eq!(ram.len() as u64, memory);
 
     fn word(bytes: &[u8]) -> u64 {
         u64::from_le_bytes(bytes.try_into().unwrap())
