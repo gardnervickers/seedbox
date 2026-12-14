@@ -188,6 +188,12 @@ impl ExecutionService {
             .unwrap_or_default();
         // Paths are derived from validated IDs, never from retained metadata.
         let directory = self.root.join("runs").join(id.as_str());
+        // Unlinking an attempt's linked inputs through the store keeps the
+        // server's trust in those objects, so later runs do not hash them.
+        seedbox_application::orchestration::Orchestrator::remove_inputs(
+            &self.store,
+            &directory.join("attempts"),
+        )?;
         match fs::remove_dir_all(directory) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             result => result?,
