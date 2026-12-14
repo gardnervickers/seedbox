@@ -113,7 +113,8 @@ fn validate_overlay(bytes: &[u8], sectors: Option<u64>) -> Result<()> {
 }
 fn boot_validate(c: &Capture, kernel: &[u8], initrd: &[u8]) -> Result<()> {
     let ram = boot::RamLayout::native(c.memory_bytes).map_err(|_| invalid("RAM layout"))?;
-    boot::layout_for(&ram, kernel, initrd).map_err(|_| invalid("kernel/initrd layout"))?;
+    boot::layout_for(&ram, kernel, initrd.len() as u64)
+        .map_err(|_| invalid("kernel/initrd layout"))?;
     Ok(())
 }
 

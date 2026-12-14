@@ -38,7 +38,9 @@ fn entries(bytes: &[u8]) -> BTreeMap<String, Entry> {
         };
         let name_end = at + 110 + number(11) as usize;
         assert_eq!(bytes[name_end - 1], 0);
-        let name = std::str::from_utf8(&bytes[at + 110..name_end - 1])
+        // Up to the first NUL: a page-aligned file's name is padded with NULs.
+        let field = &bytes[at + 110..name_end];
+        let name = std::str::from_utf8(&field[..field.iter().position(|b| *b == 0).unwrap()])
             .unwrap()
             .to_owned();
         let data = (name_end + 3) & !3;
