@@ -144,7 +144,7 @@ fn policy_fresh_arm_hook_draws_at_programming_not_wake_and_speed_is_published() 
     vm.configure_policy(Some(&selected)).unwrap();
     vm.native
         .exits
-        .extend([event(32, 3), event(0, 100), event(0, 100), halt()]);
+        .extend([event(32, 4), event(0, 100), event(0, 100), halt()]);
     assert!(matches!(
         vm.run(0, 200, 1000, false, &[], Vec::new(), &[]).unwrap(),
         Stop::Blocked(Some(116))
@@ -190,7 +190,7 @@ fn host_interruptions_neither_consume_time_nor_inject() {
     let mut vm = machine();
     vm.native
         .exits
-        .extend([Exit::Interrupted, Exit::Interrupted, event(32, 3), halt()]);
+        .extend([Exit::Interrupted, Exit::Interrupted, event(32, 4), halt()]);
     assert!(matches!(
         vm.run(0, 10, 1000, false, &[], Vec::new(), &[]).unwrap(),
         Stop::Blocked(None)
@@ -227,7 +227,7 @@ fn zero_budget_adoption_marks_timer_without_entry_or_deferral() {
 #[test]
 fn timer_waits_for_an_interrupt_window_and_is_injected_once() {
     let mut vm = machine();
-    vm.native.exits.extend([event(32, 3)]);
+    vm.native.exits.extend([event(32, 4)]);
     vm.native.exits.extend(pic_setup());
     vm.native.exits.extend([event(0, 5), halt()]);
     assert!(matches!(
@@ -267,7 +267,7 @@ fn timer_waits_for_an_interrupt_window_and_is_injected_once() {
 fn port_yield_advances_to_the_deadline_or_run_horizon() {
     for deadline in [None, Some(5), Some(20)] {
         let mut vm = machine();
-        vm.native.exits.push_back(event(32, 3));
+        vm.native.exits.push_back(event(32, 4));
         if let Some(deadline) = deadline {
             vm.native.exits.push_back(event(0, deadline));
         }
@@ -294,7 +294,7 @@ fn port_yield_advances_to_the_deadline_or_run_horizon() {
             8,
             0,
             super::super::EVENT_MMIO + 32,
-            3,
+            4,
         );
         if deadline.is_none() {
             // A yield only for the run's bound leaves no record (C3).
@@ -440,7 +440,7 @@ fn early_clock_yields_at_each_bound_leave_no_trace_before_the_handshake() {
     }
     let finish = |vm: &mut Machine<Scripted>, now| {
         vm.page.set_word(LAST, 8);
-        vm.native.exits.extend([event(32, 3), halt()]);
+        vm.native.exits.extend([event(32, 4), halt()]);
         assert_eq!(
             vm.run(now, 100, 1000, false, &[], Vec::new(), &[]).unwrap(),
             Stop::Blocked(None)
@@ -459,7 +459,7 @@ fn clock_signal_ports_reject_invalid_accesses() {
         for (width, write, value) in [(2, true, 1), (1, false, 0), (1, true, 0), (1, true, 2)] {
             let mut vm = machine();
             vm.native.exits.extend([
-                event(32, 3),
+                event(32, 4),
                 Exit::Port {
                     port,
                     width,
@@ -498,7 +498,7 @@ fn in_service_line_blocks_reinjection_until_eoi() {
 fn ports_uart_and_power_off_are_stopped_rendezvous() {
     let mut vm = machine();
     vm.native.exits.extend([
-        event(32, 3),
+        event(32, 4),
         port(0x3f8, true, b'X' as u64),
         port(0x3fd, false, 0),
         Exit::Port {
@@ -546,7 +546,7 @@ fn masked_halt_powers_off_and_triple_fault_resets_after_handshake() {
         let mut vm = machine();
         vm.native
             .exits
-            .extend([event(32, 3), port(0x3f8, true, b'Z' as u64), exit]);
+            .extend([event(32, 4), port(0x3f8, true, b'Z' as u64), exit]);
         let stop = vm.run(0, 10, 1000, false, &[], Vec::new(), &[]).unwrap();
         assert_eq!(stop, expected);
         use seedbox_machine::machine::execution_evidence::chain;
@@ -556,7 +556,7 @@ fn masked_halt_powers_off_and_triple_fault_resets_after_handshake() {
             8,
             0,
             super::super::EVENT_MMIO + 32,
-            3,
+            4,
         );
         let h = chain::record(&h, b'O', 1, 0, 0x3f8, b'Z' as u64);
         assert_eq!(
@@ -598,7 +598,7 @@ fn command_line(vm: &Machine<Scripted>) -> Vec<u8> {
 fn only_a_boot_with_a_disk_registers_and_maps_its_window() {
     let mut vm = machine();
     assert_eq!(command_line(&vm), b"console=ttyS0");
-    vm.native.exits.extend([event(32, 3), disk_read(0)]);
+    vm.native.exits.extend([event(32, 4), disk_read(0)]);
     let error = vm
         .run(0, 10, 1000, false, &[], Vec::new(), &[])
         .unwrap_err();
@@ -612,7 +612,7 @@ fn only_a_boot_with_a_disk_registers_and_maps_its_window() {
         b"console=ttyS0 virtio_mmio.device=16K@0xb020000:6:1"
     );
     vm.native.exits.extend([
-        event(32, 3),
+        event(32, 4),
         disk_read(0x00),
         disk_read(0x08),
         disk_read(0x100),
@@ -638,7 +638,7 @@ fn ended_boot_exports_both_disk_layers_unchanged() {
     let mut vm = machine_with(Some(store.clone()));
     vm.native
         .exits
-        .extend([event(32, 3), Exit::Halt { interrupts: false }]);
+        .extend([event(32, 4), Exit::Halt { interrupts: false }]);
     assert_eq!(
         vm.run(0, 10, 1000, false, &[], Vec::new(), &[]).unwrap(),
         Stop::PoweredOff
@@ -656,7 +656,7 @@ fn ended_boot_exports_both_disk_layers_unchanged() {
 #[test]
 fn interruptible_halt_stays_blocked_not_exited() {
     let mut vm = machine();
-    vm.native.exits.extend([event(32, 3), event(0, 50), halt()]);
+    vm.native.exits.extend([event(32, 4), event(0, 50), halt()]);
     assert!(matches!(
         vm.run(0, 10, 1000, false, &[], Vec::new(), &[]).unwrap(),
         Stop::Blocked(Some(50))
@@ -716,7 +716,7 @@ fn offer(vm: &Machine<Scripted>, queue: usize, buffer: u64, bytes: &[u8], writab
 #[test]
 fn only_a_boot_with_a_nic_registers_and_maps_its_window() {
     let mut vm = machine();
-    vm.native.exits.extend([event(32, 3), nic(0, 4, false, 0)]);
+    vm.native.exits.extend([event(32, 4), nic(0, 4, false, 0)]);
     let error = vm
         .run(0, 10, 1000, false, &[], Vec::new(), &[])
         .unwrap_err();
@@ -738,7 +738,7 @@ fn only_a_boot_with_a_nic_registers_and_maps_its_window() {
     );
     let mut vm = machine_full(None, Some(MAC));
     vm.native.exits.extend([
-        event(32, 3),
+        event(32, 4),
         nic(0x00, 4, false, 0),
         nic(0x08, 4, false, 0),
         nic(0x105, 1, false, 0),
@@ -761,7 +761,7 @@ fn tx_frames_join_the_write_stream_at_the_notify_and_rx_raises_line_seven() {
     let mut packet = vec![0; 12];
     packet.extend(&frame);
     offer(&vm, 1, 0x400_8000, &packet, false);
-    vm.native.exits.push_back(event(32, 3));
+    vm.native.exits.push_back(event(32, 4));
     vm.native.exits.extend(nic_setup());
     vm.native.exits.extend([
         port(0x3f8, true, b'a' as u64),
@@ -1116,7 +1116,7 @@ fn a_declared_breakpoint_write_stops_the_run_and_others_return_at_once() {
     write(&vm, b"leader");
     vm.native
         .exits
-        .extend([event(32, 3), event(48, 6), event(40, 1)]);
+        .extend([event(32, 4), event(48, 6), event(40, 1)]);
     assert_eq!(
         vm.run(0, 100, 1000, false, &[], Vec::new(), &breaks)
             .unwrap(),
@@ -1134,7 +1134,7 @@ fn a_declared_breakpoint_write_stops_the_run_and_others_return_at_once() {
     write(&vm, b"follower");
     vm.native
         .exits
-        .extend([event(32, 3), event(48, 8), event(40, 1)]);
+        .extend([event(32, 4), event(48, 8), event(40, 1)]);
     assert_eq!(
         vm.run(0, 100, 1000, false, &[], Vec::new(), &breaks)
             .unwrap(),
@@ -1143,7 +1143,7 @@ fn a_declared_breakpoint_write_stops_the_run_and_others_return_at_once() {
 
     let mut vm = machine();
     write(&vm, b"Leader");
-    vm.native.exits.extend([event(32, 3), event(48, 6)]);
+    vm.native.exits.extend([event(32, 4), event(48, 6)]);
     assert!(vm
         .run(0, 100, 1000, false, &[], Vec::new(), &breaks)
         .is_err());
@@ -1260,7 +1260,7 @@ fn a_held_disk_request_waits_for_its_release_and_continues_in_order() {
         }
         // A write, the FLUSH that makes it durable, and a write behind it.
         let statuses = offer_disk(&vm, &[(1, 1, Some(9)), (4, 0, None), (1, 2, Some(7))]);
-        vm.native.exits.push_back(event(32, 3));
+        vm.native.exits.push_back(event(32, 4));
         vm.native.exits.extend(disk_setup());
         vm.native.exits.push_back(disk_write(0x50, 0));
         let stop = vm.run(10, 20, 1000, false, &[], Vec::new(), &[]).unwrap();
@@ -1359,7 +1359,7 @@ fn timed_frame(tag: u8) -> Vec<u8> {
 /// raises no interrupt for a frame, so only its timer wakes it.
 fn idle_networked(deadline: Option<u64>) -> Machine<Scripted> {
     let mut vm = machine_full(None, Some([2, 0, 0, 0, 0, 1]));
-    vm.native.exits.extend([event(32, 3)]);
+    vm.native.exits.extend([event(32, 4)]);
     vm.native.exits.extend(pic_setup());
     if let Some(deadline) = deadline {
         vm.native.exits.push_back(event(0, deadline));

@@ -125,6 +125,7 @@ fn native_device_structure_backlog_controls_irq_and_register_shapes() {
         |v| v["state"]["net"]["backlog"] = serde_json::json!([[1, 2, 3]]),
         |v| v["state"]["net"]["backlog"] = serde_json::json!(vec![vec![1u8; 14]]),
         |v| v["state"]["net"]["transmitted"] = serde_json::json!([{"time":7,"bytes":vec![1u8;14]}]),
+        |v| v["state"]["net"]["unfinished"] = serde_json::json!([0]),
         |v| v["state"]["console"]["controls"] = serde_json::json!([[0, 1]]),
         |v| v["state"]["console"]["output"] = serde_json::json!([{"time":7,"bytes":[1]}]),
     ] {
@@ -241,8 +242,6 @@ fn nonzero_status_clearing_driver_ok_keeps_reachable_backlog_and_private_reader_
             initial: seedbox_machine::machine::execution_evidence::chain::initial(),
         },
         memory_bytes: memory,
-        kernel: vec![],
-        initrd: vec![],
         seed: 0,
         command_line: String::new(),
         policy: None,

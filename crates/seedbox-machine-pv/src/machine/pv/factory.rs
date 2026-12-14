@@ -212,10 +212,27 @@ impl Factory {
         boot::RamLayout::native(definition.resources.memory_bytes).map_err(io::Error::other)?;
         self.construct_archive(definition, archive)
     }
+    /// Construct like [`Self::create_boot_archive`] from a complete boot
+    /// archive file of `length` bytes that the caller retains unchanged while
+    /// the machine or any snapshot of it exists. Each boot's worker reads the
+    /// file in place; nothing else reads it until a whole capture.
+    pub fn create_boot_archive_file(
+        &mut self,
+        definition: &MachineDefinition,
+        archive: &Path,
+        length: u64,
+    ) -> io::Result<PVMachine> {
+        boot::RamLayout::native(definition.resources.memory_bytes).map_err(io::Error::other)?;
+        let initrd = super::Initrd::File {
+            path: archive.into(),
+            length,
+        };
+        self.construct_archive(definition, initrd)
+    }
     fn construct_archive(
         &self,
         definition: &MachineDefinition,
-        initrd: Vec<u8>,
+        initrd: impl Into<super::Initrd>,
     ) -> io::Result<PVMachine> {
         let (command_line, network) = super::command_line(
             &self.bootstrap.kernel.command_line,
@@ -266,11 +283,18 @@ mod guest {
     /// DIC, so applications cannot legally omit that `IC IVAU`. A block that
     /// runs a syscall inside the code cache is shared like any other block,
     /// so it links with its neighbours instead of leaving the cache twice.
+    /// The translator commits its heap and code cache 64 KiB at a time rather
+    /// than a page at a time: each commit is an mprotect, and a process start
+    /// made about 900 of them.
     pub(super) const TRANSLATOR_OPTIONS: &[&str] = &[
         "-ldstex2cas",
         "-no_hw_cache_consistency",
         "-fake_ctr_dic",
         "-shared_ignorable_syscall_bbs",
+        "-heap_commit_increment",
+        "64K",
+        "-cache_commit_increment",
+        "64K",
     ];
     pub(super) fn kernel(bytes: &[u8]) -> std::io::Result<()> {
         seedbox_machine::machine::assets::kernel(bytes)

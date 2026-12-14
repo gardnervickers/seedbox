@@ -4,10 +4,12 @@
 #   bin/cpu-loop                     SEEDBOX_PV_PROGRESS_FIXTURE and the
 #                                    backend-neutral SEEDBOX_CPU_LOOP_FIXTURE
 #   bin/prepared-fixture             SEEDBOX_PV_PREPARED_FIXTURE
+#   bin/root-fixture                 SEEDBOX_PV_ROOT_FIXTURE
 #   bin/driver-simulation-control    SEEDBOX_PV_DRIVER_CONTROL_APPLICATION
 #   bin/clock-faults                 SEEDBOX_PV_CLOCK_APPLICATION
 #   bin/kernel-terminal              SEEDBOX_PV_TERMINAL_APPLICATION
 #   bin/network-probe                SEEDBOX_PV_NETWORK_APPLICATION
+#   bin/task-census                  SEEDBOX_PV_TASK_CENSUS
 #   bin/disk-probe                   SEEDBOX_PV_DISK_PROBE
 #   disk/ext4.img                    SEEDBOX_PV_DISK_IMAGE
 #   oom-initrd                       SEEDBOX_PV_OOM_INITRD
@@ -26,11 +28,13 @@ let
       ./src/pv/guest_progress_exclusive.c
       ./src/pv/guest_prepared_fixture.c
       ./src/pv/guest_oom_fixture.c
+      ./src/pv/guest_root_fixture.c
       ./tests/fixtures/simulation-control.c
       ./tests/fixtures/driver-simulation-control.c
       ./tests/fixtures/clock-faults.c
       ./tests/fixtures/kernel-terminal.c
       ./tests/fixtures/network-probe.c
+      ./tests/fixtures/task-census.c
     ];
   };
   programs = pkgs.stdenvNoCC.mkDerivation {
@@ -47,15 +51,18 @@ let
       zig cc -target ${triple} -O2 -static guest/progress/fixtures/cpu-loop.c src/pv/guest_progress_state.c src/pv/guest_progress_exclusive.c -o cpu-loop
       build src/pv/guest_prepared_fixture.c prepared-fixture
       build src/pv/guest_oom_fixture.c oom-fixture
+      build src/pv/guest_root_fixture.c root-fixture
       build tests/fixtures/simulation-control.c simulation-control
       build tests/fixtures/driver-simulation-control.c driver-simulation-control
       build tests/fixtures/clock-faults.c clock-faults
       build tests/fixtures/kernel-terminal.c kernel-terminal
       build tests/fixtures/network-probe.c network-probe
+      build tests/fixtures/task-census.c task-census
     '';
     installPhase = ''
       mkdir -p "$out/bin"
-      cp cpu-loop oom-fixture prepared-fixture simulation-control driver-simulation-control clock-faults kernel-terminal network-probe "$out/bin/"
+      cp root-fixture "$out/bin/"
+      cp cpu-loop oom-fixture prepared-fixture simulation-control driver-simulation-control clock-faults kernel-terminal network-probe task-census "$out/bin/"
     '';
   };
   disk = import ./disk-test-fixtures.nix { inherit pkgs triple; };

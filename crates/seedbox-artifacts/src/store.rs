@@ -652,8 +652,9 @@ impl ContentStore {
         Ok((self.lock().get(digest) == Some(&stamp)).then_some(stamp))
     }
 
-    /// Copy verified bytes into the run's private input directory. Never hardlink
-    /// the content store into a backend's writable execution workspace.
+    /// Copy verified bytes into `directory`, a private copy its user may
+    /// change. An attempt's inputs, which the run only reads, use
+    /// [`ContentStore::materialize_input`] instead.
     ///
     /// An object this process already hashed, unchanged since, is cloned
     /// (copy-on-write where the filesystem supports it) or copied without
@@ -666,6 +667,93 @@ impl ContentStore {
             .persist_noclobber(&path)
             .map_err(|e| e.error)?;
         Ok(path)
+    }
+
+    /// `materialize` for an input of one attempt, which the run only reads: a
+    /// hard link to the store's own file where `directory` is on its volume,
+    /// so every run reads the object through one page cache. A clone or copy
+    /// has a page cache of its own, so each run read its inputs (hundreds of
+    /// MB of boot archives) from disk again.
+    ///
+    /// The object is hashed first unless this process already did, unchanged
+    /// since. Where it cannot be linked (another volume, a filesystem without
+    /// links) or changes meanwhile, this is `materialize`.
+    ///
+    /// A linked input is the object: nothing may write it or change its mode.
+    /// The engine, PV workers and QEMU only open inputs to read them. Remove
+    /// an attempt's inputs with [`ContentStore::remove_inputs`] before its
+    /// directory, so that this process keeps trusting the objects.
+    pub fn materialize_input(&self, digest: &ContentDigest, directory: &Path) -> Result<PathBuf> {
+        self.verify(digest)?;
+        let path = directory.join(digest.hex());
+        fs::create_dir_all(directory)?;
+        let source = self.object_path(digest);
+        {
+            // Held from the stamp check until the new stamp is recorded, so
+            // concurrent links do not see each other's ctime change as a write.
+            let mut verified = self.lock();
+            let file = fs::File::open(&source).context(Error::Integrity, digest.hex())?;
+            let stamp = Stamp::of(&file)?;
+            if verified.get(digest) == Some(&stamp) {
+                match fs::hard_link(&source, &path) {
+                    Ok(()) => {
+                        // A link changes only the object's ctime and link
+                        // count. Stat the link: it must be the file hashed.
+                        let linked = Stamp::of_metadata(&fs::metadata(&path)?);
+                        if linked.same_unmodified_file(&stamp) {
+                            verified.insert(digest.clone(), linked);
+                            return Ok(path);
+                        }
+                        verified.remove(digest);
+                        fs::remove_file(&path)?;
+                    }
+                    Err(error) if unlinkable(&error) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        self.materialize(digest, directory)
+    }
+
+    /// Remove the inputs [`ContentStore::materialize_input`] linked into
+    /// `directory`, keeping this process's verification of their objects:
+    /// removing a link changes only the object's ctime and link count, which
+    /// verification would otherwise take for a write and hash the object
+    /// again at its next use. Copies and other files stay for the caller to
+    /// remove with the directory; a missing directory has nothing to remove.
+    pub fn remove_inputs(&self, directory: &Path) -> Result<()> {
+        let entries = match fs::read_dir(directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let Some(digest) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| ContentDigest::try_from(name.to_owned()).ok())
+            else {
+                continue;
+            };
+            let mut verified = self.lock();
+            let Some(stamp) = verified.get(&digest).cloned() else {
+                continue;
+            };
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if (metadata.dev(), metadata.ino()) != (stamp.dev, stamp.ino) {
+                continue;
+            }
+            fs::remove_file(entry.path())?;
+            match fs::metadata(self.object_path(&digest)) {
+                Ok(metadata) if Stamp::of_metadata(&metadata).same_unmodified_file(&stamp) => {
+                    verified.insert(digest, Stamp::of_metadata(&metadata));
+                }
+                _ => {
+                    verified.remove(&digest);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A copy of `digest` in a new temporary file in `directory`.
@@ -737,6 +825,23 @@ impl ContentStore {
         materialized.insert(path.clone(), Stamp::of_metadata(&fs::metadata(&path)?));
         Ok(path)
     }
+}
+
+/// Whether a hard link failed because the destination cannot share the
+/// object's file: another volume, a filesystem without links, or one that
+/// holds no more links to it.
+fn unlinkable(error: &io::Error) -> bool {
+    // ENOTSUP and EOPNOTSUPP are one value on Linux, two on macOS.
+    error.raw_os_error().is_some_and(|code| {
+        [
+            libc::EXDEV,
+            libc::EPERM,
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::EMLINK,
+        ]
+        .contains(&code)
+    })
 }
 
 /// Whether `path` existed; a missing file is already removed.
@@ -864,5 +969,7 @@ fn transfer_observed(
 
 #[cfg(all(test, target_os = "macos"))]
 mod clone_tests;
+#[cfg(test)]
+mod input_tests;
 #[cfg(test)]
 mod observed_tests;

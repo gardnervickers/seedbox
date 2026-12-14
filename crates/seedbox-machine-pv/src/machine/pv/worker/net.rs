@@ -9,12 +9,16 @@
 //!
 //! Before DRIVER_OK both queue notifies are ignored.
 //!
-//! A TX notify completes every available chain in order at the notifying
-//! rendezvous. Each frame within bounds whose header requests no offload
-//! (`flags` and `gso_type` zero) is stamped with that time. The remaining
-//! header fields are ignored. Other frames are dropped, and their completion
-//! is still visible to the guest. Their size is known before anything is
-//! gathered, so a guest cannot force an allocation larger than one frame.
+//! A TX notify reads every available chain in order at the notifying
+//! rendezvous, then completes them in the same order. Reading and completing
+//! are separate steps ([`Net::read_transmitted`], [`Net::finish_transmitted`]):
+//! between them the device holds the chains it has read, and snapshots carry
+//! them. The ARM worker completes later ([`Net::transmit_later`]). Each frame
+//! within bounds whose header requests no offload (`flags` and `gso_type`
+//! zero) is stamped with the time it is read. The remaining header fields are
+//! ignored. Other frames are dropped, and their completion is still visible to
+//! the guest. Their size is known before anything is gathered, so a guest
+//! cannot force an allocation larger than one frame.
 //!
 //! The host offers RX frames through [`Net::receive`]. Admission always
 //! consumes a valid frame; delivery to the guest is separate. Frames are
@@ -24,7 +28,8 @@
 //! [`BACKLOG`] frames. A full backlog drops the new frame. A refill notify
 //! drains the backlog. A structurally valid RX chain too short for header and
 //! frame is completed with length 0 and that frame is dropped, with no payload DMA.
-//! Driver reset and RX queue disable clear the backlog. Frames already
+//! Driver reset and RX queue disable clear the backlog; driver reset also
+//! forgets TX chains read but not completed. Frames already
 //! transmitted stay available for [`Net::take_transmitted`]. The whole device,
 //! including backlog and untaken TX, belongs to machine snapshots.
 //
@@ -56,6 +61,9 @@ const CONFIG: u64 = 0x100;
 const CONFIG_MTU: u64 = CONFIG + 10;
 const CONFIG_END: u64 = CONFIG + 12;
 const MTU: u16 = 1500;
+/// TX chains a notify may leave outstanding, read or not: one that would
+/// leave this many completes them all ([`Net::transmit_later`]).
+pub(super) const UNFINISHED_LIMIT: usize = 64;
 
 /// One guest transmission, stamped at its TX notify rendezvous.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +104,9 @@ pub(super) struct Net {
     mac: [u8; 6],
     backlog: VecDeque<Vec<u8>>,
     transmitted: Vec<Frame>,
+    /// Heads of the TX chains read but not yet in the used ring, in the
+    /// order they were read.
+    unfinished: Vec<u16>,
     stats: Stats,
 }
 
@@ -112,6 +123,7 @@ impl Net {
             mac,
             backlog: VecDeque::new(),
             transmitted: Vec::new(),
+            unfinished: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -130,6 +142,11 @@ impl Net {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn stats(&self) -> &Stats {
         &self.stats
+    }
+    /// Heads of the TX chains read and not yet completed.
+    #[cfg(all(test, target_arch = "aarch64"))]
+    pub(super) fn unfinished(&self) -> &[u16] {
+        &self.unfinished
     }
     /// Frames transmitted since the last call, in guest order.
     pub(super) fn take_transmitted(&mut self) -> Vec<Frame> {
@@ -178,7 +195,8 @@ impl Net {
         Ok(u32::from_le_bytes(value))
     }
     /// One guest register write at the stopped rendezvous `now`. A TX notify
-    /// stamps its frames with `now`; an RX notify drains the backlog.
+    /// reads its frames, stamped with `now`, and completes their chains; an
+    /// RX notify drains the backlog.
     pub(super) fn write(
         &mut self,
         ram: &mut (impl Ram + ?Sized),
@@ -248,20 +266,71 @@ impl Net {
         }
         Ok(())
     }
+    /// Read every available TX chain and complete it. Chains read before a
+    /// malformed one are completed before the error returns.
     fn transmit(&mut self, ram: &mut (impl Ram + ?Sized), now: u64) -> Result<()> {
+        let read = self.read_transmitted(ram.bytes(), None, now);
+        self.finish_transmitted(ram)?;
+        read
+    }
+    /// A TX notify whose chains may complete later: read them, and complete
+    /// every chain read so far only if the guest wants TX interrupts (the
+    /// completion interrupts it here) or [`UNFINISHED_LIMIT`] chains are read
+    /// and not completed. The guest's ring then never looks fuller than it
+    /// would with each chain completed at its notify: Linux stops its queue
+    /// below 19 free descriptors and asks for an interrupt.
+    pub(super) fn transmit_later(&mut self, ram: &mut (impl Ram + ?Sized), now: u64) -> Result<()> {
+        self.read_transmitted(ram.bytes(), None, now)?;
+        if !self.transmit_quiet(ram.bytes()) || self.unfinished.len() >= UNFINISHED_LIMIT {
+            self.finish_transmitted(ram)?;
+        }
+        Ok(())
+    }
+    /// Whether the guest has suppressed TX interrupts: then a completion
+    /// sets no status, and can wait.
+    pub(super) fn transmit_quiet(&self, ram: &[u8]) -> bool {
+        let q = &self.queues[TX];
+        self.ready()
+            && q.ready
+            && u16_at(ram, q.available).is_ok_and(|flags| flags & AVAILABLE_NO_INTERRUPT != 0)
+    }
+    /// TX chains not completed once the guest's are read up to its available
+    /// index `until` (the ring's when `None`): those read and those not yet.
+    pub(super) fn transmit_outstanding(&self, ram: &[u8], until: Option<u16>) -> usize {
+        let q = &self.queues[TX];
+        let until =
+            until.unwrap_or_else(|| u16_at(ram, q.available.wrapping_add(2)).unwrap_or(q.cursor));
+        self.unfinished.len() + until.wrapping_sub(q.cursor) as usize
+    }
+    /// Read the chains the guest has made available on TX, in order, up to
+    /// its available index `until` (all of them when `None`): stamp each
+    /// frame with `now` for [`Net::take_transmitted`] and keep the chain's
+    /// head until [`Net::finish_transmitted`] puts it in the used ring.
+    /// Nothing is written to guest RAM. Ignored before DRIVER_OK. An index
+    /// the ring has not reached is an error.
+    pub(super) fn read_transmitted(
+        &mut self,
+        ram: &[u8],
+        until: Option<u16>,
+        now: u64,
+    ) -> Result<()> {
         if !self.ready() {
             return Ok(());
         }
-        while let Some((head, chain)) =
-            self.queues[TX].take_chain(ram.bytes(), Direction::Readable)?
-        {
+        while until != Some(self.queues[TX].cursor) {
+            let Some((head, chain)) = self.queues[TX].take_chain(ram, Direction::Readable)? else {
+                if until.is_some() {
+                    return Err("virtio net TX index beyond the available ring".into());
+                }
+                break;
+            };
             // At most QUEUE_LIMIT descriptors of < 2^32 bytes: no overflow.
             let length: usize = chain.iter().map(|d| d.length).sum();
             let mut frame = None;
             if (HEADER + MIN_FRAME..=HEADER + MAX_FRAME).contains(&length) {
                 let mut bytes = Vec::with_capacity(length);
                 for d in &chain {
-                    bytes.extend_from_slice(&ram.bytes()[d.address..d.address + d.length]);
+                    bytes.extend_from_slice(&ram[d.address..d.address + d.length]);
                 }
                 if bytes[..OFFLOAD_FIELDS].iter().all(|&b| b == 0) {
                     bytes.drain(..HEADER);
@@ -275,7 +344,19 @@ impl Net {
                 }
                 None => self.stats.tx_dropped += 1,
             }
-            self.complete(ram, TX, head, 0)?;
+            self.queues[TX].consume();
+            self.unfinished.push(head);
+        }
+        Ok(())
+    }
+    /// Put every TX chain read and not yet completed in the used ring, in the
+    /// order read, with length 0; set the used-ring status unless the guest
+    /// suppressed TX interrupts.
+    pub(super) fn finish_transmitted(&mut self, ram: &mut (impl Ram + ?Sized)) -> Result<()> {
+        for head in std::mem::take(&mut self.unfinished) {
+            if self.queues[TX].used(ram, head, 0)? {
+                self.interrupt |= USED_RING_INTERRUPT;
+            }
         }
         Ok(())
     }
@@ -427,6 +508,7 @@ impl seedbox_machine::snapshot::Record for Net {
         + <[u8; 6] as seedbox_machine::snapshot::Record>::MIN
         + <VecDeque<Vec<u8>> as seedbox_machine::snapshot::Record>::MIN
         + <Vec<Frame> as seedbox_machine::snapshot::Record>::MIN
+        + <Vec<u16> as seedbox_machine::snapshot::Record>::MIN
         + <Stats as seedbox_machine::snapshot::Record>::MIN;
     fn encode<W: std::io::Write>(
         &self,
@@ -443,6 +525,7 @@ impl seedbox_machine::snapshot::Record for Net {
             mac,
             backlog,
             transmitted,
+            unfinished,
             stats,
         } = self;
         queues.encode(w)?;
@@ -455,6 +538,7 @@ impl seedbox_machine::snapshot::Record for Net {
         mac.encode(w)?;
         backlog.encode(w)?;
         transmitted.encode(w)?;
+        unfinished.encode(w)?;
         stats.encode(w)?;
         Ok(())
     }
@@ -472,6 +556,7 @@ impl seedbox_machine::snapshot::Record for Net {
             mac: seedbox_machine::snapshot::Record::decode(r)?,
             backlog: seedbox_machine::snapshot::Record::decode(r)?,
             transmitted: seedbox_machine::snapshot::Record::decode(r)?,
+            unfinished: seedbox_machine::snapshot::Record::decode(r)?,
             stats: seedbox_machine::snapshot::Record::decode(r)?,
         })
     }
@@ -493,6 +578,20 @@ impl Net {
         // Only RX-not-ready/reset clear backlog in every source transition.
         if !self.backlog.is_empty() && !self.queues[RX].ready {
             return Err("PV snapshot NIC backlog ownership".into());
+        }
+        // Chains read and not completed are distinct descriptor heads of the
+        // ready TX queue: the guest cannot have reused them.
+        let tx = &self.queues[TX];
+        let mut heads = self.unfinished.clone();
+        heads.sort_unstable();
+        heads.dedup();
+        if !self.unfinished.is_empty()
+            && (!tx.ready
+                || heads.len() != self.unfinished.len()
+                || heads.len() > tx.size as usize
+                || heads.last().is_some_and(|&head| head >= tx.size))
+        {
+            return Err("PV snapshot NIC unfinished TX".into());
         }
         Ok(())
     }

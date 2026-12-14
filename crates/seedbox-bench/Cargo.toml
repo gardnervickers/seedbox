@@ -1,0 +1,24 @@
+[package]
+name = "seedbox-bench"
+description = "Internal performance A/B runner: fixed-work benches at the drrun (C), PV-direct (P) and project (J) tiers"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+flate2.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+libc.workspace = true
+seedbox-exec.workspace = true
+seedbox-machine.workspace = true
+seedbox-machine-pv.workspace = true
+seedbox-spec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
