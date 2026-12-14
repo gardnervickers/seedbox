@@ -269,6 +269,20 @@ const RETAINS: bool = cfg!(all(target_arch = "aarch64", target_os = "macos"));
 /// The machine's disk: its immutable base and, between boots, its store.
 // Exactly one owner at a time (the worker during a boot, this machine between
 // boots) keeps boot-end loss a single client decision.
+/// Free a store whose disk a worker now owns. A written disk holds one
+/// allocation per sector, and returning a few hundred thousand of them takes
+/// tens of milliseconds that the Driver's thread would spend with every other
+/// machine waiting. No result depends on when the memory is returned, so
+/// another thread frees a store of any size worth a thread; a small one, or
+/// any when no thread can start, is freed here.
+fn discard(store: Option<Store>) {
+    const WORTH_A_THREAD: usize = 4096;
+    if let Some(store) = store.filter(|store| store.overlay_sectors() >= WORTH_A_THREAD) {
+        let _ = std::thread::Builder::new()
+            .name("pv-store-drop".into())
+            .spawn(move || drop(store));
+    }
+}
 struct Disk {
     base: DiskImage,
     /// A store over the base with empty overlays; clones share its base.
@@ -798,7 +812,7 @@ impl PVMachine {
         self.aux.active = Some(owner);
         self.seed = seed;
         if let Some(disk) = &mut self.disk {
-            disk.store = None;
+            discard(disk.store.take());
         }
         Ok(())
     }
