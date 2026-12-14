@@ -256,8 +256,9 @@ impl<R: Read> Reader<'_, R> {
         if encoded > self.remaining {
             return Err(CodecError::Invalid("body exceeds snapshot"));
         }
-        // A nonempty page body's run list has its count and at least one run.
-        if kind == PAGES && encoded < 8 + RUN_BYTES {
+        // A nonempty page body's run list has its count, its digest and at
+        // least one run.
+        if kind == PAGES && encoded < LIST_BYTES + RUN_BYTES {
             return Err(CodecError::Invalid("page run count"));
         }
         Ok(Descriptor {

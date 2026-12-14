@@ -315,10 +315,10 @@ fn page_bodies_check_their_runs_and_frame() {
         decode::<1>(&wire(&[&truncated]), &limits()),
         Err(CodecError::Invalid(_))
     ));
-    // Shorter than a run count and one run: refused from its descriptor,
-    // before any body byte is read.
+    // Shorter than a run list with its digest and one run: refused from its
+    // descriptor, before any body byte is read.
     let short = Encoded {
-        bytes: pages.bytes[..12].to_vec(),
+        bytes: pages.bytes[..(LIST_BYTES + RUN_BYTES - 1) as usize].to_vec(),
         ..pages.clone()
     };
     let short = wire(&[&short]);
