@@ -757,4 +757,54 @@ mod tests {
             assert!(restored.irq(0, false).is_err());
         }
     }
+
+    /// The worker pulses virtio lines, which the device tree makes
+    /// edge-triggered: the pulse leaves the interrupt pending, as the level
+    /// line it replaces does not, and a capture taken then restores it so.
+    #[test]
+    #[ignore = "requires HVF and a test executable signed with the hypervisor entitlement"]
+    fn a_pulsed_edge_stays_pending_and_is_restored_pending() {
+        type Get = unsafe extern "C" fn(u16, *mut u64) -> i32;
+        type Set = unsafe extern "C" fn(u16, u64) -> i32;
+        let (get, set) = unsafe {
+            (
+                std::mem::transmute::<*mut c_void, Get>(
+                    api(c"hv_gic_get_distributor_reg").unwrap(),
+                ),
+                std::mem::transmute::<*mut c_void, Set>(
+                    api(c"hv_gic_set_distributor_reg").unwrap(),
+                ),
+            )
+        };
+        let read = |offset: u16| {
+            let mut value = 0;
+            checked("GICD read", unsafe { get(offset, &mut value) }).unwrap();
+            value
+        };
+        for number in [42u32, 43, 44] {
+            // GICD_ICFGR<n/16>: bit 1 of the line's field selects edge.
+            let config = 0x0c00 + 4 * (number / 16) as u16;
+            let edge = 2 << (2 * (number % 16));
+            let pending = || read(0x0200 + 4 * (number / 32) as u16) >> (number % 32) & 1 == 1;
+            let pulse = |vm: &mut Native| {
+                vm.irq(number, true).unwrap();
+                vm.irq(number, false).unwrap();
+            };
+            let mut vm = native();
+            pulse(&mut vm);
+            assert!(!pending(), "a level line {number} pulsed is not pending");
+            drop(vm);
+            let mut vm = native();
+            checked("GICD edge", unsafe { set(config, read(config) | edge) }).unwrap();
+            pulse(&mut vm);
+            assert!(pending(), "a pulsed edge {number} is pending");
+            let pulsed = vm.capture().unwrap();
+            drop(vm);
+            let mut restored = native();
+            assert!(!pending());
+            restored.restore(&pulsed).unwrap();
+            assert!(pending(), "a restored edge {number} is pending");
+            assert_eq!(restored.capture().unwrap(), pulsed);
+        }
+    }
 }

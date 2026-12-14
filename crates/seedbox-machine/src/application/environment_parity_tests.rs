@@ -16,6 +16,8 @@ fn previous_unconfigured_package(
     let mut archive = Newc {
         output: vec![],
         next: 0,
+        start: bootstrap.base_initramfs.len().next_multiple_of(4),
+        aligned_from: ALIGNED_FILE_BYTES,
     };
     for name in [b"dev".as_slice(), b"proc", b"sys", b"seedbox"] {
         archive.owned(name, 0o40755, &[])?;

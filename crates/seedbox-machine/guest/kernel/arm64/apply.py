@@ -188,6 +188,14 @@ def changes(root):
         s = replace(s, "#include <asm/paravirt.h>", "#include <asm/paravirt.h>\n#include <asm/seedbox.h>")
         return body(s, "time_init", "\tof_clk_init(NULL);\n\tseedbox_time_init();\n\ttick_setup_hrtimer_broadcast();\n\tlpj_fine = 1000000000UL / HZ;")
     edit("arch/arm64/kernel/time.c", time)
+    # The worker's virtio devices raise only used-ring interrupts, on
+    # edge-triggered lines, and the worker acknowledges each at the guest's
+    # next exit. The handler has no status to read and nothing to acknowledge:
+    # no trapped access per interrupt.
+    edit("drivers/virtio/virtio_mmio.c", lambda s: replace(s,
+        "\tstatus = readl(vm_dev->base + VIRTIO_MMIO_INTERRUPT_STATUS);\n"
+        "\twritel(status, vm_dev->base + VIRTIO_MMIO_INTERRUPT_ACK);\n",
+        "\tstatus = VIRTIO_MMIO_INT_VRING;\n"))
     edit("arch/arm64/kernel/process.c", lambda s: permanent_halt(counter_access(s)))
     edit("arch/arm64/include/asm/futex.h", futex_retries)
     # Guest time advances only in the kernel, so every tick interrupts EL1 and
@@ -299,6 +307,25 @@ def changes(root):
             s = body(s, name, "\treturn 0; /* no host RNDR or firmware RNG */")
         return s
     edit("arch/arm64/include/asm/archrandom.h", rng)
+    def fork_page_tables(s):
+        # A forked child under the translator runs the translator's own text
+        # and data before it execs or exits: about 200 faults per fork, where a
+        # native child takes 3. Two of fork's choices make most of them:
+        # - Fork copies no page tables for file mappings without anonymous
+        #   pages, so the child faults executable text back in, one 64 KiB
+        #   fault-around block at a time. Copy executable mappings' entries.
+        # - Fork marks every copied entry old, and this guest manages the access
+        #   flag in software (no ARM64_HW_AFDBM, whose walker updates may be
+        #   speculative), so the child's first touch of each page faults. Keep
+        #   copied entries young; the guest has no swap to age pages for.
+        s = replace(s,
+            "\tif (src_vma->anon_vma)\n\t\treturn true;\n\n\t/*\n\t * Don't copy ptes where a page fault will fill them correctly.",
+            "\tif (src_vma->anon_vma)\n\t\treturn true;\n\n"
+            "\t/* Seedbox: the child runs executable text; copy it, don't refault it. */\n"
+            "\tif (src_vma->vm_flags & VM_EXEC)\n\t\treturn true;\n\n\t/*\n\t * Don't copy ptes where a page fault will fill them correctly.")
+        return replace(s, "\t\tpte = pte_mkclean(pte);\n\tpte = pte_mkold(pte);\n",
+                       "\t\tpte = pte_mkclean(pte);\n\t/* Seedbox: keep copied entries young; the access flag is software-managed. */\n")
+    edit("mm/memory.c", fork_page_tables)
     for name in ["seedbox.c", "seedbox.h", "seedbox_fast.c", "seedbox_vector.S"]:
         target = "arch/arm64/" + ("include/asm/" if name.endswith(".h") else "kernel/") + name
         if (root / target).exists(): raise ValueError(f"already patched: {target}")
