@@ -35,15 +35,15 @@ count follows the translator's own layout. Futex, yield and signal syscalls keep
 the tenth, since the translator waits in loops of them. Some application requests
 arrive as marked syscalls too, since the translator carries them out with its own
 stubs: signal actions and masks, interval timers, `close_range`, and the
-application's `brk`, which it emulates in a 4 MiB marked `mmap`. Growth within that
-mapping makes no syscall, growth past it is a marked `mremap`, which keeps the
-tenth, and a shrink is a marked `munmap`, which the kernel cannot tell from the
+application's `brk`, which it emulates in a 4 MiB marked `mmap`. Growth short of
+that mapping's end makes no syscall, growth to or past it is a marked `mremap`,
+which keeps the tenth, and a shrink is a marked `munmap`, which the kernel cannot tell from the
 translator's own, so it is free. No marked syscall takes a preempt fault draw.
 The progress call is recognised first, whatever x7 holds. x86 has no such mark yet
 and charges translator syscalls in full, as system time.
 The fork asks a freshly exec'd process's thread id once, at early injection,
-instead of once per lock DynamoRIO takes before the thread's TLS exists, about
-7,600 locks in every process start, on both architectures.
+instead of once per lock DynamoRIO takes before the thread's TLS exists: on both
+architectures, about 7,600 fewer `gettid` calls in every process start.
 
 On ARM the guest kernel serves `clock_gettime` and `gettimeofday` in its EL0
 synchronous vector, before the generic syscall entry
