@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Single-CPU PV ABI 3. Matches seedbox-machine stopped worker; no architectural timer. */
+/* Single-CPU PV ABI 4. Matches seedbox-machine stopped worker; no architectural timer. */
 #include <linux/clockchips.h>
 #include <linux/clocksource.h>
 #include <linux/fs.h>
@@ -230,16 +230,22 @@ static struct clocksource cs = {
 	.mask = CLOCKSOURCE_MASK(64), .flags = CLOCK_SOURCE_IS_CONTINUOUS,
 	/* Zero-initialized vdso_clock_mode = VDSO_CLOCKMODE_NONE. */
 };
+/* A deadline write also deasserts the timer line at the VMM. The interrupt
+ * handler nearly always arms the next deadline, so it deasserts on its own
+ * only when it armed none: one trapped write per timer interrupt, not two. */
+static bool armed;
 static int next_event(unsigned long delta, struct clock_event_device *dev)
 {
 	u64 now = seedbox_read();
 	if (U64_MAX - now < delta)
 		panic("seedbox: deadline overflow");
+	armed = true;
 	writeq(now + delta, event);
 	return 0;
 }
 static int shutdown_event(struct clock_event_device *dev)
 {
+	armed = true;
 	writeq(0, event);
 	writeq(1, event + 8);
 	return 0;
@@ -247,9 +253,13 @@ static int shutdown_event(struct clock_event_device *dev)
 static int oneshot_event(struct clock_event_device *dev) { return 0; }
 static irqreturn_t timer_irq(int irq, void *dev)
 {
-	/* Deassert before invoking the clock core; it may arm another deadline. */
-	writeq(1, event + 8);
+	/* The clock core runs with the line still asserted and interrupts
+	 * masked; its deadline write deasserts it, and re-asserts for a
+	 * deadline already due. */
+	armed = false;
 	ce.event_handler(&ce);
+	if (!armed)
+		writeq(1, event + 8);
 	return IRQ_HANDLED;
 }
 void seedbox_idle(void)
@@ -286,11 +296,11 @@ void __init seedbox_time_init(void)
 	isb();
 	event = ioremap(EVENT_IPA, SZ_16K);
 	page = memremap(TIME_IPA, SZ_16K, MEMREMAP_WB);
-	if (!event || !page || READ_ONCE(page->abi) != 3)
-		panic("seedbox: PV ABI 3 page unavailable");
+	if (!event || !page || READ_ONCE(page->abi) != 4)
+		panic("seedbox: PV ABI 4 page unavailable");
 	seedbox_exclusive_epoch = &page->exclusive_epoch;
 	seedbox_early_charge();
-	writeq(3, event + 32);
+	writeq(4, event + 32);
 	node = of_find_compatible_node(NULL, NULL, "seedbox,pv-time-v3");
 	if (!node)
 		panic("seedbox: missing PV FDT node");

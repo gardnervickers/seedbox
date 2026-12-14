@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Single-CPU PV ABI 3 for x86-64. Matches the seedbox-machine stopped worker:
+ * Single-CPU PV ABI 4 for x86-64. Matches the seedbox-machine stopped worker:
  * the shared time page and deadline registers, byte OUT for ACK/YIELD, and
  * the 8259 PIC as the only interrupt controller. No LAPIC, HPET, PIT or RTC is
  * used. Kernel TSC reads return PV time; application RDTSC/RDTSCP trap through
@@ -309,7 +309,7 @@ void __init seedbox_time_init(void)
 	p = (struct seedbox_page *)fix_to_virt(FIX_SEEDBOX_TIME);
 	event = (volatile u64 *)fix_to_virt(FIX_SEEDBOX_EVENT);
 	if (READ_ONCE(p->abi) != SEEDBOX_ABI)
-		panic("seedbox: PV ABI 3 page unavailable");
+		panic("seedbox: PV ABI 4 page unavailable");
 	/*
 	 * Reads before the page was mapped advanced early_last, which no bound
 	 * could stop. Bring LAST up to it within each run's bound: at the bound,
@@ -329,7 +329,7 @@ void __init seedbox_time_init(void)
 	x86_platform.get_wallclock = seedbox_get_wallclock;
 	x86_platform.set_wallclock = seedbox_set_wallclock;
 	pm_power_off = seedbox_power_off;
-	pr_info("seedbox: PV ABI 3 time page active\n");
+	pr_info("seedbox: PV ABI 4 time page active\n");
 }
 
 static u64 cs_read(struct clocksource *cs)
