@@ -49,6 +49,10 @@ mod retained;
 mod shm;
 #[cfg(feature = "transport-bench")]
 pub use shm::bench::run as benchmark_transport;
+#[cfg(target_arch = "aarch64")]
+mod vmcore;
+#[cfg(target_arch = "aarch64")]
+pub use vmcore::{CoreInfo, Kernel};
 mod wire;
 mod worker;
 use client::Occupant;
@@ -133,7 +137,56 @@ enum Body {
 struct Inputs {
     capture: Capture,
     kernel: Arc<Vec<u8>>,
-    initrd: Arc<Vec<u8>>,
+    initrd: Initrd,
+}
+/// A machine's initramfs. Boot archives can be hundreds of MB, so neither
+/// form is ever copied in memory.
+#[derive(Clone, Debug, PartialEq)]
+enum Initrd {
+    /// Bytes packaged here or decoded from a snapshot. The machine writes
+    /// them once beneath its scratch directory for its workers to read.
+    Bytes(Arc<Vec<u8>>),
+    /// A retained file of exactly `length` bytes that its owner keeps
+    /// unchanged while this machine or a snapshot of it exists. Workers read
+    /// it in place; only a whole capture reads it here.
+    File { path: Arc<Path>, length: u64 },
+}
+impl Initrd {
+    #[cfg(test)]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::File { .. } => panic!("initrd is a retained file"),
+        }
+    }
+    fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(bytes) => bytes.len() as u64,
+            Self::File { length, .. } => *length,
+        }
+    }
+    /// Append the bytes to a whole capture.
+    fn append_to(&self, bytes: &mut Vec<u8>) -> Result<(), String> {
+        match self {
+            Self::Bytes(initrd) => bytes.extend_from_slice(initrd),
+            Self::File { path, length } => {
+                let failed = |e: String| format!("PV initrd {}: {e}", path.display());
+                let start = bytes.len();
+                fs::File::open(path)
+                    .and_then(|file| file.take(length.saturating_add(1)).read_to_end(bytes))
+                    .map_err(|e| failed(e.to_string()))?;
+                if (bytes.len() - start) as u64 != *length {
+                    return Err(failed(format!("no longer {length} bytes")));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl From<Vec<u8>> for Initrd {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(Arc::new(bytes))
+    }
 }
 struct Retained {
     inputs: Inputs,
@@ -223,13 +276,44 @@ const RETAINS: bool = cfg!(all(target_arch = "aarch64", target_os = "macos"));
 /// The machine's disk: its immutable base and, between boots, its store.
 // Exactly one owner at a time (the worker during a boot, this machine between
 // boots) keeps boot-end loss a single client decision.
+/// Free a store whose disk a worker now owns. A written disk holds one
+/// allocation per sector, and returning a few hundred thousand of them takes
+/// tens of milliseconds that the Driver's thread would spend with every other
+/// machine waiting. No result depends on when the memory is returned, so
+/// another thread frees a store of any size worth a thread; a small one, or
+/// any when no thread can start, is freed here.
+fn discard(store: Option<Store>) {
+    const WORTH_A_THREAD: usize = 4096;
+    if let Some(store) = store.filter(|store| store.overlay_sectors() >= WORTH_A_THREAD) {
+        let _ = std::thread::Builder::new()
+            .name("pv-store-drop".into())
+            .spawn(move || drop(store));
+    }
+}
 struct Disk {
     base: DiskImage,
     /// A store over the base with empty overlays; clones share its base.
     empty: Store,
-    /// `Some` exactly when no worker owns the disk.
+    /// The disk between boots, once something here has needed it; `None`
+    /// while a worker owns the disk, and also while `handoff` stands for it.
     store: Option<Store>,
+    /// The ended boot's export and the loss that turns it into the disk
+    /// between boots, for the next boot's worker. `None` whenever that disk
+    /// came about otherwise.
+    handoff: Option<Handoff>,
+    /// What `handoff` stands for, once something here has asked for it.
+    decoded: std::sync::OnceLock<Store>,
 }
+/// What the next boot's worker needs to rebuild the stopped disk from the
+/// ended boot's export, so the client does not encode and write it again.
+struct Handoff {
+    /// The ended boot's overlays as its worker exported them, before the loss.
+    export: PathBuf,
+    loss: protocol::DiskLoss,
+}
+/// A loss with more survivors than this goes to the next worker as a newly
+/// encoded store instead: the list travels in the boot request.
+const HANDOFF_SURVIVORS: usize = 1 << 16;
 impl Disk {
     fn new(base: DiskImage) -> Self {
         let empty = match base.image() {
@@ -241,7 +325,42 @@ impl Disk {
             base,
             store: Some(empty.clone()),
             empty,
+            handoff: None,
+            decoded: Default::default(),
         }
+    }
+    /// The disk between boots, or `None` while a worker owns it. After a
+    /// boot end it is the ended boot's export less the loss, decoded here
+    /// only when something asks: the next boot's worker takes the export
+    /// itself, and a disk written to hundreds of MB is mostly never read here.
+    fn stopped(&self) -> Result<Option<&Store>, String> {
+        if let Some(store) = &self.store {
+            return Ok(Some(store));
+        }
+        let Some(Handoff { export, loss }) = &self.handoff else {
+            return Ok(None);
+        };
+        if self.decoded.get().is_none() {
+            let bytes = fs::read(export).map_err(|e| format!("PV disk export: {e}"))?;
+            let mut store = self.empty.clone();
+            store
+                .replace_overlays(&bytes)
+                .map_err(|e| format!("PV disk export overlays: {e:?}"))?;
+            let lost =
+                store.crash_keeping(|sector, _| loss.survivors.binary_search(&sector).is_ok());
+            if lost != loss.lost {
+                return Err("PV disk export differs from the ended boot's disk".into());
+            }
+            // Only this thread decodes: a set that lost a race keeps the other.
+            let _ = self.decoded.set(store);
+        }
+        Ok(self.decoded.get())
+    }
+    /// Forget the ended boot's export: a worker owns the disk again, or the
+    /// store was decoded to stand in its place.
+    fn forget_handoff(&mut self) -> Option<Store> {
+        self.handoff = None;
+        self.decoded.take()
     }
 }
 
@@ -249,7 +368,7 @@ impl Disk {
 pub struct PVMachine {
     memory_bytes: u64,
     kernel: Arc<Vec<u8>>,
-    initrd: Arc<Vec<u8>>,
+    initrd: Initrd,
     command_line: String,
     seed: u64,
     reached: u64,
@@ -289,6 +408,27 @@ pub struct PVMachine {
     /// A run [`Machine::start`] sent to the worker and [`Machine::finish`]
     /// has not received.
     in_flight: Option<InFlight>,
+    /// The worker of the next boot, loading ([`PVMachine::load_ahead`]).
+    ahead: Option<Ahead>,
+}
+/// A worker starting and loading a machine's boot images on its own thread.
+/// Dropped unjoined, it waits for the thread and the worker then exits.
+struct Ahead(Option<std::thread::JoinHandle<Result<Occupant, String>>>);
+impl Ahead {
+    /// The loaded worker, or what failed to start or load it.
+    fn join(mut self) -> Result<Occupant, String> {
+        let thread = self.0.take().expect("an Ahead is joined once");
+        thread
+            .join()
+            .unwrap_or_else(|_| Err("PV worker load thread panicked".into()))
+    }
+}
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
 }
 /// A sent run: its interval, whether the machine was held at its start, and
 /// in a timed run the times of the timed frames offered to it, ascending.
@@ -393,7 +533,7 @@ fn assemble(
     protocol::send(&mut bytes, &inputs.capture)?;
     let image_len = image.as_ref().map_or(0, |(_, length)| *length);
     let extra = (inputs.kernel.len() as u64)
-        .checked_add(inputs.initrd.len() as u64)
+        .checked_add(inputs.initrd.len())
         .and_then(|v| v.checked_add(image_len))
         .and_then(|v| v.checked_add(overlays.as_ref().map_or(0, |v| v.len()) as u64))
         .and_then(|v| v.checked_add(if overlays.is_some() { 32 } else { 24 }))
@@ -402,10 +542,10 @@ fn assemble(
     bytes
         .try_reserve_exact(extra)
         .map_err(|e| format!("PV snapshot allocation: {e}"))?;
-    for blob in [&inputs.kernel[..], &inputs.initrd[..]] {
-        bytes.extend_from_slice(&(blob.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(blob);
-    }
+    bytes.extend_from_slice(&(inputs.kernel.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&inputs.kernel);
+    bytes.extend_from_slice(&inputs.initrd.len().to_le_bytes());
+    inputs.initrd.append_to(&mut bytes)?;
     bytes.extend_from_slice(&image_len.to_le_bytes());
     if let Some((file, length)) = &mut image {
         let count = std::io::copy(&mut file.take(*length), &mut bytes)
@@ -573,7 +713,7 @@ impl PVMachine {
     fn construct_with_memory(
         executable: &Path,
         kernel: Vec<u8>,
-        initrd: Vec<u8>,
+        initrd: impl Into<Initrd>,
         command_line: String,
         disk: Option<DiskImage>,
         network: Option<[u8; 6]>,
@@ -595,7 +735,7 @@ impl PVMachine {
     fn construct_with_memory_in(
         executable: &Path,
         kernel: Vec<u8>,
-        initrd: Vec<u8>,
+        initrd: impl Into<Initrd>,
         command_line: String,
         disk: Option<DiskImage>,
         network: Option<[u8; 6]>,
@@ -621,7 +761,7 @@ impl PVMachine {
     fn unstaged(
         executable: &Path,
         kernel: impl Into<Arc<Vec<u8>>>,
-        initrd: impl Into<Arc<Vec<u8>>>,
+        initrd: impl Into<Initrd>,
         command_line: String,
         disk: Option<DiskImage>,
         network: Option<[u8; 6]>,
@@ -631,7 +771,7 @@ impl PVMachine {
         let (kernel, initrd) = (kernel.into(), initrd.into());
         boot::base_arguments(&command_line)?;
         let layout = boot::RamLayout::native(memory_bytes)?;
-        boot::layout_for(&layout, &kernel, &initrd)?;
+        boot::layout_for(&layout, &kernel, initrd.len())?;
         Ok(Self {
             memory_bytes: layout.capacity,
             kernel,
@@ -661,9 +801,11 @@ impl PVMachine {
             hit: None,
             aux: Default::default(),
             in_flight: None,
+            ahead: None,
         })
     }
-    /// Write the boot inputs every worker of this machine reads, once.
+    /// Write the boot inputs every worker of this machine reads, once. A
+    /// retained initrd file is read where it is.
     fn stage(&mut self) -> Result<(), String> {
         if self.staged {
             return Ok(());
@@ -671,8 +813,10 @@ impl PVMachine {
         let directory = self.directory.path();
         fs::write(directory.join("kernel"), &self.kernel[..])
             .map_err(|e| format!("PV kernel input: {e}"))?;
-        fs::write(directory.join("initrd"), &self.initrd[..])
-            .map_err(|e| format!("PV initrd input: {e}"))?;
+        if let Initrd::Bytes(initrd) = &self.initrd {
+            fs::write(directory.join("initrd"), &initrd[..])
+                .map_err(|e| format!("PV initrd input: {e}"))?;
+        }
         if let Some(image) = self.disk.as_ref().and_then(|disk| disk.base.image()) {
             fs::write(directory.join("disk-base"), &image[..])
                 .map_err(|e| format!("PV disk base input: {e}"))?;
@@ -683,6 +827,42 @@ impl PVMachine {
     fn boot(&mut self, seed: u64, now: u64) -> Result<(), String> {
         self.boot_restore(seed, now, None)
     }
+    /// Start the worker of this machine's next boot and have it load the
+    /// boot images (read the kernel, map the initrd, copy both into guest
+    /// RAM) on a thread of its own, so that the boot waits only for what is
+    /// left. The boot then reports a failure to start or load the worker as
+    /// it would have without this. A machine that already has a worker, or
+    /// one loading, is left as it is; dropping the machine ends the worker.
+    ///
+    /// Host work only: the worker loads what it would load at the boot, and
+    /// nothing a boot draws from its seed, time or devices.
+    pub fn load_ahead(&mut self) {
+        if self.worker.is_some() || self.ahead.is_some() || self.stage().is_err() {
+            // A staging failure is the boot's to report.
+            return;
+        }
+        let executable = self.executable.clone();
+        let directory = self.directory.clone();
+        let request = self.load_request();
+        let spawned = std::thread::Builder::new()
+            .name("seedbox-pv-load".into())
+            .spawn(move || load(&executable, &directory, request));
+        // Without a thread the boot loads as it would have.
+        self.ahead = spawned.ok().map(|thread| Ahead(Some(thread)));
+    }
+    /// What every worker of this machine loads before its boot: the staged
+    /// kernel and the initrd, in RAM of the machine's size.
+    fn load_request(&self) -> Request {
+        Request::Load {
+            memory_bytes: self.memory_bytes,
+            layout_version: boot::LAYOUT_VERSION,
+            kernel: self.directory.path().join("kernel"),
+            initrd: match &self.initrd {
+                Initrd::Bytes(_) => self.directory.path().join("initrd"),
+                Initrd::File { path, .. } => path.to_path_buf(),
+            },
+        }
+    }
     fn boot_restore(
         &mut self,
         seed: u64,
@@ -690,15 +870,29 @@ impl PVMachine {
         restore: Option<PathBuf>,
     ) -> Result<(), String> {
         self.stage()?;
-        let disk = match &self.disk {
+        let disk = match &mut self.disk {
             Some(disk) => {
-                let store = disk
-                    .store
-                    .as_ref()
-                    .ok_or("PV disk still owned by a worker")?;
-                let overlay = self.directory.path().join("disk-overlay");
-                fs::write(&overlay, store.encode_overlays())
-                    .map_err(|e| format!("PV disk overlay input: {e}"))?;
+                // After a boot end the ended worker's export is on disk
+                // already: the next worker applies the loss to it. A written
+                // disk is hundreds of MB, and encoding and writing it again
+                // held every machine for that long at each reboot.
+                let (overlay, loss) = match &disk.handoff {
+                    Some(Handoff { export, loss }) => (export.clone(), Some(loss.clone())),
+                    None => {
+                        let store = disk
+                            .store
+                            .as_ref()
+                            .ok_or("PV disk still owned by a worker")?;
+                        let overlay = self.directory.path().join("disk-overlay");
+                        let mut bytes = Vec::new();
+                        store
+                            .write_overlays(&mut bytes)
+                            .expect("a vector takes every write");
+                        fs::write(&overlay, bytes)
+                            .map_err(|e| format!("PV disk overlay input: {e}"))?;
+                        (overlay, None)
+                    }
+                };
                 Some(BootDisk {
                     sectors: disk.base.sectors(),
                     base: disk
@@ -706,6 +900,7 @@ impl PVMachine {
                         .image()
                         .map(|_| self.directory.path().join("disk-base")),
                     overlay: Some(overlay),
+                    loss,
                 })
             }
             None => None,
@@ -719,15 +914,15 @@ impl PVMachine {
         };
         let selected = self.aux.policy.as_ref().map(|p| p.setup(owner));
         let witness = self.witness_setup(owner)?;
-        let mut worker = Occupant::spawn(&self.executable, &self.directory)?;
+        // A worker loaded ahead fails, if it does, here and as it would now.
+        let mut worker = match self.ahead.take() {
+            Some(ahead) => ahead.join()?,
+            None => load(&self.executable, &self.directory, self.load_request())?,
+        };
         protocol::ready(
             worker.call(Request::Boot {
                 witness: Box::new(witness.clone()),
-                memory_bytes: self.memory_bytes,
-                layout_version: boot::LAYOUT_VERSION,
                 restore,
-                kernel: self.directory.path().join("kernel"),
-                initrd: self.directory.path().join("initrd"),
                 seed,
                 now,
                 // The boot's realtime offset derives from its seed, like
@@ -746,7 +941,8 @@ impl PVMachine {
         self.aux.active = Some(owner);
         self.seed = seed;
         if let Some(disk) = &mut self.disk {
-            disk.store = None;
+            discard(disk.forget_handoff());
+            discard(disk.store.take());
         }
         Ok(())
     }
@@ -776,7 +972,26 @@ impl PVMachine {
                 at,
             });
         }
-        let store = self.stopped_store()?;
+        let export = self.directory.path().join("disk-export");
+        let (full_state, report) = self.aux.policy.as_ref().map_or((false, false), |p| {
+            (p.settings.full_state, p.settings.boot_end_evidence)
+        });
+        // Nothing here reads the ended boot's disk unless its evidence is
+        // asked for: the loss draws on the unflushed sectors alone, and the
+        // next boot's worker takes the export. So the export stays undecoded.
+        let undecoded = native
+            && !full_state
+            && !report
+            && self
+                .disk
+                .as_ref()
+                .is_some_and(|d| d.store.is_none() && d.handoff.is_none());
+        let (store, exported) = if undecoded {
+            self.export_disk(&export)?;
+            (None, true)
+        } else {
+            self.exported_store(Some(&export))?
+        };
         if native && self.aux.faults.live() {
             // The ending boot's counts and hold progress carry to the next.
             let report = self.fault_call(protocol::FaultChange::Report)?;
@@ -787,27 +1002,41 @@ impl PVMachine {
         } else {
             EvidenceDisposition::Crashed
         };
-        let capture = if native
-            && self
-                .aux
-                .policy
-                .as_ref()
-                .is_some_and(|p| p.settings.full_state)
-        {
+        let capture = if native && full_state {
             Some(self.capture_evidence(boot, disposition, store.as_ref())?)
         } else {
             None
         };
-        let report = self
-            .aux
-            .policy
-            .as_ref()
-            .is_some_and(|p| p.settings.boot_end_evidence);
         let mut lost = 0;
         let mut surviving = None;
-        if let Some(store) = store {
-            let (next, n) = evidence::lose(&store, self.aux.policy.as_ref(), boot)?;
+        if undecoded {
+            let disk = self.disk.as_mut().expect("export has disk");
+            let unflushed = fs::File::open(&export)
+                .and_then(|mut file| disk.empty.unflushed_layer(&mut file))
+                .map_err(|e| format!("PV disk export: {e}"))?;
+            let (_, n, survivors) = evidence::lose(&unflushed, self.aux.policy.as_ref(), boot)?;
             lost = n;
+            let decode = survivors.len() > HANDOFF_SURVIVORS;
+            discard(disk.forget_handoff());
+            disk.handoff = Some(Handoff {
+                export,
+                loss: protocol::DiskLoss { survivors, lost },
+            });
+            if decode {
+                // Too many survivors to send: the next boot gets the store
+                // encoded anew, as after any other boot end.
+                disk.stopped()?;
+                disk.store = disk.forget_handoff();
+            }
+        } else if let Some(store) = store {
+            let (next, n, survivors) = evidence::lose(&store, self.aux.policy.as_ref(), boot)?;
+            lost = n;
+            let handoff = (exported && survivors.len() <= HANDOFF_SURVIVORS).then_some(Handoff {
+                export,
+                loss: protocol::DiskLoss { survivors, lost },
+            });
+            // The store before the loss is as large as the disk written so far.
+            discard(Some(store));
             if report {
                 surviving = Some(evidence::disk_digest(
                     &next,
@@ -817,7 +1046,10 @@ impl PVMachine {
                         .is_some_and(|p| p.settings.torn_writes),
                 )?);
             }
-            self.disk.as_mut().expect("store has disk").store = Some(next);
+            let disk = self.disk.as_mut().expect("store has disk");
+            discard(disk.forget_handoff());
+            disk.store = Some(next);
+            disk.handoff = handoff;
         }
         if let Some(worker) = self.worker.take() {
             worker.leave()?;
@@ -1194,9 +1426,9 @@ impl PVMachine {
             )?))
         } else {
             // Between boots the machine owns its disk's store.
-            let overlays = match &self.disk {
+            let overlays = match &mut self.disk {
                 Some(disk) => {
-                    let store = disk.store.as_ref().ok_or("PV disk has no owner")?;
+                    let store = disk.stopped()?.ok_or("PV disk has no owner")?;
                     Some(store.encode_overlays())
                 }
                 None => None,
@@ -1257,7 +1489,7 @@ impl PVMachine {
     /// The durable disk between boots; `None` while a worker owns it.
     #[cfg(test)]
     fn disk_store(&self) -> Option<&Store> {
-        self.disk.as_ref()?.store.as_ref()
+        self.disk.as_ref()?.stopped().expect("stopped disk")
     }
     /// Reconstruct a stopped machine from an independently owned capture.
     /// The explicit executable must implement this worker protocol on a supported
@@ -1445,6 +1677,16 @@ impl PVMachine {
 /// Validate the effective path, not just the supplied spelling: an ASCII relative
 /// root or TMPDIR can resolve beneath a non-UTF-8 working directory. No cwd/env
 /// mutation or lossy substitution is allowed in this host authority.
+/// Start a worker in `directory` (a machine's scratch) and have it load the
+/// boot images `request` ([`Request::Load`]) names, ready for its boot.
+fn load(executable: &Path, directory: &Arc<TempDir>, request: Request) -> Result<Occupant, String> {
+    let mut worker = Occupant::spawn(executable, directory)?;
+    match worker.call(request)? {
+        Response::Loaded => Ok(worker),
+        _ => Err("PV worker returned unexpected load response".into()),
+    }
+}
+
 fn scratch_directory(root: Option<&Path>) -> Result<TempDir, String> {
     let requested = root
         .map(Path::to_owned)
