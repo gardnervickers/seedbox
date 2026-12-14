@@ -1,10 +1,15 @@
-//! Private `SBXSTOR1` encoding of a store's two overlays, never its base.
+//! Private `SBXSTOR2` encoding of a store's two overlays, never its base.
 //!
-//! Layout, little-endian: the magic `SBXSTOR1`; capacity in sectors (u64);
-//! then the durable layer and the unflushed layer, each a count (u64) followed
-//! by that many entries of sector index (u64) and 512 data bytes, in strictly
-//! increasing sector order. The base stays with its owner: whole-machine
-//! snapshots retain it next to this encoding, which alone is incomplete.
+//! Layout, little-endian: the magic `SBXSTOR2`; capacity in sectors (u64);
+//! then the durable layer and the unflushed layer. Each layer is its sector
+//! count (u64), how many of those sectors are all zero (u64), the zero
+//! sectors' indices (u64 each), then the other sectors' entries of sector
+//! index (u64) and 512 data bytes. Each list is in strictly increasing sector
+//! order and the two share no sector. An all-zero sector is its index alone:
+//! a disk a guest preallocated is nearly all zero sectors, and a machine's
+//! disk passes between boots, snapshots and captures in this form. The base
+//! stays with its owner: whole-machine snapshots retain it next to this
+//! encoding, which alone is incomplete.
 //!
 //! Decoding validates everything before replacing either overlay. Counts are
 //! bounded by the remaining input and the capacity before any allocation;
@@ -16,10 +21,11 @@
 // base; a private versioned encoding with exact validation is the narrowest.
 
 use super::{Sector, Store, SECTOR};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
-const MAGIC: &[u8; 8] = b"SBXSTOR1";
+const MAGIC: &[u8; 8] = b"SBXSTOR2";
 const ENTRY: usize = 8 + SECTOR;
+static ZEROS: [u8; SECTOR] = [0; SECTOR];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodecError {
@@ -32,12 +38,16 @@ pub enum CodecError {
     Trailing,
 }
 
-/// The longest valid encoding for `capacity` sectors: both layers full.
+/// The length of an encoding with both layers empty, the shortest valid one.
+pub const ENCODED_EMPTY: usize = 48;
+
+/// The longest valid encoding for `capacity` sectors: both layers full of
+/// nonzero sectors.
 pub fn encoded_limit(capacity: u64) -> u128 {
-    32 + 2 * u128::from(capacity) * ENTRY as u128
+    ENCODED_EMPTY as u128 + 2 * u128::from(capacity) * ENTRY as u128
 }
 
-/// Validate one complete `SBXSTOR1` encoding without allocating or changing data.
+/// Validate one complete `SBXSTOR2` encoding without allocating or changing data.
 ///
 /// Uses the same framing, count, sector-order/range and trailing-byte checks as
 /// [`Store::replace_overlays`], with identical errors for the same capacity.
@@ -59,27 +69,96 @@ pub fn validate_overlays(bytes: &[u8], capacity: u64) -> Result<(), CodecError> 
 impl Store {
     /// Encode both overlays; this never flushes or changes the store.
     pub fn encode_overlays(&self) -> Vec<u8> {
-        let entries = self.durable.len() + self.unflushed.len();
-        let mut bytes = Vec::with_capacity(32 + entries * ENTRY);
-        bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&self.capacity.to_le_bytes());
+        let mut bytes = Vec::new();
+        self.write_overlays(&mut bytes)
+            .expect("a vector takes every write");
+        bytes
+    }
+
+    /// Write the encoding [`Store::encode_overlays`] returns. A written disk
+    /// encodes to hundreds of MB; a buffered file takes them without the
+    /// whole encoding in memory first.
+    pub fn write_overlays(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        out.write_all(MAGIC)?;
+        out.write_all(&self.capacity.to_le_bytes())?;
         for layer in [&self.durable, &self.unflushed] {
-            bytes.extend_from_slice(&(layer.len() as u64).to_le_bytes());
+            let zeros = layer.values().filter(|data| zero(data)).count();
+            out.write_all(&(layer.len() as u64).to_le_bytes())?;
+            out.write_all(&(zeros as u64).to_le_bytes())?;
             for (sector, data) in layer {
-                bytes.extend_from_slice(&sector.to_le_bytes());
-                bytes.extend_from_slice(&data[..]);
+                if zero(data) {
+                    out.write_all(&sector.to_le_bytes())?;
+                }
+            }
+            for (sector, data) in layer {
+                if !zero(data) {
+                    out.write_all(&sector.to_le_bytes())?;
+                    out.write_all(&data[..])?;
+                }
             }
         }
-        bytes
+        Ok(())
+    }
+
+    /// A copy of this store whose overlays are the unflushed layer of the
+    /// encoding in `file` and nothing else: what a boot-end loss draws on
+    /// ([`Store::crash_survivors`]). The durable entries are skipped unread,
+    /// so a disk of hundreds of MB costs its unflushed sectors only; whoever
+    /// decodes the whole encoding validates the rest.
+    pub fn unflushed_layer(
+        &self,
+        file: &mut (impl std::io::Read + std::io::Seek),
+    ) -> std::io::Result<Self> {
+        let invalid = |error: CodecError| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{error:?}"))
+        };
+        let mut head = [0; 24];
+        file.read_exact(&mut head)?;
+        let word = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("a word"));
+        if &head[..8] != MAGIC {
+            return Err(invalid(CodecError::Magic));
+        }
+        if word(8) != self.capacity {
+            return Err(invalid(CodecError::Capacity));
+        }
+        let durable = word(16);
+        if durable > self.capacity {
+            return Err(invalid(CodecError::Count));
+        }
+        // The durable layer's bytes: its zero sectors' indices and then the
+        // entries of the others.
+        let mut zeros = [0; 8];
+        file.read_exact(&mut zeros)?;
+        let zeros = u64::from_le_bytes(zeros);
+        if zeros > durable {
+            return Err(invalid(CodecError::Count));
+        }
+        let skip = u128::from(zeros) * 8 + u128::from(durable - zeros) * ENTRY as u128;
+        let skip = i64::try_from(skip).map_err(|_| invalid(CodecError::Count))?;
+        file.seek(std::io::SeekFrom::Current(skip))?;
+        // The unflushed layer, re-framed as an encoding with no durable one.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&head[..8]);
+        bytes.extend_from_slice(&self.capacity.to_le_bytes());
+        bytes.extend_from_slice(&[0; 16]);
+        file.read_to_end(&mut bytes)?;
+        let mut store = self.clone();
+        store.replace_overlays(&bytes).map_err(invalid)?;
+        Ok(store)
     }
 
     /// Replace both overlays with a validated encoding for this capacity.
     pub fn replace_overlays(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
-        let mut layers: [BTreeMap<u64, Sector>; 2] = [BTreeMap::new(), BTreeMap::new()];
+        // `walk` admits a layer only in strictly increasing sector order, so
+        // each map is built in bulk from its validated entries. A machine
+        // with a large written disk decodes every sector at each boot and
+        // boot end; one tree insertion per sector was most of that time.
+        // Nothing is replaced unless the whole encoding is valid.
+        let mut layers: [Vec<(u64, Sector)>; 2] = [Vec::new(), Vec::new()];
         walk(bytes, self.capacity, |layer, sector, data| {
-            layers[layer].insert(sector, Arc::new(*data));
+            layers[layer].push((sector, super::shared(data)));
         })?;
-        let [durable, unflushed] = layers;
+        let [durable, unflushed] = layers.map(BTreeMap::from_iter);
         (self.durable, self.unflushed) = (durable, unflushed);
         Ok(())
     }
@@ -126,18 +205,25 @@ impl<'a> Input<'a> {
         ))
     }
 
+    /// One layer: its zero sectors and its other sectors, visited together
+    /// in strictly increasing sector order.
     fn layer(
         &mut self,
         capacity: u64,
         mut visit: impl FnMut(u64, &'a [u8; SECTOR]),
     ) -> Result<(), CodecError> {
         let count = self.word()?;
-        if count > capacity || count > (self.0.len() / ENTRY) as u64 {
+        let zeros = self.word()?;
+        if count > capacity
+            || zeros > count
+            || u128::from(zeros) * 8 + u128::from(count - zeros) * ENTRY as u128
+                > self.0.len() as u128
+        {
             return Err(CodecError::Count);
         }
+        let mut zero = Input(self.take(zeros as usize * 8)?);
         let mut previous = None;
-        for _ in 0..count {
-            let sector = self.word()?;
+        let mut admit = |sector: u64| {
             if sector >= capacity {
                 return Err(CodecError::Range);
             }
@@ -145,11 +231,43 @@ impl<'a> Input<'a> {
                 return Err(CodecError::Order);
             }
             previous = Some(sector);
+            Ok(())
+        };
+        let mut next_zero = match zero.0.is_empty() {
+            true => None,
+            false => Some(zero.word()?),
+        };
+        for _ in 0..count - zeros {
+            let sector = self.word()?;
+            // The zero sectors before this one; one equal to it is a
+            // duplicate, which the order check refuses.
+            while let Some(index) = next_zero.filter(|&index| index <= sector) {
+                admit(index)?;
+                visit(index, &ZEROS);
+                next_zero = match zero.0.is_empty() {
+                    true => None,
+                    false => Some(zero.word()?),
+                };
+            }
+            admit(sector)?;
             let data: &[u8; SECTOR] = self.take(SECTOR)?.try_into().expect("one sector");
             visit(sector, data);
         }
+        while let Some(index) = next_zero {
+            admit(index)?;
+            visit(index, &ZEROS);
+            next_zero = match zero.0.is_empty() {
+                true => None,
+                false => Some(zero.word()?),
+            };
+        }
         Ok(())
     }
+}
+
+/// Whether a sector is all zero: the shared zero allocation, or equal to it.
+fn zero(data: &Sector) -> bool {
+    super::shared_zero(data) || data[..] == ZEROS
 }
 
 #[cfg(test)]

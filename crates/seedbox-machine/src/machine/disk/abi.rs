@@ -13,7 +13,7 @@
 //! buffers, so overlapping guest iovecs never form aliasing Rust references.
 
 // QEMU calls the one shared request and overlay
-// policy without duplicating it in C; a handle, iovec streams and SBXSTOR1
+// policy without duplicating it in C; a handle, iovec streams and SBXSTOR2
 // bytes are the narrowest boundary that keeps execution sector-bounded.
 
 use super::{
@@ -127,7 +127,7 @@ pub unsafe extern "C" fn seedbox_disk_execute(
     }
 }
 
-/// Encode both overlays (SBXSTOR1) into a new buffer for
+/// Encode both overlays (SBXSTOR2) into a new buffer for
 /// [`seedbox_disk_bytes_free`]. This never flushes or changes the store.
 ///
 /// # Safety
@@ -158,7 +158,7 @@ pub unsafe extern "C" fn seedbox_disk_bytes_free(bytes: *mut u8, len: usize) {
     }
 }
 
-/// Replace both overlays from SBXSTOR1 bytes of the same capacity. On
+/// Replace both overlays from SBXSTOR2 bytes of the same capacity. On
 /// `false` the store is unchanged.
 ///
 /// # Safety
@@ -185,7 +185,7 @@ pub unsafe extern "C" fn seedbox_disk_replace_overlays(
 pub type SeedboxRead =
     unsafe extern "C" fn(context: *mut c_void, buffer: *mut u8, length: usize) -> usize;
 
-/// Replace both overlays from a `length`-byte SBXSTOR1 stream pulled through
+/// Replace both overlays from a `length`-byte SBXSTOR2 stream pulled through
 /// `read` in bounded chunks, so a large stream needs no caller-side buffer and
 /// memory grows only with bytes actually read. A length beyond any valid
 /// encoding for this capacity, or beyond `isize::MAX`, is rejected before

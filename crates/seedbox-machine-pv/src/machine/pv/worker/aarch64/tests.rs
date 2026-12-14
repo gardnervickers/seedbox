@@ -1,5 +1,7 @@
 use super::super::{
-    memory::GRANULE, State, Stop, BOUND, EVENT_MMIO, IRQ_DEFERRED, LAST, NOW, SYSCALL_COST,
+    memory::GRANULE, State, Stop, BOUND, EVENT_MMIO, HOST_BOUND, HOST_WAKE, IRQ_DEFERRED, LAST,
+    NOW, SYSCALL_COST, TIMER_DEADLINE, TIMER_ENABLE, TRANSMIT_LOG_CAPACITY, TRANSMIT_LOG_COUNT,
+    TRANSMIT_LOG_ENTRIES, TRANSMIT_LOG_ENTRY, WAKE,
 };
 use super::*;
 use std::{
@@ -10,15 +12,152 @@ struct Scripted {
     core: [u64; 34],
     system: BTreeMap<u16, u64>,
     exits: VecDeque<Exit>,
+    /// What the guest does once `exits` is empty, between its exits.
+    program: VecDeque<Step>,
+    /// The size of the NIC transmit queue the program sends on.
+    transmit: u16,
+    ram: Rc<Memory>,
+    page: Rc<Memory>,
     entries: usize,
     irqs: Vec<(u32, bool)>,
 }
+/// One step of a scripted guest's program.
+#[derive(Clone, Debug)]
+enum Step {
+    /// Read the clock at this time, as `seedbox_read` does: past the
+    /// published bound it yields, and reads again when next entered.
+    Clock(u64),
+    /// Make one frame with this tag available on the NIC's transmit queue
+    /// ([`transmitting`]) and notify the queue: log the notify, as the guest
+    /// kernel does, if nothing would interrupt or stop the guest there and
+    /// the log has room, or else trap.
+    Send(u8),
+    /// Ask for transmit interrupts, or suppress them.
+    Interrupts(bool),
+    /// Charge up to this time, as `seedbox_charge` does: up to the published
+    /// bound, then yield there, and charge on when next entered.
+    Charge(u64),
+    /// Mask interrupts, or unmask them.
+    Mask(bool),
+    /// Arm the timer at this deadline as the guest kernel's clockevent does
+    /// (`__efistub_seedbox_next_event`): in the page if the host enables it,
+    /// interrupts are masked and none waits, or else by a trapped write.
+    Arm(u64),
+    /// Exit so.
+    Exit(Exit),
+}
+impl Scripted {
+    /// The next exit of the guest's program, having done what comes before it.
+    fn run_program(&mut self) -> Result<Exit> {
+        while let Some(step) = self.program.pop_front() {
+            match step {
+                Step::Clock(time) => {
+                    if time > self.page.word(BOUND) {
+                        self.program.push_front(step);
+                        return Ok(clock_yield());
+                    }
+                    self.page.set_word(LAST, time.max(self.page.word(LAST)));
+                }
+                Step::Send(tag) => {
+                    offer_frame(&self.ram, self.transmit, tag);
+                    if !self.log_transmit() {
+                        return Ok(transmit_notify());
+                    }
+                }
+                Step::Interrupts(on) => {
+                    let flags = RINGS[1][1];
+                    let value = if on { 0 } else { 1u16 };
+                    unsafe {
+                        self.ram.modify(|ram| {
+                            ram[flags..flags + 2].copy_from_slice(&value.to_le_bytes())
+                        })
+                    };
+                }
+                Step::Charge(time) => {
+                    let (last, bound) = (self.page.word(LAST), self.page.word(BOUND));
+                    if last < time {
+                        self.page.set_word(LAST, time.min(bound.max(last)));
+                        if time > bound {
+                            self.program.push_front(step);
+                            return Ok(clock_yield());
+                        }
+                    }
+                }
+                Step::Mask(on) => {
+                    let pstate = &mut self.core[PSTATE as usize];
+                    *pstate = if on {
+                        *pstate | PSTATE_I
+                    } else {
+                        *pstate & !PSTATE_I
+                    };
+                }
+                Step::Arm(deadline) => {
+                    if !self.arm_in_page(deadline) {
+                        return Ok(arm(deadline));
+                    }
+                }
+                Step::Exit(exit) => return Ok(exit),
+            }
+        }
+        Err("unexpected scripted entry".into())
+    }
+}
+impl Scripted {
+    /// The guest kernel's transmit notify (`__efistub_seedbox_vm_notify` and
+    /// `__efistub_seedbox_log_transmit`): log it if transmit interrupts are
+    /// suppressed, fewer than 64 chains are outstanding, the clock is before
+    /// the bound, no interrupt waits and the log has room.
+    fn log_transmit(&self) -> bool {
+        let ram = unsafe { self.ram.bytes() };
+        let word = |at: usize| u16::from_le_bytes([ram[at], ram[at + 1]]);
+        let [_, available, used] = RINGS[1];
+        let page = &self.page;
+        let count = page.word(TRANSMIT_LOG_COUNT);
+        let avail = word(available + 2);
+        if word(available) & 1 == 0
+            || avail.wrapping_sub(word(used + 2)) >= 64
+            || page.word(LAST) >= page.word(BOUND)
+            || page.word(IRQ_DEFERRED) != 0
+            || count >= page.word(TRANSMIT_LOG_CAPACITY)
+        {
+            return false;
+        }
+        let at = TRANSMIT_LOG_ENTRIES + count as usize * TRANSMIT_LOG_ENTRY;
+        page.set_word(at, page.word(LAST));
+        page.set_word(at + 8, avail.into());
+        page.set_word(TRANSMIT_LOG_COUNT, count + 1);
+        true
+    }
+}
+impl Scripted {
+    /// The guest kernel's page arm (`__efistub_seedbox_next_event`): with the
+    /// host's enable, interrupts masked and none waiting, store the deadline
+    /// and make it the guest's own limit, the earlier of it and the host's
+    /// bound and wake without it.
+    fn arm_in_page(&self, deadline: u64) -> bool {
+        let page = &self.page;
+        if page.word(TIMER_ENABLE) == 0
+            || self.core[PSTATE as usize] & PSTATE_I == 0
+            || page.word(IRQ_DEFERRED) != 0
+        {
+            return false;
+        }
+        page.set_word(TIMER_DEADLINE, deadline);
+        page.set_word(BOUND, page.word(HOST_BOUND).min(deadline));
+        page.set_word(WAKE, page.word(HOST_WAKE).min(deadline));
+        true
+    }
+}
 impl Backend for Scripted {
-    fn create(_: Rc<Memory>, _: Rc<Memory>) -> Result<Self> {
+    fn create(ram: Rc<Memory>, page: Rc<Memory>) -> Result<Self> {
         Ok(Self {
             core: [0; 34],
             system: BTreeMap::new(),
             exits: VecDeque::new(),
+            program: VecDeque::new(),
+            transmit: 0,
+            ram,
+            page,
             entries: 0,
             irqs: Vec::new(),
         })
@@ -39,9 +178,10 @@ impl Backend for Scripted {
     }
     fn enter(&mut self) -> Result<Exit> {
         self.entries += 1;
-        self.exits
-            .pop_front()
-            .ok_or("unexpected scripted entry".into())
+        match self.exits.pop_front() {
+            Some(exit) => Ok(exit),
+            None => self.run_program(),
+        }
     }
     fn complete(&mut self, _: Option<u64>) -> Result<()> {
         Ok(())
@@ -60,8 +200,9 @@ impl Backend for Scripted {
             &(&self.core[..], &self.system),
         )?])
     }
-    // Retained snapshots keep no native state of the script; guest writes are
-    // never scripted, so there is nothing to track, collect or reset.
+    // Retained snapshots keep no native state of the script, and no test
+    // snapshots a machine whose program writes guest RAM, so there is
+    // nothing to track, collect or reset.
     fn capture(&self) -> Result<Architecture> {
         Ok(Architecture {
             core: Vec::new(),
@@ -180,7 +321,7 @@ fn a_yield_only_for_the_runs_bound_leaves_no_trace() {
     for wake in [None, Some(30)] {
         let start = |vm: &mut Machine<Scripted>| {
             vm.state.ready = true;
-            vm.state.deadline = wake;
+            vm.set_deadline(wake);
             // The guest has read up to the bound, 10, and reads past it.
             vm.page.set_word(LAST, 10);
         };
@@ -218,7 +359,7 @@ fn a_yield_only_for_the_runs_bound_leaves_no_trace() {
 fn a_guest_idle_at_the_runs_bound_blocks_there() {
     let start = |vm: &mut Machine<Scripted>| {
         vm.state.ready = true;
-        vm.state.deadline = Some(30);
+        vm.set_deadline(Some(30));
         // The guest has read up to 5 and goes idle there.
         vm.page.set_word(LAST, 5);
         vm.native.exits.push_back(idle());
@@ -260,7 +401,7 @@ fn a_yield_for_the_wake_or_an_interrupt_is_recorded_without_the_bound() {
     // For the wake at 30, which is also the run's bound.
     let mut vm = machine();
     vm.state.ready = true;
-    vm.state.deadline = Some(30);
+    vm.set_deadline(Some(30));
     vm.page.set_word(LAST, 30);
     vm.native.exits.push_back(clock_yield());
     assert_eq!(
@@ -271,27 +412,22 @@ fn a_yield_for_the_wake_or_an_interrupt_is_recorded_without_the_bound() {
     assert_eq!(vm.state.witness, yielded(30));
     assert!(vm.state.timer);
     // To take a deferred timer interrupt, with interrupts unmasked, before
-    // the bound; the guest then acknowledges it and goes idle.
+    // the bound: it is pulsed there, and the guest's next exit, idle,
+    // acknowledges it (its handler writes nothing).
     let mut vm = machine();
     vm.state.ready = true;
     vm.state.timer = true;
     vm.state.devices.deferred.insert(TIMER);
     vm.native.core[33] = 0;
-    let acknowledge = Exit::Mmio {
-        address: EVENT_MMIO + 8,
-        width: 8,
-        write: true,
-        value: 1,
-    };
-    vm.native.exits.extend([clock_yield(), acknowledge, idle()]);
+    vm.native.exits.extend([clock_yield(), idle()]);
     assert_eq!(
         vm.run(0, 10, 1000, false, &[], Vec::new(), &[]).unwrap(),
         Stop::Blocked(None)
     );
-    assert_eq!(vm.page.word(EXCLUSIVE_EPOCH), 3);
+    assert_eq!(vm.native.irqs, [(TIMER, true), (TIMER, false)]);
+    assert!(!vm.state.timer);
+    assert_eq!(vm.page.word(EXCLUSIVE_EPOCH), 2);
     let h = chain::record(&yielded(0), b'I', 0, 0, TIMER.into(), 0);
-    let h = chain::record(&h, b'w', 8, 0, EVENT_MMIO + 8, 1);
-    let h = chain::record(&h, b'j', 0, 0, TIMER.into(), 0);
     assert_eq!(
         vm.state.witness,
         chain::record(&h, b'w', 8, 0, EVENT_MMIO + 16, 0)
@@ -419,7 +555,7 @@ fn a_yield_for_a_due_disk_request_takes_its_interrupt_then_whatever_the_horizon(
         .unwrap();
         due = submit_delayed_write(&mut vm, 100);
         vm.state.ready = true;
-        vm.state.deadline = Some(150);
+        vm.set_deadline(Some(150));
         // Interrupts unmasked; the guest has read up to its bound, the
         // request's completion, and yields there.
         vm.native.core[33] = 0;
@@ -439,7 +575,7 @@ fn zero_budget_adoption_coalesces_due_timer_without_guest_entry() {
     let mut vm = machine();
     vm.state.ready = true;
     vm.state.idle = true;
-    vm.state.deadline = Some(5);
+    vm.set_deadline(Some(5));
     assert!(matches!(
         vm.run(20, 20, 1000, false, &[], Vec::new(), &[]).unwrap(),
         Stop::Horizon
@@ -485,7 +621,7 @@ fn zero_budget_republishes_next_price_without_guest_entry_or_progress() {
     assert_eq!(vm.native.entries, 0);
     assert_eq!(vm.state.now, 0);
     vm.state.idle = true;
-    vm.state.deadline = Some(500);
+    vm.set_deadline(Some(500));
     assert!(matches!(
         vm.run(100, 100, 1_000_000, false, &[], Vec::new(), &[])
             .unwrap(),
@@ -649,7 +785,7 @@ fn each_component_mutation_changes_exactly_its_comparison_fields() {
         (
             "timer delivery",
             |vm| {
-                vm.state.deadline = Some(vm.state.now);
+                vm.set_deadline(Some(vm.state.now));
                 vm.interrupts().unwrap();
             },
             &["clock", "devices", "state"],
@@ -806,7 +942,7 @@ fn a_timed_run_makes_the_runs_one_run_per_input_would() {
     for busy in [false, true] {
         let make = || {
             let mut vm = networked();
-            vm.state.deadline = Some(30);
+            vm.set_deadline(Some(30));
             if busy {
                 vm.page.set_word(LAST, 15);
                 vm.native
@@ -836,7 +972,7 @@ fn a_timed_run_leaves_the_frames_it_does_not_reach() {
     // Idle with a timer at 15, which wakes it after the first frame; it
     // powers off there, before the second.
     let mut vm = networked();
-    vm.state.deadline = Some(15);
+    vm.set_deadline(Some(15));
     vm.native.core[0] = 0x8400_0008;
     vm.native.exits.extend([idle(), Exit::Call]);
     let frame = vec![0xff; 60];
@@ -902,10 +1038,16 @@ const RINGS: [[usize; 3]; 2] = [
     [0x100_3000, 0x100_4000, 0x100_5000],
 ];
 const BUFFERS: usize = 0x101_0000;
+/// Where [`offer_frame`] puts each transmit descriptor's frame.
+const TRANSMIT_BUFFERS: usize = 0x102_0000;
 /// A networked guest that negotiated its NIC as Linux does and posted four
 /// receive buffers, with interrupts unmasked: each frame delivered fills one
 /// and sets the NIC's used-ring status.
 fn receiving() -> Machine<Scripted> {
+    negotiated(4)
+}
+/// [`receiving`], with a transmit queue of `transmit` descriptors.
+fn negotiated(transmit: u16) -> Machine<Scripted> {
     use super::super::boot::RAM_BASE;
     use super::super::virtio::*;
     let mut vm = networked();
@@ -918,7 +1060,8 @@ fn receiving() -> Machine<Scripted> {
     ]);
     registers.extend([(DRIVER_FEATURES, 1), (STATUS, 3 | STATUS_FEATURES_OK)]);
     for (queue, rings) in RINGS.iter().enumerate() {
-        registers.extend([(QUEUE_SEL, queue as u32), (QUEUE_NUM, 4)]);
+        let size = if queue == 0 { 4 } else { transmit.into() };
+        registers.extend([(QUEUE_SEL, queue as u32), (QUEUE_NUM, size)]);
         for (&ring, (low, high)) in rings.iter().zip([
             (QUEUE_DESC_LOW, QUEUE_DESC_HIGH),
             (QUEUE_AVAIL_LOW, QUEUE_AVAIL_HIGH),
@@ -948,7 +1091,41 @@ fn receiving() -> Machine<Scripted> {
             ram[available + 2..available + 4].copy_from_slice(&4u16.to_le_bytes());
         })
     };
+    vm.native.transmit = transmit;
     vm
+}
+/// Make one frame tagged `tag` available on a transmit queue of `size`
+/// descriptors, as the guest driver does: one descriptor per frame, in slot
+/// order, holding the virtio-net header and the frame.
+fn offer_frame(ram: &Memory, size: u16, tag: u8) {
+    use super::super::boot::RAM_BASE;
+    unsafe {
+        ram.modify(|ram| {
+            let [descriptors, available, _] = RINGS[1];
+            let index = u16::from_le_bytes([ram[available + 2], ram[available + 3]]);
+            let slot = index % size;
+            let buffer = TRANSMIT_BUFFERS + 128 * slot as usize;
+            let mut packet = vec![0; 12];
+            packet.extend(broadcast(tag));
+            ram[buffer..buffer + packet.len()].copy_from_slice(&packet);
+            let at = descriptors + 16 * slot as usize;
+            ram[at..at + 8].copy_from_slice(&(RAM_BASE + buffer as u64).to_le_bytes());
+            ram[at + 8..at + 12].copy_from_slice(&(packet.len() as u32).to_le_bytes());
+            ram[at + 12..at + 16].fill(0);
+            let entry = available + 4 + 2 * slot as usize;
+            ram[entry..entry + 2].copy_from_slice(&slot.to_le_bytes());
+            ram[available + 2..available + 4].copy_from_slice(&index.wrapping_add(1).to_le_bytes());
+        })
+    }
+}
+/// The guest's notify of the NIC's transmit queue.
+fn transmit_notify() -> Exit {
+    Exit::Mmio {
+        address: super::super::NET_MMIO + super::super::virtio::QUEUE_NOTIFY,
+        width: 4,
+        write: true,
+        value: 1,
+    }
 }
 fn broadcast(tag: u8) -> Vec<u8> {
     let mut frame = vec![0xff; 6];
@@ -1086,7 +1263,7 @@ fn a_pulse_and_the_timer_are_admitted_one_per_rendezvous() {
     let timer = [(TIMER, true), (TIMER, false)];
     // The timer first: it is due when the frame arrives.
     let mut vm = receiving();
-    vm.state.deadline = Some(5);
+    vm.set_deadline(Some(5));
     vm.native
         .exits
         .extend([acknowledge(), uart_flags(), idle()]);
@@ -1100,7 +1277,7 @@ fn a_pulse_and_the_timer_are_admitted_one_per_rendezvous() {
     let mut vm = receiving();
     vm.run(3, 3, 1000, false, &[], vec![broadcast(1)], &[])
         .unwrap();
-    vm.state.deadline = Some(5);
+    vm.set_deadline(Some(5));
     vm.native
         .exits
         .extend([uart_flags(), acknowledge(), idle()]);
@@ -1160,4 +1337,513 @@ fn a_snapshot_between_a_pulse_and_the_next_exit_keeps_the_pulse() {
     vm.rewind(version, true).unwrap();
     assert!(nic_status(&vm));
     assert_eq!(go_on(&mut vm), straight);
+}
+
+/// A guest that has negotiated a transmit queue of 128 descriptors and will
+/// run `program`, with transmit interrupts on or suppressed and a transmit
+/// log of `log` entries (zero: it traps every notify).
+fn transmitting(program: &[Step], interrupts: bool, log: u64) -> Machine<Scripted> {
+    use super::super::virtio::AVAILABLE_NO_INTERRUPT;
+    let mut vm = negotiated(128);
+    if !interrupts {
+        let flags = RINGS[1][1];
+        unsafe {
+            vm.ram.modify(|ram| {
+                ram[flags..flags + 2].copy_from_slice(&AVAILABLE_NO_INTERRUPT.to_le_bytes())
+            })
+        };
+    }
+    vm.page.set_word(TRANSMIT_LOG_CAPACITY, log);
+    vm.native.program = program.iter().cloned().collect();
+    vm
+}
+/// The frames a machine has transmitted, as (time, tag), and the transmit
+/// chains in its used ring.
+fn transmitted(vm: &Machine<Scripted>) -> (Vec<(u64, u8)>, u16) {
+    use seedbox_machine::pv::transport::GuestWrite;
+    let frames = vm
+        .state
+        .writes
+        .iter()
+        .filter_map(|write| match write {
+            GuestWrite::Frame(frame) => Some((frame.time, frame.bytes[14])),
+            _ => None,
+        })
+        .collect();
+    let used = RINGS[1][2];
+    let ram = unsafe { vm.ram.bytes() };
+    (frames, u16::from_le_bytes([ram[used + 2], ram[used + 3]]))
+}
+/// What a stopped machine shows, entries left out: a run that ends at a
+/// bound yield enters the guest once more, and a logged notify once less.
+fn shown(vm: &Machine<Scripted>) -> (String, [u64; 4], Vec<(u32, bool)>) {
+    let (state, page, _) = look(vm);
+    (state, page, vm.native.irqs.clone())
+}
+/// Run from time 0 to `end`, with the run ending at each of `stops` first.
+/// Returns the last run's stop.
+fn run_stopping(vm: &mut Machine<Scripted>, stops: &[u64], end: u64) -> Stop {
+    let mut now = 0;
+    for &stop in stops.iter().chain([&end]) {
+        let result = vm
+            .run(now, stop, 1000, false, &[], Vec::new(), &[])
+            .unwrap();
+        if result != Stop::Horizon || stop == end {
+            return result;
+        }
+        now = stop;
+    }
+    unreachable!()
+}
+fn flag_read() -> Step {
+    Step::Exit(Exit::Mmio {
+        address: UART_MMIO + 0x18,
+        width: 4,
+        write: false,
+        value: 0,
+    })
+}
+fn go_idle() -> Step {
+    Step::Exit(idle())
+}
+/// The guest sends between clock reads and other exits; its timer, due at
+/// 13, interrupts it at a send.
+fn sends() -> Vec<Step> {
+    use Step::*;
+    vec![
+        Clock(3),
+        Send(1),
+        Clock(5),
+        Send(2),
+        Send(3),
+        Clock(9),
+        flag_read(),
+        Clock(12),
+        Send(4),
+        Clock(13),
+        Send(5),
+        Exit(acknowledge()),
+        Clock(15),
+        Send(6),
+        Interrupts(true),
+        Clock(17),
+        Send(7),
+        Interrupts(false),
+        Send(8),
+        Clock(19),
+        go_idle(),
+    ]
+}
+/// The guest sends 70 frames between two clock reads, with no other exit.
+fn burst() -> Vec<Step> {
+    let mut program = vec![Step::Clock(2)];
+    program.extend((1..=70).map(Step::Send));
+    program.extend([Step::Clock(4), flag_read(), Step::Clock(6), go_idle()]);
+    program
+}
+
+/// C3 for transmission, with the guest's transmit log. Wherever runs end,
+/// before, at or after any exit, clock read or send, and whether the guest
+/// logs its notifies, its log fills up, or it traps every one, the frames
+/// carry the same times, their chains reach the used ring at the same exits
+/// with the same interrupts, and the stopped machine (state, witness, page,
+/// interrupt lines) is the one that ran straight through.
+#[test]
+fn transmission_is_the_same_wherever_runs_end_and_whatever_the_guest_logs() {
+    for (program, end, deadline) in [(sends(), 22, Some(13)), (burst(), 8, None)] {
+        for interrupts in [false, true] {
+            let make = |log| {
+                let mut vm = transmitting(&program, interrupts, log);
+                vm.set_deadline(deadline);
+                vm
+            };
+            let mut straight = make(64);
+            assert_eq!(run_stopping(&mut straight, &[], end), Stop::Blocked(None));
+            let expected = shown(&straight);
+            let mut entries = Vec::new();
+            for log in [64, 2, 0] {
+                let mut schedules: Vec<Vec<u64>> = (0..end).map(|stop| vec![stop]).collect();
+                schedules.push((1..end).collect());
+                for stops in schedules {
+                    let mut vm = make(log);
+                    assert_eq!(
+                        run_stopping(&mut vm, &stops, end),
+                        Stop::Blocked(None),
+                        "log {log} stops {stops:?}"
+                    );
+                    assert_eq!(shown(&vm), expected, "log {log} stops {stops:?}");
+                    assert_eq!(vm.page.word(TRANSMIT_LOG_COUNT), 0);
+                    if stops.is_empty() || stops == [0] {
+                        entries.push(vm.native.entries);
+                    }
+                }
+            }
+            // The log saves exits while transmit interrupts are off.
+            if !interrupts {
+                assert!(entries[0] < entries[2], "{entries:?}");
+            }
+        }
+    }
+}
+
+/// With transmit interrupts suppressed, a logged notify's frames are read at
+/// the guest's next exit, a bound yield included, and its chains complete at
+/// the next semantic exit. A notify made with interrupts on completes every
+/// chain before it and interrupts the guest there; one that would leave 64
+/// chains outstanding completes them all.
+#[test]
+fn logged_transmissions_are_read_at_the_next_exit_and_complete_at_a_semantic_one() {
+    let mut vm = transmitting(&sends(), false, 64);
+    vm.set_deadline(Some(13));
+    // Ends at the bound yield of the read at 9, before the flag read.
+    assert_eq!(run_stopping(&mut vm, &[], 8), Stop::Horizon);
+    assert_eq!(transmitted(&vm), (vec![(3, 1), (5, 2), (5, 3)], 0));
+    assert_eq!(vm.native.entries, 1);
+    assert_eq!(vm.state.net.as_ref().unwrap().unfinished().len(), 3);
+    // The flag read completes them, raising nothing.
+    vm.native.program.truncate(2);
+    vm.native.program.push_back(go_idle());
+    vm.run(8, 22, 1000, false, &[], Vec::new(), &[]).unwrap();
+    assert_eq!(transmitted(&vm).1, 3);
+    assert!(vm.native.irqs.is_empty());
+
+    // Interrupts on at the seventh send: it completes the sixth and itself.
+    let mut vm = transmitting(&sends(), false, 64);
+    vm.set_deadline(Some(13));
+    run_stopping(&mut vm, &[], 16);
+    let (frames, used) = transmitted(&vm);
+    assert_eq!((frames.len(), used), (6, 5));
+    let irqs = vm.native.irqs.len();
+    vm.run(16, 18, 1000, false, &[], Vec::new(), &[]).unwrap();
+    assert_eq!(
+        transmitted(&vm),
+        (
+            (1..=8)
+                .zip([3, 5, 5, 12, 13, 15, 17, 17])
+                .map(|(tag, time)| (time, tag))
+                .collect(),
+            7
+        )
+    );
+    assert_eq!(vm.native.irqs[irqs..], PULSE);
+
+    // The 64th of a burst traps and completes all 64.
+    let mut vm = transmitting(&burst(), false, 64);
+    run_stopping(&mut vm, &[], 3);
+    let (frames, used) = transmitted(&vm);
+    assert_eq!((frames.len(), used), (70, 64));
+    assert_eq!(vm.native.entries, 2, "one trap, then the bound yield");
+}
+
+/// A capture between a logged notify's read and its completion keeps the
+/// chains read, and the machine rewound to it goes on as the one that was
+/// never stopped there. The log itself is always empty at a capture.
+#[test]
+fn a_snapshot_with_logged_transmissions_unfinished_keeps_them() {
+    let mut vm = transmitting(&sends(), false, 64);
+    vm.set_deadline(Some(13));
+    assert_eq!(run_stopping(&mut vm, &[], 8), Stop::Horizon);
+    assert_eq!(vm.state.net.as_ref().unwrap().unfinished().len(), 3);
+    let version = vm.snapshot(u64::MAX, true).unwrap().unwrap().id;
+    let program = vm.native.program.clone();
+    let go_on = |vm: &mut Machine<Scripted>| {
+        // A rewind resets the scripted registers, which captures leave out.
+        vm.native.core[PSTATE as usize] &= !PSTATE_I;
+        vm.native.program = program.clone();
+        vm.native.irqs.clear();
+        let stop = vm.run(8, 22, 1000, false, &[], Vec::new(), &[]).unwrap();
+        (stop, shown(vm), transmitted(vm))
+    };
+    let straight = go_on(&mut vm);
+    assert_eq!(straight.2 .1, 8);
+    vm.rewind(version, true).unwrap();
+    assert_eq!(vm.state.net.as_ref().unwrap().unfinished().len(), 3);
+    assert_eq!(go_on(&mut vm), straight);
+
+    vm.page.set_word(TRANSMIT_LOG_COUNT, 1);
+    assert_eq!(
+        vm.snapshot(u64::MAX, true).err().unwrap(),
+        "PV capture with unread logged transmit notifies"
+    );
+}
+
+/// The worker checks what it can of each logged notify: in order, before
+/// the bound, with no interrupt waiting, fewer than 64 chains outstanding,
+/// within the available ring and the log's capacity.
+#[test]
+fn a_log_entry_the_guest_had_to_trap_is_refused() {
+    const TRAP: &str = "PV guest logged a transmit notify it had to trap";
+    /// The error, the entries as (clock, available index), the count, and
+    /// whether an interrupt waits.
+    type Case = (&'static str, &'static [(u64, u64)], u64, bool);
+    let cases: [Case; 6] = [
+        (TRAP, &[(5, 1), (4, 2)], 2, false),
+        (TRAP, &[(10, 1)], 1, false),
+        (TRAP, &[(5, 1)], 1, true),
+        (TRAP, &[(5, 64)], 1, false),
+        (
+            "virtio net TX index beyond the available ring",
+            &[(5, 3)],
+            1,
+            false,
+        ),
+        ("PV transmit log overflow", &[], 65, false),
+    ];
+    for (error, entries, count, waiting) in cases {
+        // One frame available, and a flag read at the guest's clock, 5.
+        let mut vm = transmitting(&[], false, 64);
+        offer_frame(&vm.ram, 128, 9);
+        vm.page.set_word(LAST, 5);
+        for (slot, &(last, avail)) in entries.iter().enumerate() {
+            let at = TRANSMIT_LOG_ENTRIES + slot * TRANSMIT_LOG_ENTRY;
+            vm.page.set_word(at, last);
+            vm.page.set_word(at + 8, avail);
+        }
+        vm.page.set_word(TRANSMIT_LOG_COUNT, count);
+        if waiting {
+            vm.state.devices.deferred.insert(NET);
+        }
+        vm.native.exits.push_back(flag_read_exit());
+        assert_eq!(
+            vm.run(0, 10, 1000, false, &[], Vec::new(), &[])
+                .unwrap_err(),
+            error
+        );
+    }
+}
+fn flag_read_exit() -> Exit {
+    match flag_read() {
+        Step::Exit(exit) => exit,
+        _ => unreachable!(),
+    }
+}
+
+/// The guest's trapped timer arm.
+fn arm(deadline: u64) -> Exit {
+    Exit::Mmio {
+        address: EVENT_MMIO,
+        width: 8,
+        write: true,
+        value: deadline,
+    }
+}
+/// A guest that will run `program`, arming its timer in the page or not.
+fn arming(program: &[Step], page: bool) -> Machine<Scripted> {
+    let mut vm = machine();
+    vm.state.ready = true;
+    vm.page.set_word(TIMER_ENABLE, page.into());
+    vm.native.program = program.iter().cloned().collect();
+    vm
+}
+/// The guest arms its timer between clock reads, in the page where it may:
+/// it takes it, re-arms it in the handler, re-arms it earlier and then later
+/// (the later one stands), arms once with interrupts unmasked (a trap), and
+/// arms once while the tick it masked waits (a trap that drops the tick).
+fn arms() -> Vec<Step> {
+    use Step::*;
+    vec![
+        Mask(true),
+        Charge(2),
+        Arm(10),
+        Mask(false),
+        Charge(4),
+        // Yields at 10: the timer is pulsed. Its handler re-arms it.
+        Charge(12),
+        Mask(true),
+        Charge(13),
+        Arm(20),
+        Mask(false),
+        Charge(15),
+        flag_read(),
+        Mask(true),
+        Arm(17),
+        Arm(24),
+        Mask(false),
+        // Passes 17 and 20; yields at 24.
+        Charge(18),
+        Charge(21),
+        Charge(26),
+        Mask(true),
+        Charge(27),
+        Arm(29),
+        Mask(false),
+        Arm(32),
+        // Passes 29; yields at 32.
+        Charge(30),
+        Charge(33),
+        // Masked across 36: the tick waits, and the arm at 40 drops it.
+        Mask(true),
+        Charge(34),
+        Arm(36),
+        Charge(37),
+        Arm(40),
+        Charge(38),
+        Mask(false),
+        Charge(39),
+        go_idle(),
+    ]
+}
+
+/// C3 for the timer, with the guest's page arm. Wherever runs end, before,
+/// at or after any arm, clock read or exit, the stopped machine (state,
+/// witness, page, interrupt lines) is the one that ran straight through. A
+/// guest that arms in the page takes its timer at the same times as one that
+/// traps every arm, with fewer exits.
+#[test]
+fn timer_arms_are_the_same_wherever_runs_end_and_whether_the_guest_arms_in_the_page() {
+    let end = 45;
+    let mut seen = Vec::new();
+    for page in [true, false] {
+        let mut straight = arming(&arms(), page);
+        assert_eq!(
+            run_stopping(&mut straight, &[], end),
+            Stop::Blocked(Some(40))
+        );
+        let expected = shown(&straight);
+        let mut schedules: Vec<Vec<u64>> = (0..end).map(|stop| vec![stop]).collect();
+        schedules.push((1..end).collect());
+        for stops in schedules {
+            let mut vm = arming(&arms(), page);
+            assert_eq!(
+                run_stopping(&mut vm, &stops, end),
+                Stop::Blocked(Some(40)),
+                "page {page} stops {stops:?}"
+            );
+            assert_eq!(shown(&vm), expected, "page {page} stops {stops:?}");
+        }
+        let state = &straight.state;
+        seen.push((
+            (state.now, state.deadline, state.timer),
+            serde_json::to_string(&state.devices).unwrap(),
+            straight.native.irqs.clone(),
+            straight.page.word(LAST),
+            straight.native.entries,
+        ));
+    }
+    // Three timer pulses, at 10, 24 and 32; the tick at 36 is dropped.
+    assert_eq!(seen[0].2, [(TIMER, true), (TIMER, false)].repeat(3));
+    assert_eq!(seen[0].0, seen[1].0);
+    assert_eq!(seen[0].1, seen[1].1);
+    assert_eq!(seen[0].2, seen[1].2);
+    assert_eq!(seen[0].3, seen[1].3);
+    assert!(seen[0].4 < seen[1].4, "{seen:?}");
+}
+
+/// A page arm is the machine's deadline from the guest's next exit, which
+/// publishes it in the bound. A later page arm replaces an earlier deadline
+/// the worker holds. The timer is pulsed when due, the page word cleared,
+/// and the pulse acknowledged at the guest's next exit.
+#[test]
+fn a_page_arm_is_taken_at_the_next_exit_and_fires_as_a_pulse() {
+    use Step::*;
+    let program = [
+        Mask(true),
+        Charge(2),
+        Arm(10),
+        flag_read(),
+        Arm(15),
+        Charge(6),
+        Mask(false),
+        Charge(12),
+        Charge(16),
+        flag_read(),
+        go_idle(),
+    ];
+    let mut vm = arming(&program, true);
+    // The flag read takes the arm at 10; the bound yield at 5 the one at 15.
+    assert_eq!(run_stopping(&mut vm, &[], 5), Stop::Horizon);
+    assert_eq!(vm.native.entries, 2);
+    assert_eq!(vm.state.deadline, Some(15));
+    assert_eq!(vm.page.word(TIMER_DEADLINE), 15);
+    assert_eq!(vm.page.word(BOUND), 15);
+    // The read at 12 passes 10; the one at 16 yields at 15 for the timer.
+    assert_eq!(
+        vm.run(5, 30, 1000, false, &[], Vec::new(), &[]).unwrap(),
+        Stop::Blocked(None)
+    );
+    assert_eq!(vm.native.irqs, [(TIMER, true), (TIMER, false)]);
+    assert_eq!(vm.state.now, 16);
+    assert_eq!(vm.state.deadline, None);
+    assert_eq!(vm.page.word(TIMER_DEADLINE), 0);
+    assert!(!vm.state.timer);
+    assert!(vm.state.devices.pulsed.is_empty());
+}
+
+/// A page arm the guest could not have made is refused at its next exit: a
+/// cleared word, a deadline not after the machine's time, or any arm while
+/// the host has not enabled it.
+#[test]
+fn a_page_arm_the_guest_had_to_trap_is_refused() {
+    for (deadline, enable) in [(0, 1), (5, 1), (20, 0)] {
+        let mut vm = arming(&[Step::Exit(uart_flags()), Step::Charge(6)], true);
+        vm.set_deadline(Some(30));
+        vm.run(0, 5, 1000, false, &[], Vec::new(), &[]).unwrap();
+        vm.page.set_word(TIMER_DEADLINE, deadline);
+        vm.page.set_word(TIMER_ENABLE, enable);
+        vm.native.exits.push_back(uart_flags());
+        assert_eq!(
+            vm.run(5, 10, 1000, false, &[], Vec::new(), &[]),
+            Err("PV guest armed its timer in the page where it had to trap".into()),
+            "{deadline} {enable}"
+        );
+    }
+}
+
+/// A capture holds the deadline the guest armed in the page, read at its
+/// last exit: one the guest stored since is refused, and a machine rewound
+/// to a capture with a page-armed deadline goes on as the one never stopped.
+#[test]
+fn a_snapshot_holds_a_page_armed_deadline() {
+    use Step::*;
+    let program = [
+        Mask(true),
+        Charge(2),
+        Arm(10),
+        flag_read(),
+        Mask(false),
+        Charge(12),
+        go_idle(),
+    ];
+    let mut vm = arming(&program, true);
+    vm.run(0, 3, 1000, false, &[], Vec::new(), &[]).unwrap();
+    assert_eq!(vm.state.deadline, Some(10));
+    let version = vm.snapshot(u64::MAX, true).unwrap().unwrap().id;
+    let go_on = |vm: &mut Machine<Scripted>| {
+        vm.native.program = program[4..].iter().cloned().collect();
+        let stop = vm.run(3, 20, 1000, false, &[], Vec::new(), &[]).unwrap();
+        (stop, look(vm).0, vm.native.irqs.clone())
+    };
+    let straight = go_on(&mut vm);
+    assert_eq!(straight.0, Stop::Blocked(None));
+    vm.native.irqs.clear();
+    vm.rewind(version, true).unwrap();
+    assert_eq!(go_on(&mut vm), straight);
+    vm.page.set_word(TIMER_DEADLINE, 18);
+    assert_eq!(
+        vm.snapshot(u64::MAX, true).err(),
+        Some("PV capture with an unread timer deadline".into())
+    );
+}
+
+/// A timer policy that draws for every arm keeps every arm trapped: it
+/// clears the page arm's enable.
+#[test]
+fn a_timer_policy_keeps_every_arm_trapped() {
+    let mut vm = machine();
+    assert_eq!(vm.page.word(TIMER_ENABLE), 1);
+    let jitter = seedbox_machine::definition::BackendPolicy {
+        timer_jitter_ns: 17,
+        ..Default::default()
+    };
+    let policy = super::super::super::policy::Named::new("node", &jitter)
+        .unwrap()
+        .setup(0);
+    vm.configure_policy(Some(&policy)).unwrap();
+    assert_eq!(vm.page.word(TIMER_ENABLE), 0);
+    let mut vm = arming(&[Step::Mask(true), Step::Arm(10), go_idle()], false);
+    vm.state.policy = Some(super::super::super::policy::Runtime::new(&policy).unwrap());
+    vm.run(0, 5, 1000, false, &[], Vec::new(), &[]).unwrap();
+    let deadline = vm.state.deadline.unwrap();
+    assert!((10..=27).contains(&deadline), "{deadline}");
+    assert_eq!(vm.page.word(TIMER_DEADLINE), deadline);
 }
