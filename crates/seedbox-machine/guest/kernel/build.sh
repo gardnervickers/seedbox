@@ -8,6 +8,9 @@ output=$4
 mkdir source build "$output"
 tar -xf "$source_archive" -C source --strip-components=1
 patch --batch --fuzz=0 -s -d source -p1 -i "$changes"
+# Rebuilding the same inputs gives the same kernel: no builder user, host or date.
+export KBUILD_BUILD_USER=seedbox KBUILD_BUILD_HOST=seedbox KBUILD_BUILD_VERSION=1
+export KBUILD_BUILD_TIMESTAMP='Thu Jan 1 00:00:00 UTC 1970'
 make() { command make -s -C source O="$PWD/build" ARCH=x86_64 LLVM=1 HOSTCC="${HOST_CC:-cc}" HOSTCXX="${HOST_CXX:-c++}" HOSTLD="${HOST_LD:-ld}" "$@"; }
 make defconfig
 source/scripts/kconfig/merge_config.sh -m -O "$PWD/build" build/.config "$fragment"
