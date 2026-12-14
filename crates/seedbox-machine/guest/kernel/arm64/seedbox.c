@@ -383,3 +383,108 @@ static int __init seedbox_break_init(void)
 	return misc_register(&break_device);
 }
 device_initcall(seedbox_break_init);
+
+/* The EL0 clock fast path's yield at the run's bound (seedbox_fast.c), the
+ * masked one seedbox_read makes. Appended in .seedbox.text under a name that
+ * kallsyms leaves out, so no existing kernel address moves. */
+__section(".seedbox.text") noinline void __efistub_seedbox_fast_yield(void)
+{
+	writeq(1, event + 24);
+}
+
+/*
+ * The transmit notify log (worker/mod.rs): the host publishes its capacity at
+ * page byte 192 (zero: no log), the guest counts its entries at 200 and the
+ * host empties it at the guest's next exit, reading each notify's frames with
+ * its clock, as if the notify had trapped there. A notify is logged only when
+ * the trap would have nothing to deliver or stop: the clock is before the
+ * bound (no run end, timer or disk completion due) and no interrupt waits.
+ * drivers/virtio/virtio_mmio.c (__efistub_seedbox_vm_notify) checks the ring.
+ * Appended in .seedbox.text under a name kallsyms leaves out.
+ */
+#define SEEDBOX_TRANSMIT_LOG 192
+struct seedbox_transmit_log {
+	u64 capacity, count;
+	struct {
+		u64 last, avail;
+	} entry[];
+};
+__section(".seedbox.text") noinline bool __efistub_seedbox_log_transmit(u16 avail)
+{
+	struct seedbox_transmit_log *log;
+	unsigned long flags;
+	u64 last, count;
+	bool logged = false;
+
+	if (unlikely(!page))
+		return false;
+	log = (void *)page + SEEDBOX_TRANSMIT_LOG;
+	/* One CPU: nothing else appends between the count's read and write. */
+	local_irq_save(flags);
+	last = READ_ONCE(page->last);
+	count = READ_ONCE(log->count);
+	if (last < READ_ONCE(page->bound) && !READ_ONCE(page->deferred_irq_pending) &&
+	    count < READ_ONCE(log->capacity)) {
+		WRITE_ONCE(log->entry[count].last, last);
+		WRITE_ONCE(log->entry[count].avail, avail);
+		WRITE_ONCE(log->count, count + 1);
+		logged = true;
+	}
+	local_irq_restore(flags);
+	return logged;
+}
+
+/*
+ * The clockevent without a trap (worker/mod.rs, TIMER_DEADLINE). Once the
+ * host enables it (byte 120; a timer policy that draws per arm does not), an
+ * arm with IRQs masked stores its deadline at byte 112 and makes it the
+ * guest's own limit: the bound and the wake become the earlier of it and the
+ * host's, which leave the timer out (bytes 1232 and 1240). The host reads the
+ * deadline at the guest's next exit and pulses the timer line, an edge, when
+ * it is due. The arm still traps while an interrupt waits for the guest (the
+ * trapped arm drops a tick it replaces), and an arm with IRQs enabled is the
+ * old next_event whole, so it traps where it did. In .seedbox.text under
+ * names kallsyms leaves out; the clock fast path installs it, and next_event
+ * is reached only indirectly, so no existing kernel address moves.
+ */
+#define SEEDBOX_TIMER_DEADLINE 112
+#define SEEDBOX_TIMER_ENABLE 120
+#define SEEDBOX_HOST_BOUND 1232
+#define SEEDBOX_HOST_WAKE 1240
+#define SEEDBOX_WAKE 104
+#define seedbox_word(byte) (*(u64 *)((void *)page + (byte)))
+
+__section(".seedbox.text") noinline
+int __efistub_seedbox_next_event(unsigned long delta, struct clock_event_device *dev)
+{
+	int (*trapped)(unsigned long, struct clock_event_device *) = next_event;
+	u64 now, deadline;
+
+	if (irqs_disabled()) {
+		now = seedbox_read();
+		if (U64_MAX - now < delta)
+			panic("seedbox: deadline overflow");
+		deadline = now + delta;
+		armed = true;
+		if (READ_ONCE(page->deferred_irq_pending)) {
+			writeq(deadline, event);
+			return 0;
+		}
+		WRITE_ONCE(seedbox_word(SEEDBOX_TIMER_DEADLINE), deadline);
+		WRITE_ONCE(page->bound, min(READ_ONCE(seedbox_word(SEEDBOX_HOST_BOUND)), deadline));
+		WRITE_ONCE(seedbox_word(SEEDBOX_WAKE),
+			   min(READ_ONCE(seedbox_word(SEEDBOX_HOST_WAKE)), deadline));
+		return 0;
+	}
+	/* No direct caller that could change how next_event is compiled or placed. */
+	OPTIMIZER_HIDE_VAR(trapped);
+	return trapped(delta, dev);
+}
+
+/* Arm the clockevent in the page from now on, if the host enables it. */
+__section(".seedbox.text") noinline void __efistub_seedbox_timer_install(void)
+{
+	if (READ_ONCE(ce.set_next_event) != __efistub_seedbox_next_event &&
+	    page && READ_ONCE(seedbox_word(SEEDBOX_TIMER_ENABLE)))
+		WRITE_ONCE(ce.set_next_event, __efistub_seedbox_next_event);
+}
