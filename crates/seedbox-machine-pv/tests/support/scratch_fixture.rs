@@ -59,7 +59,12 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         let response = if let Some(load) = command.get("Load") {
             let kernel = PathBuf::from(load["kernel"].as_str().unwrap());
             assert!(fs::read(&kernel)?.len() >= 64);
-            assert!(!fs::read(load["initrd"].as_str().unwrap())?.is_empty());
+            // The boot archive's segment files, in order.
+            let initrd = load["initrd"].as_array().unwrap();
+            assert!(!initrd.is_empty());
+            for part in initrd {
+                assert!(!fs::read(part.as_str().unwrap())?.is_empty());
+            }
             root = Some(kernel.parent().unwrap().to_owned());
             memory = load["memory_bytes"].as_u64().unwrap();
             layout = load["layout_version"].clone();

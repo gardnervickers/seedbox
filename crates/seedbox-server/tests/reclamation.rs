@@ -458,6 +458,44 @@ fn a_graceful_stop_promotes_only_what_a_remaining_resource_names() {
     store.verify(&ram).unwrap();
 }
 
+/// A graceful stop promotes a checkpoint fetched from a remaining source,
+/// which a saved definition may name, but not an upload no simulation was
+/// submitted from: that ends with the session, as a `run FILE` rejected
+/// after its upload leaves it, and the file uploads again next time.
+#[test]
+fn a_graceful_stop_drops_an_unsubmitted_upload_and_keeps_a_fetched_checkpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let (_manager, execution, store, source) = server(root.path());
+    let baseline = cache(root.path());
+    let ram = ContentDigest::of(RAM);
+    // Fetched from the source, which remains.
+    execution.checkpoint_definition(&source, "capture").unwrap();
+    // Uploaded from another server's checkpoint file, never submitted.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let uploaded = b"uploaded checkpoint RAM";
+    let upload = ContentDigest::of(uploaded);
+    let (_, other, _, captured) =
+        test_support::checkpoint::captured_source(elsewhere.path(), uploaded);
+    execution
+        .import_checkpoint_bundle(
+            checkpoint_file(&other, &captured).as_slice(),
+            &Options::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        store.owned_objects().unwrap(),
+        BTreeSet::from([ram.clone(), upload.clone()])
+    );
+    assert_eq!(
+        execution.promote_named_content().unwrap(),
+        vec![ram.clone()]
+    );
+    assert_eq!(owned(root.path()), 0);
+    let mut expected = baseline;
+    expected.insert(ram.hex().to_owned());
+    assert_eq!(cache(root.path()), expected);
+}
+
 /// A body whose object the cache already holds, copied by a failed fetch or
 /// identical to another body, is removed as well.
 #[test]

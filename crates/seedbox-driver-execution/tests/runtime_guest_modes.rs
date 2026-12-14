@@ -138,6 +138,15 @@ fn application() -> PreparedApplication {
 fn cpio_member<'a>(bytes: &'a [u8], expected: &[u8]) -> (u32, &'a [u8]) {
     let mut offset = 0;
     loop {
+        // Each segment ends with NULs up to a 16 KiB boundary.
+        while bytes.get(offset) == Some(&0) {
+            offset += 1;
+        }
+        assert!(
+            offset < bytes.len(),
+            "no member {}",
+            String::from_utf8_lossy(expected)
+        );
         assert_eq!(&bytes[offset..offset + 6], b"070701");
         let field = |index: usize| {
             u32::from_str_radix(
@@ -161,7 +170,7 @@ fn cpio_member<'a>(bytes: &'a [u8], expected: &[u8]) -> (u32, &'a [u8]) {
         if name == expected {
             return (mode, data);
         }
-        assert_ne!(name, b"TRAILER!!!", "missing expected guest file");
+        assert!(offset < bytes.len(), "missing expected guest file");
     }
 }
 
@@ -202,7 +211,8 @@ fn read_only_guest_elf_inputs_select_and_become_executable_in_each_guest_archive
         });
         let boot =
             boot_archive_configured(&application(), &bootstrap, &environment, Some(&formatter))
-                .unwrap();
+                .unwrap()
+                .concat();
         assert_eq!(cpio_member(&boot, b"init"), (0o100755, init.as_slice()));
         assert_eq!(
             cpio_member(&boot, b"seedbox/mke2fs"),

@@ -139,22 +139,16 @@ fn session_copy_cannot_hide_a_corrupt_persistent_binary() {
     assert!(store.put(bytes).is_err());
 }
 
-#[test]
-fn cached_verification_rejects_same_length_edits_and_replaced_objects() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = ContentStore::new(directory.path());
-    let digest = store.put(b"original").unwrap();
-    let object = directory.path().join("sha256").join(digest.hex());
-    let original = fs::metadata(&object).unwrap();
+/// Write `bytes` over the file at `path` in place, then put back its
+/// modification time: only its ctime shows the edit. Some filesystems update
+/// ctime on coarse ticks, so this observes the change before returning.
+fn edit_keeping_length_and_mtime(path: &std::path::Path, bytes: &[u8]) {
+    let original = fs::metadata(path).unwrap();
+    assert_eq!(original.len(), bytes.len() as u64);
     let original_modified = original.modified().unwrap();
     let original_changed = (original.ctime(), original.ctime_nsec());
-    store.clone().verify(&digest).unwrap();
-
-    // Exercise ctime invalidation with mtime and length unchanged. Some
-    // filesystems update ctime on coarse ticks, so observe the change before
-    // checking the shared cache populated by put().
-    fs::write(&object, b"modified").unwrap();
-    let file = fs::File::options().write(true).open(&object).unwrap();
+    fs::write(path, bytes).unwrap();
+    let file = fs::File::options().write(true).open(path).unwrap();
     HangGuard::new(
         "content-store corruption changes ctime",
         Duration::from_secs(30),
@@ -166,6 +160,19 @@ fn cached_verification_rejects_same_length_edits_and_replaced_objects() {
         ((changed.ctime(), changed.ctime_nsec()) != original_changed).then_some(())
     })
     .unwrap();
+}
+
+#[test]
+fn cached_verification_rejects_same_length_edits_and_replaced_objects() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ContentStore::new(directory.path());
+    let digest = store.put(b"original").unwrap();
+    let object = directory.path().join("sha256").join(digest.hex());
+    store.clone().verify(&digest).unwrap();
+
+    // Exercise ctime invalidation with mtime and length unchanged, checking
+    // the shared cache populated by put().
+    edit_keeping_length_and_mtime(&object, b"modified");
     assert!(store.verify(&digest).is_err());
 
     fs::write(&object, b"original").unwrap();
@@ -307,7 +314,6 @@ fn owned_objects_go_with_their_owners_directory() {
 /// and leaves it owned.
 #[test]
 fn promotion_makes_owned_objects_cache_content() {
-    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");
     let session = directory.path().join("session");
@@ -333,11 +339,12 @@ fn promotion_makes_owned_objects_cache_content() {
     assert_eq!(next.read(&both).unwrap(), b"also an input");
     assert!(next.reclaim_owned(&Default::default()).unwrap().is_empty());
 
+    // A directory in the object's place fails its link, whoever runs this.
     let stuck = next.put_reader_owned(&b"cannot move"[..]).unwrap();
     let objects_directory = cache.join("sha256");
-    fs::set_permissions(&objects_directory, fs::Permissions::from_mode(0o500)).unwrap();
+    fs::create_dir(objects_directory.join(stuck.hex())).unwrap();
     let error = next.promote_owned().unwrap_err().to_string();
-    fs::set_permissions(&objects_directory, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(objects_directory.join(stuck.hex())).unwrap();
     assert!(
         error.contains(&format!("promoting owned object {}", stuck.hex())),
         "{error}"
@@ -384,6 +391,43 @@ fn promotion_makes_owned_objects_cache_content() {
     assert_eq!(
         ContentStore::new(&cache).read(&guarded).unwrap(),
         b"guarded state"
+    );
+}
+
+/// An owned object edited in place, keeping its length and modification
+/// time, is not promoted on the trust it had: the promotion hashes it again,
+/// refuses it and keeps it owned, so the edited bytes never become the
+/// cache's copy and no read or put accepts them.
+#[test]
+fn a_promotion_hashes_an_owned_object_edited_in_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let session = directory.path().join("session");
+    let store = ContentStore::new(&cache).with_owned_objects(&session);
+    let digest = store.put_reader_owned(&b"original"[..]).unwrap();
+    store.verify(&digest).unwrap();
+    edit_keeping_length_and_mtime(&session.join("sha256").join(digest.hex()), b"modified");
+    // An ordinary put of the original bytes promotes the object first.
+    let error = store.put(b"original").unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("promoting owned object {}", digest.hex()))
+            && error.contains("corrupt"),
+        "{error}"
+    );
+    assert_eq!(store.owned_objects().unwrap(), [digest.clone()].into());
+    assert!(!cache.join("sha256").join(digest.hex()).exists());
+    assert!(store.promote_owned().is_err());
+    assert!(store.copy_to(&digest, &mut Vec::new()).is_err());
+    assert!(store.read(&digest).is_err());
+    // Removing the edited copy lets the original bytes in.
+    assert_eq!(
+        store.reclaim_owned(&Default::default()).unwrap(),
+        std::slice::from_ref(&digest)
+    );
+    assert_eq!(store.put(b"original").unwrap(), digest);
+    assert_eq!(
+        ContentStore::new(&cache).read(&digest).unwrap(),
+        b"original"
     );
 }
 
@@ -456,12 +500,14 @@ fn a_copy_survives_a_promotion_of_its_object() {
                 (metadata.ctime(), metadata.ctime_nsec())
             };
             let before = ctime(&path);
-            for mode in [0o400, 0o600].into_iter().cycle() {
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-                if ctime(&path) != before {
-                    break;
-                }
-            }
+            let mut modes = [0o400, 0o600].into_iter().cycle();
+            HangGuard::new("a mode change moves the ctime", Duration::from_secs(30))
+                .wait_for(|| {
+                    let mode = modes.next().unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                    (ctime(&path) != before).then_some(())
+                })
+                .unwrap();
         }),
     };
     let error = store
@@ -564,15 +610,10 @@ fn an_executable_is_copied_once_into_a_directory_while_unchanged() {
         (bytes.to_vec(), 0o500)
     );
 
-    // So is a removed one, and a file another store materialized there.
+    // So is a removed one.
     fs::remove_file(&first).unwrap();
     assert_eq!(
         store.materialize_executable(&digest, &shared).unwrap(),
-        first
-    );
-    let unrelated = ContentStore::new(directory.path().join("store"));
-    assert_eq!(
-        unrelated.materialize_executable(&digest, &shared).unwrap(),
         first
     );
     assert_eq!(
@@ -680,6 +721,101 @@ fn an_unfinished_write_that_cannot_be_removed_keeps_no_other() {
     assert!(!removable.exists());
     store.remove_unfinished_writes().unwrap();
     assert!(!stuck.exists());
+}
+
+#[test]
+fn an_intact_executable_another_process_left_is_kept_and_other_bytes_replaced() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let directory = tempfile::tempdir().unwrap();
+    let bytes = b"#!/bin/sh\nexit 0\n";
+    let shared = directory.path().join("shared");
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let inode = |path: &std::path::Path| fs::metadata(path).unwrap().ino();
+    let earlier = ContentStore::new(directory.path().join("store"));
+    let digest = earlier.put(bytes).unwrap();
+    let path = earlier.materialize_executable(&digest, &shared).unwrap();
+    let kept = inode(&path);
+    // A later process (a store without this one's memory) keeps the same
+    // file, so macOS does not assess a new one.
+    let later = ContentStore::new(directory.path().join("store"));
+    assert_eq!(
+        later.materialize_executable(&digest, &shared).unwrap(),
+        path
+    );
+    assert_eq!((inode(&path), mode(&path)), (kept, 0o500));
+    // An intact copy at a mode other than the one published is replaced,
+    // at the published mode.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let fresh = ContentStore::new(directory.path().join("store"));
+    assert_eq!(
+        fresh.materialize_executable(&digest, &shared).unwrap(),
+        path
+    );
+    assert_ne!(inode(&path), kept);
+    assert_eq!(
+        (fs::read(&path).unwrap(), mode(&path)),
+        (bytes.to_vec(), 0o500)
+    );
+    // Other bytes under the name, at the published mode, are replaced by
+    // the retained bytes.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&path, b"#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+    let replaced = ContentStore::new(directory.path().join("store"));
+    assert_eq!(
+        replaced.materialize_executable(&digest, &shared).unwrap(),
+        path
+    );
+    assert_eq!(
+        (fs::read(&path).unwrap(), mode(&path)),
+        (bytes.to_vec(), 0o500)
+    );
+    // So is the unexecutable copy `materialize` publishes under the name.
+    let plain = directory.path().join("plain");
+    let copy = replaced.materialize(&digest, &plain).unwrap();
+    assert_eq!(mode(&copy) & 0o100, 0);
+    assert_eq!(
+        replaced.materialize_executable(&digest, &plain).unwrap(),
+        copy
+    );
+    assert_eq!(
+        (fs::read(&copy).unwrap(), mode(&copy)),
+        (bytes.to_vec(), 0o500)
+    );
+}
+
+#[test]
+fn only_copies_of_held_objects_stay_in_an_executables_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let shared = directory.path().join("shared");
+    let store = ContentStore::new(directory.path().join("store"));
+    // A missing directory has nothing to remove.
+    store.remove_unheld_executables(&shared).unwrap();
+    let held = store.put(b"held").unwrap();
+    let kept = store.materialize_executable(&held, &shared).unwrap();
+    let inode = fs::metadata(&kept).unwrap().ino();
+    // The copy of an object the store no longer holds, and a temporary copy
+    // a killed process left.
+    let reclaimed = shared.join(ContentDigest::of(b"reclaimed").hex());
+    let unfinished = shared.join(".tmpAbCdEf");
+    fs::write(&reclaimed, b"reclaimed").unwrap();
+    fs::write(&unfinished, b"hel").unwrap();
+    // Anything this did not write stays: another file, a directory, and a
+    // digest-named directory.
+    let other = shared.join("backup.seedbox");
+    fs::write(&other, b"keep").unwrap();
+    fs::create_dir(shared.join("notes")).unwrap();
+    fs::create_dir(shared.join(ContentDigest::of(b"dir").hex())).unwrap();
+    store.remove_unheld_executables(&shared).unwrap();
+    assert_eq!(fs::metadata(&kept).unwrap().ino(), inode);
+    assert!(!reclaimed.exists() && !unfinished.exists());
+    assert_eq!(fs::read(&other).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 4);
+    // A link in place of the directory is refused, and what it names stays.
+    let linked = directory.path().join("linked");
+    std::os::unix::fs::symlink(&shared, &linked).unwrap();
+    assert!(store.remove_unheld_executables(&linked).is_err());
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 4);
 }
 
 #[test]

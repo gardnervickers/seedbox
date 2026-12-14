@@ -1,5 +1,28 @@
 use super::*;
-use std::{cell::Cell, rc::Rc, sync::mpsc, thread};
+use seedbox_test_time::HangGuard;
+use std::{cell::Cell, rc::Rc, sync::mpsc, thread, time::Duration};
+
+/// Containment for every wait in these tests: each ends on an event a
+/// thread of the test sends, well within this on a loaded host.
+fn guard(reason: &str) -> HangGuard {
+    HangGuard::new(reason, Duration::from_secs(60))
+}
+
+/// Change `path`'s mode and back until its ctime is no longer `ctime`, as a
+/// link does on a fine filesystem clock: a coarse one can give the first
+/// change the ctime the file already had.
+fn move_ctime(path: &Path, ctime: (i64, i64)) {
+    let metadata = || fs::metadata(path).unwrap();
+    let mode = metadata().permissions().mode() & 0o7777;
+    let mut modes = [mode ^ 0o200, mode].into_iter().cycle();
+    guard("a mode change moves the ctime")
+        .wait_for(|| {
+            let next = modes.next().unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(next)).unwrap();
+            (next == mode && Stamp::of_metadata(&metadata()).ctime != ctime).then_some(())
+        })
+        .unwrap();
+}
 
 /// Runs `hook` before its first write.
 struct BeforeFirstWrite<F: FnOnce()> {
@@ -46,22 +69,12 @@ fn a_copy_ending_inside_a_promotion_waits_for_its_record() {
         let promotion = scope.spawn(move || {
             set_hook(move |at| {
                 assert_eq!(at, Hook::Promoted);
-                // A coarse filesystem clock can give the link the ctime the
-                // object already had. Change the mode and back until the
-                // ctime moves, as the link would on a finer clock.
-                let metadata = || fs::metadata(&cached).unwrap();
-                let mode = metadata().permissions().mode() & 0o7777;
-                for next in [mode ^ 0o200, mode].into_iter().cycle() {
-                    if next == mode && Stamp::of_metadata(&metadata()).ctime != trusted.ctime {
-                        break;
-                    }
-                    fs::set_permissions(&cached, fs::Permissions::from_mode(next)).unwrap();
-                }
+                move_ctime(&cached, trusted.ctime);
                 pause.send(()).unwrap();
                 // Until the copy is at its last check, or done.
-                resumed.recv().unwrap();
+                guard("the copy rechecks or ends").recv(&resumed).unwrap();
             });
-            started.recv().unwrap();
+            guard("the copy starts").recv(&started).unwrap();
             promoting.promote_owned()
         });
         let at_check = resume.clone();
@@ -75,7 +88,7 @@ fn a_copy_ending_inside_a_promotion_waits_for_its_record() {
             written: Vec::new(),
             hook: Some(|| {
                 start.send(()).unwrap();
-                paused.recv().unwrap();
+                guard("the promotion pauses").recv(&paused).unwrap();
             }),
         };
         let copied = store.copy_to(&digest, &mut output);
@@ -87,6 +100,94 @@ fn a_copy_ending_inside_a_promotion_waits_for_its_record() {
         assert_eq!(output.written, bytes);
     });
     assert!(rechecked.get());
+    assert!(store.owned_objects().unwrap().is_empty());
+}
+
+/// Steps of the reader threads in
+/// `a_copy_outlives_a_materialization_that_saw_the_same_promotion`.
+#[derive(Debug, PartialEq)]
+enum Step {
+    ExportStarted,
+    RestoreCopied,
+    RestoreHashing,
+    RestoreDone,
+}
+
+/// A checkpoint export streams a trusted object while a restore copies it
+/// and a project preparation promotes it. The restore sees the promotion's
+/// ctime change: it takes it for the promotion's, as `copy_to` does, and
+/// neither hashes again nor forgets the stamp the promotion recorded, so the
+/// export, which ends while the restore would have been hashing, stands.
+#[test]
+fn a_copy_outlives_a_materialization_that_saw_the_same_promotion() {
+    let root = tempfile::tempdir().unwrap();
+    let store =
+        ContentStore::new(root.path().join("cache")).with_owned_objects(root.path().join("owned"));
+    let bytes = vec![5u8; 256 * 1024];
+    let digest = store.put_reader_owned(bytes.as_slice()).unwrap();
+    store.verify(&digest).unwrap();
+    let trusted = store.lock()[&digest];
+    let (step, steps) = mpsc::channel();
+    let (go_export, export_may) = mpsc::channel();
+    let (go_restore, restore_may) = mpsc::channel::<()>();
+    let restored = root.path().join("restore");
+    thread::scope(|scope| {
+        let export_step = step.clone();
+        let export = scope.spawn(|| {
+            let mut output = BeforeFirstWrite {
+                written: Vec::new(),
+                hook: Some(move || {
+                    export_step.send(Step::ExportStarted).unwrap();
+                    guard("the export may end").recv(&export_may).unwrap();
+                }),
+            };
+            store.copy_to(&digest, &mut output).map(|()| output.written)
+        });
+        let restore_step = step.clone();
+        let restore = scope.spawn(|| {
+            set_hook(move |at| {
+                let at = match at {
+                    Hook::Copied => Step::RestoreCopied,
+                    Hook::Hashing => Step::RestoreHashing,
+                    _ => return,
+                };
+                restore_step.send(at).unwrap();
+                guard("the restore may go on").recv(&restore_may).unwrap();
+            });
+            let copy = store.materialize(&digest, &restored);
+            HOOK.with(|slot| slot.borrow_mut().take());
+            step.send(Step::RestoreDone).unwrap();
+            copy
+        });
+        let mut started = [
+            guard("the export starts").recv(&steps).unwrap(),
+            guard("the restore copies").recv(&steps).unwrap(),
+        ];
+        started.sort_by_key(|step| *step != Step::ExportStarted);
+        assert_eq!(started, [Step::ExportStarted, Step::RestoreCopied]);
+        // The preparation's ordinary put promotes the object; its link moves
+        // the ctime both readers trusted.
+        let cached = store.path(&digest);
+        set_hook(move |at| {
+            assert_eq!(at, Hook::Promoted);
+            move_ctime(&cached, trusted.ctime);
+        });
+        assert_eq!(store.put(&bytes).unwrap(), digest);
+        HOOK.with(|slot| slot.borrow_mut().take());
+        assert_ne!(store.lock()[&digest], trusted);
+        go_restore.send(()).unwrap();
+        // Done, or paused before hashing again: the export ends meanwhile.
+        let restoring = guard("the restore ends or hashes").recv(&steps).unwrap();
+        go_export.send(()).unwrap();
+        let exported = export.join().unwrap();
+        if restoring == Step::RestoreHashing {
+            go_restore.send(()).unwrap();
+        }
+        let path = restore.join().unwrap().unwrap();
+        assert_eq!(exported.unwrap(), bytes);
+        assert_eq!(restoring, Step::RestoreDone);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    });
     assert!(store.owned_objects().unwrap().is_empty());
 }
 

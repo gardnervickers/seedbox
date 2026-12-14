@@ -1696,7 +1696,6 @@ fn a_killed_servers_imported_state_goes_with_its_session() {
 #[test]
 fn a_failed_promotion_at_stop_is_reported_by_server_stop() {
     use seedbox_api::Simulation;
-    use std::os::unix::fs::PermissionsExt;
     // A short state path keeps the server socket within the platform limit.
     let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let root = root.path();
@@ -1717,17 +1716,25 @@ fn a_failed_promotion_at_stop_is_reported_by_server_stop() {
     let _: Simulation =
         serde_json::from_slice(&run.stdout).unwrap_or_else(|e| panic!("{e}: {}", stderr(&run)));
     let [session] = sessions().try_into().unwrap();
-    // The server cannot link anything into the cache.
-    let objects = state.join("cache/sha256");
-    fs::create_dir_all(&objects).unwrap();
-    fs::set_permissions(&objects, fs::Permissions::from_mode(0o500)).unwrap();
+    // A directory in the cache where an owned object would go fails its
+    // promotion, whoever runs this.
+    let owned = session.join("owned/sha256");
+    let blocked = state.join("cache/sha256").join(
+        owned
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .find(|name| name.len() == 64)
+            .expect("an owned object"),
+    );
+    fs::create_dir_all(&blocked).unwrap();
     let stopped = cli(&["server", "stop"]);
-    fs::set_permissions(&objects, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(&blocked).unwrap();
     assert_eq!(stopped.status.code(), Some(2), "{}", stderr(&stopped));
     assert_eq!(
         stderr(&stopped),
         format!(
-            "error: server stopped but session cleanup is incomplete: {}; the next startup removes it, with any checkpoint state and imported binaries it still holds\n",
+            "error: server stopped but session cleanup is incomplete: {}; the next startup removes it, with any checkpoint state and imported binaries it still holds, if it can confirm no process uses it\n",
             session.display()
         )
     );
@@ -1735,14 +1742,50 @@ fn a_failed_promotion_at_stop_is_reported_by_server_stop() {
         "BEGIN TEST CAPTURE failed-promotion-stop\n$ seedbox server stop\n{}[exit 2]\nEND TEST CAPTURE failed-promotion-stop",
         stderr(&stopped)
     );
-    assert!(session
-        .join("owned/sha256")
-        .read_dir()
-        .unwrap()
-        .next()
-        .is_some());
+    assert!(owned.read_dir().unwrap().next().is_some());
 
     let started = cli(&["server", "start"]);
     assert!(started.status.success(), "{}", stderr(&started));
     assert!(!sessions().contains(&session));
+}
+
+#[test]
+fn server_start_keeps_only_engine_copies_of_cached_objects() {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    // A short state path keeps the server socket within the platform limit.
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    let state = root.join("state");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(state.join("cache"))
+        .unwrap();
+    // An earlier server's copies: of an object the cache holds, of one it
+    // reclaimed, and an unfinished copy.
+    let cache = seedbox_application::store::ContentStore::new(state.join("cache"));
+    let held = cache.put(b"held engine").unwrap();
+    let executables = state.join("cache/executables");
+    let kept = cache.materialize_executable(&held, &executables).unwrap();
+    let inode = fs::metadata(&kept).unwrap().ino();
+    let reclaimed = executables.join(seedbox_application::store::ContentDigest::of(b"gone").hex());
+    let unfinished = executables.join(".tmpAbCdEf");
+    fs::write(&reclaimed, b"gone").unwrap();
+    fs::write(&unfinished, b"held").unwrap();
+
+    let started = Command::new(env!("CARGO_BIN_EXE_seedbox"))
+        .args(["server", "start"])
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .env("SEEDBOX_STATE", &state)
+        .env("SEEDBOX_ASSET_DIR", root.join("assets"))
+        .env("PATH", "")
+        .guarded_output()
+        .unwrap();
+    assert!(started.status.success(), "{}", stderr(&started));
+    let _server = ServerCleanup(state.join("server.sock"));
+    assert_eq!(fs::metadata(&kept).unwrap().ino(), inode);
+    assert!(!reclaimed.exists() && !unfinished.exists());
 }

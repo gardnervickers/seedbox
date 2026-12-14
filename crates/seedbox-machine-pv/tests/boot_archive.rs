@@ -267,7 +267,8 @@ fn the_root_is_the_same_whether_its_pages_are_taken_or_copied() {
     let environment = GuestEnvironment::new("root", "127.0.0.1 localhost\n", false);
     let aligned = factory
         .boot_archive_configured(&definition, &environment)
-        .unwrap();
+        .unwrap()
+        .concat();
     let copied = unaligned(&aligned);
     assert_ne!(aligned, copied);
     let mut outputs = vec![];

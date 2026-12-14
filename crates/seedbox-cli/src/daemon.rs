@@ -309,6 +309,17 @@ fn serve_inner(
         let _ = writeln!(std::io::stderr(), "{warning}");
         warnings.push(warning);
     }
+    // Beside the binary cache, so the engine stays one file across sessions.
+    // No execution runs yet; copies of objects the cache no longer holds go.
+    let executables = root.join("cache").join("executables");
+    store
+        .remove_unheld_executables(&executables)
+        .map_err(|error| {
+            Error::Setup(format!(
+                "executable cache {}: {error}",
+                executables.display()
+            ))
+        })?;
     let manager = Arc::new(Manager::new(catalogue));
     let execution = Arc::new(
         ExecutionService::new(
@@ -323,7 +334,8 @@ fn serve_inner(
                 runtimes: Default::default(),
             }),
         )
-        .map_err(setup)?,
+        .map_err(setup)?
+        .with_executables(executables),
     );
     let shutdown = CancellationToken::default();
     let _signals = Signals::register(&shutdown)?;
@@ -477,7 +489,7 @@ pub(super) fn shutdown(state: Option<PathBuf>) -> Result<u8> {
             let entry = entry?;
             if entry.file_name().to_string_lossy().starts_with("session-") {
                 return Err(Error::Setup(format!(
-                    "server stopped but session cleanup is incomplete: {}; the next startup removes it, with any checkpoint state and imported binaries it still holds",
+                    "server stopped but session cleanup is incomplete: {}; the next startup removes it, with any checkpoint state and imported binaries it still holds, if it can confirm no process uses it",
                     entry.path().display()
                 )));
             }

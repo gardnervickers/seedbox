@@ -1,6 +1,7 @@
 use super::{boot, PVMachine, Retention};
 use seedbox_machine::application::{
-    boot_derived, boot_derived_configured, with_runtime, GuestBootstrap, GuestEnvironment, Kernel,
+    boot_derived, boot_runtime_configured, with_runtime, BootSegments, GuestBootstrap,
+    GuestEnvironment, Kernel,
 };
 use seedbox_machine::definition::{BackendPolicy, FilesystemArchive, MachineDefinition};
 use std::{
@@ -144,8 +145,8 @@ impl Factory {
     ) -> io::Result<PVMachine> {
         self.create_selected(definition, Some(environment))
     }
-    /// Assemble the complete configured Linux boot archive that creation uses,
-    /// including the factory's PV runtime and selected progress budget. This
+    /// Assemble the segments of the configured Linux boot archive that creation
+    /// uses (their concatenation), including the factory's PV runtime and selected progress budget. This
     /// consumes no clock/RNG, starts no process and creates no private files.
     /// Named-volume prerequisites are checked; native RAM constraints are not.
     /// The returned bytes can therefore be sized before choosing guest RAM.
@@ -155,31 +156,27 @@ impl Factory {
         &self,
         definition: &MachineDefinition,
         environment: &GuestEnvironment,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<BootSegments> {
         environment
             .check_attachments(definition.disk.is_some(), self.formatter.is_some())
             .map_err(io::Error::other)?;
-        self.assemble_selected(definition, Some(environment))
+        self.assemble_configured(definition, environment)
     }
-    fn assemble_selected(
+    /// The configured segments, once attachments are checked.
+    fn assemble_configured(
         &self,
         definition: &MachineDefinition,
-        environment: Option<&GuestEnvironment>,
-    ) -> io::Result<Vec<u8>> {
-        let derived = with_runtime(
+        environment: &GuestEnvironment,
+    ) -> io::Result<BootSegments> {
+        boot_runtime_configured(
             &definition.application,
             &self.runtime,
             &runtime_prefix(self.progress_budget),
+            &self.bootstrap,
+            environment,
+            self.formatter.as_deref(),
         )
-        .map_err(io::Error::other)?;
-        let initrd = match environment {
-            Some(env) => {
-                boot_derived_configured(&derived, &self.bootstrap, env, self.formatter.as_deref())
-            }
-            None => boot_derived(&derived, &self.bootstrap),
-        }
-        .map_err(io::Error::other)?;
-        Ok(initrd)
+        .map_err(io::Error::other)
     }
     fn create_selected(
         &mut self,
@@ -192,7 +189,19 @@ impl Factory {
                 .map_err(io::Error::other)?;
         }
         boot::RamLayout::native(definition.resources.memory_bytes).map_err(io::Error::other)?;
-        let initrd = self.assemble_selected(definition, environment)?;
+        let initrd = match environment {
+            Some(environment) => self.assemble_configured(definition, environment)?.concat(),
+            None => boot_derived(
+                &with_runtime(
+                    &definition.application,
+                    &self.runtime,
+                    &runtime_prefix(self.progress_budget),
+                )
+                .map_err(io::Error::other)?,
+                &self.bootstrap,
+            )
+            .map_err(io::Error::other)?,
+        };
         self.construct_archive(definition, initrd)
     }
     /// Construct with an already complete Linux boot archive, used verbatim.
@@ -213,21 +222,17 @@ impl Factory {
         self.construct_archive(definition, archive)
     }
     /// Construct like [`Self::create_boot_archive`] from a complete boot
-    /// archive file of `length` bytes that the caller retains unchanged while
-    /// the machine or any snapshot of it exists. Each boot's worker reads the
-    /// file in place; nothing else reads it until a whole capture.
-    pub fn create_boot_archive_file(
+    /// archive that is these files one after another (its segments, or one
+    /// whole archive), each of its length, which the caller retains unchanged
+    /// while the machine or any snapshot of it exists. Each boot's worker maps
+    /// the files in place; nothing else reads them until a whole capture.
+    pub fn create_boot_archive_files(
         &mut self,
         definition: &MachineDefinition,
-        archive: &Path,
-        length: u64,
+        files: Vec<(PathBuf, u64)>,
     ) -> io::Result<PVMachine> {
         boot::RamLayout::native(definition.resources.memory_bytes).map_err(io::Error::other)?;
-        let initrd = super::Initrd::File {
-            path: archive.into(),
-            length,
-        };
-        self.construct_archive(definition, initrd)
+        self.construct_archive(definition, super::Initrd::Files(files.into()))
     }
     fn construct_archive(
         &self,

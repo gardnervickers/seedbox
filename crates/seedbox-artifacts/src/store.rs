@@ -138,6 +138,15 @@ impl Stamp {
     }
 }
 
+/// What [`ContentStore::intact`] found at a path.
+enum Intact {
+    /// Bytes that do not hash to the digest.
+    Corrupt,
+    /// The digest's bytes, with the stamp this process trusts them at, if
+    /// the file did not change while it was hashed.
+    Holds(Option<Stamp>),
+}
+
 /// An object written into the store's directory and hashed, not yet named.
 /// Dropping it removes the file.
 pub(crate) struct Staged {
@@ -239,10 +248,13 @@ impl ContentStore {
 
     /// Make the owned object `digest`, if there is one, a cache object: link
     /// it into the cache, then unlink it from the owned store, so a reader
-    /// always finds one of the two (`locate`). One the cache already holds
-    /// stays as it is, and the owned copy goes once the cache's hashes to
-    /// `digest`; a corrupt cache copy is an error that keeps the owned one.
-    /// Callers hold the owned lock.
+    /// always finds one of the two (`locate`). Only bytes that hash to
+    /// `digest` enter the cache: an owned copy this process does not trust
+    /// as it is now is hashed first, and one that does not hash to `digest`
+    /// is an error that keeps it owned. One the cache already holds stays as
+    /// it is, and the owned copy goes once the cache's hashes to `digest`; a
+    /// corrupt cache copy is an error that keeps the owned one. Callers hold
+    /// the owned lock.
     fn promote(&self, owned: &Owned, digest: &ContentDigest) -> Result<()> {
         let from = owned.path(digest);
         let to = self.path(digest);
@@ -258,6 +270,20 @@ impl ContentStore {
             Err(e) => return Err(failed(e)),
         }
         fs::create_dir_all(self.root.join("sha256")).map_err(failed)?;
+        // The stamp the owned copy has, trusted, just before it is linked:
+        // the only one the link may carry this process's trust from. None
+        // when the cache holds the object already, or the copy changed while
+        // it was hashed.
+        let mut carried = None;
+        if !self.holds_in(&to)? {
+            let Intact::Holds(stamp) = self.intact(digest, &from)? else {
+                return Err(Error::Integrity(format!(
+                    "promoting owned object {}: the owned copy is corrupt; keeping it owned",
+                    digest.hex()
+                )));
+            };
+            carried = stamp;
+        }
         match fs::hard_link(&from, &to) {
             Ok(()) => {}
             // The cache holds it already: keep that one, if it is intact.
@@ -265,7 +291,8 @@ impl ContentStore {
                 if e.kind() == io::ErrorKind::AlreadyExists
                     && fs::symlink_metadata(&to).is_ok_and(|m| m.is_file()) =>
             {
-                if !self.intact(digest, &to)? {
+                carried = None;
+                if let Intact::Corrupt = self.intact(digest, &to)? {
                     return Err(Error::Integrity(format!(
                         "promoting owned object {}: the cache's copy is corrupt; \
                          keeping the owned copy",
@@ -278,38 +305,35 @@ impl ContentStore {
         remove_if_present(&from).map_err(failed)?;
         #[cfg(test)]
         hook(Hook::Promoted);
-        // Still the file this process hashed, if it did: a link changes only
-        // its ctime.
-        let mut verified = self.lock();
-        if let Some(stamp) = verified.get(digest).copied() {
-            match fs::metadata(&to) {
-                Ok(m) if Stamp::of_metadata(&m).same_unmodified_file(&stamp) => {
-                    verified.insert(digest.clone(), Stamp::of_metadata(&m));
-                }
-                _ => {
-                    verified.remove(digest);
-                }
+        // Still the file trusted before the link, which changes only its
+        // ctime. Any other record names a stamp no file has any more.
+        if let (Some(stamp), Ok(metadata)) = (carried, fs::metadata(&to)) {
+            if Stamp::of_metadata(&metadata).same_unmodified_file(&stamp) {
+                self.lock()
+                    .insert(digest.clone(), Stamp::of_metadata(&metadata));
             }
         }
         Ok(())
     }
 
     /// Whether the file at `path` holds `digest`'s bytes: trusted as this
-    /// process last hashed it, or hashed now. Bytes that hash to `digest`
-    /// without changing while hashed become trusted.
-    fn intact(&self, digest: &ContentDigest, path: &Path) -> Result<bool> {
+    /// process last hashed it, exactly, or hashed now. Bytes that hash to
+    /// `digest` without changing while hashed become trusted, and their
+    /// stamp is the answer's.
+    fn intact(&self, digest: &ContentDigest, path: &Path) -> Result<Intact> {
         let mut file = fs::File::open(path)?;
-        if self.trusted(digest, &file)?.is_some() {
-            return Ok(true);
+        if let Some(stamp) = self.trusted(digest, &file)? {
+            return Ok(Intact::Holds(Some(stamp)));
         }
         let before = Stamp::of(&file)?;
         if transfer(&mut file, &mut io::sink())? != *digest {
-            return Ok(false);
+            return Ok(Intact::Corrupt);
         }
-        if Stamp::of(&file)? == before {
-            self.lock().insert(digest.clone(), before);
+        if Stamp::of(&file)? != before {
+            return Ok(Intact::Holds(None));
         }
-        Ok(true)
+        self.lock().insert(digest.clone(), before);
+        Ok(Intact::Holds(Some(before)))
     }
 
     /// The owned lock, if this store owns objects.
@@ -530,6 +554,9 @@ impl ContentStore {
         if let (true, Some(store)) = (into_cache, &self.owned) {
             self.promote(store, &digest)?;
         }
+        // Trust carries across the rename only from the staged file exactly
+        // as it was hashed.
+        let unchanged = fs::metadata(&temp).is_ok_and(|m| Stamp::of_metadata(&m) == stamp);
         let published = !cached
             && match temp.persist_noclobber(&path) {
                 Ok(()) => true,
@@ -558,7 +585,7 @@ impl ContentStore {
         // than reading it back. Verify an existing entry; never repair
         // corruption implicitly.
         if let Some(named) = named {
-            if named.same_unmodified_file(&stamp) {
+            if unchanged && named.same_unmodified_file(&stamp) {
                 self.lock().insert(digest.clone(), named);
                 progress(0)?;
                 return Ok(digest);
@@ -902,12 +929,14 @@ impl ContentStore {
             {
                 return Ok(());
             }
-            self.forget(digest);
+            self.forget_stale(digest, &stamp);
             return Err(Error::Integrity(format!(
                 "{}: object changed while it was copied",
                 digest.hex()
             )));
         }
+        #[cfg(test)]
+        hook(Hook::Hashing);
         let before = Stamp::of(&file)?;
         let actual = transfer(&mut file, output)?;
         if actual != *digest {
@@ -956,6 +985,16 @@ impl ContentStore {
 
     fn forget(&self, digest: &ContentDigest) {
         self.lock().remove(digest);
+    }
+
+    /// Forget `digest`'s verification if it is still `stamp`, the one a
+    /// reader trusted. A newer record, such as the one a promotion leaves
+    /// while the reader copies, stays.
+    fn forget_stale(&self, digest: &ContentDigest, stamp: &Stamp) {
+        let mut verified = self.lock();
+        if verified.get(digest) == Some(stamp) {
+            verified.remove(digest);
+        }
     }
 
     /// Whether this process already hashed `file` as `digest`, unchanged since.
@@ -1063,9 +1102,14 @@ impl ContentStore {
             if (metadata.dev(), metadata.ino()) != (stamp.dev, stamp.ino) {
                 continue;
             }
+            // A link shares the object's stamp: trust carries across the
+            // unlink only from the exact one trusted.
+            let unchanged = Stamp::of_metadata(&metadata) == stamp;
             fs::remove_file(entry.path())?;
             match fs::metadata(self.object_path(&digest)) {
-                Ok(metadata) if Stamp::of_metadata(&metadata).same_unmodified_file(&stamp) => {
+                Ok(metadata)
+                    if unchanged && Stamp::of_metadata(&metadata).same_unmodified_file(&stamp) =>
+                {
                     verified.insert(digest, Stamp::of_metadata(&metadata));
                 }
                 _ => {
@@ -1090,9 +1134,15 @@ impl ContentStore {
                 if !clone_file(&source, &mut temp)? {
                     io::copy(&mut source, temp.as_file_mut())?;
                 }
-                // Changed while copying: fall back to hashing the bytes.
-                if Stamp::of(&source)? != stamp || temp.as_file().metadata()?.len() != stamp.len {
-                    self.forget(digest);
+                #[cfg(test)]
+                hook(Hook::Copied);
+                // Changed while copying: fall back to hashing the bytes. As in
+                // `copy_to`, a promotion's ctime change is not a change.
+                let after = Stamp::of(&source)?;
+                if temp.as_file().metadata()?.len() != stamp.len
+                    || (after != stamp && !self.promoted(digest, &source, &stamp, &after)?)
+                {
+                    self.forget_stale(digest, &stamp);
                     temp = tempfile::NamedTempFile::new_in(directory)?;
                     self.copy_to(digest, &mut temp)?;
                 }
@@ -1113,9 +1163,15 @@ impl ContentStore {
     /// already materialized into `directory` is not copied again: while that
     /// file is the same file, unchanged since, the call returns it. Executions
     /// only read and execute it, so callers may share one directory between
-    /// them. macOS assesses an executable on the first launch through each new
-    /// path, so a stable path also keeps later launches fast, where a fresh
-    /// copy or link per execution would not.
+    /// them. macOS assesses an executable on the first launch of each new
+    /// file, which takes over a second for the engine, so a stable file also
+    /// keeps later launches fast, where a fresh copy or link per execution
+    /// would not.
+    ///
+    /// A file this process did not materialize, such as one an earlier
+    /// server left in a directory that outlives it, is kept when it is a
+    /// regular file with mode 0o500, as published here, and its bytes hash
+    /// to `digest`; otherwise a fresh copy replaces it.
     pub fn materialize_executable(
         &self,
         digest: &ContentDigest,
@@ -1130,6 +1186,9 @@ impl ContentStore {
             if unchanged {
                 return Ok(path);
             }
+        } else if let Some(stamp) = Self::intact_executable(digest, &path) {
+            materialized.insert(path.clone(), stamp);
+            return Ok(path);
         }
         // A changed, removed or unknown file is replaced in one rename by a
         // copy already executable, so an execution that holds the path finds
@@ -1144,6 +1203,68 @@ impl ContentStore {
         }
         materialized.insert(path.clone(), Stamp::of_metadata(&fs::metadata(&path)?));
         Ok(path)
+    }
+
+    /// The stamp of the file at `path`, if it is a regular file with exactly
+    /// the mode `materialize_executable` publishes (0o500) and its bytes hash
+    /// to `digest` without changing while they were hashed. Any other mode
+    /// is replaced: `materialize` publishes the same name unexecutable
+    /// (0o600) in a directory it shares with this, and a writable copy is
+    /// not one this wrote.
+    fn intact_executable(digest: &ContentDigest, path: &Path) -> Option<Stamp> {
+        // Not a link or a FIFO, which opening would follow or block on.
+        if !fs::symlink_metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let mut file = fs::File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o500 {
+            return None;
+        }
+        let before = Stamp::of_metadata(&metadata);
+        let hashed = transfer(&mut file, &mut io::sink()).ok()?;
+        (hashed == *digest && Stamp::of(&file).ok()? == before).then_some(before)
+    }
+
+    /// Remove each regular file in `directory`, a directory given to
+    /// `materialize_executable`, that this wrote and that is not the copy of
+    /// an object the cache holds (session evidence does not count): the copy
+    /// of a reclaimed object, named by its digest, or a temporary copy a
+    /// killed process left (`.tmp*`). Anything else stays. `directory` must
+    /// be a directory, not a link to one. Call it only while no execution can
+    /// use `directory`.
+    pub fn remove_unheld_executables(&self, directory: &Path) -> Result<()> {
+        match fs::symlink_metadata(directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(Error::Setup(format!(
+                    "{} is not a directory",
+                    directory.display()
+                )))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let mut materialized = self.executables.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            match ContentDigest::try_from(name.to_owned()) {
+                Ok(digest) if self.cached_length(&digest)?.is_some() => continue,
+                Ok(_) => {}
+                Err(_) if name.starts_with(".tmp") => {}
+                Err(_) => continue,
+            }
+            materialized.remove(&path);
+            remove_if_present(&path).context(Error::Setup, path.display())?;
+        }
+        Ok(())
     }
 }
 
@@ -1275,6 +1396,11 @@ enum Hook {
     Rechecking,
     /// `materialize_input` has chosen the file it links.
     Sourced,
+    /// `temporary_copy` has copied a trusted object and not yet looked at
+    /// it again.
+    Copied,
+    /// `copy_to` is about to hash an object it does not trust.
+    Hashing,
 }
 
 #[cfg(test)]

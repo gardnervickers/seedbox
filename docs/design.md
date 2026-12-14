@@ -105,8 +105,9 @@ settlements are not compared.
 A resolved definition owns its binary closure by digest; source IDs and image names are provenance.
 A submitted checkpoint branch keeps its captured state when the source simulation is deleted; a fetched but unsubmitted branch definition does not, so submit it or export a bundle first. YAML alone cannot move its bytes.
 The catalogue, execution scratch, captured checkpoint state and imported binaries are session-scoped; the binary cache is not.
+The engine's executable copy beside the cache (`cache/executables`) also outlives sessions, so macOS assesses one file once; a server start removes copies of objects the cache no longer holds.
 Deleting a simulation reclaims captured checkpoint state and imported binaries no remaining resource names; kernels and images stay cached.
-A graceful stop moves the state and binaries a remaining simulation names into the cache, so its saved definition still resubmits in the next session; after a crash or kill they go with the session, so export a checkpoint file to keep them.
+A graceful stop moves the state and binaries that a remaining simulation, or a checkpoint fetched from one, names into the cache, so a saved definition still resubmits in the next session. An upload not yet submitted goes with the session, and after a crash or kill so does all such state; export a checkpoint file to keep it.
 A [portable archive](../crates/seedbox-artifacts/src/archive.rs) carries the closure without restoring source ownership.
 
 `show definition` output can be edited and resubmitted, but it replays the world it prepared.

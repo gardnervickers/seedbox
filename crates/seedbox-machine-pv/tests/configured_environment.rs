@@ -47,8 +47,15 @@ fn entries(wire: &[u8]) -> BTreeMap<String, Vec<u8>> {
         let size = n(6);
         out.insert(name.clone(), bytes[data..data + size].to_vec());
         at = (data + size + 3) & !3;
+        // Each segment ends with NULs up to a 16 KiB boundary; the first
+        // non-header after a trailer and its NULs ends the initrd.
         if name == "TRAILER!!!" {
-            break;
+            while bytes.get(at) == Some(&0) {
+                at += 1;
+            }
+            if bytes.get(at..at + 6) != Some(b"070701") {
+                break;
+            }
         }
     }
     out
@@ -173,7 +180,8 @@ fn every_cold_factory_funnel_retains_exact_named_policy_without_spawning() {
             _ => {
                 let bytes = factory
                     .boot_archive_configured(&definition, &environment)
-                    .unwrap();
+                    .unwrap()
+                    .concat();
                 factory.create_boot_archive(&definition, bytes).unwrap()
             }
         };
