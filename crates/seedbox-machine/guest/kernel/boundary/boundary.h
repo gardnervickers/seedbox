@@ -42,7 +42,7 @@ struct sb_probe {
 };
 
 struct sb_config {
-	u32 capacity, length, period, image_span;
+	u32 capacity, length, period, image_span, pages;
 };
 
 struct sb_boundary {

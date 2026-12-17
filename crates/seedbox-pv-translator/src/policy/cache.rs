@@ -19,31 +19,77 @@ const _: () = {
     assert!(TARGETS + 16 * BUCKETS == ARENA);
 };
 
-/// Offsets are relative to the per-task mapping. Each borrow ends before
-/// another page is acquired. Only release publishes a new chain head.
-pub trait Pages {
-    fn page(&mut self, offset: u32) -> &mut Page;
-    fn pinned(&self, offset: u32) -> Option<&Page>;
-    fn clear_index(&mut self);
-    fn sync(&mut self, offset: u32, len: u32);
-    fn release(&mut self, offset: u32, value: u32);
+/// A cache page has two numbers. The shmem file starts at the control
+/// page, but the pin table starts at the first read-only index page.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Location {
+    slot: u32,
+    file_page: u32,
+    within: u32,
 }
 
-fn bytes(pages: &mut impl Pages, off: u32) -> &mut [u8] {
-    &mut pages.page(off)[off as usize % PAGE..]
+const PAGE_BYTES: u32 = PAGE as u32;
+const INDEX_PAGES: u32 = (ARENA - INDEX) / PAGE_BYTES;
+const _: () = assert!(core::mem::size_of::<Location>() == 12);
+
+impl Location {
+    pub(super) fn new(off: u32, length: u32) -> Option<Self> {
+        if !(INDEX..length).contains(&off) || !length.is_multiple_of(PAGE_BYTES) {
+            return None;
+        }
+        Some(Self {
+            slot: (off - INDEX) / PAGE_BYTES,
+            file_page: off / PAGE_BYTES,
+            within: off % PAGE_BYTES,
+        })
+    }
+
+    pub fn offset(self) -> u32 {
+        self.file_page * PAGE_BYTES + self.within
+    }
+
+    pub fn slot(self) -> usize {
+        self.slot as usize
+    }
+}
+
+/// Only release publishes a new chain head. All offsets and publication
+/// spans are checked before handing a page to the storage provider.
+pub trait Pages {
+    fn length(&self) -> u32;
+    fn page(&mut self, at: Location) -> &mut Page;
+    fn pinned(&self, at: Location) -> Option<&Page>;
+    fn clear_index(&mut self, count: u32);
+    fn sync(&mut self, at: Location, len: u32);
+    fn release(&mut self, at: Location, value: u32);
+}
+
+fn bytes(pages: &mut impl Pages, off: u32) -> Option<&mut [u8]> {
+    let at = Location::new(off, pages.length())?;
+    pages.page(at).get_mut(at.within as usize..)
+}
+
+fn sync(pages: &mut impl Pages, off: u32, len: u32) -> Option<()> {
+    let at = Location::new(off, pages.length())?;
+    if off < ARENA || (off | len) & 3 != 0 || len == 0 || len > PAGE_BYTES - at.within {
+        return None;
+    }
+    pages.sync(at, len);
+    Some(())
 }
 
 fn read32(pages: &mut impl Pages, off: u32) -> Option<u32> {
-    Some(u32::from_le_bytes(*bytes(pages, off).first_chunk()?))
+    Some(u32::from_le_bytes(*bytes(pages, off)?.first_chunk()?))
 }
 
 fn write32(pages: &mut impl Pages, off: u32, value: u32) -> Option<()> {
-    *bytes(pages, off).first_chunk_mut()? = value.to_le_bytes();
+    *bytes(pages, off)?.first_chunk_mut()? = value.to_le_bytes();
     Some(())
 }
 
 fn write64(pages: &mut impl Pages, off: u32, value: u64) -> Option<()> {
-    *bytes(pages, off).first_chunk_mut()? = value.to_le_bytes();
+    *bytes(pages, off)?.first_chunk_mut()? = value.to_le_bytes();
     Some(())
 }
 
@@ -60,7 +106,7 @@ struct Header {
 
 impl Header {
     fn read(pages: &mut impl Pages, off: u32) -> Option<Self> {
-        let b = bytes(pages, off);
+        let b = bytes(pages, off)?;
         Some(Self {
             pc: u64::from_le_bytes(*b.first_chunk()?),
             next: u32::from_le_bytes(*b.get(16..)?.first_chunk()?),
@@ -198,7 +244,7 @@ impl Pending {
                 let imm = |d: i64| (d as u32 & 0x7ffff) << 5;
                 write32(pages, probe, 0x5800_0011 | imm(load))?;
                 write32(pages, probe + 8, 0xb400_0011 | imm(jump))?;
-                pages.sync(probe, 12);
+                sync(pages, probe, 12)?;
             }
             return Some(());
         }
@@ -206,7 +252,7 @@ impl Pending {
         let word = read32(pages, p.offset)?;
         write32(pages, p.offset, (word & p.keep) | p.bits)?;
         if published {
-            pages.sync(p.offset, 4);
+            sync(pages, p.offset, 4)?;
         }
         Some(())
     }
@@ -262,7 +308,7 @@ impl Cache {
     }
 
     pub fn reset(&mut self, pages: &mut impl Pages) {
-        pages.clear_index();
+        pages.clear_index(INDEX_PAGES);
         self.used = 0;
         self.cursor = ARENA;
         self.row_bytes = 0;
@@ -281,7 +327,7 @@ impl Cache {
             write64(pages, target, pc)?;
             write64(pages, target + 8, entry)?;
         }
-        pages.release(bucket(pc), off);
+        pages.release(Location::new(bucket(pc), pages.length())?, off);
         Some(())
     }
 
@@ -310,7 +356,7 @@ impl Cache {
             }
         }
         write32(pages, off, super::SAVE_PAIR)?;
-        pages.sync(off, 4);
+        sync(pages, off, 4)?;
         let dest = read32(pages, bucket(pc))?;
         self.connect(pages, pc, probe, Exit::default(), dest)
     }
@@ -368,7 +414,7 @@ impl Cache {
             task.has_fixed = 0;
         }
         let next = read32(pages, bucket(pc))?;
-        encode(bytes(pages, off), b, l, next)?;
+        encode(bytes(pages, off)?, b, l, next)?;
         let incoming = *self.pending(pc);
         if l.entry != 0 && incoming.source != 0 && incoming.pc == pc {
             incoming.patch(pages, l, off, true)?;
@@ -378,7 +424,7 @@ impl Cache {
             self.link(pages, b, off, exit)?;
         }
         let words = b.emitted + u32::from(b.guard);
-        pages.sync(off + CODE, words * 4);
+        sync(pages, off + CODE, words * 4)?;
         self.used += 1;
         self.cursor = off + u32::from(l.size);
         if self.cursor as usize % PAGE > PAGE - SLOT {
@@ -415,7 +461,7 @@ impl Cache {
             {
                 let src = usize::from(l.source);
                 let len = usize::from(l.count) * 4;
-                let saved = bytes(pages, off).get(src..src + len)?;
+                let saved = bytes(pages, off)?.get(src..src + len)?;
                 if saved
                     .as_chunks::<4>()
                     .0
@@ -550,6 +596,29 @@ pub struct Mapping {
     pub hsm: u8,
 }
 
+/// Executable mappings are checked by generation and source bytes.
+/// Initial program text and the vDSO can also have direct links that
+/// bypass those checks. Any change to either revokes that proof for the
+/// lifetime of the address space.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Invalidation {
+    pub revoke_text: bool,
+    pub advance_generation: bool,
+}
+
+impl Mapping {
+    pub fn invalidate(self, area: core::ops::Range<u64>, mapping_change: bool) -> Invalidation {
+        Invalidation {
+            revoke_text: self.vdso != 0
+                || (area.start < self.end_code && area.end > self.start_code),
+            // Forced writes leave the mapping intact. Mutable code still
+            // has to match the source bytes.
+            advance_generation: mapping_change && self.executable != 0,
+        }
+    }
+}
+
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fetch {
@@ -565,6 +634,7 @@ pub enum Fetch {
 }
 
 const _: () = {
+    assert!(core::mem::size_of::<Invalidation>() == 2);
     assert!(core::mem::size_of::<Mapping>() == 40);
     assert!(core::mem::align_of::<Cache>() <= 8);
 };

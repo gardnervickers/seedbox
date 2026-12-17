@@ -35,6 +35,7 @@ fn only_the_control_page_and_guarded_stack_are_writable() {
         ] {
             let config = configure(97, size, capacity).unwrap();
             assert_eq!(config.period, 97);
+            assert_eq!(config.pages, (config.length - INDEX) / PAGE_BYTES);
             assert_eq!(config.length, ARENA + pages * PAGE_BYTES);
             assert_eq!(
                 config.image_span,

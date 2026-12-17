@@ -7,7 +7,7 @@ use seedbox_pv_translator::{
     policy::{
         arena::{Control, Page, PAGE},
         branch,
-        cache::{Fetch, Pages, ARENA},
+        cache::{Fetch, Location, Pages, ARENA, INDEX},
         mapping::configure,
         pack, recover,
         runtime::{Frame, Return, Runtime},
@@ -72,28 +72,31 @@ fn measure(n: usize, mut work: impl FnMut()) -> [f64; 3] {
 struct Memory(Vec<Page>);
 
 impl Pages for Memory {
-    fn page(&mut self, off: u32) -> &mut Page {
-        &mut self.0[off as usize / PAGE]
+    fn length(&self) -> u32 {
+        INDEX + (self.0.len() * PAGE) as u32
     }
-    fn pinned(&self, off: u32) -> Option<&Page> {
-        self.0.get(off as usize / PAGE)
+    fn page(&mut self, at: Location) -> &mut Page {
+        &mut self.0[at.slot()]
     }
-    fn clear_index(&mut self) {
-        self.0[..ARENA as usize / PAGE].fill([0; PAGE]);
+    fn pinned(&self, at: Location) -> Option<&Page> {
+        self.0.get(at.slot())
     }
-    fn sync(&mut self, off: u32, len: u32) {
-        black_box((self.page(off), len));
+    fn clear_index(&mut self, count: u32) {
+        self.0[..count as usize].fill([0; PAGE]);
     }
-    fn release(&mut self, off: u32, value: u32) {
-        let i = off as usize % PAGE;
-        self.page(off)[i..i + 4].copy_from_slice(&value.to_le_bytes());
+    fn sync(&mut self, at: Location, len: u32) {
+        black_box((self.page(at), len));
+    }
+    fn release(&mut self, at: Location, value: u32) {
+        let i = at.offset() as usize % PAGE;
+        self.page(at)[i..i + 4].copy_from_slice(&value.to_le_bytes());
     }
 }
 
 fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
     let config = configure(97, 4096, 2048).ok_or("invalid cache")?;
     let base = CACHE - u64::from(ARENA + CODE);
-    let mut pages = Memory(vec![[0; PAGE]; config.length as usize / PAGE]);
+    let mut pages = Memory(vec![[0; PAGE]; config.pages as usize]);
     let mut rt = Runtime::default();
     let mut initial = Control::default();
     rt.init(base, config, 0, &mut initial);

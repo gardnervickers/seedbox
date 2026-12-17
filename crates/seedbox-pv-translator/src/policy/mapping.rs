@@ -19,6 +19,7 @@ pub struct Config {
     pub length: u32,
     pub period: u32,
     pub image_span: u32,
+    pub pages: u32,
 }
 
 pub fn configure(period: u64, image_size: u64, capacity: u64) -> Option<Config> {
@@ -34,6 +35,7 @@ pub fn configure(period: u64, image_size: u64, capacity: u64) -> Option<Config> 
     Some(Config {
         capacity,
         length: ARENA + bytes,
+        pages: (ARENA + bytes - INDEX) / PAGE_BYTES,
         period: launch.period(),
         image_span: launch.image_size().next_multiple_of(PAGE_BYTES),
     })
@@ -73,7 +75,7 @@ impl Config {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<Config>() == 16);
+    assert!(core::mem::size_of::<Config>() == 20);
     assert!(core::mem::size_of::<Region>() == 16);
 };
 

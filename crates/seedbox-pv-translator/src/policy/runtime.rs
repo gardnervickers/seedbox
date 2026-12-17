@@ -3,7 +3,7 @@
 //! address of a kernel object or user-space reference survives a call.
 use super::{
     arena::{self, Control, Registers, Restored, PAGE},
-    cache::{Cache, Fetch, Mapping, Pages, Stats},
+    cache::{Cache, Fetch, Location, Mapping, Pages, Stats},
     mapping::Config,
     Block, Task, COMPILER, SYSCALL, WORDS,
 };
@@ -192,10 +192,9 @@ impl Runtime {
     pub fn recover(&mut self, pages: &impl Pages, frame: &mut Frame, c: &Control) -> Restored {
         let off = frame.pc.wrapping_sub(self.cache.base);
         let r = if self.cache.contains(off) {
-            let local = off as u32 % PAGE as u32;
-            pages
-                .pinned(off as u32)
-                .map(|p| arena::restore(Some(p), local, c, &mut frame.regs))
+            Location::new(off as u32, pages.length())
+                .and_then(|at| pages.pinned(at))
+                .map(|p| arena::restore(Some(p), off as u32 % PAGE as u32, c, &mut frame.regs))
         } else if (RUNTIME..u64::from(COMPILER)).contains(&off) {
             Some(arena::restore(
                 None,

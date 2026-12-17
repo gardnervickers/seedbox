@@ -11,7 +11,7 @@ pub mod launch;
 pub mod policy;
 use policy::{
     arena::{Control, Page},
-    cache::{Mapping, Pages, Stats},
+    cache::{Invalidation, Location, Mapping, Pages, Stats},
     mapping::{self, Config, Region},
     probe::{Gate, Map, Probe},
     runtime::{Frame, Guest, Observation, Outcome, Return, Runtime},
@@ -23,11 +23,13 @@ use policy::{
 /// by the borrow of this table, including across calls into Linux.
 #[repr(C)]
 pub struct LinuxGuest {
-    acquire: extern "C" fn(&mut Self, u32) -> &mut Page,
-    pinned: extern "C" fn(&Self, u32) -> Option<&Page>,
-    clear_index: extern "C" fn(&mut Self),
-    sync: extern "C" fn(&mut Self, u32, u32),
-    release: extern "C" fn(&mut Self, u32, u32),
+    length: u32,
+    slots: u32,
+    acquire: extern "C" fn(&mut Self, Location) -> &mut Page,
+    pinned: extern "C" fn(&Self, Location) -> Option<&Page>,
+    clear_index: extern "C" fn(&mut Self, u32),
+    sync: extern "C" fn(&mut Self, Location, u32),
+    release: extern "C" fn(&mut Self, Location, u32),
     control: extern "C" fn(&Self) -> Control,
     clear_epoch: extern "C" fn(&mut Self),
     mapping: extern "C" fn(u64) -> Mapping,
@@ -38,23 +40,26 @@ pub struct LinuxGuest {
     charge: extern "C" fn(&mut Frame),
 }
 
-const _: () = assert!(core::mem::size_of::<LinuxGuest>() == 13 * 8);
+const _: () = assert!(core::mem::size_of::<LinuxGuest>() == 14 * 8);
 
 impl Pages for LinuxGuest {
-    fn page(&mut self, off: u32) -> &mut Page {
-        (self.acquire)(self, off)
+    fn length(&self) -> u32 {
+        self.length
     }
-    fn pinned(&self, off: u32) -> Option<&Page> {
-        (self.pinned)(self, off)
+    fn page(&mut self, at: Location) -> &mut Page {
+        (self.acquire)(self, at)
     }
-    fn clear_index(&mut self) {
-        (self.clear_index)(self)
+    fn pinned(&self, at: Location) -> Option<&Page> {
+        (self.pinned)(self, at)
     }
-    fn sync(&mut self, off: u32, len: u32) {
-        (self.sync)(self, off, len)
+    fn clear_index(&mut self, count: u32) {
+        (self.clear_index)(self, count)
     }
-    fn release(&mut self, off: u32, value: u32) {
-        (self.release)(self, off, value)
+    fn sync(&mut self, at: Location, len: u32) {
+        (self.sync)(self, at, len)
+    }
+    fn release(&mut self, at: Location, value: u32) {
+        (self.release)(self, at, value)
     }
 }
 
@@ -93,6 +98,16 @@ pub extern "C" fn sb_configure(period: u64, size: u64, capacity: u64) -> Config 
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_region(config: Config, index: u32) -> Region {
     config.region(index).unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_invalidate(
+    mapping: Mapping,
+    start: u64,
+    end: u64,
+    mapping_change: bool,
+) -> Invalidation {
+    mapping.invalidate(start..end, mapping_change)
 }
 
 #[unsafe(no_mangle)]
@@ -168,8 +183,18 @@ pub extern "C" fn sb_break(
 // a per-task copy of the map. Kernel state, PSTATE and SP are never
 // imported from a recovery row.
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_valid_map(map: &Map) -> bool {
-    map.valid()
+pub extern "C" fn sb_probe_rows(count: u64, reserved: u64) -> u32 {
+    Map::row_count(count, reserved).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_probe_install(p: &mut Probe, map: &Map) -> bool {
+    p.install(map)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_probe_span(entry: u64) -> u32 {
+    Probe::image_span(entry).unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]

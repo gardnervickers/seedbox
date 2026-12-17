@@ -195,3 +195,44 @@ fn probe_syscall_exposes_a_rewindable_logical_pc_only_at_the_svc_successor() {
     assert!(p.syscall(&mut frame));
     assert_eq!(frame, untouched);
 }
+
+#[test]
+fn probe_checks_the_entire_image_and_row_copy_before_linux_access() {
+    for bad in [0, BASE + 1, BASE + 2, u64::MAX - 3, u64::MAX - BAD_PC - 3] {
+        assert_eq!(Probe::image_span(bad), None);
+    }
+    assert_eq!(Probe::image_span(BASE), Some(2 * PAGE + 24));
+    for n in 1..=CAP as u64 {
+        assert_eq!(Map::row_count(n, 0), Some(n as u32));
+        assert_eq!(Map::row_count(n, 1 << 32), None);
+    }
+    for bad in [0, CAP as u64 + 1, (1 << 32) + 1, u64::MAX] {
+        assert_eq!(Map::row_count(bad, 0), None);
+    }
+    let (mut p, _) = fixture();
+    let mut map = sample();
+    map.rows[0].pc = 1;
+    assert!(!p.install(&map));
+    assert!(p.map.valid());
+    map = sample();
+    map.rows[2].reg = 3;
+    assert!(p.install(&map));
+    map.rows[2].reg = 8;
+    assert_eq!((p.map.rows[2].reg, map.rows[2].reg), (3, 8));
+}
+
+#[test]
+fn a_misaligned_probe_read_completes_without_requesting_a_linux_read() {
+    for low in 1..=3 {
+        let (mut p, mut frame) = fixture();
+        frame.regs[0] = BASE + low;
+        frame.regs[17] = frame.pc + 4;
+        let mut expected = frame;
+        expected.pc += 4;
+        p.enter(&mut frame);
+        frame.pc = BASE + FETCH;
+        assert_eq!(p.breakpoint(&mut frame, 0x511), Gate::ReadFault);
+        assert_eq!(frame, expected);
+        assert_eq!(p.charges, 0);
+    }
+}

@@ -59,14 +59,8 @@ edit("include/linux/mm_types.h", "\t\tstruct rw_semaphore mmap_lock;",
 lock = "include/linux/mmap_lock.h"
 edit(lock, "\tmm_lock_seqcount_init(mm);",
      "\tmm->sb_generation = 1;\n\tmm_lock_seqcount_init(mm);")
-# A proof only covers an existing executable VMA. Invalidate before
-# modifying it, under mmap_write_lock, even if a later VMA fails. The
-# detach path is shared by munmap, MAP_FIXED and mremap. A new mapping
-# in an empty range cannot invalidate a proof. Contents are checked
-# independently by the dispatcher, including for writable aliases.
-# Initial program text and the kernel's vDSO have a stronger proof.
-# Revoke it for this mm permanently before any part changes, including
-# private writes by a debugger. A fork inherits the parent's revocation.
+# Notify Rust before a VMA changes, even if a later VMA fails. Detach
+# covers munmap, MAP_FIXED and mremap. Forced writes keep the mapping.
 edit("arch/arm64/kernel/vdso.c", "static int __init vdso_init(void)",
      """bool sb_vdso_text(const struct vm_area_struct *vma)
 {
@@ -76,26 +70,17 @@ edit("arch/arm64/kernel/vdso.c", "static int __init vdso_init(void)",
 static int __init vdso_init(void)""")
 edit("include/linux/mm.h", "static inline bool vma_is_anonymous(struct vm_area_struct *vma)",
      """bool sb_vdso_text(const struct vm_area_struct *vma);
-
-static inline void sb_revoke_text(struct vm_area_struct *vma)
-{
-	struct mm_struct *mm = vma->vm_mm;
-
-	if ((vma->vm_start < mm->end_code && vma->vm_end > mm->start_code) ||
-	    sb_vdso_text(vma))
-		WRITE_ONCE(mm->sb_text_changed, true);
-}
+void sb_vma_change(const struct vm_area_struct *vma, bool mapping_change);
 
 static inline bool vma_is_anonymous(struct vm_area_struct *vma)""")
 edit("mm/gup.c", "\t\t/* hugetlb does not support FOLL_FORCE|FOLL_WRITE. */",
-     "\t\tsb_revoke_text(vma);\n"
+     "\t\tsb_vma_change(vma, false);\n"
      "\t\t\t/* hugetlb does not support FOLL_FORCE|FOLL_WRITE. */")
 edit("mm/mprotect.c", "\tvma = vma_modify_flags(vmi, *pprev, vma, start, end, newflags);",
-     "\tsb_revoke_text(vma);\n\tif (oldflags & VM_EXEC)\n\t\tmm->sb_generation++;\n"
+     "\tsb_vma_change(vma, true);\n"
      "\tvma = vma_modify_flags(vmi, *pprev, vma, start, end, newflags);")
 edit("mm/vma.c", "\tvma_start_write(next);\n\t\tmas_set(mas_detach, vms->vma_count++);",
-     "\tsb_revoke_text(next);\n\t\tif (next->vm_flags & VM_EXEC)\n"
-     "\t\t\tnext->vm_mm->sb_generation++;\n"
+     "\tsb_vma_change(next, true);\n"
      "\t\tvma_start_write(next);\n\t\tmas_set(mas_detach, vms->vma_count++);")
 edit("kernel/rseq.c", "\tinstruction_pointer_set(regs, (unsigned long)rseq_cs.abort_ip);",
      "\tsb_dynamic_transfer();\n\tinstruction_pointer_set(regs, (unsigned long)rseq_cs.abort_ip);")

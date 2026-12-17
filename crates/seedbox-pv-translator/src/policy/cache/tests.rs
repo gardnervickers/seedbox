@@ -82,29 +82,31 @@ impl Host {
 }
 
 impl Pages for Host {
-    fn page(&mut self, off: u32) -> &mut Page {
-        assert!((INDEX..self.length).contains(&off));
+    fn length(&self) -> u32 {
+        self.length
+    }
+    fn page(&mut self, at: Location) -> &mut Page {
+        assert!((INDEX..self.length).contains(&at.offset()));
         self.pages
-            .entry(off / PAGE as u32)
+            .entry(at.slot)
             .or_insert_with(|| Box::new([0; PAGE]))
     }
-    fn pinned(&self, off: u32) -> Option<&Page> {
-        self.pages.get(&(off / PAGE as u32)).map(Box::as_ref)
+    fn pinned(&self, at: Location) -> Option<&Page> {
+        self.pages.get(&at.slot).map(Box::as_ref)
     }
-    fn clear_index(&mut self) {
-        for (&number, page) in &mut self.pages {
-            if number * (PAGE as u32) < ARENA {
-                page.fill(0);
-            }
+    fn clear_index(&mut self, count: u32) {
+        for (_, page) in self.pages.range_mut(..count) {
+            page.fill(0);
         }
         self.events.push(Event::Clear);
     }
-    fn sync(&mut self, off: u32, len: u32) {
-        assert!(self.pinned(off).is_some());
-        assert!(off >= ARENA && off as usize % PAGE + len as usize <= PAGE);
-        self.events.push(Event::Sync(off, len));
+    fn sync(&mut self, at: Location, len: u32) {
+        assert!(self.pinned(at).is_some());
+        assert!(at.offset() >= ARENA && at.within + len <= PAGE_BYTES);
+        self.events.push(Event::Sync(at.offset(), len));
     }
-    fn release(&mut self, off: u32, value: u32) {
+    fn release(&mut self, at: Location, value: u32) {
+        let off = at.offset();
         assert!((INDEX..TARGETS).contains(&off));
         write32(self, off, value).unwrap();
         self.events.push(Event::Release(off, value));
@@ -214,6 +216,37 @@ fn compile_with_credit(
     assert_eq!(regs.regs[16..19], [BASE, pc, credit.into()]);
     assert_eq!((regs.pstate, regs.sp), (before.pstate, before.sp));
     (dest, b)
+}
+
+#[test]
+fn cache_addresses_exclude_control_and_never_cross_a_page_on_sync() {
+    let (_, mut h) = system(1);
+    for off in [0, INDEX - 1, h.length, u32::MAX] {
+        assert_eq!(Location::new(off, h.length), None);
+        assert!(bytes(&mut h, off).is_none());
+    }
+    assert!(Location::new(INDEX, h.length - 1).is_none());
+    for off in INDEX..h.length {
+        let at = Location::new(off, h.length).unwrap();
+        assert_eq!(at.offset(), off);
+        assert_eq!(at.slot * PAGE_BYTES + INDEX + at.within, off);
+        assert_eq!(at.slot < INDEX_PAGES, off < ARENA);
+    }
+    let last = h.length - 4;
+    for (off, size) in [
+        (INDEX, 4),
+        (ARENA, 0),
+        (ARENA, 5),
+        (ARENA + 1, 4),
+        (last, 8),
+        (last, u32::MAX),
+    ] {
+        assert_eq!(sync(&mut h, off, size), None);
+    }
+    assert!(h.events.is_empty() && h.pages.is_empty());
+    write32(&mut h, last, 0x1234).unwrap();
+    sync(&mut h, last, 4).unwrap();
+    assert_eq!(h.events, [Event::Sync(last, 4)]);
 }
 
 #[test]
@@ -458,6 +491,36 @@ fn syscall_preserves_partial_credit_through_restart_and_redirection() {
         let a = h.resume(&mut rt, &mut regs, entry(2));
         assert_eq!((regs.regs[17], regs.regs[18], a.remaining), (pc, 3, left));
         assert_eq!(regs.pc, IMAGE + if left == 0 { ENTER } else { RESUME });
+    }
+}
+
+#[test]
+fn mapping_changes_and_forced_writes_revoke_only_the_affected_proofs() {
+    for (area, overlaps) in [
+        (0x1000..0x2000, false),
+        (0x1000..0x3000, true),
+        (0x2000..0x5000, true),
+        (0x3000..0x4000, true),
+        (0x4000..0x6000, true),
+        (0x5000..0x6000, false),
+    ] {
+        for vdso in [0, 1] {
+            for executable in [0, 1] {
+                let m = Mapping {
+                    start_code: 0x2000,
+                    end_code: 0x5000,
+                    vdso,
+                    executable,
+                    ..text(1)
+                };
+                let write = m.invalidate(area.clone(), false);
+                let remap = m.invalidate(area.clone(), true);
+                assert_eq!(write.revoke_text, overlaps || vdso != 0);
+                assert_eq!(remap.revoke_text, write.revoke_text);
+                assert!(!write.advance_generation);
+                assert_eq!(remap.advance_generation, executable != 0);
+            }
+        }
     }
 }
 

@@ -12,12 +12,14 @@
 
 static_assert(sizeof(struct sb_row) == SB_ROW_BYTES);
 
-enum sb_gate { SB_APPLICATION, SB_INVALID, SB_PAYMENT, SB_READ };
+enum sb_gate { SB_APPLICATION, SB_INVALID, SB_PAYMENT, SB_READ, SB_READ_FAULT };
 
 static_assert(sizeof(struct sb_map) == 4 + SB_MAX_ROWS * SB_ROW_BYTES);
 static_assert(offsetof(struct sb_probe, map) == 44);
 static_assert(sizeof(struct sb_probe) == 560);
-extern bool sb_valid_map(const struct sb_map *);
+extern u32 sb_probe_rows(u64, u64);
+extern bool sb_probe_install(struct sb_probe *, const struct sb_map *);
+extern u32 sb_probe_span(u64);
 extern void sb_probe_start(struct sb_probe *, u64);
 extern void sb_probe_enter(struct sb_probe *, struct user_pt_regs *);
 extern void sb_probe_recover(struct sb_probe *, struct user_pt_regs *);
@@ -27,19 +29,15 @@ extern enum sb_gate sb_probe_break(struct sb_probe *, struct user_pt_regs *, u32
 long sb_boundary_arm(unsigned long rows, unsigned long count, unsigned long reserved)
 {
 	struct sb_boundary *b = &current->thread.boundary;
-	struct sb_map map = {};
+	struct sb_map map = { .count = sb_probe_rows(count, reserved) };
 
-	if (reserved || !count || count > SB_MAX_ROWS)
+	if (!map.count)
 		return -EINVAL;
 	if (b->probe.map.count || b->runtime)
 		return -EBUSY;
-	if (copy_from_user(map.rows, (void __user *)rows, count * sizeof(map.rows[0])))
+	if (copy_from_user(map.rows, (void __user *)rows, map.count * sizeof(map.rows[0])))
 		return -EFAULT;
-	map.count = count;
-	if (!sb_valid_map(&map))
-		return -EINVAL;
-	b->probe.map = map;
-	return 0;
+	return sb_probe_install(&b->probe, &map) ? 0 : -EINVAL;
 }
 
 static bool executable(unsigned long addr, unsigned long size)
@@ -60,6 +58,7 @@ static bool executable(unsigned long addr, unsigned long size)
 int sb_boundary_exec(unsigned long entry)
 {
 	struct sb_boundary *b = &current->thread.boundary;
+	u32 span;
 
 	if (b->runtime) {
 		b->active = true;
@@ -67,7 +66,8 @@ int sb_boundary_exec(unsigned long entry)
 	}
 	if (!b->probe.map.count)
 		return 0;
-	if (!entry || (entry & 3) || !executable(entry, SB_BAD_PC + 4))
+	span = sb_probe_span(entry);
+	if (!span || !executable(entry, span))
 		return -ENOEXEC;
 	sb_probe_start(&b->probe, entry);
 	return 0;
@@ -128,11 +128,13 @@ bool sb_boundary_break(struct pt_regs *regs, unsigned long esr)
 		sb_boundary_charge(regs);
 		return true;
 	case SB_READ:
-		if ((addr & 3) || !executable(addr, sizeof(word)) ||
-		    get_user(word, (u32 __user *)addr))
-			regs->regs[0] = -EFAULT;
-		else
+		if (executable(addr, sizeof(word)) && !get_user(word, (u32 __user *)addr)) {
 			regs->regs[0] = word;
+			return true;
+		}
+		fallthrough;
+	case SB_READ_FAULT:
+		regs->regs[0] = -EFAULT;
 		return true;
 	default:
 		do_exit(125 << 8);

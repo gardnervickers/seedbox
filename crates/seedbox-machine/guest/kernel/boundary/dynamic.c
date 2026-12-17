@@ -29,6 +29,10 @@ struct sb_mapping {
 	u8 revoked, vdso, exec_file, denied_writes, hsm;
 };
 
+struct sb_invalidation {
+	bool revoke_text, advance_generation;
+};
+
 struct sb_observation {
 	u64 generation, switches;
 };
@@ -59,12 +63,17 @@ struct sb_scratch {
 	u64 words[SB_BLOCK_BYTES / sizeof(u64)];
 };
 
+struct sb_location {
+	u32 slot, file_page, within;
+};
+
 struct sb_guest {
-	void *(*acquire)(struct sb_guest *, u32);
-	const void *(*pinned)(const struct sb_guest *, u32);
-	void (*clear_index)(struct sb_guest *);
-	void (*sync)(struct sb_guest *, u32, u32);
-	void (*release)(struct sb_guest *, u32, u32);
+	u32 length, slots;
+	void *(*acquire)(struct sb_guest *, struct sb_location);
+	const void *(*pinned)(const struct sb_guest *, struct sb_location);
+	void (*clear_index)(struct sb_guest *, u32);
+	void (*sync)(struct sb_guest *, struct sb_location, u32);
+	void (*release)(struct sb_guest *, struct sb_location, u32);
 	struct sb_control (*control)(const struct sb_guest *);
 	void (*clear_epoch)(struct sb_guest *);
 	struct sb_mapping (*mapping)(u64);
@@ -77,12 +86,14 @@ struct sb_guest {
 
 static_assert(PAGE_SIZE == 4096);
 static_assert(PROT_READ == 1 && PROT_WRITE == 2 && PROT_EXEC == 4);
-static_assert(sizeof(struct sb_guest) == 13 * sizeof(void *));
-static_assert(sizeof(struct sb_config) == 16);
+static_assert(sizeof(struct sb_location) == 12);
+static_assert(sizeof(struct sb_guest) == 8 + 13 * sizeof(void *));
+static_assert(sizeof(struct sb_config) == 20);
 static_assert(sizeof(struct sb_region) == 16);
 static_assert(sizeof(struct user_pt_regs) == 272);
 static_assert(offsetof(struct user_pt_regs, pc) == 256);
 static_assert(sizeof(struct sb_mapping) == 40);
+static_assert(sizeof(struct sb_invalidation) == 2);
 static_assert(sizeof(struct sb_observation) == 16);
 static_assert(sizeof(struct sb_outcome) == 16);
 static_assert(sizeof(struct sb_scratch) == SB_BLOCK_BYTES);
@@ -96,6 +107,7 @@ static_assert(SB_OUTPUT + sizeof(struct sb_scratch) <= PAGE_SIZE);
 
 extern struct sb_config sb_configure(u64, u64, u64);
 extern struct sb_region sb_region(struct sb_config, u32);
+extern struct sb_invalidation sb_invalidate(struct sb_mapping, u64, u64, bool);
 extern size_t sb_runtime_size(void);
 extern void sb_init(struct sb_runtime *, u64, struct sb_config, u64, struct sb_control *);
 extern const struct sb_stats *sb_snapshot(struct sb_runtime *, u32, u64);
@@ -107,7 +119,7 @@ extern void sb_transfer(struct sb_runtime *, struct sb_guest *);
 extern struct sb_outcome sb_break(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *, u32);
 
 struct sb_dynamic {
-	unsigned long base, length;
+	unsigned long base;
 	struct file *store;
 	struct page *control_page;
 	struct sb_control *control;
@@ -118,7 +130,6 @@ struct sb_dynamic {
 };
 
 #define owner (current->thread.boundary)
-#define SB_INDEX_PAGES ((SB_ARENA - SB_INDEX) / PAGE_SIZE)
 extern u64 *seedbox_exclusive_epoch;
 
 static unsigned long switches(void)
@@ -183,15 +194,15 @@ static void destroy(struct sb_dynamic *d)
 		VMA_ITERATOR(vmi, mm, d->base);
 
 		mmap_write_lock(mm);
-		for_each_vma_range(vmi, vma, d->base + d->length)
+		for_each_vma_range(vmi, vma, d->base + d->io.length)
 			if (vma->vm_file == d->store || vma->vm_file == owner.runtime)
 				vm_flags_clear(vma, VM_SEALED);
-		do_munmap(mm, d->base, d->length, NULL);
+		do_munmap(mm, d->base, d->io.length, NULL);
 		mmap_write_unlock(mm);
 	}
 	if (d->control_page)
 		put_page(d->control_page);
-	for (i = 0; i < (d->length - SB_INDEX) / PAGE_SIZE; i++)
+	for (i = 0; i < d->io.slots; i++)
 		if (d->pages[i])
 			put_page(d->pages[i]);
 	if (d->store)
@@ -217,8 +228,7 @@ static int setup(struct sb_dynamic *d)
 	unsigned int i;
 	int err = 0;
 
-	d->length = owner.config.length;
-	file = shmem_file_setup("pv-cache", d->length, VM_NORESERVE);
+	file = shmem_file_setup("pv-cache", d->io.length, VM_NORESERVE);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
 	d->store = file;
@@ -231,7 +241,7 @@ static int setup(struct sb_dynamic *d)
 
 	/* Reserve before placing the pieces. Guard and unused runtime tail
 	 * stay inaccessible. There is never a writable executable mapping. */
-	base = vm_mmap(file, 0, d->length, PROT_NONE, MAP_SHARED, 0);
+	base = vm_mmap(file, 0, d->io.length, PROT_NONE, MAP_SHARED, 0);
 	if (IS_ERR_VALUE(base))
 		return (long)base;
 	d->base = base;
@@ -249,7 +259,7 @@ static int setup(struct sb_dynamic *d)
 	}
 
 	mmap_write_lock(current->mm);
-	for (pos = base; pos < base + d->length; pos = vma->vm_end) {
+	for (pos = base; pos < base + d->io.length; pos = vma->vm_end) {
 		vma = vma_lookup(current->mm, pos);
 		if (!vma || (vma->vm_file != file && vma->vm_file != owner.runtime)) {
 			err = -EINVAL;
@@ -271,101 +281,111 @@ static __noreturn void failed(unsigned long pc, const char *reason, unsigned int
 /* The arena is mapped read/execute and the index read-only. During a
  * call into Rust this stopped task is the only writer. Never allocate a
  * page on recovery, which can run with IRQs masked. */
-static const void *pinned_page(const struct sb_guest *io, u32 off)
+static const void *pinned_page(const struct sb_guest *io, struct sb_location at)
 {
 	const struct sb_dynamic *d = container_of_const(io, struct sb_dynamic, io);
-	struct page *page;
+	struct page *page = at.slot < io->slots ? d->pages[at.slot] : NULL;
 
-	if (off < SB_INDEX || off >= d->length)
-		return NULL;
-	page = d->pages[(off - SB_INDEX) / PAGE_SIZE];
 	return page ? page_address(page) : NULL;
 }
 
-static void *acquire_page(struct sb_guest *io, u32 off)
+static void *acquire_page(struct sb_guest *io, struct sb_location at)
 {
 	struct sb_dynamic *d = container_of(io, struct sb_dynamic, io);
-	struct page **slot;
 	struct page *page;
 
-	if (off < SB_INDEX || off >= d->length)
-		failed(d->control->pc, "invalid cache offset", off);
-	slot = &d->pages[(off - SB_INDEX) / PAGE_SIZE];
-	page = *slot;
+	if (at.slot >= io->slots)
+		failed(d->control->pc, "invalid cache page", at.slot);
+	page = d->pages[at.slot];
 	if (!page) {
-		page = shmem_read_mapping_page(d->store->f_mapping, off / PAGE_SIZE);
+		page = shmem_read_mapping_page(d->store->f_mapping, at.file_page);
 		if (IS_ERR(page))
 			failed(d->control->pc, "cache page", -PTR_ERR(page));
 		set_page_dirty(page);
-		*slot = page;
+		d->pages[at.slot] = page;
 		d->pinned++;
 	}
 	return page_address(page);
 }
 
-static void clear_index(struct sb_guest *io)
+static void clear_index(struct sb_guest *io, u32 count)
 {
 	struct sb_dynamic *d = container_of(io, struct sb_dynamic, io);
 	unsigned int i;
 
-	for (i = 0; i < SB_INDEX_PAGES; i++)
+	for (i = 0; i < count; i++)
 		if (d->pages[i])
 			clear_highpage(d->pages[i]);
 }
 
-static void sync_code(struct sb_guest *io, u32 off, u32 len)
+static void sync_code(struct sb_guest *io, struct sb_location at, u32 len)
 {
-	unsigned long addr = (unsigned long)acquire_page(io, off) + offset_in_page(off);
+	unsigned long addr = (unsigned long)acquire_page(io, at) + at.within;
 
 	sync_icache_aliases(addr, addr + len);
 }
 
-static void release_head(struct sb_guest *io, u32 off, u32 value)
+static void release_head(struct sb_guest *io, struct sb_location at, u32 value)
 {
-	u32 *head = acquire_page(io, off) + offset_in_page(off);
+	u32 *head = acquire_page(io, at) + at.within;
 
 	smp_store_release(head, value);
 }
 
+static struct sb_mapping text_info(const struct vm_area_struct *vma)
+{
+	return (struct sb_mapping) {
+		.start_code = vma->vm_mm->start_code,
+		.end_code = vma->vm_mm->end_code,
+		.executable = !!(vma->vm_flags & VM_EXEC),
+		.vdso = sb_vdso_text(vma),
+	};
+}
+
+/* Only mapping changes hold mmap_write_lock. A forced write can
+ * revoke the text proof under a read lock, so that flag is one-way. */
+void sb_vma_change(const struct vm_area_struct *vma, bool mapping_change)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	struct sb_invalidation change = sb_invalidate(text_info(vma), vma->vm_start,
+						   vma->vm_end, mapping_change);
+
+	if (change.revoke_text)
+		WRITE_ONCE(mm->sb_text_changed, true);
+	if (change.advance_generation)
+		mm->sb_generation++;
+}
+
 /* Only Linux interprets VMAs and file ownership. The policy checks the
  * supplied facts before any force-read, including execute-only pages. */
-static struct sb_mapping vma_info(struct mm_struct *mm, unsigned long pc)
+static struct sb_mapping mapping(u64 pc)
 {
-	struct vm_area_struct *vma = vma_lookup(mm, pc);
+	struct mm_struct *mm = current->mm;
 	struct sb_mapping m = {};
+	struct vm_area_struct *vma;
 	struct file *file;
 
+	mmap_read_lock(mm);
+	vma = vma_lookup(mm, pc);
 	if (!vma)
-		return m;
+		goto out;
+	m = text_info(vma);
 	m.present = 1;
 	m.generation = mm->sb_generation;
-	m.start_code = mm->start_code;
-	m.end_code = mm->end_code;
-	m.executable = !!(vma->vm_flags & VM_EXEC);
 	m.readable = !!(vma->vm_flags & VM_READ);
 	m.writable = !!(vma->vm_flags & VM_WRITE);
 	m.shared = !!(vma->vm_flags & VM_SHARED);
 	m.special = !!(vma->vm_flags & (VM_IO | VM_PFNMAP));
 	m.revoked = READ_ONCE(mm->sb_text_changed);
-	m.vdso = sb_vdso_text(vma);
 	file = vma->vm_file;
 	if (file) {
 		m.exec_file = file == rcu_access_pointer(mm->exe_file);
 		m.denied_writes = atomic_read(&file_inode(file)->i_writecount) < 0;
 		m.hsm = !!FMODE_FSNOTIFY_HSM(file->f_mode);
 	}
-	return m;
-}
-
-static struct sb_mapping mapping(u64 pc)
-{
-	struct mm_struct *mm = current->mm;
-	struct sb_mapping info;
-
-	mmap_read_lock(mm);
-	info = vma_info(mm, pc);
+out:
 	mmap_read_unlock(mm);
-	return info;
+	return m;
 }
 
 static int read_source(u64 pc, u32 *source, u32 count)
@@ -416,20 +436,15 @@ void sb_dynamic_prepare(void)
 {
 	struct sb_control initial = {};
 	struct sb_dynamic *d;
-	unsigned int n = (owner.config.length - SB_INDEX) / PAGE_SIZE;
+	unsigned int n = owner.config.pages;
 	int err;
 
 	d = kvzalloc(size_add(struct_size(d, pages, n), sb_runtime_size()), GFP_KERNEL_ACCOUNT);
 	if (!d)
 		failed(0, "task allocation", ENOMEM);
-	err = setup(d);
-	if (err) {
-		destroy(d);
-		failed(0, "task mapping", -err);
-	}
-	/* The opaque state follows the naturally aligned page pointer array. */
-	d->state = (void *)(d->pages + n);
 	d->io = (struct sb_guest) {
+		.length = owner.config.length,
+		.slots = n,
 		.acquire = acquire_page,
 		.pinned = pinned_page,
 		.clear_index = clear_index,
@@ -444,6 +459,13 @@ void sb_dynamic_prepare(void)
 		.compiled = compiled,
 		.charge = charge,
 	};
+	err = setup(d);
+	if (err) {
+		destroy(d);
+		failed(0, "task mapping", -err);
+	}
+	/* The opaque state follows the naturally aligned page pointer array. */
+	d->state = (void *)(d->pages + n);
 	sb_init(d->state, d->base, owner.config,
 		arm64_ftr_reg_user_value(&arm64_ftr_reg_ctrel0), &initial);
 	*d->control = initial;

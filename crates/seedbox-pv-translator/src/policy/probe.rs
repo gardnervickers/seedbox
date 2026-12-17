@@ -42,6 +42,7 @@ impl Row {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Map {
     pub count: u32,
     pub rows: [Row; CAP],
@@ -71,6 +72,7 @@ pub enum Gate {
     Invalid,
     Payment,
     Read,
+    ReadFault,
 }
 
 const _: () = {
@@ -81,6 +83,11 @@ const _: () = {
 };
 
 impl Map {
+    /// Bound the user copy before narrowing the prctl arguments.
+    pub fn row_count(count: u64, reserved: u64) -> Option<u32> {
+        (reserved == 0 && (1..=CAP as u64).contains(&count)).then_some(count as u32)
+    }
+
     fn spans(&self) -> &[Row] {
         self.rows.get(..self.count as usize).unwrap_or_default()
     }
@@ -159,6 +166,24 @@ impl Map {
 }
 
 impl Probe {
+    /// The last instruction is the terminal BRK at BAD_PC. Linux must
+    /// verify that this whole span lies in one executable mapping.
+    pub fn image_span(entry: u64) -> Option<u32> {
+        let length = BAD_PC + 4;
+        if entry == 0 || entry & 3 != 0 {
+            return None;
+        }
+        entry.checked_add(length).map(|_| length as u32)
+    }
+
+    pub fn install(&mut self, map: &Map) -> bool {
+        if !map.valid() {
+            return false;
+        }
+        self.map = *map;
+        true
+    }
+
     // Both exec and fork retain the private map and start fresh counters.
     pub fn start(&mut self, base: u64) {
         self.base = base;
@@ -226,6 +251,7 @@ impl Probe {
     pub fn breakpoint(&mut self, frame: &mut Frame, immediate: u32) -> Gate {
         let gate = match (self.in_cache, frame.pc.wrapping_sub(self.base), immediate) {
             (1, PROGRESS, 0x510) => Gate::Payment,
+            (1, FETCH, 0x511) if frame.regs[0] & 3 != 0 => Gate::ReadFault,
             (1, FETCH, 0x511) => Gate::Read,
             _ => return Gate::Application,
         };
