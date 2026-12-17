@@ -109,6 +109,13 @@ class Peer:
         self.sent, self.failed = {}, {}
 
     def open(self):
+        # Establish readiness on a separate socket. A handshake that spans
+        # server startup can inflate Linux's RTT estimate and delay the first
+        # retransmission on an otherwise idle measured connection.
+        with connect("server", SERVICE) as ready:
+            ready.sendall(b"r")
+            if ready.recv(1) != b"r":
+                raise RuntimeError("server readiness echo failed")
         for i in range(CONNECTIONS + 2):
             channel = connect("server", SERVICE)
             if i < CONNECTIONS:
