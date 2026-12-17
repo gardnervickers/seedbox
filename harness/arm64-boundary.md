@@ -50,9 +50,10 @@ guard takes the ordinary dispatcher with the original target and credit.
 Linux invalidates execute checks when it changes the protection of an
 executable VMA or removes it, including replacement and partial failure.
 Readable mappings generally need a byte comparison at every entry because
-another mapping can modify the same bytes. Private, read-only text in the
-initial executable can skip this check while Linux holds its existing
-write denial. A protection change, removal or forced write to that text
+another mapping can modify the same bytes. Two mappings can skip this check,
+the kernel's vDSO code and private, read-only text in the initial executable
+while Linux holds its existing write denial. The vDSO check uses the actual
+kernel mapping object. A protection change, removal or forced write to either
 disables this shortcut for the address space. Each thread discards its
 affected arena before resuming user code. Execute-only mappings require
 a fresh kernel fetch. The mapping fixture checks both paths, including
@@ -61,8 +62,10 @@ handler repairing permissions, and a truncated backing file.
 
 X16 points at the control page and W18 counts remaining credits. Instructions
 using application X16 temporarily borrow an unused register. Application
-X18 accesses spill the credit to the control page while X18 is live. At a transfer,
-X17 carries the original target. Each emitted word has a two-byte recovery
+X18 accesses spill the credit to the control page while X18 is live. On a slow
+transfer, X17 carries the original target. A direct call records the target
+in its last literal, so Linux can resume at the callee after the link register
+changes even if the branch skips X17 setup. Each emitted word has a two-byte recovery
 step naming the original instruction and any displaced value. A physical
 split, code miss or resolved fault resumes the paid block with its remaining
 allowance. A branch to the same address incurs a new debit.

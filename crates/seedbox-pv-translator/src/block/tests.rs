@@ -38,7 +38,7 @@ fn build(input: &[u32]) -> Block {
     assert!(b.count > 0 && b.count as usize <= input.len());
     for step in &b.steps[..b.emitted as usize] {
         assert!(u32::from(step.word & !LIVE_CREDIT) <= b.count);
-        assert!(step.restore <= 132);
+        assert!(step.restore <= INDIRECT_PROBE || step.restore == DIRECT_CALL);
     }
     b
 }
@@ -295,6 +295,24 @@ fn direct_links_record_the_target_literal_even_across_link_register_writes() {
     page.allowance = 12;
     translate(&mut page, CACHE, RUNTIME).unwrap();
     assert_eq!(page.guard, 0);
+}
+
+#[test]
+fn a_direct_call_commits_lr_before_either_linked_or_slow_exit() {
+    let b = build(&[0x1000_0000, 0x9400_0002]); // ADR then BL pc+8
+    let [site, literal, kind] = b.links[0];
+    assert_eq!(literal, b.literals);
+    assert_eq!(kind, Link::Plain as u8);
+    assert_eq!(b.code[128 - 2 * literal as usize], PC as u32 + 12);
+    let i = site as usize;
+    assert_eq!(b.code[i - 3] & 31, 30);
+    assert_eq!(b.code[i - 2], save(TARGET));
+    assert!(b.steps[i - 3..=i].iter().map(|s| s.restore).eq([
+        0,
+        DIRECT_CALL,
+        DIRECT_CALL,
+        (TARGET + 1) | TRANSFER
+    ]));
 }
 
 #[test]

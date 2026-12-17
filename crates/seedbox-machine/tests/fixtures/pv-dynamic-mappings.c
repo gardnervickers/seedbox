@@ -6,8 +6,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 #include "dynamic.h"
@@ -93,6 +96,31 @@ __asm__(".pushsection .text.links,\"ax\"\n"
         ".popsection\n");
 extern int linked_loop(void);
 
+/* A vDSO change revokes the child's proof. The parent still has its
+ * own unmodified mappings for the program-text check below. */
+static void change_vdso(void)
+{
+    pid_t pid = fork();
+    check(pid >= 0);
+    if (!pid) {
+        void *vdso = (void *)getauxval(AT_SYSINFO_EHDR);
+        struct timespec ts;
+        uint64_t before[SB_STATS_BYTES / 8], after[SB_STATS_BYTES / 8];
+        check(vdso && !clock_gettime(CLOCK_MONOTONIC, &ts));
+        int translated = prctl(SB_STATS, before, sizeof(before), 0, 0) == 0;
+        check(!mprotect(vdso, PAGE, PROT_READ));
+        check(!mprotect(vdso, PAGE, RX));
+        check(!clock_gettime(CLOCK_MONOTONIC, &ts));
+        if (translated) {
+            check(!prctl(SB_STATS, after, sizeof(after), 0, 0));
+            check(after[3] == before[3] + 1);
+        }
+        _exit(0);
+    }
+    int status;
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
 static void replace_program_text(void)
 {
     uint64_t before[SB_STATS_BYTES / 8], after[SB_STATS_BYTES / 8];
@@ -121,6 +149,7 @@ int main(void)
     check(!sigaction(SIGTRAP, &sa, NULL));
 
     check(linked_loop() == 300);
+    change_vdso();
     replace_program_text();
     check(linked_loop() == 300);
     int fd = memfd_create("code", MFD_CLOEXEC);

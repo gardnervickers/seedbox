@@ -47,6 +47,10 @@
 #define SB_SOURCE       22
 #define SB_COUNT        24
 #define SB_ALLOWANCE    25
+#define SB_FLAGS        29
+#define SB_GUARD_ENTRY  31
+#define SB_PUBLISHED    1
+#define SB_FIXED        2
 #define SB_HEAD         12
 #define SB_STATS_BYTES  112
 #define SB_PAY          0x520

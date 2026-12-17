@@ -24,6 +24,7 @@ const INDIRECT_PROBE: u8 = 132;
 const BEFORE_RESTORE: u8 = 133;
 const BEFORE_DEBIT: u8 = 134;
 const CHECK_DEBIT: u8 = 135;
+const DIRECT_CALL: u8 = 136;
 
 // A link always describes the last B in its exit. If X17 is live,
 // Linux can branch before the save. A taken arm can also retarget
@@ -47,6 +48,7 @@ pub struct Step {
     // holds application data. Bit 6: the branch has committed to X17.
     // Bit 7 selects a fixed sequence. 128..131 are exclusive operations
     // (see exclusive.rs), 132..135 are fast dispatch and debit points.
+    // 136 has committed BL with its destination in the final literal.
     pub restore: u8,
 }
 
@@ -301,35 +303,30 @@ impl Emitter<'_> {
     fn edge(&mut self, op: Op, w: u32, next: u64) -> Result<(), Error> {
         let spill = TARGET + 1;
         match op {
+            Op::Relative(Relative::Call, dest) => {
+                // After writing LR the call is committed, even if the
+                // branch bypasses X17 setup. The last literal names the
+                // new PC until the destination itself becomes live.
+                self.constant(30, next, 0);
+                self.emit(save(TARGET), DIRECT_CALL);
+                self.constant(TARGET, dest, DIRECT_CALL);
+                self.link(Link::Plain, self.block.literals);
+                self.gate(ENTER, spill | TRANSFER)
+            }
             Op::Relative(kind, dest) => {
                 let link = match kind {
                     Relative::Condition | Relative::Compare | Relative::TestBit => {
                         self.conditional(kind, w, next)?
                     }
-                    Relative::Call | Relative::Jump => {
+                    Relative::Jump => {
                         self.emit(save(TARGET), 0);
-                        if kind == Relative::Call {
-                            Link::Saved
-                        } else {
-                            Link::Plain
-                        }
+                        Link::Plain
                     }
                     _ => return Err(Error::Unsupported),
                 };
                 self.constant(TARGET, dest, spill);
-                let literal = self.block.literals;
-                if kind == Relative::Call {
-                    self.constant(30, next, spill);
-                }
-                self.link(link, literal);
-                self.gate(
-                    ENTER,
-                    if kind == Relative::Call {
-                        spill | TRANSFER
-                    } else {
-                        spill
-                    },
-                )
+                self.link(link, self.block.literals);
+                self.gate(ENTER, spill)
             }
             Op::Indirect(kind, rn) => {
                 self.emit(save(TARGET), 0);

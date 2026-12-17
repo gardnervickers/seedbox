@@ -24,6 +24,7 @@ enum sb_entry_step {
 	SB_BEFORE_RESTORE,
 	SB_BEFORE_DEBIT,
 	SB_CHECK_DEBIT,
+	SB_DIRECT_CALL,
 };
 
 /* One aligned read supplies both the tag and the checked entry. A zero
@@ -63,7 +64,7 @@ struct sb_block {
 	u64 pc, generation;
 	u32 next;
 	u16 size, source;
-	u8 count, allowance, emitted, results[2], published, guard, guard_entry;
+	u8 count, allowance, emitted, results[2], flags, guard, guard_entry;
 	u32 code[];
 };
 
@@ -92,6 +93,8 @@ static_assert(offsetof(struct sb_scratch, code) == 512);
 static_assert(offsetof(struct sb_block, next) == SB_NEXT);
 static_assert(offsetof(struct sb_block, count) == SB_COUNT);
 static_assert(offsetof(struct sb_block, allowance) == SB_ALLOWANCE);
+static_assert(offsetof(struct sb_block, flags) == SB_FLAGS);
+static_assert(offsetof(struct sb_block, guard_entry) == SB_GUARD_ENTRY);
 static_assert(offsetof(struct sb_block, source) == SB_SOURCE);
 static_assert(offsetof(struct sb_block, code) == SB_CODE);
 static_assert(offsetof(struct sb_bucket, head) == SB_HEAD);
@@ -493,7 +496,8 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 		struct sb_step step = out.steps[i];
 
 		step.word &= ~SB_LIVE_X18;
-		if (step.word > out.count || step.restore > SB_CHECK_DEBIT ||
+		if (step.word > out.count || step.restore > SB_DIRECT_CALL ||
+		    (step.restore == SB_DIRECT_CALL && !out.literals) ||
 		    (step.restore == 130 && step.word == out.count))
 			failed(pc, "invalid recovery step", i);
 	}
@@ -514,7 +518,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	block->count = out.count;
 	block->allowance = out.allowance;
 	block->emitted = out.emitted;
-	block->published = out.published;
+	block->flags = (out.published ? SB_PUBLISHED : 0) | (out.fixed ? SB_FIXED : 0);
 	block->guard = out.guard;
 	block->guard_entry = out.fixed ? SB_CODE / 4 + 2 :
 		out.guard ? SB_CODE / 4 + out.emitted + 1 : 0;
@@ -545,6 +549,23 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	d->stats.emitted += words;
 	set_head(index, block, off);
 	d->ready = off;
+}
+
+/* Kernel-provided vDSO code and private text backed by the write-denied
+ * exec file can only change through a mapping change or forced write.
+ * Both revoke this proof for the whole mm before returning to EL0. */
+static bool fixed_text(struct vm_area_struct *vma, unsigned long pc, unsigned int len)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	struct file *file = vma->vm_file;
+
+	if (vma->vm_flags & (VM_WRITE | VM_SHARED) || READ_ONCE(mm->sb_text_changed))
+		return false;
+	if (sb_vdso_text(vma))
+		return true;
+	return pc >= mm->start_code && pc + len <= mm->end_code &&
+		file && file == rcu_access_pointer(mm->exe_file) &&
+		!FMODE_FSNOTIFY_HSM(file->f_mode) && atomic_read(&file_inode(file)->i_writecount) < 0;
 }
 
 /* One executable page and at most one logical block. The mapping proof
@@ -579,16 +600,7 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 	generation = mm->sb_generation;
 	d->fetched_generation = generation;
 	readable = vma->vm_flags & VM_READ;
-	/* The initial ELF text is private and backed by the same file that
-	 * Linux denies writes to throughout exec. No new denial is taken.
-	 * Revoking the proof below clears every link before EL0 can run. */
-	d->fixed = readable && d->remaining == SB_WORDS &&
-		pc >= mm->start_code && pc + len <= mm->end_code &&
-		!(vma->vm_flags & (VM_WRITE | VM_SHARED)) &&
-		vma->vm_file && vma->vm_file == rcu_access_pointer(mm->exe_file) &&
-		!FMODE_FSNOTIFY_HSM(vma->vm_file->f_mode) &&
-		atomic_read(&file_inode(vma->vm_file)->i_writecount) < 0 &&
-		!READ_ONCE(mm->sb_text_changed);
+	d->fixed = readable && d->remaining == SB_WORDS && fixed_text(vma, pc, len);
 	if (!readable)
 		d->stats.execute_only++;
 	mmap_read_unlock(mm);
@@ -743,6 +755,16 @@ static void recover_code(struct sb_dynamic *d, struct pt_regs *regs, unsigned lo
 	}
 	if (step.restore == SB_INDIRECT_PROBE)
 		return recover_fast(d, regs, regs->regs[17], true, false);
+	if (step.restore == SB_DIRECT_CALL) {
+		/* BL installed LR. Its destination is the last literal, packed
+		 * immediately after the aligned code, before any earlier ones. */
+		unsigned int pool = ALIGN(block->emitted + block->guard, 2);
+
+		memcpy(&regs->pc, block->code + pool, sizeof(regs->pc));
+		regs->regs[16] = c->regs[16];
+		d->remaining = 0;
+		return;
+	}
 	if (step.restore >= SB_BEFORE_RESTORE) {
 		/* Before SUB no debit has occurred. Zero after SUB means the
 		 * trap still owes payment, so a retry starts with one credit. */
@@ -756,7 +778,7 @@ static void recover_code(struct sb_dynamic *d, struct pt_regs *regs, unsigned lo
 	}
 	regs->pc = block->pc + 4 * step.word;
 	d->remaining = block->allowance - step.word;
-	if (block->published && step.word == block->count)
+	if ((block->flags & SB_PUBLISHED) && step.word == block->count)
 		d->remaining = 0;
 	if (step.restore >= 128)
 		return recover_exclusive(d, regs, block, step.restore);
@@ -883,7 +905,7 @@ void sb_dynamic_return(struct pt_regs *regs)
 		regs->pc = d->base + d->ready + SB_CODE;
 		d->ready = 0;
 	} else {
-		regs->pc = d->base + SB_RUNTIME + (d->remaining ? SB_RESUME : SB_ENTER);
+		regs->pc = d->base + SB_RUNTIME + (d->remaining ? SB_RESUME : SB_FAST);
 	}
 	d->mode = DISPATCH;
 }

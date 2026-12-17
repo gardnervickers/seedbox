@@ -50,6 +50,8 @@ probe:
     cbnz x10, collision
     eor w12, w12, w13
     cbnz w12, collision
+    ldrb w10, [x9, #SB_FLAGS]
+    tbnz w10, #1, hit
     ldr x12, [x16, #SB_GENERATION]
     eor x11, x11, x12
     cbnz x11, miss
@@ -113,6 +115,23 @@ publish:
     br x14
 .org SB_SLOW
 slow:
+    /* The fast lookup also loaded the chain head in X14's upper
+     * half. Probe one collision without saving six more registers or
+     * rechecking bytes that the destination itself guards. */
+    lsr x14, x14, #32
+    cbz x14, fallback
+    add x14, x16, x14
+    ldr w14, [x14, #SB_NEXT]
+    cbz w14, fallback
+    add x14, x16, x14
+    ldr x15, [x14]
+    eor x15, x15, x17
+    cbnz x15, fallback
+    ldrb w15, [x14, #SB_GUARD_ENTRY]
+    cbz w15, fallback
+    add x14, x14, x15, lsl #2
+    br x14
+fallback:
     ldp x14, x15, [x16, #112]
     b _start
 

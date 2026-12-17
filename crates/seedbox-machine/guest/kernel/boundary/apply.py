@@ -66,15 +66,25 @@ edit(lock, "\tmm_lock_seqcount_init(mm);",
 # detach path is shared by munmap, MAP_FIXED and mremap. A new mapping
 # in an empty range cannot invalidate a proof. Contents are checked
 # independently by the dispatcher, including for writable aliases.
-# Initial program text backed by the exec file has a stronger proof.
+# Initial program text and the kernel's vDSO have a stronger proof.
 # Revoke it for this mm permanently before any part changes, including
 # private writes by a debugger. A fork inherits the parent's revocation.
+edit("arch/arm64/kernel/vdso.c", "static int __init vdso_init(void)",
+     """bool sb_vdso_text(const struct vm_area_struct *vma)
+{
+	return vma_is_special_mapping(vma, &aarch64_vdso_maps[AA64_MAP_VDSO]);
+}
+
+static int __init vdso_init(void)""")
 edit("include/linux/mm.h", "static inline bool vma_is_anonymous(struct vm_area_struct *vma)",
-     """static inline void sb_revoke_text(struct vm_area_struct *vma)
+     """bool sb_vdso_text(const struct vm_area_struct *vma);
+
+static inline void sb_revoke_text(struct vm_area_struct *vma)
 {
 	struct mm_struct *mm = vma->vm_mm;
 
-	if (vma->vm_start < mm->end_code && vma->vm_end > mm->start_code)
+	if ((vma->vm_start < mm->end_code && vma->vm_end > mm->start_code) ||
+	    sb_vdso_text(vma))
 		WRITE_ONCE(mm->sb_text_changed, true);
 }
 
