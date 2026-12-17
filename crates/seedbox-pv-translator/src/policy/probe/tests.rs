@@ -1,0 +1,100 @@
+use super::*;
+
+const BASE: u64 = 0x40_0000;
+const CACHE: u64 = BASE + PAGE as u64;
+
+fn sample() -> Map {
+    let mut rows = [Row::default(); CAP];
+    rows[..4].copy_from_slice(&[
+        Row {
+            start: 0,
+            end: 8,
+            pc: 0,
+            kind: LINEAR,
+            reg: 0,
+        },
+        Row {
+            start: 8,
+            end: 20,
+            pc: 8,
+            kind: EXPAND,
+            reg: 0,
+        },
+        Row {
+            start: 20,
+            end: 24,
+            pc: 16,
+            kind: RESTORE,
+            reg: 30,
+        },
+        Row {
+            start: 24,
+            end: 4096,
+            pc: 16,
+            kind: LINEAR,
+            reg: 0,
+        },
+    ]);
+    Map { count: 4, rows }
+}
+
+#[test]
+fn restart_never_enters_a_spill_or_the_middle_of_an_expansion() {
+    let map = sample();
+    assert!(map.valid());
+    assert_eq!(map.rows[2].bytes(), [20, 0, 24, 0, 16, 0, RESTORE, 30]);
+    for offset in (0..u64::from(PAGE)).step_by(4) {
+        let r = map.recover(BASE, CACHE + offset, 0, 0);
+        let (pc, entry) = match offset {
+            0 | 4 => (offset, offset),
+            8..20 => (8, 8),
+            20 => (16, 24),
+            _ => (offset - 8, offset),
+        };
+        assert_eq!(r.pc, BASE + pc);
+        assert_eq!(r.spill, if offset == 20 { 30 } else { 31 });
+        assert_eq!(map.dispatch(pc), Some(entry as u32));
+    }
+    for bad in [1, 12, 4088, 4092, 4096, u64::MAX - 3] {
+        assert_eq!(map.dispatch(bad), None);
+    }
+    for gate in [0, 4, 8, 12, 16, 20] {
+        let r = map.recover(BASE, BASE + DISPATCH + gate, BASE + 12, BASE + 40);
+        let pc = match gate {
+            0 | 4 => BASE + 12,
+            8 | 12 | 16 => BASE + 36,
+            _ => 0,
+        };
+        assert_eq!(r, Recovered { pc, spill: 31 });
+    }
+}
+
+#[test]
+fn malformed_maps_fail_before_the_first_dispatch() {
+    for count in [0, 1, 3, 65, u32::MAX] {
+        let mut m = sample();
+        m.count = count;
+        assert!(!m.valid());
+    }
+    for reg in 0..=u8::MAX {
+        let mut m = sample();
+        m.rows[2].reg = reg;
+        assert_eq!(m.valid(), reg < 31 && !matches!(reg, 16 | 17));
+    }
+    for i in 0..10 {
+        let mut m = sample();
+        match i {
+            0 => m.rows[0].start = 4,
+            1 => m.rows[0].end = 5,
+            2 => m.rows[0].pc = 4,
+            3 => m.rows[1].kind = 8,
+            4 => m.rows[1].reg = 12,
+            5 => m.rows[1].pc = 4,
+            6 => m.rows[2].pc = 12,
+            7 => m.rows[3].pc = 32,
+            8 => m.rows[3].end = 4092,
+            _ => m.rows[3].end = 4100,
+        }
+        assert!(!m.valid(), "change {i}");
+    }
+}

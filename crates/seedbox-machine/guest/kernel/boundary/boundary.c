@@ -11,61 +11,16 @@
 
 static_assert(sizeof(struct sb_row) == SB_ROW_BYTES);
 
-static unsigned int logical_end(const struct sb_row *r)
-{
-	return r->pc + (r->kind == SB_LINEAR ? r->end - r->start : 4);
-}
+struct sb_recovered {
+	u64 pc;
+	u32 spill;
+};
 
-/* Only canonical rows are entry points. A spill or post-commit fixup can
- * describe the same logical PC, but must never be entered on a restart. */
-static int dispatch_offset(const struct sb_map *map, unsigned long pc)
-{
-	unsigned int i;
-
-	if (pc & 3)
-		return -1;
-	for (i = 0; i < map->count; i++) {
-		const struct sb_row *r = &map->rows[i];
-
-		if (r->kind != SB_RESTORE && pc >= r->pc && pc < logical_end(r))
-			return r->start + (pc - r->pc);
-	}
-	return -1;
-}
-
-/* The cache must be covered exactly once. Canonical logical intervals
- * are ordered and may have gaps. Every restore needs a real continuation. */
-static bool valid_map(const struct sb_map *map)
-{
-	unsigned int i, next = 0, logical = 0;
-
-	for (i = 0; i < map->count; i++) {
-		const struct sb_row *r = &map->rows[i];
-
-		if (r->start != next || r->start >= r->end || r->end > SB_CACHE ||
-		    ((r->end | r->pc) & 3) || r->pc >= SB_CACHE)
-			return false;
-		next = r->end;
-		if (r->kind == SB_RESTORE) {
-			if (r->reg > 30 || r->reg == 16 || r->reg == 17)
-				return false;
-			continue;
-		}
-		if ((r->kind != SB_LINEAR && r->kind != SB_EXPAND) ||
-		    r->reg || r->pc < logical || logical_end(r) > SB_CACHE)
-			return false;
-		logical = logical_end(r);
-	}
-	if (next != SB_CACHE || dispatch_offset(map, 0) < 0)
-		return false;
-	for (i = 0; i < map->count; i++) {
-		const struct sb_row *r = &map->rows[i];
-
-		if (r->kind == SB_RESTORE && dispatch_offset(map, r->pc) < 0)
-			return false;
-	}
-	return true;
-}
+static_assert(sizeof(struct sb_map) == 4 + SB_MAX_ROWS * SB_ROW_BYTES);
+static_assert(sizeof(struct sb_recovered) == 16);
+extern bool sb_valid_map(const struct sb_map *);
+extern int sb_dispatch_offset(const struct sb_map *, u64);
+extern struct sb_recovered sb_probe_recover(const struct sb_map *, u64, u64, u64, u64);
 
 long sb_boundary_arm(unsigned long rows, unsigned long count, unsigned long reserved)
 {
@@ -79,7 +34,7 @@ long sb_boundary_arm(unsigned long rows, unsigned long count, unsigned long rese
 	if (copy_from_user(map.rows, (void __user *)rows, count * sizeof(map.rows[0])))
 		return -EFAULT;
 	map.count = count;
-	if (!valid_map(&map))
+	if (!sb_valid_map(&map))
 		return -EINVAL;
 	b->map = map;
 	return 0;
@@ -118,46 +73,19 @@ int sb_boundary_exec(unsigned long entry)
 	return 0;
 }
 
-static unsigned long recover_cache(const struct sb_boundary *b,
-				   struct pt_regs *regs, unsigned long offset)
-{
-	unsigned int i;
-
-	for (i = 0; i < b->map.count; i++) {
-		const struct sb_row *r = &b->map.rows[i];
-
-		if (offset >= r->end)
-			continue;
-		if (r->kind == SB_LINEAR)
-			return b->base + r->pc + (offset - r->start);
-		if (r->kind == SB_RESTORE)
-			regs->regs[r->reg] = regs->regs[16];
-		return b->base + r->pc;
-	}
-	return 0;
-}
-
-/* A user task can fault while executing the two dispatch instructions,
- * before or after the add to X16. In either case use the saved target. */
 void sb_boundary_recover(struct pt_regs *regs)
 {
 	struct sb_boundary *b = &current->thread.boundary;
-	unsigned long offset;
+	struct sb_recovered r;
 
 	if (b->dynamic)
 		return sb_dynamic_recover(regs);
 	if (!b->in_cache)
 		return;
-	offset = regs->pc - b->base;
-	if (offset == SB_DISPATCH || offset == SB_DISPATCH + 4)
-		regs->pc = b->logical_pc;
-	else if (offset >= SB_CACHE && offset < SB_DISPATCH)
-		regs->pc = recover_cache(b, regs, offset - SB_CACHE);
-	else if (offset == SB_SYSCALL || offset == SB_PROGRESS || offset == SB_FETCH)
-		/* Interrupted before the gate ran. Retry its branch. */
-		regs->pc = regs->regs[17] - 4;
-	else
-		regs->pc = 0;
+	r = sb_probe_recover(&b->map, b->base, regs->pc, b->logical_pc, regs->regs[17]);
+	regs->pc = r.pc;
+	if (r.spill < 31)
+		regs->regs[r.spill] = regs->regs[16];
 	regs->regs[16] = b->x16;
 	b->in_cache = 0;
 }
@@ -172,7 +100,7 @@ void sb_boundary_return(struct pt_regs *regs)
 		return sb_dynamic_return(regs);
 	if (!b->base)
 		return;
-	target = dispatch_offset(&b->map, regs->pc - b->base);
+	target = sb_dispatch_offset(&b->map, regs->pc - b->base);
 	if (target < 0) {
 		/* A terminal fixture stub cannot return to untranslated text. */
 		regs->pc = b->base + SB_BAD_PC;
@@ -192,7 +120,7 @@ static void complete_gate(struct pt_regs *regs)
 {
 	struct sb_boundary *b = &current->thread.boundary;
 
-	if (dispatch_offset(&b->map, regs->regs[17] - b->base) < 0 ||
+	if (sb_dispatch_offset(&b->map, regs->regs[17] - b->base) < 0 ||
 	    regs->regs[17] == b->base)
 		do_exit(125 << 8);
 	regs->pc = regs->regs[17];

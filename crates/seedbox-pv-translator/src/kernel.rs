@@ -63,3 +63,28 @@ pub extern "C" fn sb_resume(
 pub extern "C" fn sb_transfer(task: &mut Task) {
     task.transfer();
 }
+
+// SAFETY: unique kernel symbol. Linux copies the probe map into private
+// initialized storage before borrowing it. Every bit pattern is valid.
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_valid_map(map: &policy::probe::Map) -> bool {
+    map.valid()
+}
+
+// SAFETY: same kernel-private map as sb_valid_map, immutable after arming.
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_dispatch_offset(map: &policy::probe::Map, pc: u64) -> i32 {
+    map.dispatch(pc).map_or(-1, |offset| offset as i32)
+}
+
+// SAFETY: same immutable task map. The remaining arguments are scalar.
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_probe_recover(
+    map: &policy::probe::Map,
+    base: u64,
+    pc: u64,
+    logical: u64,
+    next: u64,
+) -> policy::probe::Recovered {
+    map.recover(base, pc, logical, next)
+}

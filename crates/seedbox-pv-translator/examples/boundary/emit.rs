@@ -3,8 +3,8 @@
 //! fixture pages are adjacent, so the same offsets work after exec.
 use seedbox_pv_translator::aarch64::{decode, Indirect, Op, Relative};
 
-pub const PAGE: u32 = 4096;
-pub const CAP: usize = 64;
+use seedbox_pv_translator::policy::probe::{Row, EXPAND, LINEAR, RESTORE};
+pub use seedbox_pv_translator::policy::probe::{CAP, PAGE};
 const SCRATCH: u32 = (1 << 16) | (1 << 17);
 
 #[derive(Clone, Copy)]
@@ -30,28 +30,6 @@ enum Recovery {
 }
 use Recovery::*;
 
-pub struct Row {
-    start: u16,
-    end: u16,
-    pc: u16,
-    recovery: Recovery,
-}
-
-impl Row {
-    // The private sb_row layout from boundary.h, without a pointer cast.
-    pub fn bytes(&self) -> [u8; 8] {
-        let [a, b] = self.start.to_le_bytes();
-        let [c, d] = self.end.to_le_bytes();
-        let [e, f] = self.pc.to_le_bytes();
-        let (kind, reg) = match self.recovery {
-            Linear => (0, 0),
-            Expand => (1, 0),
-            RestoreLink => (2, 30),
-        };
-        [a, b, c, d, e, f, kind, reg]
-    }
-}
-
 impl Output {
     fn row(&mut self, start: u32, end: u32, pc: u32, recovery: Recovery) {
         // The kernel takes offsets within each page, not ELF addresses.
@@ -60,7 +38,7 @@ impl Output {
         let pc = pc as u16;
         if let Some(prev) = self.rows.last_mut() {
             if recovery == Linear
-                && prev.recovery == Linear
+                && prev.kind == LINEAR
                 && prev.end == start
                 && prev.pc + (start - prev.start) == pc
             {
@@ -68,11 +46,17 @@ impl Output {
                 return;
             }
         }
+        let (kind, reg) = match recovery {
+            Linear => (LINEAR, 0),
+            Expand => (EXPAND, 0),
+            RestoreLink => (RESTORE, 30),
+        };
         self.rows.push(Row {
             start,
             end,
             pc,
-            recovery,
+            kind,
+            reg,
         });
     }
 }

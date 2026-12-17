@@ -2,6 +2,7 @@
 //! Pure decisions shared by the block compiler, host tests and guest kernel.
 //! Inputs describe one block or one saved context. No mapping is dereferenced.
 
+pub mod probe;
 mod recovery;
 mod task;
 pub use recovery::*;

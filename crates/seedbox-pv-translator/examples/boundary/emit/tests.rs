@@ -48,14 +48,14 @@ fn every_emitted_word_has_one_recovery_rule_and_calls_preserve_the_old_link() {
             assert_eq!(rows.len(), 1);
             let r = rows[0];
             let logical = u32::from(r.pc)
-                + if r.recovery == Linear {
+                + if r.kind == LINEAR {
                     offset - u32::from(r.start)
                 } else {
                     0
                 };
             assert_eq!(logical, pc);
             let spill = link && word == count - 1;
-            assert_eq!(r.recovery == RestoreLink, spill);
+            assert_eq!(r.kind == RESTORE, spill);
             if spill {
                 assert_eq!(&r.bytes()[6..], &[2, 30]);
             }

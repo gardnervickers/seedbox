@@ -24,6 +24,7 @@ let
           fileset = pkgs.lib.fileset.unions [
             ../seedbox-pv-translator/src/kernel.rs
             ../seedbox-pv-translator/src/policy.rs
+            ../seedbox-pv-translator/src/policy/probe.rs
             ../seedbox-pv-translator/src/policy/recovery.rs
             ../seedbox-pv-translator/src/policy/task.rs
           ];
