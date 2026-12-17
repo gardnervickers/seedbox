@@ -122,7 +122,7 @@ fn dispatcher_restore_uses_the_target_before_restoring_x17() {
 }
 
 #[test]
-fn inlined_fallthroughs_have_independent_debits_and_restart_points() {
+fn fallthroughs_and_their_cold_exits_recover_the_same_paid_window() {
     let input = [
         0x9100_0400,
         0x5400_0101, // add, b.ne
@@ -134,7 +134,7 @@ fn inlined_fallthroughs_have_independent_debits_and_restart_points() {
         0x9400_0004, // add, bl
     ];
     let (b, l) = compiled(&input, true);
-    assert_eq!((b.sides, b.count), (3, 8));
+    assert_eq!(b.count, 8);
     let mut page = [0; PAGE];
     put(&mut page, 0, &b, l);
     let (c, regs) = inputs();
@@ -145,7 +145,7 @@ fn inlined_fallthroughs_have_independent_debits_and_restart_points() {
         (r.pc, r.remaining)
     };
     assert_eq!(run(5 + ((b.code[5] >> 5) & 0x7ffff), 0), (PC, 0));
-    for (i, &exit) in b.links[2..5].iter().enumerate() {
+    for (i, &exit) in b.links[..3].iter().enumerate() {
         let pc = PC + 8 * i as u64 + 4;
         let cond = u32::from(exit.condition);
         let gate = u32::from(exit.site);
@@ -153,35 +153,41 @@ fn inlined_fallthroughs_have_independent_debits_and_restart_points() {
         assert!(matches!(taken.op, Op::Relative(_,to) if to==4*u64::from(gate-2)));
         let patch = branch(BASE, exit, BASE + 4096, l).unwrap();
         assert_eq!(patch.offset, BASE + CODE + cond * 4);
-        assert_eq!(run(cond, 4), (pc, 63));
+        let before = 63 - 2 * i as u8;
+        assert_eq!(run(cond, 4), (pc, before));
         for cold in gate - 2..=gate {
-            assert_eq!(run(cold, 4), (pc, 63));
+            assert_eq!(run(cold, 4), (pc, before));
         }
-        assert_eq!(run(cond + 1, 4), (pc + 4, 0));
-        assert_eq!(run(cond + 2, 0), (pc + 4, 0));
-        assert_eq!(run(cond + 2, 3), (pc + 4, 64));
-        assert_eq!(run(cond + 3, 3), (pc + 4, 64));
-        let pay = cond + 2 + ((b.code[cond as usize + 2] >> 5) & 0x7ffff);
-        assert_eq!(run(pay, 0), (pc + 4, 0));
+        assert_eq!(run(cond + 1, 4), (pc + 4, before - 1));
     }
-    let call = u32::from(b.links[1].site) - 7;
+    assert_eq!(
+        b.steps.iter().filter(|s| s.restore == BEFORE_DEBIT).count(),
+        1
+    );
+    let call = u32::from(b.links[4].site) - 7;
     assert_eq!(run(call, 3), (PC + 44, 0));
     assert_eq!(run(call + 1, 3), (PC + 32, 0));
 }
 
 #[test]
-fn fallthroughs_keep_slot_limits_and_never_extend_mutable_code() {
+fn physical_exit_limits_preserve_the_remaining_allowance_for_all_mappings() {
     let branches = [0x5400_0101; WORDS];
-    let (fixed, _) = compiled(&branches, true);
-    assert_eq!(fixed.sides as usize, SIDE_EXITS);
-    assert_eq!(fixed.count as usize, SIDE_EXITS + 1);
-    assert!(fixed.links.iter().all(|e| e.site != 0));
-    for w in [0x3400_0050, 0x3708_0052] {
-        let (b, _) = compiled(&[w, 0x5400_0101], true);
-        assert_eq!((b.sides, b.count), (0, 1));
+    for fixed in [false, true] {
+        let (b, l) = compiled(&branches, fixed);
+        assert_eq!(b.count as usize, SIDE_EXITS);
+        assert_eq!(usize::from(b.link_count), SIDE_EXITS);
+        assert!(b.links[..SIDE_EXITS].iter().all(|e| e.site != 0));
+        let end = b.steps[..b.emitted as usize]
+            .iter()
+            .position(|s| u32::from(s.word) == b.count)
+            .unwrap();
+        let r = at(&b, l, end, 7, 0);
+        assert_eq!(
+            (r.pc, r.remaining),
+            (PC + 4 * u64::from(b.count), 64 - b.count as u8)
+        );
+        assert_eq!(b.code[end + 1], 0x5280_0011 | u32::from(r.remaining) << 5);
     }
-    let (checked, _) = compiled(&branches, false);
-    assert_eq!((checked.sides, checked.count), (0, 1));
     for tail in [
         0x9100_0400,
         0xf800_8612,

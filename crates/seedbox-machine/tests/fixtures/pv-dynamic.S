@@ -47,12 +47,12 @@ loop:
     ldr x10, [x9]                  // retries can also hit a published block
     cmp x10, #4094
     b.lo failed
-    ldr x10, [x9, #16]             // READY, two fragments, loop, stats
-    cmp x10, #5
+    ldr x10, [x9, #16]             // READY, two fragments, loop including stats
+    cmp x10, #4
     b.ne failed
     mov x28, #5
-    ldr x10, [x9, #32]             // READY, two blocks, 4095 entries, stats
-    mov x11, #4099
+    ldr x10, [x9, #32]             // READY, two blocks, 4095 taken edges
+    mov x11, #4098
     cmp x10, x11
     b.ne failed
     mov x28, #6
@@ -124,11 +124,11 @@ jumped:
     ldr x10, [x9]
     cmp x10, #127
     b.lo failed
-    ldr x10, [x9, #16]             // clone return, loop entry, loop, stats
-    cmp x10, #4
+    ldr x10, [x9, #16]             // clone return, loop entry, loop including stats
+    cmp x10, #3
     b.ne failed
     ldr x10, [x9, #32]
-    cmp x10, #131
+    cmp x10, #130
     b.ne failed
     stats last
     adr x9, last

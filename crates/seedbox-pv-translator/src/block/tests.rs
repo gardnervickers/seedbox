@@ -162,7 +162,16 @@ fn packed_literals_follow_code_with_at_most_one_alignment_word() {
             .enumerate()
             .filter(|(_, ldr)| *ldr & 0xff00_0000 == 0x5800_0000)
             .map(|(site, ldr)| site as u32 + (ldr >> 5 & 0x7ffff));
-        assert!(targets.eq((start..start + words).step_by(2).rev()));
+        // Cold exits can reference literals reserved before later uses.
+        let mut used = [false; 16];
+        for target in targets {
+            assert!((start..start + words).contains(&target));
+            assert_eq!((target - start) % 2, 0);
+            let slot = (target - start) as usize / 2;
+            assert!(!used[slot]);
+            used[slot] = true;
+        }
+        assert!(used[..b.literals as usize].iter().all(|v| *v));
     }
     assert_eq!(alignments, [true, true]);
     assert_eq!(build(&[0x1000_0002; 64]).literals, 16);
@@ -256,7 +265,6 @@ fn direct_links_record_the_target_literal_even_across_link_register_writes() {
     for (word, destinations) in [
         (0x1400_0002, [PC + 8, 0]),
         (0x9400_0002, [PC + 8, 0]),
-        (0x5400_0040, [PC + 4, PC + 8]),
         (0xd63f_03c0, [0, 0]),
     ] {
         let b = build(&[word]);
@@ -321,33 +329,40 @@ fn linked_conditions_can_bypass_only_their_own_spills() {
         (0x3708_0052, Link::Saved),  // tbnz w18,#1
     ] {
         let b = build(&[word]);
-        let [Exit {
-            site: fall,
-            kind: first,
-            ..
-        }, Exit {
-            site: jump,
-            kind: second,
-            ..
-        }, ..] = b.links;
-        assert_eq!(second, taken as u8);
-        if taken == Link::Saved {
-            assert_eq!(first, Link::Saved as u8);
-            assert_eq!(jump - fall, 2);
-            assert_eq!(b.steps[jump as usize].restore, TARGET + 1);
-            assert_eq!(b.code[fall as usize - 2] & 31, u32::from(TARGET));
+        let e = b.links[0];
+        assert_eq!(e.kind, taken as u8);
+        assert_eq!(b.link_count, 1);
+        assert_eq!(b.code[128 - 2 * e.literal as usize], PC as u32 + 8);
+        let cond = usize::from(e.condition);
+        let jump = usize::from(e.site);
+        let at = |index: usize| CACHE + index as u64 * 4;
+        let target = decode(at(cond), &b.code[cond].to_le_bytes()).unwrap();
+        let first = if taken == Link::Saved {
+            assert_eq!(b.steps[cond].restore, TARGET + 1);
+            assert_eq!(b.code[cond] & 31, u32::from(TARGET));
+            assert_eq!(b.code[cond + 1], restore(TARGET));
+            assert_eq!(
+                b.steps[cond + 1],
+                Step {
+                    word: 1,
+                    restore: TARGET + 1
+                }
+            );
+            jump - 1
         } else {
-            assert_eq!(first, Link::Plain as u8);
-            assert_eq!(jump - fall, 3);
-            for site in [fall, jump] {
-                let i = site as usize - 2;
-                assert_eq!(b.code[i], save(TARGET));
-                assert_eq!(b.steps[i], Step::default());
+            assert_eq!(b.steps[cond], Step::default());
+            assert_eq!(b.code[jump - 2], save(TARGET));
+            assert_eq!(b.steps[jump - 2], Step::default());
+            jump - 2
+        };
+        assert!(matches!(target.op,Op::Relative(_,dest) if dest==at(first)));
+        assert_eq!(
+            b.steps[jump],
+            Step {
+                word: 0,
+                restore: TARGET + 1
             }
-            let branch = jump as usize - 6;
-            assert_eq!(b.code[branch], word + (2 << 5));
-            assert_eq!(b.steps[branch], Step::default());
-        }
+        );
     }
 }
 
@@ -375,4 +390,71 @@ fn simultaneous_anchor_and_counter_spills_preserve_writeback() {
     let dense = build(&[0xf800_8612; 64]);
     assert_eq!(last_gate(&dense), RESUME);
     assert!(dense.count > 0 && dense.count < 64);
+}
+
+#[test]
+fn untaken_conditions_keep_one_budget_across_every_page_and_exit_split() {
+    // No branch in this path is taken. Changing the alignment, access
+    // proof or number of spills cannot move the next logical debit.
+    for page_words in 1..=WORDS {
+        for mode in 0..3 {
+            for stride in [1, 2, 5, 16, 64] {
+                let mut input = [NOP; WORDS];
+                for (i, w) in input.iter_mut().enumerate().step_by(stride) {
+                    *w = [0x5400_0041, 0x3500_0050, 0x3700_0052][i % 3];
+                }
+                let mut used = 0;
+                while used < WORDS {
+                    let pc = PC + 4096 - (page_words * 4) as u64 + (used * 4) as u64;
+                    let end = if used < page_words { page_words } else { WORDS };
+                    let mut b = Block::from_words(pc, &input[used..end]).unwrap();
+                    b.allowance = (WORDS - used) as u32;
+                    b.fixed = u8::from(mode == 0 && used == 0);
+                    b.generation = u64::from(mode != 2);
+                    translate(&mut b, CACHE, RUNTIME).unwrap();
+                    assert!(b.count > 0 && b.count <= b.allowance);
+                    let layout = crate::policy::pack((&b).into(), &b.steps).unwrap();
+                    let terminal = b.steps[..b.emitted as usize]
+                        .iter()
+                        .position(|s| u32::from(s.word) == b.count && s.restore == 0)
+                        .unwrap();
+                    used += b.count as usize;
+                    let remaining = WORDS - used;
+                    let r = crate::policy::recover(
+                        layout,
+                        terminal as u32,
+                        b.steps[terminal],
+                        pc,
+                        0,
+                        7,
+                        0,
+                    );
+                    assert_eq!(
+                        (r.pc, r.remaining),
+                        (pc + 4 * u64::from(b.count), remaining as u8)
+                    );
+                    let (gate, dest) = if remaining == 0 {
+                        assert_eq!(
+                            b.links[usize::from(b.link_count) - 1].site as usize,
+                            terminal + 2
+                        );
+                        (terminal + 2, ENTER)
+                    } else {
+                        assert!(b.links[..usize::from(b.link_count)]
+                            .iter()
+                            .all(|e| e.condition != 0));
+                        assert_eq!(b.code[terminal + 1], 0x5280_0011 | (remaining as u32) << 5);
+                        (terminal + 4, RESUME)
+                    };
+                    assert_eq!(
+                        decode(CACHE + gate as u64 * 4, &b.code[gate].to_le_bytes())
+                            .unwrap()
+                            .op,
+                        Op::Relative(Relative::Jump, RUNTIME + dest)
+                    );
+                }
+                assert_eq!(used, WORDS);
+            }
+        }
+    }
 }

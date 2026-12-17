@@ -74,8 +74,10 @@ pub const CODE: u32 = 32;
 pub const PUBLISHED: u8 = 1;
 pub const FIXED: u8 = 2;
 pub const LEAF: u8 = 4;
-pub const INLINE: u8 = 8;
-pub const SIDE_EXITS: usize = 4;
+// Each static exit needs a literal. The last two are reserved for
+// a terminal call and its continuation.
+pub const LITERALS: usize = 16;
+pub const SIDE_EXITS: usize = LITERALS - 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -101,7 +103,6 @@ pub struct Build {
     pub published: u8,
     pub results: [u8; 2],
     pub leaf: u8,
-    pub sides: u8,
 }
 
 /// Packed tail of the 32-byte arena header. A zero size is never published.
@@ -137,15 +138,13 @@ pub fn layout(b: Build) -> Option<Layout> {
         || !(1..=EMITTED as u32).contains(&b.emitted)
         || b.fixed > 1
         || b.published > 1
-        || b.sides as usize > SIDE_EXITS
-        || (b.sides != 0 && (b.fixed == 0 || b.leaf != 0 || b.sides > b.literals))
         || b.leaf > 1
         || (b.leaf != 0 && (b.fixed == 0 || b.literals != 0 || b.emitted < b.count + 11))
         || (b.fixed != 0 && (!full || b.guard != 0 || b.emitted < 8))
         || (b.guard != 0 && (!full || b.guard < 4))
         || b.results[0] > 31
         || b.results[1] > 31
-        || b.literals > 16
+        || usize::from(b.literals) > LITERALS
     {
         return None;
     }
@@ -169,10 +168,7 @@ pub fn layout(b: Build) -> Option<Layout> {
         allowance: b.allowance as u8,
         emitted: b.emitted as u8,
         results: b.results,
-        flags: (b.fixed * FIXED)
-            | (b.published * PUBLISHED)
-            | (b.leaf * LEAF)
-            | (u8::from(b.sides != 0) * INLINE),
+        flags: (b.fixed * FIXED) | (b.published * PUBLISHED) | (b.leaf * LEAF),
         guard: b.guard,
         entry: entry as u8,
     })

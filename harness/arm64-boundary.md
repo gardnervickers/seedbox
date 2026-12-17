@@ -97,11 +97,13 @@ A small table remembers unresolved branches. Collisions leave a working
 dispatcher exit. Reset clears that table and the index together. A failed
 guard takes the ordinary dispatcher with the original target and credit.
 
-An immutable fragment can continue past up to four conditional branches.
-Each fallthrough still starts with a separate debit. Its taken exit and
-payment trap carry the source word in their recovery rows. The recovery
-reader finds the preceding debit by source position so that the physical
-order of cold exits cannot change the interrupted instruction's allowance.
+A logical block ends at a taken transfer, a syscall, explicit code
+publication or the 64th original instruction. An untaken conditional
+continues the same paid block. Its taken exit records the source word,
+even though its slow path lives after the body. A fragment has room for
+fourteen such exits. Running out of space or reaching a page boundary resumes
+with the exact unused allowance. Mutable and immutable mappings follow
+the same accounting rule.
 
 For immutable text a linked call can use a second entry to a short leaf
 that ends in `RET X30`. Every preceding instruction must be directly

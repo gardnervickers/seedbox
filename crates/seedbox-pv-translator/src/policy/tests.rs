@@ -38,7 +38,6 @@ fn every_valid_layout_fits_the_reserved_slot_and_needs_only_the_aligned_span() {
                     fixed: 0,
                     published: 0,
                     leaf: 0,
-                    sides: 0,
                 };
                 let end = (emitted + u32::from(guard)).div_ceil(2) * 8 + u32::from(literals) * 8;
                 let Some(p) = layout(b) else {
@@ -68,7 +67,6 @@ fn corrupted_shapes_and_recovery_rows_are_rejected_before_publication() {
         fixed: 1,
         published: 0,
         leaf: 0,
-        sides: 0,
     };
     let mut rows = [Step::default(); EMITTED];
     for bad in [
@@ -164,7 +162,7 @@ fn patched_jumps_decode_to_exact_guard_or_debit_in_both_directions() {
                     assert_eq!(addr, u64::from(dest) + u64::from(entry) * 4);
                     if k != Relative::Jump {
                         assert_eq!(word & patch.keep, w & patch.keep);
-                        assert_eq!(i + 6, site as usize);
+                        assert_eq!(i, usize::from(exit.condition));
                     } else {
                         assert!(i == site as usize || i + 2 == site as usize);
                     }

@@ -155,7 +155,7 @@ fn policy_cases(selected: impl Fn(&str) -> bool) -> Result<(), String> {
     translate(&mut b, CACHE, RUNTIME).map_err(|e| format!("loop failed with {e:?}"))?;
     let input = Build::from(&b);
     let layout = pack(input, &b.steps).ok_or("invalid layout")?;
-    let exit = b.links[1];
+    let exit = b.links[0];
     let base = CACHE as u32 - CODE;
     branch(base, exit, base, layout).ok_or("unlinked loop")?;
     for &name in &OTHER[1..] {

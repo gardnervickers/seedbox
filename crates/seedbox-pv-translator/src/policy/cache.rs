@@ -150,7 +150,7 @@ impl Exit {
     fn valid(self, block: &Block) -> bool {
         use super::Link;
         if self.site == 0 {
-            return true;
+            return false;
         }
         if u32::from(self.site) >= block.emitted || !(1..=block.literals).contains(&self.literal) {
             return false;
@@ -286,9 +286,6 @@ impl Cache {
     }
 
     fn link(&mut self, pages: &mut impl Pages, b: &Block, source: u32, exit: Exit) -> Option<()> {
-        if exit.site == 0 {
-            return Some(());
-        }
         let start = 128 - 2 * usize::from(exit.literal);
         let &[lo, hi] = b.code.get(start..)?.first_chunk()?;
         let pc = u64::from(lo) | (u64::from(hi) << 32);
@@ -348,6 +345,7 @@ impl Cache {
         pc: u64,
         b: &Block,
     ) -> Option<()> {
+        let links = b.links.get(..usize::from(b.link_count))?;
         if b.pc != pc
             || b.allowance != task.remaining
             || b.fixed != task.fixed
@@ -359,7 +357,7 @@ impl Cache {
                     0
                 }
             || (task.readable == 0 && b.guard != 0)
-            || !b.links.iter().all(|exit| exit.valid(b))
+            || !links.iter().all(|exit| exit.valid(b))
         {
             return None;
         }
@@ -376,7 +374,7 @@ impl Cache {
             incoming.patch(pages, l, off, true)?;
             self.pending(pc).source = 0;
         }
-        for &exit in &b.links {
+        for &exit in links {
             self.link(pages, b, off, exit)?;
         }
         let words = b.emitted + u32::from(b.guard);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Integer-only scratch image shared by the page fetcher, compiler and publisher.
-use super::{Build, Exit, Step, EMITTED, SIDE_EXITS, WORDS};
+use super::{Build, Exit, Step, EMITTED, LITERALS, WORDS};
 
 #[repr(C)]
 pub struct Block {
@@ -17,20 +17,20 @@ pub struct Block {
     pub literals: u8,
     pub published: u8,
     pub guard: u8,
-    // At most two terminal edges plus the earlier conditional exits.
-    pub links: [Exit; 2 + SIDE_EXITS],
+    // Conditional exits in source order, then up to two terminal edges.
+    pub links: [Exit; LITERALS],
+    pub link_count: u8,
     /// Linux guarantees this text cannot change during this arena lifetime.
     pub fixed: u8,
     pub leaf: u8,
-    pub sides: u8,
     pub code: [u32; 128],
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<Block>() == 1024);
+    assert!(core::mem::size_of::<Block>() == 1064);
     assert!(core::mem::offset_of!(Block, source) == 32);
     assert!(core::mem::offset_of!(Block, steps) == 288);
-    assert!(core::mem::offset_of!(Block, code) == 512);
+    assert!(core::mem::offset_of!(Block, code) == 552);
 };
 
 impl From<&Block> for Build {
@@ -45,7 +45,6 @@ impl From<&Block> for Build {
             published: b.published,
             results: b.results,
             leaf: b.leaf,
-            sides: b.sides,
         }
     }
 }

@@ -9,8 +9,8 @@ mod guard;
 pub use crate::policy::{Block, Step, WORDS};
 use crate::policy::{
     Exit, Link, ANCHOR, BEFORE_DEBIT, BEFORE_RESTORE, CHECK_DEBIT, CREDIT, DIRECT_CALL, EMITTED,
-    ENTER, INDIRECT_PROBE, LEAF_RETURN, LIVE_CREDIT, LIVE_X16, RESUME, RETURN_PROBE, RETURN_TRAP,
-    SAVE_PAIR, SIDE_EXITS, SLOW, SYSCALL, TARGET, TRANSFER,
+    ENTER, INDIRECT_PROBE, LEAF_RETURN, LITERALS, LIVE_CREDIT, LIVE_X16, RESUME, RETURN_PROBE,
+    RETURN_TRAP, SAVE_PAIR, SIDE_EXITS, SLOW, SYSCALL, TARGET, TRANSFER,
 };
 
 const REMAINING: u32 = 276;
@@ -37,10 +37,10 @@ impl Block {
             literals: 0,
             published: 0,
             guard: 0,
-            links: [Exit::default(); 2 + SIDE_EXITS],
+            links: [Exit::default(); LITERALS],
+            link_count: 0,
             fixed: 0,
             leaf: 0,
-            sides: 0,
             code: [0; 128],
         })
     }
@@ -59,8 +59,7 @@ struct Emitter<'a> {
     runtime: u64,
     pool: usize,
     live_credit: bool,
-    literal_uses: [u8; 16],
-    start: u32,
+    literal_uses: [u8; LITERALS],
 }
 
 fn mov(dst: u8, src: u8) -> u32 {
@@ -118,12 +117,12 @@ impl Emitter<'_> {
     fn finish(&mut self, leaf: bool) -> Result<(), Error> {
         if self.block.fixed != 0 {
             self.payment_trap(5);
-            self.side_exits()?;
-            if leaf && self.block.emitted + self.block.count + 3 <= EMITTED as u32 {
-                self.leaf();
-            }
-        } else {
+        }
+        self.side_exits()?;
+        if self.block.fixed == 0 {
             self.guard();
+        } else if leaf && self.block.emitted + self.block.count + 3 <= EMITTED as u32 {
+            self.leaf();
         }
         let start = (self.block.emitted + u32::from(self.block.guard)).next_multiple_of(2);
         let gap = (self.pool as u32) - start;
@@ -174,56 +173,69 @@ impl Emitter<'_> {
     }
 
     fn link(&mut self, kind: Link, literal: u8) {
-        let index = usize::from(self.block.links[0].site != 0);
-        let site = self.block.emitted as u8;
-        let condition = if matches!(kind, Link::Cond19 | Link::Test14) {
-            site - 6
-        } else {
-            0
-        };
-        self.block.links[index] = Exit {
-            site,
+        self.block.links[usize::from(self.block.link_count)] = Exit {
+            site: self.block.emitted as u8,
             literal,
             kind: kind as u8,
-            condition,
+            condition: 0,
         };
+        self.block.link_count += 1;
     }
 
-    // Reserve a three-word cold exit and a payment trap per fallthrough.
+    // A taken branch has a three-word exit. The untaken arm stays in
+    // the paid block and consumes just its original instruction.
     fn fits(&self, words: usize) -> bool {
-        self.block.emitted as usize + words + 4 * self.block.sides as usize <= EMITTED
+        self.block.emitted as usize + words + 3 * usize::from(self.block.link_count) <= EMITTED
     }
 
-    fn fallthrough(&mut self, kind: Relative, w: u32, dest: u64) {
-        let condition = self.block.emitted as u8;
+    fn conditional(&mut self, kind: Relative, w: u32, dest: u64) {
+        let rn = (w & 31) as u8;
+        let borrowed = kind != Relative::Condition && matches!(rn, ANCHOR | CREDIT);
         let test = kind == Relative::TestBit;
         let mask = if test { 0x7ffe0 } else { 0xffffe0 };
-        let slot = 2 + self.block.sides as usize;
-        self.block.links[slot] = Exit {
-            condition,
+        let link = if borrowed {
+            self.emit(save(TARGET), 0);
+            self.emit(slot(true, TARGET, ANCHOR, rn), TARGET + 1);
+            Link::Saved
+        } else if test {
+            Link::Test14
+        } else {
+            Link::Cond19
+        };
+        self.block.links[usize::from(self.block.link_count)] = Exit {
+            condition: self.block.emitted as u8,
             site: 0,
             literal: self.literal_slot(dest),
-            kind: if test { Link::Test14 } else { Link::Cond19 } as u8,
+            kind: link as u8,
         };
-        self.block.sides += 1;
-        self.emit(w & !mask, 0);
+        self.block.link_count += 1;
+        if borrowed {
+            self.emit((w & !(mask | 31)) | u32::from(TARGET), TARGET + 1);
+        } else {
+            self.emit(w & !mask, 0);
+        }
         self.block.count += 1;
-        self.start = self.block.count;
-        self.debit();
+        if borrowed {
+            self.emit(restore(TARGET), TARGET + 1);
+        }
     }
 
     fn side_exits(&mut self) -> Result<(), Error> {
         let count = self.block.count;
-        for slot in 2..2 + self.block.sides as usize {
+        for slot in 0..usize::from(self.block.link_count) {
             let exit = self.block.links[slot];
+            if exit.site != 0 {
+                break;
+            }
             let i = exit.condition as usize;
             self.block.code[i] |= (self.block.emitted - i as u32) << 5;
             self.block.count = u32::from(self.block.steps[i].word);
-            self.emit(save(TARGET), 0);
+            if exit.kind != Link::Saved as u8 {
+                self.emit(save(TARGET), 0);
+            }
             self.load_slot(TARGET, exit.literal, TARGET + 1);
             self.block.links[slot].site = self.block.emitted as u8;
             self.gate(ENTER, TARGET + 1)?;
-            self.payment_trap(i as u32 + 2);
         }
         self.block.count = count;
         Ok(())
@@ -326,34 +338,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn conditional(&mut self, kind: Relative, w: u32, next: u64) -> Result<Link, Error> {
-        let test = kind == Relative::TestBit;
-        let mask = if test { 0x7ffe0 } else { 0xffffe0 };
-        let rn = (w & 31) as u8;
-        let borrowed = kind != Relative::Condition && matches!(rn, ANCHOR | CREDIT);
-        let spill = TARGET + 1;
-        if borrowed {
-            self.emit(save(TARGET), 0);
-            self.emit(slot(true, TARGET, ANCHOR, rn), spill);
-            self.emit((w & !(mask | 31)) | (3 << 5) | u32::from(TARGET), spill);
-        } else {
-            self.emit((w & !mask) | (4 << 5), 0);
-            self.emit(save(TARGET), 0);
-        }
-        self.constant(TARGET, next, spill);
-        self.link(
-            if borrowed { Link::Saved } else { Link::Plain },
-            self.block.literals,
-        );
-        self.gate(ENTER, spill)?;
-        if borrowed {
-            return Ok(Link::Saved);
-        }
-        self.emit(save(TARGET), 0);
-        Ok(if test { Link::Test14 } else { Link::Cond19 })
-    }
-
-    fn edge(&mut self, op: Op, w: u32, next: u64) -> Result<(), Error> {
+    fn edge(&mut self, op: Op, next: u64) -> Result<(), Error> {
         let spill = TARGET + 1;
         match op {
             Op::Relative(Relative::Call, dest) => {
@@ -380,25 +365,15 @@ impl Emitter<'_> {
                 self.link(link, self.block.literals);
                 self.gate(ENTER, spill | TRANSFER)
             }
-            Op::Relative(kind, dest) => {
-                let link = match kind {
-                    Relative::Condition | Relative::Compare | Relative::TestBit => {
-                        self.conditional(kind, w, next)?
-                    }
-                    Relative::Jump => {
-                        self.emit(save(TARGET), 0);
-                        Link::Plain
-                    }
-                    _ => return Err(Error::Unsupported),
-                };
+            Op::Relative(Relative::Jump, dest) => {
+                self.emit(save(TARGET), 0);
                 self.constant(TARGET, dest, spill);
-                self.link(link, self.block.literals);
+                self.link(Link::Plain, self.block.literals);
                 self.gate(ENTER, spill)
             }
             Op::Indirect(kind, rn) => {
                 self.emit(save(TARGET), 0);
-                let train =
-                    self.block.fixed != 0 && kind == Indirect::Return && rn == 30 && self.fits(16);
+                let train = self.block.fixed != 0 && kind == Indirect::Return && rn == 30;
                 if train {
                     for word in RETURN_PROBE {
                         self.emit(word, spill);
@@ -415,11 +390,7 @@ impl Emitter<'_> {
                 } else {
                     spill
                 };
-                if train || self.fits(13) {
-                    self.indirect(recovery, train)
-                } else {
-                    self.gate(ENTER, recovery)
-                }
+                self.indirect(recovery, train)
             }
             Op::Svc(_) => {
                 self.emit(save(TARGET), 0);
@@ -458,7 +429,7 @@ impl Emitter<'_> {
         let left = if self.block.published != 0 {
             0
         } else {
-            self.block.allowance - (self.block.count - self.start)
+            self.block.allowance - self.block.count
         };
         let next = self.block.pc + 4 * u64::from(self.block.count);
         self.emit(save(TARGET), 0);
@@ -474,7 +445,8 @@ impl Emitter<'_> {
     }
 }
 
-/// Compile until a control transfer, credit boundary, page end or slot limit.
+/// A taken transfer, publication or 64th word ends the logical block.
+/// Page and storage limits only split its physical representation.
 /// Errors leave only the caller's unpublished scratch block modified.
 pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Error> {
     let limit = block.count;
@@ -495,8 +467,7 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
     block.published = 0;
     block.guard = 0;
     block.leaf = 0;
-    block.sides = 0;
-    block.links.fill(Exit::default());
+    block.link_count = 0;
     block.results = [31; 2];
     let mut e = Emitter {
         block,
@@ -504,13 +475,13 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
         runtime,
         pool: 128,
         live_credit: false,
-        literal_uses: [0; 16],
-        start: 0,
+        literal_uses: [0; LITERALS],
     };
     e.entry();
     let mut leaf = e.block.fixed != 0;
     while e.block.count < limit {
-        // Allow simultaneous X16/X18 spills plus the longest split.
+        // Reserve for simultaneous X16/X18 spills and the longest split,
+        // or an inline indirect lookup and the fixed entry payment trap.
         if !e.fits(17) || e.pool < EMITTED + 4 {
             break;
         }
@@ -551,15 +522,14 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
             Op::Relative(
                 kind @ (Relative::Condition | Relative::Compare | Relative::TestBit),
                 dest,
-            ) if e.block.fixed != 0
-                && (e.block.sides as usize) < SIDE_EXITS
-                && e.block.count + 1 < limit
-                && (kind == Relative::Condition || !matches!((w & 31) as u8, ANCHOR | CREDIT)) =>
-            {
-                e.fallthrough(kind, w, dest);
+            ) => {
+                if usize::from(e.block.link_count) == SIDE_EXITS {
+                    break;
+                }
+                e.conditional(kind, w, dest);
             }
             op => {
-                e.edge(op, w, pc + 4)?;
+                e.edge(op, pc + 4)?;
                 e.block.count += 1;
                 return e.finish(leaf && matches!(op, Op::Indirect(Indirect::Return, 30)));
             }

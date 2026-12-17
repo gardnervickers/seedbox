@@ -65,7 +65,7 @@ struct sb_scratch {
 	u64 pc, generation;
 	u32 count, allowance, emitted, error;
 	u32 source[SB_WORDS];
-	u64 output[92];
+	u64 output[97];
 };
 
 enum sb_fetch {
