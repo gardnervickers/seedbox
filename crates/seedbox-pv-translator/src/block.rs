@@ -6,51 +6,13 @@ use crate::aarch64::{decode, Indirect, Op, Relative};
 mod exclusive;
 mod guard;
 
-pub const WORDS: usize = 64;
-const EMITTED: usize = 96;
-const ENTER: u64 = 0x160;
-const SLOW: u64 = 0x1a0;
-const RESUME: u64 = 0x40;
-const SYSCALL: u64 = 0x148;
+use crate::policy::{
+    Build, Link, ANCHOR, BEFORE_DEBIT, BEFORE_RESTORE, CHECK_DEBIT, CREDIT, DIRECT_CALL, EMITTED,
+    ENTER, INDIRECT_PROBE, LIVE_CREDIT, LIVE_X16, RESUME, SLOW, SYSCALL, TARGET, TRANSFER,
+};
+pub use crate::policy::{Step, WORDS};
 
-const ANCHOR: u8 = 16;
-const TARGET: u8 = 17;
-const CREDIT: u8 = 18;
-const LIVE_CREDIT: u8 = 0x80;
-const LIVE_X16: u8 = 32;
-const TRANSFER: u8 = 64;
 const REMAINING: u32 = 276;
-const INDIRECT_PROBE: u8 = 132;
-const BEFORE_RESTORE: u8 = 133;
-const BEFORE_DEBIT: u8 = 134;
-const CHECK_DEBIT: u8 = 135;
-const DIRECT_CALL: u8 = 136;
-
-// A link always describes the last B in its exit. If X17 is live,
-// Linux can branch before the save. A taken arm can also retarget
-// the original condition when the destination fits its immediate.
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Link {
-    Saved,
-    Plain,
-    Cond19,
-    Test14,
-}
-
-#[repr(C)]
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Step {
-    // The low seven bits index the original word. The high bit means the
-    // application has X18 live, with the credit saved in the control page.
-    pub word: u8,
-    // Low five bits: borrowed GPR + 1 (zero means none). Bit 5: X16
-    // holds application data. Bit 6: the branch has committed to X17.
-    // Bit 7 selects a fixed sequence. 128..131 are exclusive operations
-    // (see exclusive.rs), 132..135 are fast dispatch and debit points.
-    // 136 has committed BL with its destination in the final literal.
-    pub restore: u8,
-}
 
 #[repr(C)]
 pub struct Block {
@@ -111,6 +73,21 @@ impl Block {
             padding: [0; 4],
             code: [0; 128],
         })
+    }
+}
+
+impl From<&Block> for Build {
+    fn from(b: &Block) -> Self {
+        Self {
+            count: b.count,
+            allowance: b.allowance,
+            emitted: b.emitted,
+            literals: b.literals,
+            guard: b.guard,
+            fixed: b.fixed,
+            published: b.published,
+            results: b.results,
+        }
     }
 }
 

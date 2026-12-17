@@ -41,7 +41,6 @@
 #define SB_CREDITS      272
 #define SB_REMAINING    276
 #define SB_RESUMES      280
-#define SB_LIVE_X18     128
 #define SB_OUTPUT       1024
 
 #define SB_NEXT         16
@@ -50,8 +49,6 @@
 #define SB_ALLOWANCE    25
 #define SB_FLAGS        29
 #define SB_GUARD_ENTRY  31
-#define SB_PUBLISHED    1
-#define SB_FIXED        2
 #define SB_STATS_BYTES  112
 #define SB_PAY          0x520
 #define SB_MISS         0x521

@@ -4,6 +4,7 @@
 use seedbox_pv_translator::{
     aarch64::decode,
     block::{translate, Block},
+    policy::{branch, pack, recover, Build, CODE},
 };
 use std::{hint::black_box, mem::size_of_val, time::Instant};
 
@@ -20,6 +21,8 @@ const LOOP: &[u32] = &[
     0xf100_0400, // subs x0,x0,#1
     0x54ff_ff61, // b.ne loop
 ];
+
+const OTHER: &[&str] = &["decode", "pack", "branch", "recover"];
 
 // Keep the same input for the checked and write-denied text paths.
 const CASES: &[(&str, &[u32])] = &[
@@ -54,20 +57,73 @@ fn measure(n: usize, mut work: impl FnMut()) -> [f64; 3] {
     [times[0], times[SAMPLES / 2], times[SAMPLES - 1]]
 }
 
+fn policy_cases(selected: impl Fn(&str) -> bool) -> Result<(), String> {
+    let mut b = Block::from_words(PC, LOOP).map_err(|e| format!("window failed with {e:?}"))?;
+    b.generation = 1;
+    b.fixed = 1;
+    translate(&mut b, CACHE, RUNTIME).map_err(|e| format!("loop failed with {e:?}"))?;
+    let input = Build::from(&b);
+    let layout = pack(input, &b.steps).ok_or("invalid layout")?;
+    let [site, _, kind] = b.links[1];
+    let base = CACHE as u32 - CODE;
+    branch(base, site, kind, base, layout).ok_or("unlinked loop")?;
+    for &name in &OTHER[1..] {
+        if !selected(name) {
+            continue;
+        }
+        let times = match name {
+            "pack" => measure(1, || {
+                black_box(pack(black_box(input), black_box(&b.steps)));
+            }),
+            "branch" => measure(1, || {
+                black_box(branch(
+                    base,
+                    black_box(site),
+                    black_box(kind),
+                    base,
+                    black_box(layout),
+                ));
+            }),
+            _ => {
+                let steps = &b.steps[..layout.emitted as usize];
+                measure(steps.len(), || {
+                    for (i, &step) in black_box(steps).iter().enumerate() {
+                        black_box(recover(
+                            black_box(layout),
+                            i as u32,
+                            step,
+                            PC,
+                            PC + 24,
+                            1,
+                            0,
+                        ));
+                    }
+                })
+                .map(|v| v / steps.len() as f64)
+            }
+        };
+        let [min, median, max] = times;
+        println!("{name:12} {median:8.2} ns/op    [{min:.2}, {max:.2}]");
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let names: Vec<_> = std::env::args()
         .skip(1)
         .filter(|s| s != "--bench")
         .collect();
     if names == ["--list"] {
-        println!("decode");
+        for name in OTHER {
+            println!("{name}");
+        }
         for (name, _) in CASES {
             println!("{name}");
         }
         return Ok(());
     }
     for name in &names {
-        if name != "decode" && !CASES.iter().any(|(case, _)| case == name) {
+        if !OTHER.contains(&name.as_str()) && !CASES.iter().any(|(case, _)| case == name) {
             return Err(format!("unknown ARM64 microbenchmark {name}. Use --list"));
         }
     }
@@ -88,6 +144,9 @@ fn main() -> Result<(), String> {
         });
         let [min, median, max] = times.map(|v| v / corpus.len() as f64);
         println!("decode        {median:7.2} ns/word  [{min:.2}, {max:.2}]");
+    }
+    if OTHER[1..].iter().any(|name| selected(name)) {
+        policy_cases(selected)?;
     }
     for &(name, input) in CASES {
         if !selected(name) {

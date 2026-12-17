@@ -20,13 +20,14 @@ Each run keeps its application reports under the private Cargo target.
 
 ## Short benchmark runs
 
-From the dev shell, measure the decoder and compiler directly on the host.
+From the dev shell, measure the decoder, compiler and kernel decisions directly on the host.
 The benchmark reuses a scratch block, warms up each case and reports the
 median and range of nine samples. Omit the names for all cases.
 
 ```sh
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- --list
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- decode loop checked indirect return
+cargo bench --locked -p seedbox-pv-translator --bench arm64 -- pack branch recover
 ```
 
 For execution on Apple Silicon, `bench` refreshes a private release worker,
@@ -67,6 +68,14 @@ literal pool, original instructions and recovery steps in a single page.
 The kernel pins that page, so a fault can recover by walking its headers
 without faulting again. The application has no writable code alias.
 On exhaustion the task clears its index before reusing the arena.
+
+The compiler, kernel and host tests share the same [Rust policy](../crates/seedbox-pv-translator/src/policy.rs).
+It validates each layout and its recovery rows, computes branch patches
+and selects the logical PC, credit and registers to restore. The kernel
+calls it with integer values, then updates its pinned pages and register
+frame. The guest build rejects unresolved symbols and instructions that
+would use live vector registers. Run `cargo test --locked -p seedbox-pv-translator`
+in the dev shell to exercise these decisions without building Linux.
 
 Short, readable blocks can start with a guard that compares the original
 bytes and mapping generation before consuming credit. Linux can link a

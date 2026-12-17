@@ -23,10 +23,4 @@ if grep -Ev '^R_AARCH64_(CALL26|JUMP26|ADR_PREL_PG_HI21|ADD_ABS_LO12_NC|LDST(8|1
   exit 1
 fi
 objcopy -O binary runtime.elf "$out/runtime"
-objdump -d --no-show-raw-insn runtime.elf |
-  sed -E 's/^[[:space:]]*[0-9a-f]+://; s/[[:space:]][0-9a-f]+ <[^>]*>//g' > instructions
-# The compiler has arbitrary application vector registers live at entry.
-if grep -Ei '(^|[[:space:],])(v|q|s|d|h|b)[0-9]+([.,[:space:]]|$)|cnt(v|p)ct|rndr' instructions; then
-  echo "unexpected vector, time or entropy access in ARM64 compiler" >&2
-  exit 1
-fi
+bash "$translator/guest/check-instructions.sh" runtime.elf

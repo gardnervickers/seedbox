@@ -17,11 +17,29 @@ let
   platform = pkgs.stdenv.hostPlatform;
   inputs =
     if boundary then assert platform.isAarch64 && !debug;
-      pkgs.runCommand "seedbox-arm64-boundary-inputs" {} ''
+      pkgs.runCommand "seedbox-arm64-boundary-inputs" {
+        nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc ];
+        policy = pkgs.lib.fileset.toSource {
+          root = ../seedbox-pv-translator/src;
+          fileset = pkgs.lib.fileset.unions [
+            ../seedbox-pv-translator/src/kernel.rs
+            ../seedbox-pv-translator/src/policy.rs
+            ../seedbox-pv-translator/src/policy/recovery.rs
+          ];
+        };
+      } ''
         mkdir "$out"
         cp ${./guest/kernel/arm64}/* "$out/"
         mv "$out/apply.py" "$out/base.py"
         cp ${./guest/kernel/boundary}/* "$out/"
+        # Compile only the freestanding value functions. The kernel keeps
+        # its existing toolchain and config, including CONFIG_RUST=n.
+        rustc --edition=2021 --crate-name sb_policy --crate-type lib --emit=asm \
+          -O -C panic=abort -C no-redzone=yes -C no-vectorize-loops -C no-vectorize-slp \
+          -C relocation-model=static -C force-unwind-tables=no "$policy/kernel.rs" -o "$out/policy.S"
+        cc -c "$out/policy.S" -o policy.o
+        test -z "$(nm -u policy.o)" || { nm -u policy.o; exit 1; }
+        bash ${../seedbox-pv-translator/guest/check-instructions.sh} policy.o
       ''
     else if platform.isAarch64 then ./guest/kernel/arm64
     else if platform.isx86_64 then ./guest/kernel/x86_64

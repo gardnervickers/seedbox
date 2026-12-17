@@ -3,18 +3,12 @@
 //! guest memory intervenes between that load and store. EOR/CBNZ preserve
 //! the application's flags, including carry across an exclusive sequence.
 use super::{mov, slot, Emitter, ANCHOR, CREDIT};
+use crate::policy::{CHECK_STORE, LOADED, SAVED, STORED};
 
 pub(super) const MAX_WORDS: usize = 48;
 const ADDRESS: u8 = 37; // address and shape
 pub(super) const EPOCH: u8 = 39;
 const VALUE: u8 = 40;
-
-// Each row tells Linux how to restore X0..X7 and up to two results, without
-// decoding the source instruction. Only CHECK_STORE needs a live register.
-const SAVED: u8 = 128;
-const LOADED: u8 = 129;
-const CHECK_STORE: u8 = 130;
-const STORED: u8 = 131;
 
 fn pair(load: bool, r1: u8, r2: u8, index: u8) -> u32 {
     0xa900_0200
