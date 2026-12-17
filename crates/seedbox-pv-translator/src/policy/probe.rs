@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 //! The fixed-address probe has a single page of variable-length spans.
 //! A restart enters a canonical span. A restore row is recovery-only.
+use super::runtime::Frame;
 
 pub const PAGE: u32 = 4096;
 pub const CAP: usize = 64;
@@ -8,6 +9,9 @@ pub const LINEAR: u8 = 0;
 pub const EXPAND: u8 = 1;
 pub const RESTORE: u8 = 2;
 const DISPATCH: u64 = 2 * PAGE as u64;
+const PROGRESS: u64 = DISPATCH + 12;
+const FETCH: u64 = DISPATCH + 16;
+const BAD_PC: u64 = DISPATCH + 20;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,17 +47,37 @@ pub struct Map {
     pub rows: [Row; CAP],
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Recovered {
-    pub pc: u64,
-    pub spill: u32,
+struct Recovered {
+    pc: u64,
+    spill: u32,
+}
+
+#[repr(C)]
+pub struct Probe {
+    base: u64,
+    x16: u64,
+    logical_pc: u64,
+    charges: u64,
+    redirects: u64,
+    in_cache: u32,
+    map: Map,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    Application,
+    Invalid,
+    Payment,
+    Read,
 }
 
 const _: () = {
     assert!(core::mem::size_of::<Row>() == 8);
     assert!(core::mem::size_of::<Map>() == 4 + 8 * CAP);
-    assert!(core::mem::size_of::<Recovered>() == 16);
+    assert!(core::mem::offset_of!(Probe, map) == 44);
+    assert!(core::mem::size_of::<Probe>() == 560);
 };
 
 impl Map {
@@ -106,7 +130,7 @@ impl Map {
         Some(u32::from(row.start) + pc - u32::from(row.pc))
     }
 
-    pub fn recover(&self, base: u64, physical: u64, logical: u64, next: u64) -> Recovered {
+    fn recover(&self, base: u64, physical: u64, logical: u64, next: u64) -> Recovered {
         let off = physical.wrapping_sub(base);
         let mut result = Recovered { pc: 0, spill: 31 };
         if off == DISPATCH || off == DISPATCH + 4 {
@@ -131,6 +155,87 @@ impl Map {
             result.pc = next.wrapping_sub(4);
         }
         result
+    }
+}
+
+impl Probe {
+    // Both exec and fork retain the private map and start fresh counters.
+    pub fn start(&mut self, base: u64) {
+        self.base = base;
+        self.in_cache = 0;
+        self.charges = 0;
+        self.redirects = 0;
+    }
+
+    pub fn enter(&mut self, frame: &mut Frame) {
+        if self.base == 0 {
+            return;
+        }
+        let Some(offset) = self.map.dispatch(frame.pc.wrapping_sub(self.base)) else {
+            // The fixture's terminal stub never returns to untranslated text.
+            frame.pc = self.base + BAD_PC;
+            return;
+        };
+        self.x16 = frame.regs[16];
+        self.logical_pc = frame.pc;
+        self.in_cache = 1;
+        self.redirects = self.redirects.wrapping_add(1);
+        frame.regs[16] = self.base + u64::from(offset);
+        frame.pc = self.base + DISPATCH;
+    }
+
+    pub fn recover(&mut self, frame: &mut Frame) {
+        if self.in_cache == 0 {
+            return;
+        }
+        let r = self
+            .map
+            .recover(self.base, frame.pc, self.logical_pc, frame.regs[17]);
+        let spill = frame.regs[16];
+        if let Some(dst) = frame.regs.get_mut(r.spill as usize) {
+            *dst = spill;
+        }
+        self.leave(frame, r.pc);
+    }
+
+    fn leave(&mut self, frame: &mut Frame, pc: u64) {
+        frame.pc = pc;
+        frame.regs[16] = self.x16;
+        self.in_cache = 0;
+    }
+
+    // Linux may rewind a syscall by four bytes. Its logical successor
+    // must name a valid application entry after the start of the page.
+    fn complete(&mut self, frame: &mut Frame) -> bool {
+        let next = frame.regs[17];
+        if next == self.base || self.map.dispatch(next.wrapping_sub(self.base)).is_none() {
+            return false;
+        }
+        self.leave(frame, next);
+        true
+    }
+
+    pub fn syscall(&mut self, frame: &mut Frame) -> bool {
+        // SVC advances the PC to the next instruction, the progress gate.
+        self.base == 0
+            || (self.in_cache != 0
+                && frame.pc.wrapping_sub(self.base) == PROGRESS
+                && self.complete(frame))
+    }
+
+    pub fn breakpoint(&mut self, frame: &mut Frame, immediate: u32) -> Gate {
+        let gate = match (self.in_cache, frame.pc.wrapping_sub(self.base), immediate) {
+            (1, PROGRESS, 0x510) => Gate::Payment,
+            (1, FETCH, 0x511) => Gate::Read,
+            _ => return Gate::Application,
+        };
+        if !self.complete(frame) {
+            return Gate::Invalid;
+        }
+        if gate == Gate::Payment {
+            self.charges = self.charges.wrapping_add(1);
+        }
+        gate
     }
 }
 

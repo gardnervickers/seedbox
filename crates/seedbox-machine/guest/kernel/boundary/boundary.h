@@ -35,17 +35,22 @@ struct sb_map {
 	struct sb_row rows[SB_MAX_ROWS];
 };
 
+struct sb_probe {
+	u64 base, x16, logical_pc, charges, redirects;
+	u32 in_cache;
+	struct sb_map map;
+};
+
 struct sb_boundary {
 	struct file *runtime;
 	struct sb_dynamic *dynamic;
 	unsigned int period, capacity, cache_length;
 	bool active;
-	unsigned long base, x16, logical_pc, charges, redirects;
-	bool in_cache;
-	struct sb_map map;
+	struct sb_probe probe;
 };
 
 long sb_boundary_arm(unsigned long rows, unsigned long count, unsigned long reserved);
+void sb_boundary_fork(struct task_struct *child);
 int sb_boundary_exec(unsigned long entry);
 void sb_boundary_recover(struct pt_regs *regs);
 void sb_boundary_return(struct pt_regs *regs);

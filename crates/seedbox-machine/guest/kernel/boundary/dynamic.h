@@ -57,7 +57,6 @@ long sb_arm_dynamic(unsigned long period, unsigned long text,
 		    unsigned long size, unsigned long capacity);
 long sb_dynamic_stats(unsigned long out, unsigned long size);
 void sb_dynamic_drop(struct task_struct *tsk);
-void sb_dynamic_fork(struct task_struct *child);
 void sb_dynamic_release(void);
 void sb_dynamic_prepare(void);
 void sb_dynamic_transfer(void);

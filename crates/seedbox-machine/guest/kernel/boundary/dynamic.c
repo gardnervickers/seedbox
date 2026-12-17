@@ -150,7 +150,7 @@ long sb_arm_dynamic(unsigned long period, unsigned long text,
 
 	if (!config.capacity || !access_ok((void __user *)text, size))
 		return -EINVAL;
-	if (owner.runtime || owner.map.count)
+	if (owner.runtime || owner.probe.map.count)
 		return -EBUSY;
 	file = shmem_file_setup("pv-translator", PAGE_ALIGN(size), VM_NORESERVE);
 	if (IS_ERR(file))
@@ -181,14 +181,6 @@ long sb_arm_dynamic(unsigned long period, unsigned long text,
 	owner.capacity = config.capacity;
 	owner.cache_length = config.length;
 	return 0;
-}
-
-void sb_dynamic_fork(struct task_struct *child)
-{
-	/* arch_dup_task_struct cleared the shallow copies. The child maps
-	 * a private cache using its actual Linux stack, TLS and return PC. */
-	if (owner.runtime)
-		child->thread.boundary.runtime = get_file(owner.runtime);
 }
 
 void sb_dynamic_drop(struct task_struct *tsk)

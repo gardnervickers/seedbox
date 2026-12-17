@@ -11,6 +11,7 @@ pub mod policy;
 use policy::{
     arena::{Control, Page, Restored},
     cache::{Fetch, Mapping, Pages, Stats},
+    probe::{Gate, Map, Probe},
     runtime::{self, Activation, Config, Failure, Frame, Return, Runtime, Trap},
     Block,
 };
@@ -159,27 +160,35 @@ pub extern "C" fn sb_paid(state: &mut Runtime) -> u32 {
     state.paid()
 }
 
-// SAFETY: unique kernel symbol. Linux copies the probe map into private
-// initialized storage before borrowing it. Every bit pattern is valid.
+// The fixed probe uses the same application-only register prefix and
+// a per-task copy of the map. Kernel state, PSTATE and SP are never
+// imported from a recovery row.
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_valid_map(map: &policy::probe::Map) -> bool {
+pub extern "C" fn sb_valid_map(map: &Map) -> bool {
     map.valid()
 }
 
-// SAFETY: same kernel-private map as sb_valid_map, immutable after arming.
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_dispatch_offset(map: &policy::probe::Map, pc: u64) -> i32 {
-    map.dispatch(pc).map_or(-1, |offset| offset as i32)
+pub extern "C" fn sb_probe_start(p: &mut Probe, base: u64) {
+    p.start(base);
 }
 
-// SAFETY: same immutable task map. The remaining arguments are scalar.
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_probe_recover(
-    map: &policy::probe::Map,
-    base: u64,
-    pc: u64,
-    logical: u64,
-    next: u64,
-) -> policy::probe::Recovered {
-    map.recover(base, pc, logical, next)
+pub extern "C" fn sb_probe_enter(p: &mut Probe, frame: &mut Frame) {
+    p.enter(frame);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_probe_recover(p: &mut Probe, frame: &mut Frame) {
+    p.recover(frame);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_probe_syscall(p: &mut Probe, frame: &mut Frame) -> bool {
+    p.syscall(frame)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_probe_break(p: &mut Probe, frame: &mut Frame, immediate: u32) -> Gate {
+    p.breakpoint(frame, immediate)
 }

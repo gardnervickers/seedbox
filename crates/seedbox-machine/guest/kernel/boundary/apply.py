@@ -34,21 +34,18 @@ edit("kernel/sys.c", "\tcase PR_SET_PDEATHSIG:", """\tcase SB_ARM_DYNAMIC:
 \tcase SB_ARM_EXEC:
 \t\treturn sb_boundary_arm(arg2, arg3, arg4 | arg5);
 \tcase SB_CHARGES:
-\t\treturn me->thread.boundary.base ? me->thread.boundary.charges : -EINVAL;
+\t\treturn me->thread.boundary.probe.base ? me->thread.boundary.probe.charges : -EINVAL;
 \tcase SB_REDIRECTS:
-\t\treturn me->thread.boundary.base ? me->thread.boundary.redirects : -EINVAL;
+\t\treturn me->thread.boundary.probe.base ? me->thread.boundary.probe.redirects : -EINVAL;
 \tcase PR_SET_PDEATHSIG:""")
 edit("fs/binfmt_elf.c", "\tSTART_THREAD(elf_ex, regs, elf_entry, bprm->p);\n\tretval = 0;",
      "\tSTART_THREAD(elf_ex, regs, elf_entry, bprm->p);\n\tretval = sb_boundary_exec(regs->pc);")
-edit("arch/arm64/kernel/process.c", "\tfpsimd_flush_task_state(p);\n\n\tptrauth_thread_init_kernel(p);",
-     "\tfpsimd_flush_task_state(p);\n\tp->thread.boundary.charges = 0;\n"
-     "\tp->thread.boundary.redirects = 0;\n\n\tptrauth_thread_init_kernel(p);")
 process = "arch/arm64/kernel/process.c"
 edit(process, "\t*dst = *src;", "\t*dst = *src;\n"
      "\tdst->thread.boundary.dynamic = NULL;\n"
      "\tdst->thread.boundary.runtime = NULL;")
 edit(process, "\tptrace_hw_copy_thread(p);",
-     "\tif (!args->fn)\n\t\tsb_dynamic_fork(p);\n"
+     "\tif (!args->fn)\n\t\tsb_boundary_fork(p);\n"
      "\telse\n\t\tp->thread.boundary.active = false;\n\tptrace_hw_copy_thread(p);")
 edit(process, "\tfpsimd_release_task(tsk);",
      "\tsb_dynamic_drop(tsk);\n\tfpsimd_release_task(tsk);")
@@ -133,7 +130,7 @@ edit("arch/arm64/kernel/traps.c", "\tarm64_mops_reset_regs(&regs->user_regs, esr
 # SVC with the same GPRs and a new exclusive epoch. The dynamic gate has
 # an explicit successor there. The static proof still needs full entry.
 edit("arch/arm64/kernel/seedbox_fast.c", "\tif (unlikely(!epoch))",
-     "\tif (unlikely(current->thread.boundary.base || !epoch))")
+     "\tif (unlikely(current->thread.boundary.probe.base || !epoch))")
 
 # Keep the bounded charge, CPU accounting and draw shared with the PV kernel.
 pv = "arch/arm64/kernel/seedbox.c"
@@ -143,11 +140,11 @@ edit(pv, progress, """static void account_progress(struct pt_regs *regs, unsigne
 edit(pv, "if (scno == SEEDBOX_PROGRESS_NR && regs->regs[0] == SEEDBOX_PROGRESS_MARK)",
      "if (progress)")
 edit(pv, "if (regs->regs[7] == SEEDBOX_TRANSLATOR_MARK)",
-     "if (!current->thread.boundary.base && !current->thread.boundary.active && regs->regs[7] == SEEDBOX_TRANSLATOR_MARK)")
+     "if (!current->thread.boundary.probe.base && !current->thread.boundary.active && regs->regs[7] == SEEDBOX_TRANSLATOR_MARK)")
 files[pv] += """
 void seedbox_syscall_progress(struct pt_regs *regs, unsigned int scno)
 {
-\tbool progress = !current->thread.boundary.base && !current->thread.boundary.active &&
+\tbool progress = !current->thread.boundary.probe.base && !current->thread.boundary.active &&
 \t\tscno == SEEDBOX_PROGRESS_NR && regs->regs[0] == SEEDBOX_PROGRESS_MARK;
 
 \taccount_progress(regs, scno, progress);

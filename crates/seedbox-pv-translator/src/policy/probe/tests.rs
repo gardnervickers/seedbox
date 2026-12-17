@@ -98,3 +98,100 @@ fn malformed_maps_fail_before_the_first_dispatch() {
         assert!(!m.valid(), "change {i}");
     }
 }
+
+fn fixture() -> (Probe, Frame) {
+    let mut probe = Probe {
+        base: 0,
+        x16: 0,
+        logical_pc: 0,
+        charges: 12,
+        redirects: 30,
+        in_cache: 0,
+        map: sample(),
+    };
+    let frame = Frame {
+        regs: core::array::from_fn(|i| 0x8000 + i as u64),
+        sp: 0x1a000,
+        pc: BASE + 16,
+        pstate: 0xf000_0000,
+    };
+    probe.start(BASE);
+    (probe, frame)
+}
+
+#[test]
+fn an_interrupt_restores_the_spill_once_and_preserves_the_application_frame() {
+    let (mut p, mut frame) = fixture();
+    let original = frame;
+    p.enter(&mut frame);
+    assert_eq!((frame.pc, frame.regs[16]), (BASE + DISPATCH, BASE + 24));
+    assert_eq!((p.charges, p.redirects), (0, 1));
+    p.recover(&mut frame);
+    assert_eq!(frame, original);
+
+    p.enter(&mut frame);
+    frame.pc = CACHE + 20;
+    frame.regs[16] = original.regs[30];
+    frame.regs[30] = 0;
+    p.recover(&mut frame);
+    p.recover(&mut frame);
+    assert_eq!(frame, original);
+    assert_eq!(p.redirects, 2);
+    p.start(BASE);
+    assert_eq!(p.redirects, 0);
+    frame.pc = BASE + 12;
+    p.enter(&mut frame);
+    assert_eq!(frame.pc, BASE + BAD_PC);
+    assert_eq!(frame.regs, original.regs);
+    assert_eq!(p.redirects, 0);
+}
+
+#[test]
+fn a_probe_gate_requires_both_the_private_instruction_and_a_valid_successor() {
+    for (gate, imm, action) in [(PROGRESS, 0x510, Gate::Payment), (FETCH, 0x511, Gate::Read)] {
+        for next in [BASE, BASE - 4, BASE + 12, BASE + 17, BASE + 20] {
+            let (mut p, mut frame) = fixture();
+            frame.regs[17] = next;
+            let mut expected = frame;
+            p.enter(&mut frame);
+            frame.pc = BASE + gate;
+            let saved = frame;
+            assert_eq!(p.breakpoint(&mut frame, imm ^ 1), Gate::Application);
+            assert_eq!(frame, saved);
+            if next != BASE + 20 {
+                assert_eq!(p.breakpoint(&mut frame, imm), Gate::Invalid);
+                assert_eq!(frame, saved);
+                assert_eq!(p.charges, 0);
+            } else {
+                assert_eq!(p.breakpoint(&mut frame, imm), action);
+                expected.pc = next;
+                assert_eq!(frame, expected);
+                assert_eq!(p.charges, u64::from(action == Gate::Payment));
+                frame.pc = BASE + gate;
+                assert_eq!(p.breakpoint(&mut frame, imm), Gate::Application);
+            }
+        }
+    }
+}
+
+#[test]
+fn probe_syscall_exposes_a_rewindable_logical_pc_only_at_the_svc_successor() {
+    let (mut p, mut frame) = fixture();
+    frame.regs[17] = frame.pc + 4;
+    let mut expected = frame;
+    p.enter(&mut frame);
+    assert!(!p.syscall(&mut frame));
+    frame.pc = BASE + DISPATCH + 8 + 4;
+    assert!(p.syscall(&mut frame));
+    expected.pc += 4;
+    assert_eq!(frame, expected);
+    frame.pc -= 4;
+    p.enter(&mut frame);
+    assert_eq!(frame.regs[16], BASE + 24);
+    p.start(0);
+    let untouched = frame;
+    p.enter(&mut frame);
+    p.recover(&mut frame);
+    assert!(p.syscall(&mut frame));
+    assert_eq!(frame, untouched);
+}

@@ -1,10 +1,17 @@
-//! Host-only compiler measurements. No executable mappings or guest inputs.
+//! Host-only translator measurements. No executable mappings or guest inputs.
 #![forbid(unsafe_code)]
 
 use seedbox_pv_translator::{
     aarch64::decode,
     block::{translate, Block},
-    policy::{branch, pack, recover, Build, CODE},
+    policy::{
+        arena::{Control, Page, PAGE},
+        branch,
+        cache::{Fetch, Pages, ARENA},
+        pack, recover,
+        runtime::{configure, Frame, Runtime},
+        Build, CODE,
+    },
 };
 use std::{hint::black_box, mem::size_of_val, time::Instant};
 
@@ -22,7 +29,9 @@ const LOOP: &[u32] = &[
     0x54ff_ff61, // b.ne loop
 ];
 
-const OTHER: &[&str] = &["decode", "pack", "branch", "recover"];
+const OTHER: &[&str] = &[
+    "decode", "pack", "branch", "recover", "publish", "reuse", "restore",
+];
 
 // Keep the same input for the checked and write-denied text paths.
 const CASES: &[(&str, &[u32])] = &[
@@ -57,6 +66,88 @@ fn measure(n: usize, mut work: impl FnMut()) -> [f64; 3] {
     [times[0], times[SAMPLES / 2], times[SAMPLES - 1]]
 }
 
+// All pages are resident. No Linux allocation, instruction-cache maintenance
+// or syscall time is included in these measurements.
+struct Memory(Vec<Page>);
+
+impl Pages for Memory {
+    fn page(&mut self, off: u32) -> &mut Page {
+        &mut self.0[off as usize / PAGE]
+    }
+    fn pinned(&self, off: u32) -> Option<&Page> {
+        self.0.get(off as usize / PAGE)
+    }
+    fn clear_index(&mut self) {
+        self.0[..ARENA as usize / PAGE].fill([0; PAGE]);
+    }
+    fn sync(&mut self, off: u32, len: u32) {
+        black_box((self.page(off), len));
+    }
+    fn release(&mut self, off: u32, value: u32) {
+        let i = off as usize % PAGE;
+        self.page(off)[i..i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
+    let config = configure(97, 4096, 2048).ok_or("invalid cache")?;
+    let base = CACHE - u64::from(ARENA + CODE);
+    let mut pages = Memory(vec![[0; PAGE]; config.length as usize / PAGE]);
+    let mut rt = Runtime::default();
+    rt.init(base, config, 97);
+    rt.task.remaining = b.allowance;
+    rt.task.available = b.count as u8;
+    rt.task.readable = 1;
+    rt.task.fixed = b.fixed;
+    rt.task.fetched_generation = b.generation;
+    // Populate a page so recovery must walk past other packed slots.
+    for _ in 0..12 {
+        rt.cache
+            .publish(&mut pages, &mut rt.task, PC, b)
+            .ok_or("publication failed")?;
+    }
+    Ok(match name {
+        "publish" => measure(1, || {
+            black_box(rt.cache.publish(&mut pages, &mut rt.task, PC, black_box(b)));
+        }),
+        "reuse" => {
+            let mut lookup = || {
+                rt.cache.fetched(
+                    &mut pages,
+                    &mut rt.task,
+                    black_box(b),
+                    4 * b.count as i32,
+                    b.generation,
+                    0,
+                )
+            };
+            if lookup() != Fetch::Hit {
+                return Err("missing published block".into());
+            }
+            measure(1, || {
+                black_box(lookup());
+            })
+        }
+        "restore" => {
+            let pc = base + u64::from(rt.task.ready + CODE + 6 * 4);
+            let mut frame = Frame::default();
+            let control = Control::default();
+            let mut restore = || {
+                frame.pc = black_box(pc);
+                frame.regs[18] = 97;
+                rt.recover(black_box(&pages), &mut frame, black_box(&control))
+            };
+            if restore().pc != PC {
+                return Err("bad logical PC".into());
+            }
+            measure(1, || {
+                black_box(restore());
+            })
+        }
+        _ => return Err(format!("unknown cache case {name}")),
+    })
+}
+
 fn policy_cases(selected: impl Fn(&str) -> bool) -> Result<(), String> {
     let mut b = Block::from_words(PC, LOOP).map_err(|e| format!("window failed with {e:?}"))?;
     b.generation = 1;
@@ -78,7 +169,7 @@ fn policy_cases(selected: impl Fn(&str) -> bool) -> Result<(), String> {
             "branch" => measure(1, || {
                 black_box(branch(base, black_box(exit), base, black_box(layout)));
             }),
-            _ => {
+            "recover" => {
                 let steps = &b.steps[..layout.emitted as usize];
                 measure(steps.len(), || {
                     for (i, &step) in black_box(steps).iter().enumerate() {
@@ -95,6 +186,7 @@ fn policy_cases(selected: impl Fn(&str) -> bool) -> Result<(), String> {
                 })
                 .map(|v| v / steps.len() as f64)
             }
+            _ => cache_case(name, &b)?,
         };
         let [min, median, max] = times;
         println!("{name:12} {median:8.2} ns/op    [{min:.2}, {max:.2}]");

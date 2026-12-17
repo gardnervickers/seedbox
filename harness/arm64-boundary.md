@@ -28,7 +28,13 @@ median and range of nine samples. Omit the names for all cases.
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- --list
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- decode loop checked indirect return
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- pack branch recover
+cargo bench --locked -p seedbox-pv-translator --bench arm64 -- publish reuse restore
 ```
+
+`publish` packs and links a precompiled loop, including periodic arena
+resets. `reuse` refreshes a matching version. `restore` finds the packed
+block and restores the frame, while `recover` measures one recovery rule.
+The host supplies resident pages and omits Linux calls and cache maintenance.
 
 For execution on Apple Silicon, `bench` refreshes a private release worker,
 ARM64 guest and fixtures under `$CARGO_TARGET_DIR/arm64-bench`. Only the
@@ -181,7 +187,8 @@ takes the ELF entry as the base of a fixed layout.
 | 4096 | Emitted code whose instruction ranges map back to the first page |
 | 8192 | Two-instruction dispatcher, then syscall, progress and fetch gates |
 
-The kernel saves the application's X16 per task. It selects the cache offset
+The [Rust probe](../crates/seedbox-pv-translator/src/policy/probe.rs)
+saves the application's X16 per task. It selects the cache offset
 for Linux's logical PC and passes the rebased target to the dispatcher in
 X16. The fixture reserves X17 for a gate's logical successor. A syscall
 installs that successor before Linux processes the call.
