@@ -121,7 +121,7 @@ fn store_writeback_and_link_have_exact_commit_points() {
         (1, 18),
         (1, 18 | 64),
     ];
-    assert_eq!(b.emitted as usize, expected.len() + 11);
+    assert_eq!(b.emitted as usize, expected.len() + 9);
     for (i, (word, restore)) in expected.into_iter().enumerate() {
         assert_eq!(b.steps[i], Step { word, restore }, "offset {}", i * 4);
     }

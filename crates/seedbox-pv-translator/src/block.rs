@@ -363,15 +363,13 @@ impl Emitter<'_> {
     fn indirect(&mut self, recovery: u8) -> Result<(), Error> {
         self.emit(0xa907_3e0e, recovery); // stp x14,x15,[x16,#112]
         for insn in [
-            0xca51_3a2e, // eor x14,x17,x17,lsr #14
-            0x927e_35ce, // and x14,x14,#0xfffc
-            0x9140_420f, // add x15,x16,#SB_INDEX
+            0x927e_362e, // and x14,x17,#0xfffc
+            0x9140_820f, // add x15,x16,#SB_TARGETS
             0x8b0e_09ee, // add x14,x15,x14,lsl #2
             0xa940_39cf, // ldp x15,x14,[x14]
             0xca11_01ef, // eor x15,x15,x17
-            0xb500_008f, // cbnz x15,cold
-            0x3400_006e, // cbz w14,cold
-            0x8b2e_420e, // add x14,x16,w14,uxtw
+            0xb500_006f, // cbnz x15,cold
+            0xb400_004e, // cbz x14,cold
             0xd61f_01c0, // br x14
         ] {
             self.emit(insn, INDIRECT_PROBE);

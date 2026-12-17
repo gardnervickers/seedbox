@@ -36,8 +36,7 @@ lookup:
     eor x9, x17, x17, lsr #14
     and x9, x9, #((SB_BUCKETS - 1) << 2)
     add x10, x16, #SB_INDEX
-    add x10, x10, x9, lsl #2
-    add x10, x10, #SB_HEAD
+    add x10, x10, x9
     ldar w9, [x10]
     mov w14, #SB_CHAIN
 probe:
@@ -103,25 +102,22 @@ publish:
  * the same guard as a direct link. Only a full allowance gets a guard. */
 .org SB_FAST
     stp x14, x15, [x16, #112]
-    eor x14, x17, x17, lsr #14
-    and x14, x14, #((SB_BUCKETS - 1) << 2)
-    add x15, x16, #SB_INDEX
+    and x14, x17, #((SB_BUCKETS - 1) << 2)
+    add x15, x16, #SB_TARGETS
     add x14, x15, x14, lsl #2
     ldp x15, x14, [x14]
     eor x15, x15, x17
     cbnz x15, slow
-    cbz w14, slow
-    add x14, x16, w14, uxtw
+    cbz x14, slow
     br x14
 .org SB_SLOW
 slow:
-    /* The fast lookup also loaded the chain head in X14's upper
-     * half. Probe one collision without saving six more registers or
-     * rechecking bytes that the destination itself guards. */
-    lsr x14, x14, #32
-    cbz x14, fallback
-    add x14, x16, x14
-    ldr w14, [x14, #SB_NEXT]
+    /* A different hash lets the normal chain resolve a collision in
+     * the target table without restaging the full register set. */
+    eor x14, x17, x17, lsr #14
+    and x14, x14, #((SB_BUCKETS - 1) << 2)
+    add x15, x16, #SB_INDEX
+    ldr w14, [x15, x14]
     cbz w14, fallback
     add x14, x16, x14
     ldr x15, [x14]

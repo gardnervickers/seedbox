@@ -27,11 +27,9 @@ enum sb_entry_step {
 	SB_DIRECT_CALL,
 };
 
-/* One aligned read supplies both the tag and the checked entry. A zero
- * guard means slow dispatch, including continuations and execute-only code. */
-struct sb_bucket {
-	u64 pc;
-	u32 guard, head;
+/* Full PC and user entry, read together by each indirect transfer. */
+struct sb_target {
+	u64 pc, entry;
 };
 
 enum sb_link_kind { SB_SAVED, SB_PLAIN, SB_COND19, SB_TEST14 };
@@ -97,7 +95,6 @@ static_assert(offsetof(struct sb_block, flags) == SB_FLAGS);
 static_assert(offsetof(struct sb_block, guard_entry) == SB_GUARD_ENTRY);
 static_assert(offsetof(struct sb_block, source) == SB_SOURCE);
 static_assert(offsetof(struct sb_block, code) == SB_CODE);
-static_assert(offsetof(struct sb_bucket, head) == SB_HEAD);
 static_assert(offsetof(struct sb_control, credits) == SB_CREDITS);
 static_assert(offsetof(struct sb_control, remaining) == SB_CREDITS + 4);
 static_assert(offsetof(struct sb_control, saved_credit) == 31 * sizeof(u64));
@@ -107,7 +104,8 @@ static_assert(offsetof(struct sb_control, epoch) == 312);
 static_assert(offsetof(struct sb_control, value) == 320);
 static_assert(offsetof(struct sb_control, output) == SB_OUTPUT);
 static_assert(sizeof(struct sb_control) <= PAGE_SIZE);
-static_assert(SB_INDEX + SB_BUCKETS * sizeof(struct sb_bucket) == SB_ARENA);
+static_assert(SB_INDEX + SB_BUCKETS * sizeof(u32) == SB_TARGETS);
+static_assert(SB_TARGETS + SB_BUCKETS * sizeof(struct sb_target) == SB_ARENA);
 
 struct sb_stats {
 	u64 hits, misses, compilations, resets, charges, words, emitted, refreshes;
@@ -364,20 +362,25 @@ static void *storage(struct sb_dynamic *d, unsigned int off)
 	return page_address(page) + offset_in_page(off);
 }
 
-static struct sb_bucket *bucket(struct sb_dynamic *d, u64 pc)
+static u32 *bucket(struct sb_dynamic *d, u64 pc)
 {
 	unsigned int i = ((pc ^ (pc >> 14)) >> 2) & (SB_BUCKETS - 1);
 
-	return storage(d, SB_INDEX + i * sizeof(struct sb_bucket));
+	return storage(d, SB_INDEX + i * sizeof(u32));
 }
 
-static void set_head(struct sb_bucket *index, struct sb_block *b, u32 off)
+static void set_head(struct sb_dynamic *d, u32 *head, struct sb_block *b, u32 off)
 {
 	/* This is the only writer and execution cannot resume until after
 	 * returning from the kernel. No other thread shares this index. */
-	index->pc = b->pc;
-	index->guard = b->guard_entry ? off + b->guard_entry * 4 : 0;
-	smp_store_release(&index->head, off);
+	if (b->guard_entry) {
+		unsigned int i = (b->pc >> 2) & (SB_BUCKETS - 1);
+		struct sb_target *target = storage(d, SB_TARGETS + i * sizeof(*target));
+
+		target->pc = b->pc;
+		target->entry = d->base + off + b->guard_entry * 4;
+	}
+	smp_store_release(head, off);
 }
 
 static void reset(struct sb_dynamic *d)
@@ -458,7 +461,7 @@ static void link_branch(struct sb_dynamic *d, struct sb_scratch *out, u32 off,
 		failed(out->pc, "invalid branch link", link.site);
 	edge.site = off + SB_CODE + 4 * link.site;
 	memcpy(&edge.pc, &out->code[128 - 2 * link.literal], sizeof(edge.pc));
-	dest = edge.pc == out->pc ? off : bucket(d, edge.pc)->head;
+	dest = edge.pc == out->pc ? off : *bucket(d, edge.pc);
 	for (depth = 0; dest && depth < SB_CHAIN; depth++) {
 		struct sb_block *target = storage(d, dest);
 
@@ -474,7 +477,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	struct sb_scratch out = d->control->output;
 	struct sb_block *block;
 	unsigned int off, i, pool, size, words;
-	struct sb_bucket *index;
+	u32 *head;
 	struct sb_pending *incoming;
 
 	if (switches() != d->switches || d->fetched_generation != current->mm->sb_generation) {
@@ -505,14 +508,14 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	off = destination(d);
 	if (off == SB_ARENA && d->used)
 		reset(d);
-	index = bucket(d, pc);
+	head = bucket(d, pc);
 	block = storage(d, off);
 	words = out.emitted + out.guard;
 	pool = ALIGN(words, 2);
 	size = SB_CODE + pool * 4 + out.literals * 8;
 	block->pc = pc;
 	block->generation = out.generation;
-	block->next = index->head;
+	block->next = *head;
 	block->source = size;
 	block->size = ALIGN(size + out.count * 4 + out.emitted * sizeof(struct sb_step), 8);
 	block->count = out.count;
@@ -547,7 +550,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	d->stats.compilations++;
 	d->stats.words += out.count;
 	d->stats.emitted += words;
-	set_head(index, block, off);
+	set_head(d, head, block, off);
 	d->ready = off;
 }
 
@@ -576,8 +579,7 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
 	unsigned int off, len, depth;
-	struct sb_bucket *index;
-	u32 *link;
+	u32 *link, *head;
 	unsigned long generation;
 	int copied, fault;
 	bool readable;
@@ -613,8 +615,8 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 		return;
 	}
 	d->available = len / 4;
-	index = bucket(d, pc);
-	link = &index->head;
+	head = bucket(d, pc);
+	link = head;
 	off = *link;
 	for (depth = 0; off && depth < SB_CHAIN; depth++) {
 		struct sb_block *block = storage(d, off);
@@ -625,10 +627,10 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 			block->generation = readable ? generation : 0;
 			/* A JIT may restore an older version of the same PC. Make
 			 * the validated version the first candidate on the next hit. */
-			if (link != &index->head) {
+			if (link != head) {
 				*link = block->next;
-				block->next = index->head;
-				set_head(index, block, off);
+				block->next = *head;
+				set_head(d, head, block, off);
 			}
 			d->stats.refreshes++;
 			d->ready = off;

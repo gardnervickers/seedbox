@@ -11,7 +11,8 @@
 #define SB_STACK        0x2000
 #define SB_RUNTIME      0x6000
 #define SB_INDEX        0x10000
-#define SB_ARENA        0x50000
+#define SB_TARGETS      0x20000
+#define SB_ARENA        0x60000
 #define SB_BUCKETS      16384
 #define SB_MAX_BLOCKS   65536
 #define SB_CACHE_BYTES  0x800000
@@ -51,7 +52,6 @@
 #define SB_GUARD_ENTRY  31
 #define SB_PUBLISHED    1
 #define SB_FIXED        2
-#define SB_HEAD         12
 #define SB_STATS_BYTES  112
 #define SB_PAY          0x520
 #define SB_MISS         0x521
