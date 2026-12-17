@@ -8,8 +8,9 @@ use seedbox_pv_translator::{
         arena::{Control, Page, PAGE},
         branch,
         cache::{Fetch, Pages, ARENA},
+        mapping::configure,
         pack, recover,
-        runtime::{configure, Frame, Runtime},
+        runtime::{Frame, Runtime},
         Build, CODE,
     },
 };
@@ -94,7 +95,7 @@ fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
     let base = CACHE - u64::from(ARENA + CODE);
     let mut pages = Memory(vec![[0; PAGE]; config.length as usize / PAGE]);
     let mut rt = Runtime::default();
-    rt.init(base, config, 97);
+    rt.init(base, config);
     rt.task.remaining = b.allowance;
     rt.task.available = b.count as u8;
     rt.task.readable = 1;

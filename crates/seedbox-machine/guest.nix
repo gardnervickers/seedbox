@@ -7,6 +7,13 @@
 { pkgs, withInit ? true, withFixture ? false, arm64Translator ? false }:
 let
   inherit (pkgs) lib;
+  launch = lib.fileset.toSource {
+    root = ../seedbox-pv-translator/src;
+    fileset = lib.fileset.unions [
+      ../seedbox-pv-translator/src/init.rs
+      ../seedbox-pv-translator/src/launch.rs
+    ];
+  };
   sources = lib.fileset.toSource {
     root = ./src/pv;
     fileset = lib.fileset.fileFilter (file: file.hasExt "c" || file.hasExt "h") ./src/pv;
@@ -18,7 +25,8 @@ let
         version = "0.1.0";
         src = sources;
         # llvm-objcopy reads both guest architectures on either build host.
-        nativeBuildInputs = [ pkgs.zig pkgs.binutils pkgs.llvmPackages.llvm ];
+        nativeBuildInputs = [ pkgs.zig pkgs.binutils pkgs.llvmPackages.llvm ]
+          ++ lib.optional arm64Translator pkgs.rustc;
         dontConfigure = true;
         dontStrip = true;
         buildPhase = ''
@@ -30,6 +38,8 @@ let
           flags="-target ${triple} -std=c11 -O2 -Wall -Wextra -Werror -ffile-prefix-map=$NIX_BUILD_TOP=/build"
           ${lib.optionalString arm64Translator ''
             flags="$flags -DSBX_ARM64_TRANSLATOR -I${./guest/kernel/boundary}"
+            rustc --edition=2021 --crate-name sb_launch --crate-type lib --emit=obj \
+              -O -C panic=abort ${launch}/init.rs -o sb_launch.o
           ''}
           zig cc $flags -c guest_supervisor.c -o guest_supervisor.o
           zig cc $flags -c guest_service.c -o guest_service.o
@@ -37,6 +47,7 @@ let
           zig cc $flags -c guest_properties.c -o guest_properties.o
           zig cc $flags -c guest_application.c -o guest_application.o
           zig ar rcs libseedbox-guest.a guest_supervisor.o guest_service.o guest_oracle.o guest_properties.o guest_application.o
+          ${lib.optionalString arm64Translator "zig ar rcs libseedbox-guest.a sb_launch.o"}
         '' + lib.optionalString withInit ''
           zig cc $flags -static guest_service_init.c libseedbox-guest.a -o init.debug
           # zig's own libc objects record the build directory in their debug

@@ -41,10 +41,14 @@ struct sb_probe {
 	struct sb_map map;
 };
 
+struct sb_config {
+	u32 capacity, length, period, image_span;
+};
+
 struct sb_boundary {
 	struct file *runtime;
 	struct sb_dynamic *dynamic;
-	unsigned int period, capacity, cache_length;
+	struct sb_config config;
 	bool active;
 	struct sb_probe probe;
 };

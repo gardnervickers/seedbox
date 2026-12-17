@@ -6,7 +6,7 @@ use super::{
     branch, pack, Block, Exit, Layout, Task, CODE, WORDS,
 };
 
-pub const INDEX: u32 = 0x10000;
+pub use crate::launch::INDEX;
 const TARGETS: u32 = 0x20000;
 pub const ARENA: u32 = 0x60000;
 const BUCKETS: u32 = 16384;

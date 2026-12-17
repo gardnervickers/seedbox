@@ -23,6 +23,8 @@ let
           root = ../seedbox-pv-translator/src;
           fileset = pkgs.lib.fileset.unions [
             ../seedbox-pv-translator/src/kernel.rs
+            ../seedbox-pv-translator/src/launch.rs
+            ../seedbox-pv-translator/src/policy/mapping.rs
             ../seedbox-pv-translator/src/policy.rs
             ../seedbox-pv-translator/src/policy/arena.rs
             ../seedbox-pv-translator/src/policy/cache.rs

@@ -4,6 +4,7 @@
 
 pub mod arena;
 pub mod cache;
+pub mod mapping;
 pub mod probe;
 mod recovery;
 pub mod runtime;

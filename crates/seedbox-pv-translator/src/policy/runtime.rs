@@ -2,44 +2,14 @@
 //! State transitions at the ARM64 Linux boundary. No Linux structure,
 //! address of a kernel object or user-space reference survives a call.
 use super::{
-    arena::{self, Control, Registers, Restored, PAGE, SLOT},
-    cache::{Cache, Pages, ARENA, INDEX},
+    arena::{self, Control, Registers, Restored, PAGE},
+    cache::{Cache, Pages, Stats},
+    mapping::Config,
     Block, Task, COMPILER, SYSCALL, WORDS,
 };
 
-const RUNTIME: u64 = 0x6000;
+const RUNTIME: u64 = crate::launch::RUNTIME as u64;
 const OUTPUT: u64 = 1024;
-const MAX_BLOCKS: u32 = 65536;
-const CACHE_BYTES: u32 = 8 << 20;
-
-#[repr(C)]
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Config {
-    pub capacity: u32,
-    pub length: u32,
-}
-
-pub fn configure(period: u64, image_size: u64, capacity: u64) -> Option<Config> {
-    if period == 0
-        || period > u64::from(u32::MAX)
-        || capacity > u64::from(MAX_BLOCKS)
-        || !(u64::from(COMPILER) + 4 - RUNTIME..=u64::from(INDEX) - RUNTIME).contains(&image_size)
-    {
-        return None;
-    }
-    let capacity = if capacity == 0 {
-        MAX_BLOCKS
-    } else {
-        capacity as u32
-    };
-    let bytes = (capacity * SLOT as u32)
-        .min(CACHE_BYTES)
-        .next_multiple_of(PAGE as u32);
-    Some(Config {
-        capacity,
-        length: ARENA + bytes,
-    })
-}
 
 /// Mirrors user_pt_regs, the application-only prefix of Linux pt_regs.
 #[repr(C)]
@@ -113,9 +83,13 @@ const _: () = {
 };
 
 impl Runtime {
-    pub fn init(&mut self, base: u64, config: Config, period: u32) {
+    pub fn init(&mut self, base: u64, config: Config) {
         self.cache.init(base, config.length, config.capacity);
-        self.period = period;
+        self.period = config.period;
+    }
+
+    pub fn snapshot(&mut self, pages: u32, credits: u32, resumes: u64) -> &Stats {
+        self.cache.snapshot(pages, self.period, credits, resumes)
     }
 
     pub fn resume(

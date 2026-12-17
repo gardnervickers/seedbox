@@ -7,12 +7,14 @@
 //! Linux lends the stopped task's kernel-private state, not a user pointer.
 //! Mutable control data and compiler output are copied before use.
 #![no_std]
+pub mod launch;
 pub mod policy;
 use policy::{
     arena::{Control, Page, Restored},
     cache::{Fetch, Mapping, Pages, Stats},
+    mapping::{self, Config, Region},
     probe::{Gate, Map, Probe},
-    runtime::{self, Activation, Config, Failure, Frame, Return, Runtime, Trap},
+    runtime::{Activation, Failure, Frame, Return, Runtime, Trap},
     Block,
 };
 
@@ -48,7 +50,12 @@ impl Pages for LinuxPages {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_configure(period: u64, size: u64, capacity: u64) -> Config {
-    runtime::configure(period, size, capacity).unwrap_or_default()
+    mapping::configure(period, size, capacity).unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_region(config: Config, index: u32) -> Region {
+    config.region(index).unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]
@@ -57,19 +64,18 @@ pub extern "C" fn sb_runtime_size() -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_init(state: &mut Runtime, base: u64, config: Config, period: u32) {
-    state.init(base, config, period);
+pub extern "C" fn sb_init(state: &mut Runtime, base: u64, config: Config) {
+    state.init(base, config);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_snapshot(
     state: &mut Runtime,
     pages: u32,
-    period: u32,
     credits: u32,
     resumes: u64,
 ) -> &Stats {
-    state.cache.snapshot(pages, period, credits, resumes)
+    state.snapshot(pages, credits, resumes)
 }
 
 #[unsafe(no_mangle)]

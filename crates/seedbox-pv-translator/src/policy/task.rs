@@ -4,8 +4,8 @@
 //! scheduler and reservation epoch after finishing pending return work.
 use super::{CODE, ENTER, RESUME};
 
-const RUNTIME: u32 = 0x6000;
-pub const COMPILER: u32 = RUNTIME + 0x200;
+pub use crate::launch::COMPILER;
+use crate::launch::RUNTIME;
 const DISPATCH: u32 = RUNTIME + ENTER as u32;
 const PAID: u32 = RUNTIME + RESUME as u32;
 

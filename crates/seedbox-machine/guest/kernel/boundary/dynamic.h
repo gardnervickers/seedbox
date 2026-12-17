@@ -5,10 +5,7 @@
 #define SB_ARM_DYNAMIC 0x53420100
 #define SB_STATS       0x53420101
 
-/* Offsets within a thread's mapping. Stack grows down towards a guard
- * page at 4096. The compiler never writes executable storage. */
-#define SB_STACK        0x2000
-#define SB_RUNTIME      0x6000
+/* Shared offsets used by the dispatcher and the Linux page provider. */
 #define SB_INDEX        0x10000
 #define SB_TARGETS      0x20000
 #define SB_ARENA        0x60000

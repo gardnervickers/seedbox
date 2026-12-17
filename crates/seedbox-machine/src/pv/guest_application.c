@@ -8,6 +8,7 @@
 #ifdef SBX_ARM64_TRANSLATOR
 #include <sys/prctl.h>
 #include "dynamic.h"
+extern _Bool sbx_decode_launch(const unsigned char header[16], uint32_t *period, uint32_t *size);
 #endif
 extern char **environ;
 
@@ -65,14 +66,13 @@ int sbx_application_load(struct sbx_application *application, const char *path) 
     memset(application, 0, sizeof(*application));
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    unsigned char magic[8];
-    int result = exact(fd, magic, sizeof(magic));
+    static const unsigned char recipe[8] = "SBXAPP2";
+    unsigned char header[16];
+    int result = exact(fd, header, sizeof(recipe));
 #ifdef SBX_ARM64_TRANSLATOR
-    if (!result && !memcmp(magic, "SBXARM1\0", sizeof(magic))) {
-        result = count(fd, &application->period);
-        if (!result) result = count(fd, &application->compiler_size);
-        if (!result && (!application->period || application->compiler_size < SB_COMPILE + 4 ||
-                        application->compiler_size > SB_INDEX - SB_RUNTIME)) {
+    if (!result && memcmp(header, recipe, sizeof(recipe))) {
+        result = exact(fd, header + sizeof(recipe), sizeof(header) - sizeof(recipe));
+        if (!result && !sbx_decode_launch(header, &application->period, &application->compiler_size)) {
             errno = EINVAL; result = -1;
         }
         if (!result) {
@@ -80,10 +80,10 @@ int sbx_application_load(struct sbx_application *application, const char *path) 
             if (!application->compiler) result = -1;
         }
         if (!result) result = exact(fd, application->compiler, application->compiler_size);
-        if (!result) result = exact(fd, magic, sizeof(magic));
+        if (!result) result = exact(fd, header, sizeof(recipe));
     }
 #endif
-    if (!result && memcmp(magic, "SBXAPP2\0", sizeof(magic))) { errno = EINVAL; result = -1; }
+    if (!result && memcmp(header, recipe, sizeof(recipe))) { errno = EINVAL; result = -1; }
     if (!result) result = list(fd, &application->arguments);
     if (!result) result = list(fd, &application->execution_prefix);
 #ifdef SBX_ARM64_TRANSLATOR

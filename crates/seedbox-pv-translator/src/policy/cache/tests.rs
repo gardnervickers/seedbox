@@ -6,7 +6,8 @@ use crate::{
     block::translate,
     policy::{
         arena::Control,
-        runtime::{configure, Failure, Frame, Return, Runtime, Trap},
+        mapping::configure,
+        runtime::{Failure, Frame, Return, Runtime, Trap},
         COMPILER, ENTER, RESUME, SYSCALL,
     },
 };
@@ -67,7 +68,7 @@ impl Pages for Host {
 fn system(capacity: u64) -> (Runtime, Host) {
     let cfg = configure(PERIOD.into(), 4096, capacity).unwrap();
     let mut state = Runtime::default();
-    state.init(BASE, cfg, PERIOD);
+    state.init(BASE, cfg);
     (
         state,
         Host {
@@ -272,26 +273,6 @@ fn miss_payment_signal_and_syscall_paths_only_change_their_own_frame() {
     rt.resume(&mut h, &mut regs, e);
     assert_eq!((regs.pc, regs.regs[17]), (IMAGE + ENTER, original.pc));
     assert_eq!(rt.cache.stats.charges, 1);
-}
-
-#[test]
-fn configuration_rejects_unrepresentable_or_overlapping_inputs() {
-    assert_eq!(configure(1, 516, 0).unwrap().capacity, 65536);
-    assert_eq!(
-        configure(u32::MAX.into(), 40960, 1).unwrap().length,
-        ARENA + 4096
-    );
-    assert_eq!(configure(1, 516, 65536).unwrap().length, ARENA + (8 << 20));
-    for (period, image, slots) in [
-        (0, 516, 1),
-        (1 << 32, 516, 1),
-        (1, 515, 1),
-        (1, 40961, 1),
-        (1, 516, 65537),
-        (1, 516, u64::MAX),
-    ] {
-        assert!(configure(period, image, slots).is_none());
-    }
 }
 
 #[test]

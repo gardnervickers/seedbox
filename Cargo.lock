@@ -2073,6 +2073,7 @@ dependencies = [
  "hex",
  "libc",
  "seedbox-engine-protocol",
+ "seedbox-pv-translator",
  "seedbox-test",
  "seedbox-test-time",
  "serde",

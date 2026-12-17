@@ -19,8 +19,8 @@
  * this thread. Linux lends Rust only private copies of writable EL0 data. */
 struct sb_runtime;
 
-struct sb_config {
-	u32 capacity, length;
+struct sb_region {
+	u32 offset, length, protection, image;
 };
 
 struct sb_mapping {
@@ -83,6 +83,9 @@ struct sb_pages {
 };
 
 static_assert(PAGE_SIZE == 4096);
+static_assert(PROT_READ == 1 && PROT_WRITE == 2 && PROT_EXEC == 4);
+static_assert(sizeof(struct sb_config) == 16);
+static_assert(sizeof(struct sb_region) == 16);
 static_assert(sizeof(struct user_pt_regs) == 272);
 static_assert(offsetof(struct user_pt_regs, pc) == 256);
 static_assert(sizeof(struct sb_mapping) == 40);
@@ -102,9 +105,10 @@ static_assert(sizeof(struct sb_control) <= SB_OUTPUT);
 static_assert(SB_OUTPUT + sizeof(struct sb_scratch) <= PAGE_SIZE);
 
 extern struct sb_config sb_configure(u64, u64, u64);
+extern struct sb_region sb_region(struct sb_config, u32);
 extern size_t sb_runtime_size(void);
-extern void sb_init(struct sb_runtime *, u64, struct sb_config, u32);
-extern const struct sb_stats *sb_snapshot(struct sb_runtime *, u32, u32, u32, u64);
+extern void sb_init(struct sb_runtime *, u64, struct sb_config);
+extern const struct sb_stats *sb_snapshot(struct sb_runtime *, u32, u32, u64);
 extern enum sb_fetch sb_fetch(struct sb_runtime *, struct sb_scratch *, u64, struct sb_mapping);
 extern enum sb_fetch sb_fetched(struct sb_runtime *, struct sb_pages *, const struct sb_scratch *,
 				int, u64, u64);
@@ -152,7 +156,7 @@ long sb_arm_dynamic(unsigned long period, unsigned long text,
 		return -EINVAL;
 	if (owner.runtime || owner.probe.map.count)
 		return -EBUSY;
-	file = shmem_file_setup("pv-translator", PAGE_ALIGN(size), VM_NORESERVE);
+	file = shmem_file_setup("pv-translator", config.image_span, VM_NORESERVE);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
 	for (offset = 0; offset < size; offset += PAGE_SIZE) {
@@ -177,9 +181,7 @@ long sb_arm_dynamic(unsigned long period, unsigned long text,
 		return err;
 	}
 	owner.runtime = file;
-	owner.period = period;
-	owner.capacity = config.capacity;
-	owner.cache_length = config.length;
+	owner.config = config;
 	return 0;
 }
 
@@ -224,25 +226,16 @@ void sb_dynamic_release(void)
 		destroy(d);
 }
 
-static int map_part(struct sb_dynamic *d, unsigned long start, unsigned long end,
-		    int prot, struct file *file)
-{
-	unsigned long addr = vm_mmap(file, d->base + start, end - start, prot,
-				     MAP_FIXED | MAP_SHARED,
-				     file == d->store ? start : 0);
-
-	return IS_ERR_VALUE(addr) ? (long)addr : 0;
-}
-
 static int setup(struct sb_dynamic *d)
 {
 	struct file *file;
 	struct page *page;
 	struct vm_area_struct *vma;
-	unsigned long base, pos, limit;
-	int err;
+	unsigned long base, pos;
+	unsigned int i;
+	int err = 0;
 
-	d->length = owner.cache_length;
+	d->length = owner.config.length;
 	file = shmem_file_setup("pv-cache", d->length, VM_NORESERVE);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
@@ -252,7 +245,7 @@ static int setup(struct sb_dynamic *d)
 		return PTR_ERR(page);
 	d->control_page = page;
 	d->control = page_address(page);
-	d->control->credits = owner.period;
+	d->control->credits = owner.config.period;
 	d->control->ctr = arm64_ftr_reg_user_value(&arm64_ftr_reg_ctrel0) & ~BIT(29);
 	set_page_dirty(page);
 
@@ -262,18 +255,18 @@ static int setup(struct sb_dynamic *d)
 	if (IS_ERR_VALUE(base))
 		return (long)base;
 	d->base = base;
-	limit = SB_RUNTIME + i_size_read(file_inode(owner.runtime));
-	err = map_part(d, 0, PAGE_SIZE, PROT_READ | PROT_WRITE, file);
-	if (!err)
-		err = map_part(d, SB_STACK, SB_RUNTIME, PROT_READ | PROT_WRITE, file);
-	if (!err)
-		err = map_part(d, SB_RUNTIME, limit, PROT_READ | PROT_EXEC, owner.runtime);
-	if (!err)
-		err = map_part(d, SB_INDEX, SB_ARENA, PROT_READ, file);
-	if (!err)
-		err = map_part(d, SB_ARENA, d->length, PROT_READ | PROT_EXEC, file);
-	if (err)
-		return err;
+	for (i = 0; ; i++) {
+		struct sb_region r = sb_region(owner.config, i);
+		unsigned long addr;
+
+		if (!r.length)
+			break;
+		addr = vm_mmap(r.image ? owner.runtime : file, base + r.offset,
+			       r.length, r.protection, MAP_FIXED | MAP_SHARED,
+			       r.image ? 0 : r.offset);
+		if (IS_ERR_VALUE(addr))
+			return (long)addr;
+	}
 
 	mmap_write_lock(current->mm);
 	for (pos = base; pos < base + d->length; pos = vma->vm_end) {
@@ -359,7 +352,7 @@ static void release_head(struct sb_pages *io, u32 off, u32 value)
 void sb_dynamic_prepare(void)
 {
 	struct sb_dynamic *d;
-	unsigned int n = (owner.cache_length - SB_INDEX) / PAGE_SIZE;
+	unsigned int n = (owner.config.length - SB_INDEX) / PAGE_SIZE;
 	int err;
 
 	d = kvzalloc(size_add(struct_size(d, pages, n), sb_runtime_size()), GFP_KERNEL_ACCOUNT);
@@ -373,7 +366,7 @@ void sb_dynamic_prepare(void)
 	/* The opaque state follows the naturally aligned page pointer array. */
 	d->state = (void *)(d->pages + n);
 	d->io = (struct sb_pages) { acquire_page, pinned_page, clear_index, sync_code, release_head };
-	sb_init(d->state, d->base, (struct sb_config) { owner.capacity, d->length }, owner.period);
+	sb_init(d->state, d->base, owner.config);
 	owner.dynamic = d;
 }
 
@@ -384,7 +377,7 @@ long sb_dynamic_stats(unsigned long out, unsigned long size)
 
 	if (!d || size != sizeof(*stats))
 		return -EINVAL;
-	stats = sb_snapshot(d->state, d->pinned, owner.period, d->control->credits,
+	stats = sb_snapshot(d->state, d->pinned, d->control->credits,
 			    d->control->resumes);
 	return copy_to_user((void __user *)out, stats, size) ? -EFAULT : 0;
 }

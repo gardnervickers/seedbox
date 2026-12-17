@@ -84,11 +84,15 @@ fn translated_launch_retains_image_and_period_without_a_filesystem_overlay() {
     }
     let image = [0x53; 1024];
     for input in [
-        compiler(&[0; 387], false),
+        compiler(&[0; 388], false),
+        compiler(&[0; 515], false),
         compiler(&[0; 40961], false),
         compiler(&image, true),
     ] {
         assert!(Runtime::load(input).is_err());
+    }
+    for size in [516, 40960] {
+        assert!(Runtime::load(compiler(&vec![0; size], false)).is_ok());
     }
     let directory = tempfile::tempdir().unwrap();
     assets(directory.path());
