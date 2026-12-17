@@ -57,6 +57,32 @@ We do not need to support every possible application. If someone intentionally t
   catalogues or delete unrelated offline data. Imports are non-idempotent; do not
   retry uncertain uploads.
 
+## ARM64 PV translator
+
+- Simulated time may change between implementations. Prefer a simpler,
+  deterministic accounting rule over reproducing old nanosecond totals.
+  Keep progress bounded and application-independent. Host timing and
+  interruptions, cache hits, evictions and physical translation splits must
+  not determine the charge for the same logical execution.
+- With identical inputs and the same implementation, check independent fresh
+  runs, witnesses, checkpoint restore and replay MATCH. Across implementations,
+  verify the application did the same work and still meets its timing contracts.
+  Report simulated time separately from host performance.
+- Write the translator independently. Do not copy, port or link code from the
+  Rust DynamoRIO rewrite. Its instruction coverage and benchmark ideas can
+  inform what to test.
+- Prefer simple, handwritten safe Rust. Put decisions, state transitions and
+  byte layouts in `crates/seedbox-pv-translator` so host tests exercise the
+  same code as the guest. Substitute storage and Linux operations in tests.
+  Avoid generators and duplicate implementations where ordinary Rust works.
+- Keep C limited to Linux and launch glue, and assembly to operations requiring
+  exact instructions or register control. Keep the shared library free of
+  unsafe code. Isolate unavoidable `unsafe` at the boundary and document the
+  safety invariant at the use site.
+- Iterate with the host tests and focused microbenchmarks in
+  [the ARM64 harness](harness/arm64-boundary.md). Verify kernel and execution
+  changes on ARM64 before drawing conclusions.
+
 ## Tests and CLI
 
 - Tests use positive signals/events for readiness, pacing and ordering, never
