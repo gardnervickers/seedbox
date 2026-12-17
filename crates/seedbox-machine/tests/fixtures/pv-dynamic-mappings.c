@@ -28,9 +28,39 @@
 static volatile sig_atomic_t expected, code, observed, repair;
 static uintptr_t volatile address;
 
+/* Both the normal return and an edited signal frame must expose the
+ * original BL successor, even after the leaf's direct link is warm. */
+__asm__(".pushsection .text.links,\"ax\"\n"
+        ".global tiny_call, tiny_next, tiny_load\n"
+        ".balign 4\n"
+        "tiny_call: mov x9, x30\n"
+        "mov x17, #23\n"
+        "cmp x17, #23\n"
+        "bl tiny_load\n"
+        "tiny_next: adr x10, tiny_next\n"
+        "ccmp x30, x10, #0, eq\n"
+        "ccmp x17, #23, #0, eq\n"
+        "csel w0, w0, wzr, eq\n"
+        "mov x30, x9\n"
+        "ret\n"
+        "tiny_load: ldr w0, [x0]\n"
+        "ret\n"
+        ".popsection\n");
+extern int tiny_call(const int *);
+extern uint32_t tiny_load[], tiny_next[];
+static const int value = 144;
+
 static void fault(int signal, siginfo_t *info, void *context)
 {
     ucontext_t *uc = context;
+    if (uc->uc_mcontext.pc == (uintptr_t)tiny_load) {
+        if (signal != SIGSEGV || info->si_code != SEGV_MAPERR || info->si_addr ||
+            uc->uc_mcontext.regs[30] != (uintptr_t)tiny_next || uc->uc_mcontext.regs[0])
+            _exit(82);
+        observed++;
+        uc->uc_mcontext.regs[0] = (uintptr_t)&value;
+        return;
+    }
     if (signal != expected || info->si_code != code ||
         (uintptr_t)info->si_addr != address || uc->uc_mcontext.pc != address)
         _exit(80);
@@ -164,6 +194,11 @@ int main(void)
     check(!sigaction(SIGTRAP, &sa, NULL));
 
     check(linked_loop() == 300);
+    for (int i = 0; i < 64; i++)
+        check(tiny_call(&value) == value);
+    observed = 0;
+    check(tiny_call(NULL) == value);
+    check(observed == 1);
     clock_gates();
     change_vdso();
     replace_program_text();

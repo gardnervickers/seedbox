@@ -1,4 +1,5 @@
 use super::*;
+use crate::aarch64::decode;
 
 const PC: u64 = 0x400000;
 const RUNTIME: u64 = 0x1000_6000;

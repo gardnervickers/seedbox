@@ -42,7 +42,7 @@ impl Recovery {
 pub fn valid_step(step: Step, count: u8, literals: u8) -> bool {
     let n = step.word & !LIVE_CREDIT;
     n <= count
-        && step.restore <= DIRECT_CALL
+        && step.restore <= LEAF_RETURN
         && (step.word & LIVE_CREDIT == 0 || step.restore < TRANSFER)
         && (step.restore != CHECK_STORE || n < count)
         && (step.restore != DIRECT_CALL || literals != 0)
@@ -81,10 +81,18 @@ pub fn recover(
     if b.flags & PUBLISHED != 0 && n == b.count {
         r.remaining = 0;
     }
+    if b.leaf_start().is_some_and(|start| local >= start) {
+        r.restore |= 1 << 30;
+    }
     match step.restore {
         INDIRECT_PROBE => return Recovery::fast(target, true, false),
         DIRECT_CALL => {
             r.literal_pc = 1;
+            r.remaining = 0;
+        }
+        LEAF_RETURN => {
+            r.pc = pc.wrapping_add(4 * u64::from(b.count));
+            r.restore |= 1 << 30;
             r.remaining = 0;
         }
         BEFORE_RESTORE | BEFORE_DEBIT | CHECK_DEBIT => {

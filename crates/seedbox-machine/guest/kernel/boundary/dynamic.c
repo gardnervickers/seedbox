@@ -26,7 +26,7 @@ struct sb_rows {
 
 struct sb_build {
 	u32 count, allowance, emitted;
-	u8 literals, guard, fixed, published, results[2];
+	u8 literals, guard, fixed, published, results[2], leaf;
 };
 
 struct sb_layout {
@@ -77,7 +77,7 @@ struct sb_scratch {
 	struct sb_rows steps;
 	u8 results[2], literals, uses[16], published, guard;
 	struct sb_link links[2];
-	u8 fixed, padding[4];
+	u8 fixed, leaf, padding[3];
 	u32 code[128];
 };
 
@@ -494,6 +494,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 		.count = out.count, .allowance = out.allowance, .emitted = out.emitted,
 		.literals = out.literals, .guard = out.guard, .fixed = out.fixed,
 		.published = out.published, .results = { out.results[0], out.results[1] },
+		.leaf = out.leaf,
 	}, out.steps);
 	if (out.pc != pc || out.allowance != d->remaining || out.fixed != d->fixed ||
 	    out.count > d->available || !layout.size || layout.size > SB_BLOCK_BYTES)

@@ -23,6 +23,7 @@ pub const BEFORE_RESTORE: u8 = 133;
 pub const BEFORE_DEBIT: u8 = 134;
 pub const CHECK_DEBIT: u8 = 135;
 pub const DIRECT_CALL: u8 = 136;
+pub const LEAF_RETURN: u8 = 137;
 
 // A link always describes the last B in its exit. If X17 is live,
 // Linux can branch before the save. A taken arm can also retarget
@@ -34,6 +35,7 @@ pub enum Link {
     Plain,
     Cond19,
     Test14,
+    Call,
 }
 
 #[repr(C)]
@@ -47,12 +49,14 @@ pub struct Step {
     // Bit 7 selects a fixed sequence. 128..131 are exclusive operations
     // (see exclusive.rs), 132..135 are fast dispatch and debit points.
     // 136 has committed BL with its destination in the final literal.
+    // 137 has returned with the application's LR in the control page.
     pub restore: u8,
 }
 
 pub const CODE: u32 = 32;
 pub const PUBLISHED: u8 = 1;
 pub const FIXED: u8 = 2;
+pub const LEAF: u8 = 4;
 
 /// Untrusted compiler output. Check wide fields before narrowing them.
 #[repr(C)]
@@ -66,6 +70,7 @@ pub struct Build {
     pub fixed: u8,
     pub published: u8,
     pub results: [u8; 2],
+    pub leaf: u8,
 }
 
 /// Packed tail of the 32-byte arena header. A zero size is never published.
@@ -83,6 +88,17 @@ pub struct Layout {
     pub entry: u8,
 }
 
+impl Layout {
+    // A separate entry runs a private BL/RET pair. It consists of a debit,
+    // the original words through RET and one out-of-line payment trap.
+    pub fn leaf_start(self) -> Option<u32> {
+        if self.flags & LEAF == 0 {
+            return None;
+        }
+        u32::from(self.emitted).checked_sub(u32::from(self.count) + 3)
+    }
+}
+
 pub fn layout(b: Build) -> Option<Layout> {
     let full = b.allowance == WORDS as u32;
     if !(1..=WORDS as u32).contains(&b.allowance)
@@ -90,6 +106,8 @@ pub fn layout(b: Build) -> Option<Layout> {
         || !(1..=EMITTED as u32).contains(&b.emitted)
         || b.fixed > 1
         || b.published > 1
+        || b.leaf > 1
+        || (b.leaf != 0 && (b.fixed == 0 || b.literals != 0 || b.emitted < b.count + 11))
         || (b.fixed != 0 && (!full || b.guard != 0 || b.emitted < 8))
         || (b.guard != 0 && (!full || b.guard < 4))
         || b.results[0] > 31
@@ -118,7 +136,7 @@ pub fn layout(b: Build) -> Option<Layout> {
         allowance: b.allowance as u8,
         emitted: b.emitted as u8,
         results: b.results,
-        flags: (b.fixed * FIXED) | (b.published * PUBLISHED),
+        flags: (b.fixed * FIXED) | (b.published * PUBLISHED) | (b.leaf * LEAF),
         guard: b.guard,
         entry: entry as u8,
     })
@@ -147,6 +165,7 @@ impl Link {
             1 => Some(Self::Plain),
             2 => Some(Self::Cond19),
             3 => Some(Self::Test14),
+            4 => Some(Self::Call),
             _ => None,
         }
     }
@@ -160,12 +179,24 @@ pub fn branch(source: u32, site: u8, kind: u8, dest: u32, target: Layout) -> Opt
     }
     let link = Link::decode(kind)?;
     let mut at = site;
+    let mut opcode = 0x1400_0000;
     let mut to = dest.checked_add(4 * u32::from(target.entry))?;
     let code = source.checked_add(CODE)?;
     if target.guard != 0 {
         to = to.checked_sub(4)?;
     } else if link == Link::Saved {
         to = to.checked_add(4)?;
+    } else if link == Link::Call {
+        // A regular callee needs only the application's LR. A leaf also
+        // saves it in the control page before BL changes the physical LR.
+        if let Some(start) = target.leaf_start() {
+            at = site.checked_sub(7)?;
+            to = dest.checked_add(CODE + 4 * start)?;
+            opcode = 0x9400_0000;
+        } else {
+            at = site.checked_sub(8)?;
+            to = to.checked_add(8)?;
+        }
     } else {
         to = to.checked_add(8)?;
         if matches!(link, Link::Cond19 | Link::Test14) {
@@ -196,7 +227,7 @@ pub fn branch(source: u32, site: u8, kind: u8, dest: u32, target: Layout) -> Opt
     Some(Patch {
         offset,
         keep: 0,
-        bits: 0x1400_0000 | (delta as u32 & 0x03ff_ffff),
+        bits: opcode | (delta as u32 & 0x03ff_ffff),
     })
 }
 

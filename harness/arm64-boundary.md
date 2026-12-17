@@ -85,6 +85,13 @@ A small table remembers unresolved branches. Collisions leave a working
 dispatcher exit. Reset clears that table and the index together. A failed
 guard takes the ordinary dispatcher with the original target and credit.
 
+For immutable text a linked call can use a second entry to a short leaf
+that ends in `RET X30`. Every preceding instruction must be directly
+copyable and leave X16, X18 and X30 untouched. The caller saves its logical
+link in the control page before a native BL. Recovery restores that link
+at every point inside the leaf and at the return site. Indirect callers
+and interrupted work use the ordinary entry with a logical link.
+
 Linux invalidates execute checks when it changes the protection of an
 executable VMA or removes it, including replacement and partial failure.
 Readable mappings generally need a byte comparison at every entry because

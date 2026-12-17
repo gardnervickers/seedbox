@@ -1,14 +1,15 @@
 //! Compile one page-bounded A64 fragment. The caller supplies the fetched
 //! words, a destination address and a scratch block. Only the kernel can
 //! make the finished block visible to the dispatcher.
-use crate::aarch64::{decode, Indirect, Op, Relative};
+use crate::aarch64::{classify, Indirect, Instruction, Op, Relative};
 
 mod exclusive;
 mod guard;
 
 use crate::policy::{
     Build, Link, ANCHOR, BEFORE_DEBIT, BEFORE_RESTORE, CHECK_DEBIT, CREDIT, DIRECT_CALL, EMITTED,
-    ENTER, INDIRECT_PROBE, LIVE_CREDIT, LIVE_X16, RESUME, SLOW, SYSCALL, TARGET, TRANSFER,
+    ENTER, INDIRECT_PROBE, LEAF_RETURN, LIVE_CREDIT, LIVE_X16, RESUME, SLOW, SYSCALL, TARGET,
+    TRANSFER,
 };
 pub use crate::policy::{Step, WORDS};
 
@@ -34,7 +35,8 @@ pub struct Block {
     pub links: [[u8; 3]; 2],
     /// Linux guarantees this text cannot change during this arena lifetime.
     pub fixed: u8,
-    pub padding: [u8; 4],
+    pub leaf: u8,
+    pub padding: [u8; 3],
     pub code: [u32; 128],
 }
 
@@ -70,7 +72,8 @@ impl Block {
             guard: 0,
             links: [[0; 3]; 2],
             fixed: 0,
-            padding: [0; 4],
+            leaf: 0,
+            padding: [0; 3],
             code: [0; 128],
         })
     }
@@ -87,6 +90,7 @@ impl From<&Block> for Build {
             fixed: b.fixed,
             published: b.published,
             results: b.results,
+            leaf: b.leaf,
         }
     }
 }
@@ -149,11 +153,12 @@ impl Emitter<'_> {
 
     // In scratch the literal pool grows downwards. Published entries
     // omit the unused gap between the last instruction and the pool.
-    fn finish(&mut self) {
+    fn finish(&mut self, leaf: bool) {
         if self.block.fixed != 0 {
-            // Keep the payment trap out of the fallthrough path.
-            self.block.code[5] |= (self.block.emitted - 5) << 5;
-            self.emit(0xd420_0000 | (0x524 << 5), CHECK_DEBIT);
+            self.payment_trap(5);
+            if leaf && self.block.emitted + self.block.count + 3 <= EMITTED as u32 {
+                self.leaf();
+            }
         } else {
             self.guard();
         }
@@ -162,6 +167,31 @@ impl Emitter<'_> {
         for &site in &self.block.literal_uses[..self.block.literals as usize] {
             self.block.code[site as usize] -= gap << 5;
         }
+    }
+
+    fn debit(&mut self) {
+        self.emit(0x5100_0652, BEFORE_DEBIT); // sub w18,w18,#1
+        self.emit(0x3400_0012, CHECK_DEBIT); // cbz w18,pay
+    }
+
+    fn payment_trap(&mut self, site: u32) {
+        self.block.code[site as usize] |= (self.block.emitted - site) << 5;
+        self.emit(0xd420_0000 | (0x524 << 5), CHECK_DEBIT);
+    }
+
+    // Entered only by a patched BL. No instruction before RET can see or
+    // change the private link. The ordinary entry still takes logical LR.
+    fn leaf(&mut self) {
+        self.block.leaf = 1;
+        let cbz = self.block.emitted + 1;
+        let count = self.block.count;
+        self.block.count = 0;
+        self.debit();
+        for i in 0..count {
+            self.emit(self.block.source[i as usize], 0);
+            self.block.count += 1;
+        }
+        self.payment_trap(cbz);
     }
 
     fn entry(&mut self) {
@@ -174,8 +204,7 @@ impl Emitter<'_> {
             // enter later if fewer registers need to be restored.
             self.emit(0xa947_3e0e, INDIRECT_PROBE); // ldp x14,x15,[x16,#112]
             self.emit(restore(TARGET), BEFORE_RESTORE);
-            self.emit(0x5100_0652, BEFORE_DEBIT); // sub w18,w18,#1
-            self.emit(0x3400_0012, CHECK_DEBIT); // cbz w18,pay
+            self.debit();
         }
     }
 
@@ -316,9 +345,23 @@ impl Emitter<'_> {
                 // branch bypasses X17 setup. The last literal names the
                 // new PC until the destination itself becomes live.
                 self.constant(30, next, 0);
+                let link = if self.block.fixed != 0 {
+                    // Before linking, skip the continuation and dispatch the
+                    // call. See policy::branch for the two patch positions.
+                    self.emit(save(30), DIRECT_CALL);
+                    self.emit(0x1400_0005, DIRECT_CALL); // b cold
+                    self.emit(restore(30), LEAF_RETURN);
+                    self.emit(save(TARGET), LEAF_RETURN);
+                    self.emit(mov(TARGET, 30), LEAF_RETURN);
+                    self.link(Link::Plain, self.block.literals);
+                    self.gate(ENTER, spill | TRANSFER)?;
+                    Link::Call
+                } else {
+                    Link::Plain
+                };
                 self.emit(save(TARGET), DIRECT_CALL);
                 self.constant(TARGET, dest, DIRECT_CALL);
-                self.link(Link::Plain, self.block.literals);
+                self.link(link, self.block.literals);
                 self.gate(ENTER, spill | TRANSFER)
             }
             Op::Relative(kind, dest) => {
@@ -425,6 +468,7 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
     block.literals = 0;
     block.published = 0;
     block.guard = 0;
+    block.leaf = 0;
     block.links = [[0; 3]; 2];
     block.results = [31; 2];
     let mut e = Emitter {
@@ -435,6 +479,7 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
         live_credit: false,
     };
     e.entry();
+    let mut leaf = e.block.fixed != 0;
     while e.block.count < limit {
         // Allow simultaneous X16/X18 spills plus the longest split.
         if e.block.emitted as usize + 17 > EMITTED || e.pool < EMITTED + 4 {
@@ -442,13 +487,14 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
         }
         let pc = e.block.pc + u64::from(e.block.count) * 4;
         let w = e.block.source[e.block.count as usize];
-        let Ok(i) = decode(pc, &w.to_le_bytes()) else {
+        let mut i = Instruction::new(w);
+        if classify(pc, &mut i).is_err() {
             if e.block.count > 0 {
                 break; // An earlier instruction can still fault or redirect.
             }
             e.block.error = w;
             return Err(Error::Unsupported);
-        };
+        }
         match i.op {
             Op::Copy | Op::Brk(_) => e.copy(w, i.reads | i.writes),
             Op::Skip => e.copy(0xd503_201f, 0),
@@ -467,7 +513,7 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
                 // One pair of recovery destinations per fragment. A split
                 // continues the same logical block and the same debit.
                 if (e.block.emitted as usize) + exclusive::MAX_WORDS + 6 <= EMITTED {
-                    e.exclusive(w, i.op == Op::LoadExclusive);
+                    e.exclusive(w, matches!(i.op, Op::LoadExclusive));
                 }
                 break;
             }
@@ -476,13 +522,15 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
             op => {
                 e.edge(op, w, pc + 4)?;
                 e.block.count += 1;
-                e.finish();
+                e.finish(leaf && matches!(op, Op::Indirect(Indirect::Return, 30)));
                 return Ok(());
             }
         }
+        leaf &= matches!(i.op, Op::Copy)
+            && (i.reads | i.writes) & ((1 << ANCHOR) | (1 << CREDIT) | (1 << 30)) == 0;
     }
     e.split()?;
-    e.finish();
+    e.finish(false);
     Ok(())
 }
 

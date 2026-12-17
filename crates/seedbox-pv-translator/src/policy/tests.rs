@@ -37,6 +37,7 @@ fn every_valid_layout_fits_the_reserved_slot_and_needs_only_the_aligned_span() {
                     results: [31; 2],
                     fixed: 0,
                     published: 0,
+                    leaf: 0,
                 };
                 let end = (emitted + u32::from(guard)).div_ceil(2) * 8 + u32::from(literals) * 8;
                 let Some(p) = layout(b) else {
@@ -65,6 +66,7 @@ fn corrupted_shapes_and_recovery_rows_are_rejected_before_publication() {
         results: [31; 2],
         fixed: 1,
         published: 0,
+        leaf: 0,
     };
     let mut rows = [Step::default(); EMITTED];
     for bad in [
@@ -80,6 +82,18 @@ fn corrupted_shapes_and_recovery_rows_are_rejected_before_publication() {
             ..b
         },
         Build { emitted: 7, ..b },
+        Build { leaf: 1, ..b },
+        Build {
+            leaf: 1,
+            emitted: 25,
+            fixed: 0,
+            ..b
+        },
+        Build {
+            leaf: 2,
+            emitted: 25,
+            ..b
+        },
         Build { guard: 16, ..b },
         Build {
             guard: 1,
@@ -288,9 +302,95 @@ fn both_reserved_registers_are_live_only_during_their_own_spills() {
         let r = at(&b, l, i, 1, 0);
         assert_eq!((r.remaining, r.literal_pc, r.restore), (0, 1, ANCHOR_MASK));
     }
-    let sent = at(&b, l, b.links[0][0] as usize, 1, 0);
+    let sent = at(&b, l, b.links[1][0] as usize, 1, 0);
     assert_eq!(
         (sent.pc, sent.remaining, sent.restore),
         (TO, 0, ANCHOR_MASK | (1 << 17))
     );
+}
+
+#[test]
+fn only_an_immutable_single_block_leaf_can_hold_a_private_link() {
+    const RET: u32 = 0xd65f_03c0;
+    let eligible = [0x8b15_0000, 0xca40_0c00, RET];
+    let (b, l) = compiled(&eligible, true);
+    let start = l.leaf_start().unwrap() as usize;
+    assert_eq!(&b.code[start + 2..start + 5], &eligible);
+    assert_eq!(start + 6, b.emitted as usize);
+    assert_eq!(at(&b, l, start - 1, 0, 0).restore & (1 << 30), 0);
+    for i in 0..6 {
+        for credit in [0, 1, 83] {
+            let r = at(&b, l, start + i, credit, 0);
+            assert_eq!(r.restore, ANCHOR_MASK | (1 << 30));
+            let (pc, remaining) = match i {
+                0 => (PC, 0),
+                1 | 5 => (PC, if credit == 0 { 0 } else { 64 }),
+                _ => (PC + (i as u64 - 2) * 4, 66 - i as u8),
+            };
+            assert_eq!((r.pc, r.remaining), (pc, remaining));
+        }
+    }
+    assert!(compiled(&eligible, false).1.leaf_start().is_none());
+    for op in [
+        0x9100_03c0, // mov x0,x30
+        0xaa00_03fe, // mov x30,x0
+        0xa9bf_7bfd, // stp x29,x30,[sp,#-16]!
+        0x8b10_0001, // add x1,x0,x16
+        0x8b12_0001, // add x1,x0,x18
+        0x1000_0000, // adr x0,.
+        0xd65f_0000, // ret x0
+    ] {
+        assert!(
+            compiled(&[op, RET], true).1.leaf_start().is_none(),
+            "{op:x}"
+        );
+    }
+    let mut long = [0x9100_0400; 64];
+    long[63] = RET;
+    assert!(compiled(&long, true).1.leaf_start().is_none());
+}
+
+#[test]
+fn direct_calls_patch_to_the_guard_the_body_or_a_private_return() {
+    let (b, l) = compiled(&[0x9400_0800], true);
+    let [cont, call] = b.links;
+    assert_eq!(call[2], Link::Call as u8);
+    let dest = BASE - 2048;
+    for (input, fixed, back) in [
+        (0xd65f_03c0, false, 0),
+        (0x1400_0000, true, 8),
+        (0xd65f_03c0, true, 7),
+    ] {
+        let (_, target) = compiled(&[input], fixed);
+        let p = branch(BASE, call[0], call[2], dest, target).unwrap();
+        assert_eq!(p.offset, BASE + CODE + 4 * u32::from(call[0] - back));
+        let op = decode(p.offset as u64, &p.bits.to_le_bytes()).unwrap().op;
+        let (kind, offset) = match back {
+            0 => (Relative::Jump, 4 * u32::from(target.entry - 1)),
+            8 => (Relative::Jump, CODE + 16),
+            _ => (Relative::Call, CODE + 4 * target.leaf_start().unwrap()),
+        };
+        assert_eq!(op, Op::Relative(kind, u64::from(dest + offset)));
+    }
+    let next = branch(BASE, cont[0], cont[2], dest, l).unwrap();
+    assert_eq!(next.offset, BASE + CODE + 4 * u32::from(cont[0] - 2));
+    let at_call = |i| at(&b, l, i, 4, 0);
+    let site = call[0] as usize;
+    for i in [site - 8, site - 7, site - 2, site - 1] {
+        assert_eq!((at_call(i).literal_pc, at_call(i).remaining), (1, 0));
+    }
+    for i in site - 6..site - 3 {
+        let r = at_call(i);
+        assert_eq!(
+            (r.pc, r.remaining, r.restore),
+            (PC + 4, 0, ANCHOR_MASK | (1 << 30))
+        );
+    }
+    for i in [site - 3, site] {
+        let r = at_call(i);
+        assert_eq!(
+            (r.pc, r.remaining, r.restore),
+            (TO, 0, ANCHOR_MASK | (1 << 17))
+        );
+    }
 }

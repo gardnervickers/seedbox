@@ -93,19 +93,32 @@ pub fn decode(pc: u64, bytes: &[u8]) -> Result<Instruction, Error> {
         return Err(Error::Unaligned);
     }
     let w = u32::from_le_bytes(*bytes.first_chunk().ok_or(Error::Truncated)?);
+    let mut insn = Instruction::new(w);
+    classify(pc, &mut insn)?;
+    Ok(insn)
+}
+
+impl Instruction {
+    pub(crate) fn new(w: u32) -> Self {
+        Self {
+            word: w,
+            op: Op::Copy,
+            reads: 0,
+            writes: 0,
+            reads_nzcv: false,
+            writes_nzcv: false,
+            memory: Memory::None,
+        }
+    }
+}
+
+// The guest already has an aligned, fetched word. Classify in place so
+// returning the metadata never requires copying a large Result at EL0.
+pub(crate) fn classify(pc: u64, insn: &mut Instruction) -> Result<(), Error> {
+    let w = insn.word;
     let rd = w & 31;
     let rn = (w >> 5) & 31;
     let wide = w >> 31 != 0;
-    let mut insn = Instruction {
-        word: w,
-        op: Op::Copy,
-        reads: 0,
-        writes: 0,
-        reads_nzcv: false,
-        writes_nzcv: false,
-        memory: Memory::None,
-    };
-
     // B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ. Bit 4 distinguishes B.cond from BC.cond.
     if w & 0x7c00_0000 == 0x1400_0000 {
         let kind = if wide {
@@ -173,17 +186,17 @@ pub fn decode(pc: u64, bytes: &[u8]) -> Result<Instruction, Error> {
         insn.op = Op::Undefined; // UDF, HLT or an unavailable extension
     } else {
         let known = match (w >> 25) & 15 {
-            5 | 8 | 9 | 13 => integer::decode(&mut insn),
-            4 | 6 | 12 | 14 => memory::decode(&mut insn),
-            7 | 15 => vector::decode(&mut insn),
-            10 | 11 => system::decode(&mut insn),
+            5 | 8 | 9 | 13 => integer::decode(insn),
+            4 | 6 | 12 | 14 => memory::decode(insn),
+            7 | 15 => vector::decode(insn),
+            10 | 11 => system::decode(insn),
             _ => false,
         };
         if !known {
             return Err(Error::Unsupported(w));
         }
     }
-    Ok(insn)
+    Ok(())
 }
 
 // The pinned PV kernel has no SVE/SME, tagged memory, GCS or pointer
