@@ -19,7 +19,7 @@ files["arch/arm64/include/asm/boundary.h"] = (here / "boundary.h").read_text()
 files["arch/arm64/include/asm/dynamic.h"] = (here / "dynamic.h").read_text()
 files["arch/arm64/kernel/boundary.c"] = (here / "boundary.c").read_text()
 files["arch/arm64/kernel/dynamic.c"] = (here / "dynamic.c").read_text()
-files["arch/arm64/kernel/sb_policy.S"] = (here / "policy.S").read_text()
+(root / "arch/arm64/kernel/sb_policy.o_shipped").write_bytes((here / "policy.o").read_bytes())
 files["arch/arm64/kernel/Makefile"] += "\nobj-y += boundary.o dynamic.o sb_policy.o\n"
 edit("arch/arm64/include/asm/processor.h", "struct thread_struct {",
      "#include <asm/boundary.h>\nstruct thread_struct {")

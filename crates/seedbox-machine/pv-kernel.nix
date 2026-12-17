@@ -34,12 +34,15 @@ let
         cp ${./guest/kernel/boundary}/* "$out/"
         # Compile only the freestanding value functions. The kernel keeps
         # its existing toolchain and config, including CONFIG_RUST=n.
-        rustc --edition=2021 --crate-name sb_policy --crate-type lib --emit=asm \
+        rustc --edition=2021 --crate-name sb_policy --crate-type lib --emit=obj \
           -O -C panic=abort -C no-redzone=yes -C no-vectorize-loops -C no-vectorize-slp \
-          -C relocation-model=static -C force-unwind-tables=no "$policy/kernel.rs" -o "$out/policy.S"
-        cc -c "$out/policy.S" -o policy.o
-        test -z "$(nm -u policy.o)" || { nm -u policy.o; exit 1; }
-        bash ${../seedbox-pv-translator/guest/check-instructions.sh} policy.o
+          -C relocation-model=static -C force-frame-pointers=yes -C force-unwind-tables=no \
+          "$policy/kernel.rs" -o policy.o
+        # Kbuild expects one .text section and no userspace unwind tables.
+        echo 'SECTIONS { .text : { *(.text .text.*) } /DISCARD/ : { *(.eh_frame) } }' > policy.lds
+        ld -r -T policy.lds policy.o -o "$out/policy.o"
+        test -z "$(nm -u "$out/policy.o")" || { nm -u "$out/policy.o"; exit 1; }
+        bash ${../seedbox-pv-translator/guest/check-instructions.sh} "$out/policy.o"
       ''
     else if platform.isAarch64 then ./guest/kernel/arm64
     else if platform.isx86_64 then ./guest/kernel/x86_64
