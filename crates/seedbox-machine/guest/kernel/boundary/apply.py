@@ -26,7 +26,7 @@ edit("arch/arm64/include/asm/processor.h", "\tstruct cpu_context\tcpu_context;\t
 # The parent arms a static ELF before exec. The kernel stores only values in
 # thread_struct, so clone copies state without sharing a slot or owning a page.
 edit("kernel/sys.c", "\tcase PR_SET_PDEATHSIG:", """\tcase SB_ARM_EXEC:
-\t\treturn sb_boundary_arm(arg2 | arg3 | arg4 | arg5);
+\t\treturn sb_boundary_arm(arg2, arg3, arg4 | arg5);
 \tcase SB_CHARGES:
 \t\treturn me->thread.boundary.base ? me->thread.boundary.charges : -EINVAL;
 \tcase SB_REDIRECTS:

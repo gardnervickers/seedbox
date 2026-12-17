@@ -54,7 +54,9 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
         let stop = env.run(&mut (), Timestamp::from_nanos(upto)).unwrap();
         let console = String::from_utf8_lossy(&env.console);
         assert!(
-            upto < 5_000_000_000 && !console.contains("BOUNDARY FAIL"),
+            upto < 5_000_000_000
+                && !console.contains("BOUNDARY FAIL")
+                && !console.contains("BOUNDARY BOOT ERROR"),
             "{stop:?}: {console}"
         );
         now = match stop {
@@ -83,7 +85,7 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
         .join("\n");
     assert_eq!(
         output,
-        "BOUNDARY CHARGED\nBOUNDARY RECOVERED\nBOUNDARY RSEQ\nBOUNDARY EINTR\nBOUNDARY RESTARTED\nBOUNDARY PASS"
+        "BOUNDARY CHARGED\nBOUNDARY RECOVERED\nBOUNDARY ROWS\nBOUNDARY RSEQ\nBOUNDARY EINTR\nBOUNDARY RESTARTED\nBOUNDARY PASS"
     );
     let execution = PVMachine::execution_evidence(&mut env).unwrap().unwrap();
     let state = PVMachine::state_evidence(&mut env).unwrap().unwrap().digest;

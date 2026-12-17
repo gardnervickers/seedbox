@@ -14,15 +14,33 @@
 #define SB_PAY_BRK  0x510
 #define SB_READ_BRK 0x511
 
+/* PC offsets are bytes from the start of their respective pages. */
+#define SB_MAX_ROWS 64
+#define SB_ROW_BYTES 8
+#define SB_LINEAR  0   /* one logical instruction per emitted word */
+#define SB_EXPAND  1   /* restart the whole sequence at its first word */
+#define SB_RESTORE 2   /* recovery only, restore one GPR from physical X16 */
+
 #ifdef __KERNEL__
 #ifndef __ASSEMBLY__
 struct pt_regs;
-struct sb_boundary {
-	unsigned long base, x16, logical_pc, charges, redirects;
-	unsigned char armed, in_cache;
+struct sb_row {
+	u16 start, end, pc;
+	u8 kind, reg;
 };
 
-long sb_boundary_arm(unsigned long reserved);
+struct sb_map {
+	unsigned int count;
+	struct sb_row rows[SB_MAX_ROWS];
+};
+
+struct sb_boundary {
+	unsigned long base, x16, logical_pc, charges, redirects;
+	bool in_cache;
+	struct sb_map map;
+};
+
+long sb_boundary_arm(unsigned long rows, unsigned long count, unsigned long reserved);
 int sb_boundary_exec(unsigned long entry);
 void sb_boundary_recover(struct pt_regs *regs);
 void sb_boundary_return(struct pt_regs *regs);

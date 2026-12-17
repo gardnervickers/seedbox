@@ -9,6 +9,27 @@
     movk w0, #(\key >> 16), lsl #16
 .endm
 
+.macro arm table, count, error, reserved=0
+    operation SB_ARM_EXEC
+    .ifc \table,NULL
+    mov x1, #0
+    .else
+    adr x1, \table
+    .endif
+    mov x2, #\count
+    mov x3, #\reserved
+    mov x4, #0
+    mov x8, #167                // prctl
+    svc #0
+    cmn x0, #\error
+    b.ne boot_error
+.endm
+
+.macro row start, end, pc, kind, reg=0
+    .hword \start, \end, \pc
+    .byte \kind, \reg
+.endm
+
 .text
 .balign 4096
 .global _start
@@ -17,19 +38,21 @@ _start:
     svc #0
     cmp x0, #1
     b.ne boot_error
-    operation SB_ARM_EXEC
-    mov x1, #1                  // rejected reserved argument
-    mov x2, #0
-    mov x3, #0
-    mov x4, #0
-    mov x8, #167                // prctl
-    svc #0
-    cmn x0, #22
-    b.ne boot_error
-    operation SB_ARM_EXEC
-    mov x1, #0
-    svc #0
-    cbnz x0, boot_error
+    // Reject malformed tables without partially arming the next exec.
+    arm rows, row_count, 22, 1
+    arm rows, 0, 22
+    arm rows, (SB_MAX_ROWS+1), 22
+    arm NULL, 1, 14
+    arm bad_range, 1, 22
+    arm bad_kind, 1, 22
+    arm bad_gap, 2, 22
+    arm bad_overlap, 2, 22
+    arm bad_target, 2, 22
+    arm bad_spill, 2, 22
+    arm rows, row_count, 0
+    arm rows, row_count, 16     // already armed
+    adr x9, rows
+    str xzr, [x9]               // the kernel owns the validated copy
     adr x0, init
     adr x1, argv
     mov x2, #0
@@ -86,6 +109,14 @@ boot_error:
     cmp x0, x9
     b.ne fail
 .endm
+
+// One real application store and its logical continuation. The translated
+// sequence needs several instructions with different recovery rules.
+.org 3072
+store_pc:
+    str x11, [x10], #8
+next_pc:
+    .inst 0
 
 // Linux validates the signature in the original address space.
 .org SB_CACHE - 8
@@ -191,6 +222,29 @@ after_fault:
     cmp x11, #1
     b.ne fail
     print recovered
+
+    mov x28, #10
+    mov x25, #0
+    mov x9, #0x111
+    mov x10, #0
+    mov x11, #0x5a
+    cmp x11, #0x5a
+    b expanded
+rows_done:
+    b.ne fail                   // NZCV survived all three interruptions
+    cmp x25, #3
+    b.ne fail
+    cmp x9, #0x222
+    b.ne fail
+    adr x12, stored
+    ldp x13, x14, [x12]
+    cmp x13, #0x5a
+    b.ne fail
+    cbnz x14, fail
+    add x12, x12, #8
+    cmp x10, x12
+    b.ne fail
+    print rows_ok
 
     // With a real rseq registration, a pre-commit signal must put the
     // logical abort PC in the signal frame. Retry through the progress
@@ -350,6 +404,8 @@ handler:
     ldr x11, [x2, #(REG + 31*8)]
     cmp x11, x21
     b.ne fail
+    cmp x28, #10
+    b.eq on_rows
     cmp x0, #10
     b.eq on_usr1
     cmp x0, #11
@@ -371,6 +427,47 @@ handler:
     movi v0.16b, #0
     adr x9, after_ill
     b edit
+on_rows:
+    cmp x10, #77                // application X16, never the spill
+    b.ne fail
+    ldr x12, [x2, #(REG + 9*8)]
+    ldr x13, [x1, #16]          // si_addr
+    adr x14, store_pc
+    cmp x25, #2
+    b.eq committed
+    cmp x9, x14
+    b.ne fail
+    cmp x12, #0x111
+    b.ne fail
+    cbnz x25, retry_store
+    cmp x0, #4                  // SIGILL inside the expansion
+    b.ne fail
+    cmp x13, x14
+    b.ne fail
+    b resume_store
+retry_store:
+    cmp x0, #11                 // SIGSEGV after borrowing X9
+    b.ne fail
+    cbnz x13, fail
+    mov x12, #0x222
+    str x12, [x2, #(REG + 9*8)]
+    adr x12, stored
+    str x12, [x2, #(REG + 10*8)]
+    b resume_store
+committed:
+    cmp x0, #4                  // SIGILL before restoring X9
+    b.ne fail
+    adr x14, next_pc
+    cmp x9, x14
+    b.ne fail
+    cmp x13, x14
+    b.ne fail
+    cmp x12, #0x222
+    b.ne fail
+resume_store:
+    add x12, x25, #1
+    str x12, [x2, #(REG + 25*8)]
+    b return_handler            // leave Linux's saved PC untouched
 on_rseq:
     cmp x9, x26
     b.ne fail
@@ -508,11 +605,31 @@ send_payload:
 fail:
     adr x9, stage
     add w10, w28, #48
+    cmp w10, #58
+    b.lo 1f
+    add w10, w10, #7           // stage A and above
+1:
     strb w10, [x9]
     print failure
     b poweroff
 
+.org SB_CACHE + 3072
+expanded:
+    cbnz x25, save_x9
+    .inst 0
+save_x9:
+    mov x16, x9
+borrowed:
+    mov x9, x11
+    str x9, [x10], #8
+cleanup:
+    .inst 0
+    mov x9, x16
+continued:
+    b rows_done
+
 .org SB_DISPATCH - 4
+abort_cache:
     b aborted                  // translation of abort_ip
 .org SB_DISPATCH
     add x16, x16, #SB_CACHE
@@ -530,6 +647,31 @@ fetch:
     svc #0
 
 .data
+.balign 8
+rows:
+    row 0, expanded-cache, 0, SB_LINEAR
+    row expanded-cache, borrowed-cache, store_pc-_start, SB_EXPAND
+    row borrowed-cache, cleanup-cache, store_pc-_start, SB_RESTORE, 9
+    row cleanup-cache, continued-cache, next_pc-_start, SB_RESTORE, 9
+    row continued-cache, abort_cache-cache, next_pc-_start, SB_LINEAR
+    row abort_cache-cache, SB_CACHE, abort_ip-_start, SB_LINEAR
+.equ row_count, (. - rows) / SB_ROW_BYTES
+bad_range:
+    row 0, (SB_CACHE-1), 0, SB_LINEAR
+bad_kind:
+    row 0, SB_CACHE, 0, 99
+bad_gap:
+    row 0, 4, 0, SB_LINEAR
+    row 8, SB_CACHE, 8, SB_LINEAR
+bad_overlap:
+    row 0, 8, 0, SB_LINEAR
+    row 8, SB_CACHE, 4, SB_LINEAR
+bad_target:
+    row 0, 4, 0, SB_EXPAND
+    row 4, SB_CACHE, 4, SB_RESTORE, 9
+bad_spill:
+    row 0, 4, 0, SB_EXPAND
+    row 4, SB_CACHE, 0, SB_RESTORE, 31
 .balign 32
 critical: .quad 0, begin_cs - SB_CACHE, post_commit - begin_cs, abort_ip
 area: .zero 32
@@ -554,6 +696,8 @@ charged: .ascii "BOUNDARY CHARGED\n"
 .equ charged_len, . - charged
 recovered: .ascii "BOUNDARY RECOVERED\n"
 .equ recovered_len, . - recovered
+rows_ok: .ascii "BOUNDARY ROWS\n"
+.equ rows_ok_len, . - rows_ok
 rseq_ok: .ascii "BOUNDARY RSEQ\n"
 .equ rseq_ok_len, . - rseq_ok
 interrupted: .ascii "BOUNDARY EINTR\n"
@@ -568,6 +712,7 @@ stage: .ascii "?\n"
 .bss
 .balign 4096
 child_tls: .skip 16
+stored: .skip 16
 counter: .skip 8
 buffer: .skip 64
 .balign 16
