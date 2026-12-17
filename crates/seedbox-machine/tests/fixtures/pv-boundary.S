@@ -1,7 +1,6 @@
-/* ARM64 Linux PID 1. The first invocation is an ordinary supervisor.
- * Exec the same static ELF armed. The first page is then logical text,
- * the second page its hand-authored translation, the third the gates.
- * Zero-filled logical destinations trap if Linux ever skips dispatch. */
+/* ARM64 Linux PID 1. The decoder fills the reserved slots before exec.
+ * The unmarked supervisor runs the real source instructions, arms the
+ * boundary and execs itself. The second pass runs the translated bytes. */
 #include "boundary.h"
 
 .macro operation key
@@ -16,7 +15,7 @@
     .else
     adr x1, \table
     .endif
-    mov x2, #\count
+    mov x2, \count
     mov x3, #\reserved
     mov x4, #0
     mov x8, #167                // prctl
@@ -30,10 +29,41 @@
     .byte \kind, \reg
 .endm
 
+// Apply exactly the same checks to native and translated execution.
+.macro verify_program error
+    cmp x0, #1
+    b.ne \error
+    cmp x18, #31
+    b.ne \error
+    adr x9, program
+    cmp x19, x9
+    b.ne \error
+    adr x9, _start
+    cmp x20, x9
+    b.ne \error
+    cmp x22, #0x57
+    b.ne \error
+    adr x9, direct_return
+    cmp x24, x9
+    b.ne \error
+    adr x9, indirect_return
+    cmp x25, x9
+    b.ne \error
+    cmp x26, #0x57
+    b.ne \error
+    cmp x27, #31
+    b.ne \error
+.endm
+
 .text
 .balign 4096
 .global _start
 _start:
+    b supervisor
+    // Layout read by the test launcher. All offsets are relative to _start.
+    .word program-_start, program_end-program, translated_done-_start
+    .word targets-_start, syscall-_start, SB_BAD_PC, extra_rows-_start
+supervisor:
     mov x8, #172                 // getpid
     svc #0
     cmp x0, #1
@@ -49,8 +79,27 @@ _start:
     arm bad_overlap, 2, 22
     arm bad_target, 2, 22
     arm bad_spill, 2, 22
-    arm rows, row_count, 0
-    arm rows, row_count, 16     // already armed
+    adr x12, sample
+    adr x13, value
+    adr x15, native_done
+    b program
+native_done:
+    verify_program boot_error
+    adr x9, extra_rows
+    ldr w10, [x9], #8
+    cbz w10, boot_error
+    mov w19, #row_count
+    add x19, x19, x10
+    cmp x19, #SB_MAX_ROWS
+    b.hi boot_error
+    adr x11, rows_end
+1:
+    ldr x12, [x9], #8
+    str x12, [x11], #8
+    subs w10, w10, #1
+    b.ne 1b
+    arm rows, x19, 0
+    arm rows, x19, 16          // already armed
     adr x9, rows
     str xzr, [x9]               // the kernel owns the validated copy
     adr x0, init
@@ -110,6 +159,14 @@ boot_error:
     b.ne fail
 .endm
 
+.org 1024
+extra_rows:
+    .space 8 + SB_MAX_ROWS * SB_ROW_BYTES
+targets:
+    .space 64 * 4
+sample:
+    .quad 0x57
+
 // One real application store and its logical continuation. The translated
 // sequence needs several instructions with different recovery rules.
 .org 3072
@@ -117,6 +174,58 @@ store_pc:
     str x11, [x10], #8
 next_pc:
     .inst 0
+
+// This is the decoder input. Calls, jumps and reads name logical addresses.
+.org 3328
+program:
+    mov x18, #0
+    mov x4, #7
+1:
+    add x18, x18, x4
+    subs x4, x4, #1
+    b.ne 1b
+    adr x19, program
+    adrp x20, _start
+    ldr x22, sample
+    mov x5, #2
+2:
+    bl direct_call
+direct_return:
+    subs x5, x5, #1
+    b.ne 2b                    // backward edge over a multi-word call
+    adr x30, indirect_call
+    blr x30
+indirect_return:
+    b.ne wrong_path            // indirect dispatch must preserve NZCV
+    cbz x4, 3f
+    b wrong_path
+3:
+    adr x3, jump_target
+    br x3
+wrong_path:
+    mov x18, #0
+    b program_end
+direct_call:
+    mov x24, x30
+    add x18, x18, #1
+    ret
+indirect_call:
+    mov x25, x30
+    add x18, x18, #1
+    ret
+jump_target:
+    cbnz x4, wrong_path
+    tbnz x18, #4, 4f
+    b wrong_path
+4:
+    mov x8, #172
+    svc #0
+program_load:
+    ldr x26, [x12]
+    str x18, [x13]
+    ldr x27, [x13]
+program_end:
+    br x15                      // only used by the unmarked native pass
 
 // Linux validates the signature in the original address space.
 .org SB_CACHE - 8
@@ -245,6 +354,14 @@ rows_done:
     cmp x10, x12
     b.ne fail
     print rows_ok
+
+    mov x28, #11
+    mov x12, #0                 // force a fault after the relocated SVC
+    adr x13, value
+    mov x14, #0
+    b translated
+decoded:
+    print decoded_ok
 
     // With a real rseq registration, a pre-commit signal must put the
     // logical abort PC in the signal frame. Retry through the progress
@@ -406,6 +523,8 @@ handler:
     b.ne fail
     cmp x28, #10
     b.eq on_rows
+    cmp x28, #11
+    b.eq on_program
     cmp x0, #10
     b.eq on_usr1
     cmp x0, #11
@@ -427,6 +546,20 @@ handler:
     movi v0.16b, #0
     adr x9, after_ill
     b edit
+on_program:
+    cmp x0, #11
+    b.ne fail
+    adr x11, program_load
+    cmp x9, x11
+    b.ne fail
+    ldr x11, [x1, #16]
+    cbnz x11, fail
+    cbnz x14, fail
+    adr x11, sample
+    str x11, [x2, #(REG + 12*8)]
+    mov x11, #1
+    str x11, [x2, #(REG + 14*8)]
+    b return_handler
 on_rows:
     cmp x10, #77                // application X16, never the spill
     b.ne fail
@@ -628,6 +761,15 @@ cleanup:
 continued:
     b rows_done
 
+.org SB_CACHE + 3328
+translated:
+    .space 512
+translated_done:
+    verify_program fail
+    cmp x14, #1
+    b.ne fail
+    b decoded
+
 .org SB_DISPATCH - 4
 abort_cache:
     b aborted                  // translation of abort_ip
@@ -653,9 +795,10 @@ rows:
     row expanded-cache, borrowed-cache, store_pc-_start, SB_EXPAND
     row borrowed-cache, cleanup-cache, store_pc-_start, SB_RESTORE, 9
     row cleanup-cache, continued-cache, next_pc-_start, SB_RESTORE, 9
-    row continued-cache, abort_cache-cache, next_pc-_start, SB_LINEAR
-    row abort_cache-cache, SB_CACHE, abort_ip-_start, SB_LINEAR
+    row continued-cache, translated-cache, next_pc-_start, SB_LINEAR
 .equ row_count, (. - rows) / SB_ROW_BYTES
+rows_end:
+    .space (SB_MAX_ROWS-row_count) * SB_ROW_BYTES
 bad_range:
     row 0, (SB_CACHE-1), 0, SB_LINEAR
 bad_kind:
@@ -684,7 +827,7 @@ handled: .quad 0
 timestamp: .quad 0, 0
 token: .ascii "a"
 result: .byte 0
-init: .asciz "/init"
+init: .asciz "/probe"
 proc: .asciz "proc"
 mountpoint: .asciz "/sys"
 state_path: .asciz "/sys/1/syscall"
@@ -698,6 +841,8 @@ recovered: .ascii "BOUNDARY RECOVERED\n"
 .equ recovered_len, . - recovered
 rows_ok: .ascii "BOUNDARY ROWS\n"
 .equ rows_ok_len, . - rows_ok
+decoded_ok: .ascii "BOUNDARY DECODED\n"
+.equ decoded_ok_len, . - decoded_ok
 rseq_ok: .ascii "BOUNDARY RSEQ\n"
 .equ rseq_ok_len, . - rseq_ok
 interrupted: .ascii "BOUNDARY EINTR\n"
@@ -713,6 +858,7 @@ stage: .ascii "?\n"
 .balign 4096
 child_tls: .skip 16
 stored: .skip 16
+value: .skip 8
 counter: .skip 8
 buffer: .skip 64
 .balign 16

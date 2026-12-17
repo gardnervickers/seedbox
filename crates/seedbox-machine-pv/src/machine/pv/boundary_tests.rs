@@ -11,7 +11,13 @@ fn boot() -> PVMachine {
     let mut vm = PVMachine::from_boot_inputs(
         &guest::input("SEEDBOX_PV_WORKER"),
         fs::read(guest::input("SEEDBOX_BOUNDARY_KERNEL")).unwrap(),
-        guest::initrd_program(&fs::read(guest::input("SEEDBOX_BOUNDARY_INIT")).unwrap()),
+        guest::initrd_program(
+            &fs::read(guest::input("SEEDBOX_BOUNDARY_INIT")).unwrap(),
+            &[(
+                "template",
+                &fs::read(guest::input("SEEDBOX_BOUNDARY_TEMPLATE")).unwrap(),
+            )],
+        ),
     )
     .unwrap();
     vm.configure_policy(
@@ -85,7 +91,7 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
         .join("\n");
     assert_eq!(
         output,
-        "BOUNDARY CHARGED\nBOUNDARY RECOVERED\nBOUNDARY ROWS\nBOUNDARY RSEQ\nBOUNDARY EINTR\nBOUNDARY RESTARTED\nBOUNDARY PASS"
+        "BOUNDARY CHARGED\nBOUNDARY RECOVERED\nBOUNDARY ROWS\nBOUNDARY DECODED\nBOUNDARY RSEQ\nBOUNDARY EINTR\nBOUNDARY RESTARTED\nBOUNDARY PASS"
     );
     let execution = PVMachine::execution_evidence(&mut env).unwrap().unwrap();
     let state = PVMachine::state_evidence(&mut env).unwrap().unwrap().digest;

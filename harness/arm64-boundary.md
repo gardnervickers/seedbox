@@ -8,15 +8,33 @@ nix develop "$(bash tools/dev-flake.sh)" --command bash harness/check-arm64-boun
 ```
 
 Set `SEEDBOX_ASSET_BUILDER=docker` to select Docker when both clients are
-installed. The runner sends the kernel sources and a freestanding assembly
-fixture to the builder, signs a temporary PV worker and boots it under HVF.
+installed. The runner builds a Linux kernel, a Rust launcher and a static
+assembly fixture, signs a temporary PV worker and boots it under HVF.
 The `machinePvBoundary` flake output is isolated from normal machine assets.
+
+## Decoder and test program
+
+The [decoder](../crates/seedbox-pv-translator/src/aarch64.rs) reads one
+little-endian A64 instruction at a time. It reports the operation, original
+target, register and flag dependencies, and memory access. Only explicitly
+recognized address-independent instructions can be copied. The library
+uses `no_std` and has no dependencies. For the decoder and emission unit
+tests, run `cargo test -p seedbox-pv-translator --locked` in the dev shell.
+
+Inside the guest, the [launcher](../crates/seedbox-pv-translator/examples/boundary/main.rs)
+translates up to 64 instructions from the template. Its test emitter relocates
+ADR, ADRP and literal loads, fixes direct branches after layout, and routes
+SVC through the syscall gate. Indirect transfers use a checked table of local
+targets. Calls place the original return address in X30. An interruption
+between updating X30 and taking the branch recovers the old link from X16.
+The launcher writes the finished ELF to the guest filesystem and execs it.
+Both Rust targets forbid unsafe code.
 
 ## What crosses the boundary
 
-[The fixture](../crates/seedbox-machine/tests/fixtures/pv-boundary.S) starts
-as ordinary PID 1. It arms its next exec with a private prctl and executes
-itself. The [test kernel](../crates/seedbox-machine/guest/kernel/boundary)
+[The fixture](../crates/seedbox-machine/tests/fixtures/pv-boundary.S) runs
+the source program natively first. It then arms its next exec with a private
+prctl and executes itself. The [test kernel](../crates/seedbox-machine/guest/kernel/boundary)
 takes the ELF entry as the base of a fixed layout.
 
 | Offset from entry | Role |
@@ -27,8 +45,8 @@ takes the ELF entry as the base of a fixed layout.
 
 The kernel saves the application's X16 per task. It selects the cache offset
 for Linux's logical PC and passes the rebased target to the dispatcher in
-X16. The fixture reserves X17 for a gate's logical
-successor. A syscall installs that successor before Linux processes the call.
+X16. The fixture reserves X17 for a gate's logical successor. A syscall
+installs that successor before Linux processes the call.
 A restart rewinds four bytes to the gate branch. Private BRKs charge one PV
 progress event or fetch one aligned instruction word. Ordinary exceptions
 recover the logical PC before return work. Illegal instructions also need
@@ -58,7 +76,11 @@ dispatch. Stages 4 and 5 inspect signal frames and resume after an illegal
 instruction and a data fault. Stage A interrupts an expanded store before,
 during and after the write. The signal handler edits the borrowed register
 and supplies a valid data address on retry. The final pointer and adjacent
-word check that the store committed once. Stage 9 checks rseq abort and commit PCs.
+word check that the store committed once. Stage B runs the generated code
+with the same result checks as the native pass, including a backward branch
+over a call, BLR X30, flags, X18 and a real syscall. A deliberate data fault
+after the syscall must resume at the translated load using an edited register.
+Stage 9 checks rseq abort and commit PCs.
 Stages 6 through 8 cover clone, pipe reads and the signal sender. The sender
 observes the blocked syscall through procfs and waits for an acknowledgement
 before supplying data.
@@ -67,7 +89,8 @@ The host requires ordered markers and shutdown. It compares simulated end
 time, execution evidence and the full-state digest across a boot, a branch
 restored during metering and another fresh boot with different stop spacing.
 
-This experiment requires a fixed static ELF and stable mappings. The first
-page supplies logical addresses and an rseq signature. It does not contain
-a general application. There is no decoder, arbitrary register allocation,
-dynamic cache publication, invalidation or application-level replay here.
+The test emitter requires a fixed ELF, a stable 512-byte output slot and
+local branches. It rejects uses of X16 and X17. The surrounding supervisor,
+progress loop, gates and signal handlers remain hand-written. Dynamic
+translation, arbitrary register allocation, cache invalidation and
+application-level replay are outside this probe.

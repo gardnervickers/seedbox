@@ -52,18 +52,26 @@ pub(super) fn initrd_source(source: String) -> Vec<u8> {
         .guarded_status()
         .unwrap();
     assert!(status.success());
-    initrd_program(&fs::read(output).unwrap())
+    initrd_program(&fs::read(output).unwrap(), &[])
 }
 
-pub(super) fn initrd_program(program: &[u8]) -> Vec<u8> {
+pub(super) fn initrd_program(program: &[u8], files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut archive = Vec::new();
-    for (name, mode, data, major, minor) in [
+    let entries = [
         ("dev", 0o040755, &[][..], 0, 0),
         ("sys", 0o040755, &[][..], 0, 0),
         ("dev/console", 0o020600, &[][..], 5, 1),
         ("init", 0o100755, program, 0, 0),
-        ("TRAILER!!!", 0, &[][..], 0, 0),
-    ] {
+    ];
+    let files = files
+        .iter()
+        .map(|&(name, bytes)| (name, 0o100644, bytes, 0, 0));
+    for (name, mode, data, major, minor) in
+        entries
+            .into_iter()
+            .chain(files)
+            .chain([("TRAILER!!!", 0, &[][..], 0, 0)])
+    {
         archive.extend(b"070701");
         for field in [
             1,

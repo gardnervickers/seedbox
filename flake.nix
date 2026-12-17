@@ -126,20 +126,28 @@
           # seedbox-bench's measurement-only guest programs (bench/fixtures).
           benchFixtures = import ./bench/fixtures.nix { inherit pkgs; };
         } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isAarch64) {
-          # Test-only image pair, separate from normal PV assets.
+          # Test-only kernel, launcher and template, separate from normal PV assets.
           machinePvBoundary = let
             kernel = import ./crates/seedbox-machine/pv-kernel.nix {
               inherit pkgs;
               boundary = true;
             };
           in pkgs.runCommand "seedbox-arm64-boundary" {
-            nativeBuildInputs = [ pkgs.stdenv.cc ];
+            nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc ];
+            translator = ./crates/seedbox-pv-translator;
           } ''
             mkdir "$out"
             cp ${kernel}/kernel "$out/kernel"
-            cc -nostdlib -static -no-pie -Wl,-e,_start \
+            # Drop local symbols, including the assembler's temporary filename.
+            cc -nostdlib -static -no-pie -Wl,-s,-e,_start,-z,max-page-size=4096 \
               -I${./crates/seedbox-machine/guest/kernel/boundary} \
-              ${./crates/seedbox-machine/tests/fixtures/pv-boundary.S} -o "$out/init"
+              ${./crates/seedbox-machine/tests/fixtures/pv-boundary.S} -o "$out/template"
+            test "$(objdump -h "$out/template" | awk '$2 == ".text" {print $6}')" = 00001000
+            rustc --edition=2021 -O --crate-type=rlib --crate-name=seedbox_pv_translator \
+              "$translator/src/lib.rs"
+            rustc --edition=2021 -O -C panic=abort -C strip=symbols -C target-feature=+crt-static \
+              -L native=${pkgs.glibc.static}/lib --extern seedbox_pv_translator=libseedbox_pv_translator.rlib \
+              "$translator/examples/boundary/main.rs" -o "$out/init"
           '';
           # The shipped PV kernel's vmlinux with DWARF, for tools/guest-inspect.
           machinePvKernelDebug = machinePv.kernelDebug;
