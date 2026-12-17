@@ -19,7 +19,25 @@ struct sb_step {
 	u8 word, restore;
 };
 
-/* Integer ABI of the freestanding Rust policy. No kernel addresses cross it. */
+/* Integer ABI of the freestanding Rust policy. Only kernel-owned,
+ * initialized task state may be borrowed. No user mapping crosses it. */
+struct sb_task {
+	u64 switches, fetched_generation, restart;
+	u32 ready, remaining, available;
+	u8 compile, private_return, fixed, has_fixed;
+};
+
+struct sb_entry {
+	u64 epoch;
+	u32 offset, reset;
+};
+
+static_assert(sizeof(struct sb_task) == 40);
+static_assert(offsetof(struct sb_task, compile) == 36);
+static_assert(sizeof(struct sb_entry) == 16);
+extern struct sb_entry sb_resume(struct sb_task *, u64, u64, u64, u64, u64, bool);
+extern void sb_transfer(struct sb_task *);
+
 struct sb_rows {
 	struct sb_step value[SB_EMITTED];
 };
@@ -147,10 +165,8 @@ struct sb_dynamic {
 	struct sb_stats stats;
 	struct user_pt_regs saved;
 	enum sb_mode mode;
-	u32 used, capacity, remaining, available, cursor, row_bytes;
-	bool compile, private_return, fixed, has_fixed;
-	unsigned long ready, restart;
-	unsigned long switches, fetched_generation;
+	struct sb_task task;
+	u32 used, capacity, cursor, row_bytes;
 	/* One forward edge per bucket. A collision just keeps a slow exit. */
 	struct sb_pending pending[256];
 	/* Retain kernel aliases only for pages actually populated. */
@@ -419,7 +435,7 @@ static void reset(struct sb_dynamic *d)
 	d->used = 0;
 	d->cursor = SB_ARENA;
 	d->row_bytes = 0;
-	d->has_fixed = false;
+	d->task.has_fixed = false;
 	memset(d->pending, 0, sizeof(d->pending));
 	d->stats.resets++;
 }
@@ -483,7 +499,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	u32 *head;
 	struct sb_pending *incoming;
 
-	if (switches() != d->switches || d->fetched_generation != current->mm->sb_generation) {
+	if (switches() != d->task.switches || d->task.fetched_generation != current->mm->sb_generation) {
 		d->stats.abandoned++;
 		return;
 	}
@@ -496,8 +512,8 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 		.published = out.published, .results = { out.results[0], out.results[1] },
 		.leaf = out.leaf,
 	}, out.steps);
-	if (out.pc != pc || out.allowance != d->remaining || out.fixed != d->fixed ||
-	    out.count > d->available || !layout.size || layout.size > SB_BLOCK_BYTES)
+	if (out.pc != pc || out.allowance != d->task.remaining || out.fixed != d->task.fixed ||
+	    out.count > d->task.available || !layout.size || layout.size > SB_BLOCK_BYTES)
 		failed(pc, "invalid block", out.count);
 
 	off = destination(d);
@@ -511,7 +527,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	block->generation = out.generation;
 	block->next = *head;
 	block->layout = layout;
-	d->has_fixed |= out.fixed;
+	d->task.has_fixed |= out.fixed;
 	memcpy(block->code, out.code, words * 4);
 	incoming = pending(d, pc);
 	if (block->layout.entry && incoming->site && incoming->pc == pc) {
@@ -536,7 +552,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	d->stats.words += out.count;
 	d->stats.emitted += words;
 	set_head(d, head, block, off);
-	d->ready = off;
+	d->task.ready = off;
 }
 
 /* Kernel-provided vDSO code and private text backed by the write-denied
@@ -574,7 +590,7 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 		force_sig_fault(SIGBUS, BUS_ADRALN, (void __user *)pc);
 		return;
 	}
-	len = min(PAGE_SIZE - offset_in_page(pc), 4UL * d->remaining);
+	len = min(PAGE_SIZE - offset_in_page(pc), 4UL * d->task.remaining);
 	mmap_read_lock(mm);
 	vma = vma_lookup(mm, pc);
 	fault = vma ? SEGV_ACCERR : SEGV_MAPERR;
@@ -585,29 +601,29 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 		return;
 	}
 	generation = mm->sb_generation;
-	d->fetched_generation = generation;
+	d->task.fetched_generation = generation;
 	readable = vma->vm_flags & VM_READ;
-	d->fixed = readable && d->remaining == SB_WORDS && fixed_text(vma, pc, len);
+	d->task.fixed = readable && d->task.remaining == SB_WORDS && fixed_text(vma, pc, len);
 	if (!readable)
 		d->stats.execute_only++;
 	mmap_read_unlock(mm);
 
 	copied = access_process_vm(current, pc, out->source, len, FOLL_FORCE);
-	if (generation != READ_ONCE(mm->sb_generation) || switches() != d->switches)
+	if (generation != READ_ONCE(mm->sb_generation) || switches() != d->task.switches)
 		return;
 	if (copied != len) {
 		force_sig_fault(SIGBUS, BUS_ADRERR, (void __user *)pc);
 		return;
 	}
-	d->available = len / 4;
+	d->task.available = len / 4;
 	head = bucket(d, pc);
 	link = head;
 	off = *link;
 	for (depth = 0; off && depth < SB_CHAIN; depth++) {
 		struct sb_block *block = storage(d, off);
 
-		if (block->pc == pc && block->layout.allowance == d->remaining &&
-		    block->layout.count <= d->available &&
+		if (block->pc == pc && block->layout.allowance == d->task.remaining &&
+		    block->layout.count <= d->task.available &&
 		    !memcmp(original(block), out->source, block->layout.count * 4)) {
 			block->generation = readable ? generation : 0;
 			/* A JIT may restore an older version of the same PC. Make
@@ -618,7 +634,7 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 				set_head(d, head, block, off);
 			}
 			d->stats.refreshes++;
-			d->ready = off;
+			d->task.ready = off;
 			return;
 		}
 		d->stats.collisions++;
@@ -626,12 +642,12 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 		off = *link;
 	}
 	out->pc = pc;
-	out->fixed = d->fixed;
+	out->fixed = d->task.fixed;
 	out->generation = readable ? generation : 0;
-	out->count = d->available;
-	out->allowance = d->remaining;
+	out->count = d->task.available;
+	out->allowance = d->task.remaining;
 	out->emitted = out->error = 0;
-	d->compile = true;
+	d->task.compile = true;
 }
 
 /* Explicit transfers include an edited sigreturn to the same numerical PC. */
@@ -641,10 +657,7 @@ void sb_dynamic_transfer(void)
 
 	if (d) {
 		d->control->epoch = 0;
-		d->remaining = 0;
-		d->compile = false;
-		d->ready = 0;
-		d->restart = 0;
+		sb_transfer(&d->task);
 	}
 }
 
@@ -663,7 +676,7 @@ static void restore(struct sb_dynamic *d, struct pt_regs *regs, struct sb_recove
 		r.restore &= r.restore - 1;
 	}
 	regs->pc = r.pc;
-	d->remaining = r.remaining;
+	d->task.remaining = r.remaining;
 	if (r.literal_pc) {
 		unsigned int pool = ALIGN(block->layout.emitted + block->layout.guard, 2);
 
@@ -716,7 +729,7 @@ static void recover_code(struct sb_dynamic *d, struct pt_regs *regs, unsigned lo
 	return;
 invalid:
 	regs->pc = 0;
-	d->remaining = 0;
+	d->task.remaining = 0;
 }
 
 void sb_dynamic_recover(struct pt_regs *regs)
@@ -735,7 +748,7 @@ void sb_dynamic_recover(struct pt_regs *regs)
 			d->control->pc, d->control->remaining), NULL);
 	} else {
 		regs->pc = 0;
-		d->remaining = 0;
+		d->task.remaining = 0;
 	}
 	d->mode = LOGICAL;
 }
@@ -744,37 +757,16 @@ void sb_dynamic_return(struct pt_regs *regs)
 {
 	struct sb_dynamic *d = owner.dynamic;
 	struct sb_control *c = d->control;
-	unsigned long pc = regs->pc;
+	struct sb_entry entry;
 
-	if (d->restart && pc == d->restart)
-		d->remaining = 1;
-	d->restart = 0;
 	c->generation = READ_ONCE(current->mm->sb_generation);
-	if ((d->has_fixed || d->fixed) && READ_ONCE(current->mm->sb_text_changed)) {
-		/* A one-way transition for this mm. Reset touches only pinned
-		 * index pages, and no physical application PC survives here. */
-		d->compile = false;
-		d->ready = 0;
-		d->fixed = false;
-		if (d->has_fixed)
-			reset(d);
-	}
-	/* The regular EL0 exit increments the PV epoch once. Carry a live
-	 * reservation over that one increment only, and never over a guest
-	 * switch, signal, syscall, device rendezvous or ordinary fault. */
-	if (d->private_return && d->switches == switches() && c->epoch &&
-	    c->epoch == READ_ONCE(*seedbox_exclusive_epoch))
-		c->epoch++;
-	else
-		c->epoch = 0;
-	d->private_return = false;
-	if (d->switches != switches() || c->generation != d->fetched_generation) {
-		d->compile = false;
-		d->ready = 0;
-	}
-	d->switches = switches();
-	if (d->compile) {
-		d->compile = false;
+	entry = sb_resume(&d->task, regs->pc, c->epoch,
+			  c->epoch ? READ_ONCE(*seedbox_exclusive_epoch) : 0,
+			  switches(), c->generation, READ_ONCE(current->mm->sb_text_changed));
+	if (entry.reset)
+		reset(d);
+	c->epoch = entry.epoch;
+	if (entry.offset == SB_RUNTIME + SB_COMPILE) {
 		d->saved = regs->user_regs;
 		d->mode = COMPILING;
 		regs->regs[0] = d->base + SB_OUTPUT;
@@ -787,17 +779,12 @@ void sb_dynamic_return(struct pt_regs *regs)
 	c->regs[16] = regs->regs[16];
 	c->regs[17] = regs->regs[17];
 	c->regs[18] = regs->regs[18];
-	c->remaining = d->remaining;
-	c->pc = pc;
+	c->remaining = d->task.remaining;
+	c->pc = regs->pc;
 	regs->regs[16] = d->base;
-	regs->regs[17] = pc;
+	regs->regs[17] = regs->pc;
 	regs->regs[18] = c->credits;
-	if (d->ready) {
-		regs->pc = d->base + d->ready + SB_CODE;
-		d->ready = 0;
-	} else {
-		regs->pc = d->base + SB_RUNTIME + (d->remaining ? SB_RESUME : SB_FAST);
-	}
+	regs->pc = d->base + entry.offset;
 	d->mode = DISPATCH;
 }
 
@@ -813,8 +800,8 @@ void sb_dynamic_syscall(struct pt_regs *regs)
 	regs->regs[17] = d->control->regs[17];
 	regs->pc = next;
 	d->mode = LOGICAL;
-	d->remaining = 0;
-	d->restart = next - 4;
+	d->task.remaining = 0;
+	d->task.restart = next - 4;
 }
 
 bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
@@ -827,7 +814,7 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 		u32 error = regs->regs[0];
 
 		sb_dynamic_recover(regs);
-		d->private_return = true;
+		d->task.private_return = true;
 		publish(d, regs->pc, error);
 		return true;
 	}
@@ -835,7 +822,7 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 		return false;
 	if (ip == SB_MISS_GATE && imm == SB_MISS) {
 		sb_dynamic_recover(regs);
-		d->private_return = true;
+		d->task.private_return = true;
 		miss(d, regs->pc);
 		return true;
 	}
@@ -843,10 +830,10 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 	    (imm == SB_LINK_PAY && !regs->regs[18] &&
 	     regs->pc - d->base >= SB_ARENA && regs->pc - d->base < d->cursor)) {
 		sb_dynamic_recover(regs);
-		d->private_return = true;
+		d->task.private_return = true;
 		sb_boundary_charge(regs);
 		d->control->credits = owner.period;
-		d->remaining = SB_WORDS;
+		d->task.remaining = SB_WORDS;
 		d->stats.charges++;
 		return true;
 	}

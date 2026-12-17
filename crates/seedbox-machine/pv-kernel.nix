@@ -25,6 +25,7 @@ let
             ../seedbox-pv-translator/src/kernel.rs
             ../seedbox-pv-translator/src/policy.rs
             ../seedbox-pv-translator/src/policy/recovery.rs
+            ../seedbox-pv-translator/src/policy/task.rs
           ];
         };
       } ''

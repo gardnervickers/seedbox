@@ -3,7 +3,9 @@
 //! Inputs describe one block or one saved context. No mapping is dereferenced.
 
 mod recovery;
+mod task;
 pub use recovery::*;
+pub use task::{Entry, Task, COMPILER};
 
 pub const WORDS: usize = 64;
 pub const EMITTED: usize = 96;
