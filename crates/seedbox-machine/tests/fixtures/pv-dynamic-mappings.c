@@ -9,6 +9,8 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <ucontext.h>
@@ -96,6 +98,19 @@ __asm__(".pushsection .text.links,\"ax\"\n"
         ".popsection\n");
 extern int linked_loop(void);
 
+static void clock_gates(void)
+{
+    struct timespec ts = { .tv_nsec = -1 };
+    struct timeval tv = { .tv_usec = -1 };
+    check(!syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts));
+    check(ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000);
+    check(!syscall(SYS_gettimeofday, &tv, NULL));
+    check(tv.tv_usec >= 0 && tv.tv_usec < 1000000);
+    /* The fast vector must decline these and let Linux report the error. */
+    check(syscall(SYS_clock_gettime, CLOCK_MONOTONIC, NULL) == -1 && errno == EFAULT);
+    check(syscall(SYS_clock_gettime, -1, &ts) == -1 && errno == EINVAL);
+}
+
 /* A vDSO change revokes the child's proof. The parent still has its
  * own unmodified mappings for the program-text check below. */
 static void change_vdso(void)
@@ -149,6 +164,7 @@ int main(void)
     check(!sigaction(SIGTRAP, &sa, NULL));
 
     check(linked_loop() == 300);
+    clock_gates();
     change_vdso();
     replace_program_text();
     check(linked_loop() == 300);

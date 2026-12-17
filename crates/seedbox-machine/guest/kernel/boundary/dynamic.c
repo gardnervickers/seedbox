@@ -807,8 +807,8 @@ static void recover_dispatch(struct sb_dynamic *d, struct pt_regs *regs, unsigne
 	recover_credit(c, regs);
 	/* Both sequences save X9..X14 and PC before using any scratch.
 	 * The dispatcher leaves the application flags live throughout. */
-	if (ip >= SB_FAST)
-		return recover_fast(d, regs, regs->regs[17], ip != SB_FAST, false);
+	if (ip >= SB_FAST || ip == SB_SVC_GATE + 4)
+		return recover_fast(d, regs, regs->regs[17], ip > SB_FAST, false);
 	if (ip == SB_SVC_GATE || ip == SB_SPECIAL_GATE) {
 		regs->pc = regs->regs[17] - 4;
 		d->remaining = 1;

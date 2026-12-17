@@ -94,6 +94,9 @@ pay:
 miss:
     brk #SB_MISS
     svc #0
+    /* Only the PV fast clock vector returns here. X17 already holds
+     * the application successor. A full syscall redispatches in Linux. */
+    b fast
 publish:
     brk #SB_PUBLISH
     brk #SB_SPECIAL
@@ -101,6 +104,7 @@ publish:
 /* Indirect branches and forward edges check the full PC before entering
  * the same guard as a direct link. Only a full allowance gets a guard. */
 .org SB_FAST
+fast:
     stp x14, x15, [x16, #112]
     and x14, x17, #((SB_BUCKETS - 1) << 2)
     add x15, x16, #SB_TARGETS

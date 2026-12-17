@@ -30,8 +30,8 @@
 #define SB_PAY_GATE     0x140
 #define SB_MISS_GATE    0x144
 #define SB_SVC_GATE     0x148
-#define SB_PUBLISH_GATE 0x14c
-#define SB_SPECIAL_GATE 0x150
+#define SB_PUBLISH_GATE 0x150
+#define SB_SPECIAL_GATE 0x154
 #define SB_FAST         0x160
 #define SB_SLOW         0x1a0
 #define SB_COMPILE      0x200
