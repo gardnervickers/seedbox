@@ -5,6 +5,10 @@
 #include <pwd.h>
 #include <stdint.h>
 #include <limits.h>
+#ifdef SBX_ARM64_TRANSLATOR
+#include <sys/prctl.h>
+#include "dynamic.h"
+#endif
 extern char **environ;
 
 static int exact(int fd, void *buffer, size_t length) {
@@ -50,6 +54,9 @@ static void free_list(char **values) {
     free(values);
 }
 void sbx_application_destroy(struct sbx_application *application) {
+#ifdef SBX_ARM64_TRANSLATOR
+    free(application->compiler);
+#endif
     free_list(application->arguments); free_list(application->execution_prefix); free_list(application->environment);
     free(application->working_directory); free(application->user);
     memset(application, 0, sizeof(*application));
@@ -60,9 +67,30 @@ int sbx_application_load(struct sbx_application *application, const char *path) 
     if (fd < 0) return -1;
     unsigned char magic[8];
     int result = exact(fd, magic, sizeof(magic));
+#ifdef SBX_ARM64_TRANSLATOR
+    if (!result && !memcmp(magic, "SBXARM1\0", sizeof(magic))) {
+        result = count(fd, &application->period);
+        if (!result) result = count(fd, &application->compiler_size);
+        if (!result && (!application->period || application->compiler_size < SB_COMPILE + 4 ||
+                        application->compiler_size > SB_INDEX - SB_RUNTIME)) {
+            errno = EINVAL; result = -1;
+        }
+        if (!result) {
+            application->compiler = malloc(application->compiler_size);
+            if (!application->compiler) result = -1;
+        }
+        if (!result) result = exact(fd, application->compiler, application->compiler_size);
+        if (!result) result = exact(fd, magic, sizeof(magic));
+    }
+#endif
     if (!result && memcmp(magic, "SBXAPP2\0", sizeof(magic))) { errno = EINVAL; result = -1; }
     if (!result) result = list(fd, &application->arguments);
     if (!result) result = list(fd, &application->execution_prefix);
+#ifdef SBX_ARM64_TRANSLATOR
+    if (!result && application->compiler && application->execution_prefix[0]) {
+        errno = EINVAL; result = -1;
+    }
+#endif
     if (!result) result = list(fd, &application->environment);
     if (!result) result = text(fd, &application->working_directory);
     if (!result) result = text(fd, &application->user);
@@ -143,6 +171,13 @@ int sbx_application_exec(struct sbx_application *application) {
         return errno;
     if (runtime) unsetenv("SEEDBOX_DR_EXECUTABLE_FD");
     if (!application->execution_prefix[0]) {
+#ifdef SBX_ARM64_TRANSLATOR
+        /* Final credentials and environment are already installed. Normal
+         * PATH retries, interpreters and exec errors remain Linux's job. */
+        if (application->compiler &&
+            prctl(SB_ARM_DYNAMIC, (unsigned long)application->period, application->compiler,
+                  (unsigned long)application->compiler_size, 0UL)) return errno;
+#endif
         /* Native exec semantics permit execute-only ELF files and handle PATH
          * candidates before any optional userspace header inspection. musl's
          * execvp does not supply the legacy no-shebang shell fallback. */

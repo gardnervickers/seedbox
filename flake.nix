@@ -1,7 +1,7 @@
 {
   description = "Seedbox simulator: deterministic multi-VM world on KVM";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-  outputs = { nixpkgs, ... }:
+  outputs = { self, nixpkgs, ... }:
     let
       systems = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
       # Test-only SDK fixture uses the same complete wheel lock as the guest.
@@ -126,6 +126,21 @@
           # seedbox-bench's measurement-only guest programs (bench/fixtures).
           benchFixtures = import ./bench/fixtures.nix { inherit pkgs; };
         } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isAarch64) {
+          # Candidate application assets are selected only by a test build.
+          machinePvTranslator = let
+            armGuest = (import ./crates/seedbox-machine/guest.nix {
+              inherit pkgs;
+              arm64Translator = true;
+            }).aarch64;
+            probe = self.packages.${system}.machinePvBoundary;
+          in pkgs.runCommand "seedbox-arm64-translator-assets" {} ''
+            mkdir "$out"
+            cp ${probe}/kernel "$out/kernel"
+            cp ${armGuest}/bin/init "$out/init"
+            cp ${probe}/runtime arm64-compiler
+            tar --format=ustar --mtime=@0 --owner=0 --group=0 --mode=0444 \
+              -cf "$out/progress.tar" arm64-compiler
+          '';
           # Test-only kernel, launcher and template, separate from normal PV assets.
           machinePvBoundary = let
             kernel = import ./crates/seedbox-machine/pv-kernel.nix {

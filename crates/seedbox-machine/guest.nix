@@ -4,7 +4,7 @@
 # Build on Linux (including the project's persistent Nix container on macOS).
 # Each result provides bin/init and lib/libseedbox-guest.a. Its mkInitramfs
 # passthru accepts a target-architecture static /application executable.
-{ pkgs, withInit ? true, withFixture ? false }:
+{ pkgs, withInit ? true, withFixture ? false, arm64Translator ? false }:
 let
   inherit (pkgs) lib;
   sources = lib.fileset.toSource {
@@ -28,6 +28,9 @@ let
           # Builds outside a Nix sandbox (the Mac builder) run in a random
           # directory. Record the sandbox's /build instead.
           flags="-target ${triple} -std=c11 -O2 -Wall -Wextra -Werror -ffile-prefix-map=$NIX_BUILD_TOP=/build"
+          ${lib.optionalString arm64Translator ''
+            flags="$flags -DSBX_ARM64_TRANSLATOR -I${./guest/kernel/boundary}"
+          ''}
           zig cc $flags -c guest_supervisor.c -o guest_supervisor.o
           zig cc $flags -c guest_service.c -o guest_service.o
           zig cc $flags -c guest_oracle.c -o guest_oracle.o

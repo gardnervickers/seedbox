@@ -797,7 +797,42 @@ pub fn boot_runtime_configured(
         prefix,
         Some(environment),
         formatter,
-        Some(runtime),
+        Some(Runtime::Overlay(runtime)),
+        ALIGNED_FILE_BYTES,
+    )
+}
+
+enum Runtime<'a> {
+    Overlay(&'a FilesystemArchive),
+    #[cfg(feature = "arm64-translator")]
+    Arm64 {
+        period: u32,
+        image: &'a [u8],
+    },
+}
+
+/// The compiler entry at offset 0x180 must fit before the index at 0xa000.
+#[cfg(feature = "arm64-translator")]
+pub const ARM64_COMPILER_SIZE: std::ops::RangeInclusive<u64> = 0x184..=0xa000;
+
+/// Test runtime supplied as guest bytes, independent of the image filesystem.
+/// Only the application child arms its next successful native exec.
+#[cfg(feature = "arm64-translator")]
+pub fn boot_translated(
+    application: &PreparedApplication,
+    bootstrap: &GuestBootstrap,
+    environment: Option<&GuestEnvironment>,
+    formatter: Option<&[u8]>,
+    period: u32,
+    image: &[u8],
+) -> Result<BootSegments, DefinitionError> {
+    package(
+        application,
+        bootstrap,
+        &[],
+        environment,
+        formatter,
+        Some(Runtime::Arm64 { period, image }),
         ALIGNED_FILE_BYTES,
     )
 }
@@ -882,9 +917,29 @@ fn package(
     prefix: &[String],
     environment: Option<&GuestEnvironment>,
     formatter: Option<&[u8]>,
-    runtime: Option<&FilesystemArchive>,
+    runtime: Option<Runtime<'_>>,
     aligned_from: usize,
 ) -> Result<BootSegments, DefinitionError> {
+    let plain = recipe(&application.launch, prefix)?;
+    let (runtime, launch) = match runtime {
+        Some(Runtime::Overlay(tree)) => (Some(tree), plain),
+        #[cfg(feature = "arm64-translator")]
+        Some(Runtime::Arm64 { period, image }) => {
+            if period == 0 || !ARM64_COMPILER_SIZE.contains(&(image.len() as u64)) {
+                return Err(invalid(
+                    "invalid ARM64 progress period or compiler image length",
+                ));
+            }
+            let mut launch = Vec::with_capacity(16 + image.len() + plain.len());
+            launch.extend_from_slice(b"SBXARM1\0");
+            launch.extend_from_slice(&period.to_le_bytes());
+            launch.extend_from_slice(&(image.len() as u32).to_le_bytes());
+            launch.extend_from_slice(image);
+            launch.extend_from_slice(&plain);
+            (None, launch)
+        }
+        None => (None, plain),
+    };
     let setup = environment
         .map(|e| environment::recipe(e, prefix))
         .transpose()?;
@@ -948,9 +1003,8 @@ fn package(
             }
         }
     }
-    let recipe = recipe(&application.launch, prefix)?;
     Ok(BootSegments {
-        machine: machine_segment(bootstrap, &recipe, setup.as_deref(), aligned_from)?,
+        machine: machine_segment(bootstrap, &launch, setup.as_deref(), aligned_from)?,
         runtime: runtime_segment(
             &bootstrap.init,
             formatter,

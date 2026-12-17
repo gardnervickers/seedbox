@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
+arm64-translator = []
 dynamorio-tests = []
 dynamorio-isolated-tests = []
 test-support = ["dep:seedbox-test-time"]
