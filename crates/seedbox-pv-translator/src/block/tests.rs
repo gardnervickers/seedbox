@@ -6,29 +6,12 @@ const CACHE: u64 = 0x1002_0200;
 const NOP: u32 = 0xd503_201f;
 
 fn window(input: &[u32]) -> Block {
-    let mut block = Block {
-        pc: PC,
-        generation: 1,
-        count: input.len() as u32,
-        allowance: 64,
-        emitted: 0,
-        error: 0,
-        source: [0; WORDS],
-        steps: [Step {
-            word: 255,
-            restore: 255,
-        }; EMITTED],
-        results: [0; 2],
-        literals: 0,
-        literal_uses: [0; 16],
-        published: 0,
-        guard: 0,
-        links: [[0; 3]; 2],
-        fixed: 0,
-        padding: [0; 4],
-        code: [0; 128],
-    };
-    block.source[..input.len()].copy_from_slice(input);
+    let mut block = Block::from_words(PC, input).unwrap();
+    block.generation = 1;
+    block.steps.fill(Step {
+        word: 255,
+        restore: 255,
+    });
     block
 }
 
@@ -136,6 +119,8 @@ fn store_writeback_and_link_have_exact_commit_points() {
 
 #[test]
 fn stop_before_unreachable_bytes_and_reject_invalid_source() {
+    assert!(Block::from_words(PC, &[]).is_err());
+    assert!(Block::from_words(PC, &[NOP; WORDS + 1]).is_err());
     for edge in [0x1400_0000, 0x5400_0000, 0x3410_0010, 0x3708_0011] {
         let b = build(&[edge, 0xffff_ffff]);
         assert_eq!((b.count, last_gate(&b)), (1, ENTER));

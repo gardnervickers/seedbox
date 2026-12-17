@@ -83,6 +83,37 @@ const _: () = {
     assert!(core::mem::offset_of!(Block, code) == 512);
 };
 
+impl Block {
+    /// Build a compiler window for a host caller. The guest supplies this
+    /// same scratch layout in its control page, with the mapping proof.
+    pub fn from_words(pc: u64, words: &[u32]) -> Result<Self, Error> {
+        if words.is_empty() || words.len() > WORDS {
+            return Err(Error::InvalidWindow);
+        }
+        let mut source = [0; WORDS];
+        source[..words.len()].copy_from_slice(words);
+        Ok(Self {
+            pc,
+            generation: 0,
+            count: words.len() as u32,
+            allowance: WORDS as u32,
+            emitted: 0,
+            error: 0,
+            source,
+            steps: [Step::default(); EMITTED],
+            results: [0; 2],
+            literals: 0,
+            literal_uses: [0; 16],
+            published: 0,
+            guard: 0,
+            links: [[0; 3]; 2],
+            fixed: 0,
+            padding: [0; 4],
+            code: [0; 128],
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidWindow,

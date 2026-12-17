@@ -219,20 +219,19 @@ impl Factory {
         definition: &MachineDefinition,
         environment: &GuestEnvironment,
     ) -> io::Result<BootSegments> {
-        let runtime = match &self.runtime {
+        match &self.runtime {
             #[cfg(all(feature = "arm64-translator", target_arch = "aarch64"))]
-            Runtime::Arm64(image) => return self.translated(definition, Some(environment), image),
-            Runtime::Archive(runtime) => runtime,
-        };
-        boot_runtime_configured(
-            &definition.application,
-            runtime,
-            &runtime_prefix(self.progress_budget),
-            &self.bootstrap,
-            environment,
-            self.formatter.as_deref(),
-        )
-        .map_err(io::Error::other)
+            Runtime::Arm64(image) => self.translated(definition, Some(environment), image),
+            Runtime::Archive(runtime) => boot_runtime_configured(
+                &definition.application,
+                runtime,
+                &runtime_prefix(self.progress_budget),
+                &self.bootstrap,
+                environment,
+                self.formatter.as_deref(),
+            )
+            .map_err(io::Error::other),
+        }
     }
     fn create_selected(
         &mut self,

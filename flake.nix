@@ -51,6 +51,25 @@
       packages = nixpkgs.lib.genAttrs systems (system:
         let
           pkgs = import nixpkgs { inherit system; };
+          # The ARM64 benchmark can rebuild the dispatcher and compiler
+          # independently of the test launchers and kernel.
+          boundaryKernel = import ./crates/seedbox-machine/pv-kernel.nix {
+            inherit pkgs;
+            boundary = true;
+          };
+          arm64Compiler = pkgs.runCommand "seedbox-arm64-compiler" {
+            nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc ];
+            translator = pkgs.lib.fileset.toSource {
+              root = ./crates/seedbox-pv-translator;
+              fileset = pkgs.lib.fileset.unions [
+                ./crates/seedbox-pv-translator/src
+                ./crates/seedbox-pv-translator/guest
+              ];
+            };
+          } ''
+            bash "$translator/guest/build.sh" "$translator" \
+              ${./crates/seedbox-machine/guest/kernel/boundary} "$out"
+          '';
           machineTcg = rec {
             qemu = import ./nix/tcg.nix { inherit pkgs; };
             kernel = import ./nix/tcg-kernel.nix { inherit pkgs; };
@@ -132,31 +151,25 @@
               inherit pkgs;
               arm64Translator = true;
             }).aarch64;
-            probe = self.packages.${system}.machinePvBoundary;
           in pkgs.runCommand "seedbox-arm64-translator-assets" {} ''
             mkdir "$out"
-            cp ${probe}/kernel "$out/kernel"
+            cp ${boundaryKernel}/kernel "$out/kernel"
             cp ${armGuest}/bin/init "$out/init"
             cp ${self.packages.${system}.machineGuestFormatter}/bin/mke2fs "$out/mke2fs"
             printf %s '${machinePv.commandLine}' > "$out/command-line"
-            cp ${probe}/runtime arm64-compiler
+            cp ${arm64Compiler}/runtime arm64-compiler
             tar --format=ustar --mtime=@0 --owner=0 --group=0 --mode=0444 \
               -cf "$out/progress.tar" arm64-compiler
           '';
           # Test-only kernel, launcher and template, separate from normal PV assets.
-          machinePvBoundary = let
-            kernel = import ./crates/seedbox-machine/pv-kernel.nix {
-              inherit pkgs;
-              boundary = true;
-            };
-          in pkgs.runCommand "seedbox-arm64-boundary" {
+          machinePvBoundary = pkgs.runCommand "seedbox-arm64-boundary" {
             nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc ];
             translator = ./crates/seedbox-pv-translator;
             exclusives = ./harness/acceptance/images/exclusives;
           } ''
             mkdir "$out"
-            cp ${kernel}/kernel "$out/kernel"
-            bash "$translator/guest/build.sh" "$translator" ${./crates/seedbox-machine/guest/kernel/boundary} "$out"
+            cp ${boundaryKernel}/kernel "$out/kernel"
+            cp ${arm64Compiler}/runtime "$out/runtime"
             cp "$out/runtime" .
             cc -nostdlib -static -no-pie -Wl,-s,-e,_start \
               -I${./crates/seedbox-machine/guest/kernel/boundary} \

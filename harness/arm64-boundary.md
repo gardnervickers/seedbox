@@ -18,6 +18,35 @@ names to run the selected suite. This builds a release test CLI with
 `seedbox-machine-pv/arm64-translator` and a private PV-only runtime package.
 Each run keeps its application reports under the private Cargo target.
 
+## Short benchmark runs
+
+From the dev shell, measure the decoder and compiler directly on the host.
+The benchmark reuses a scratch block, warms up each case and reports the
+median and range of nine samples. Omit the names for all cases.
+
+```sh
+cargo bench --locked -p seedbox-pv-translator --bench arm64 -- --list
+cargo bench --locked -p seedbox-pv-translator --bench arm64 -- decode loop checked indirect return
+```
+
+For execution on Apple Silicon, `bench` refreshes a private release worker,
+ARM64 guest and fixtures under `$CARGO_TARGET_DIR/arm64-bench`. Only the
+named fixtures boot. Nix can reuse the kernel between compiler edits.
+`rerun` measures the last prepared binaries without rebuilding anything,
+so use `bench` again after an edit.
+
+```sh
+bash harness/check-arm64-boundary.sh bench int-10 indirect-4 ret-c-1
+bash harness/check-arm64-boundary.sh rerun --repeat 3 ret-c-1 ret-g-2
+bash harness/check-arm64-boundary.sh rerun fib-50 ret-a-1 getppid-1 clock-1 go-work-1
+```
+
+Each line covers one marked work window or a whole launch if unmarked.
+Host time measures speed. Guest time is simulated. Repeated launches must
+agree on their work check. Use the [paired runner](../docs/internals.md#performance-ab-runner)
+with the same case names and the prepared `variant.json` for comparisons
+with a reference build. Single samples carry no performance verdict.
+
 ## Dynamic translation
 
 The second guest boots an unmarked supervisor, arms a child with a compiler

@@ -7,3 +7,7 @@ publish.workspace = true
 [[example]]
 name = "boundary"
 test = true
+
+[[bench]]
+name = "arm64"
+harness = false
