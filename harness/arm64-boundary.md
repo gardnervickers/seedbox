@@ -175,6 +175,12 @@ attempt. `DYNAMIC PRIVATE` checks cache turnover and independent counters
 after a child shares the address space. The host restores a checkpoint
 during the loop and compares another fresh run at different stop intervals.
 
+The [charge fixture](../crates/seedbox-machine/tests/fixtures/pv-dynamic-charges.S)
+runs the same loop with a one-entry cache and the default cache. Each
+iteration crosses a page and exhausts the conditional exit slots before
+an indirect call, a syscall and a direct call. The guest checks the charge
+counter immediately before and after logical entry 98 in both runs.
+
 ### ARM64 instruction handling
 
 | Instruction family | Guest behavior |

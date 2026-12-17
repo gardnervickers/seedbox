@@ -143,6 +143,16 @@ fn arm64_dynamic_cache() {
 }
 
 #[test]
+#[ignore = "requires the ARM64 translator, charge fixture and signed PV worker"]
+fn arm64_dynamic_charges_survive_cache_turnover_and_physical_splits() {
+    for (capacity, expected) in [(1, "COLD"), (0, "WARM")] {
+        let vm = boot(dynamic("charges", 98, capacity));
+        let (result, _) = run(vm, 0, SeededRng::new(17), false);
+        assert_eq!(result.output, format!("DYNAMIC {expected}\nDYNAMIC PASS"));
+    }
+}
+
+#[test]
 #[ignore = "requires the ARM64 translator, exclusive fixtures and signed PV worker"]
 fn arm64_dynamic_exclusives() {
     for name in [

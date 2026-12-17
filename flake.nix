@@ -197,6 +197,9 @@
               cc -nostdlib -static -no-pie -Wl,-s,-e,_start \
                 -I${boundaryHeaders} \
                 ${./crates/seedbox-machine/tests/fixtures/pv-dynamic.S} -o "$out/app"
+              cc -nostdlib -static -no-pie -Wl,-s,-e,_start \
+                -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/tests/fixtures/pv-dynamic-charges.S} -o "$out/charges"
               for scenario in epoch overlap consume discard fault; do
                 cc -nostdlib -static -no-pie -Wl,-s,-e,_start \
                   "$exclusives/exclusive-$scenario.S" -o "$out/$scenario"
