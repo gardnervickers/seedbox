@@ -62,25 +62,29 @@ instruction allowance, mapping generation and source bytes in user mode.
 A miss fetches at most 64 executable words up to the page boundary, then
 calls the [compiler](../crates/seedbox-pv-translator/src/block.rs) on the
 private stack. The compiler writes a single scratch block in the control
-page. Linux validates its recovery steps, synchronizes the instructions and
-publishes one index offset. Each entry packs the emitted code, aligned
+page. The kernel copies that block into private storage before validating
+its layout and recovery steps. Each entry packs the emitted code, aligned
 literal pool, original instructions and recovery steps in a single page.
 The kernel pins that page, so a fault can recover by walking its headers
 without faulting again. The application has no writable code alias.
 On exhaustion the task clears its index before reusing the arena.
 
 The compiler, kernel and host tests share the same [Rust policy](../crates/seedbox-pv-translator/src/policy.rs).
-It validates each layout and its recovery rows, computes branch patches
-and chooses how to resume after a task switch, signal or syscall. To
-recover a fault, Linux lends Rust one pinned read-only page and the
-integer register frame. Rust restores the registers using a private copy
-of the control values. It never follows pointers from the page.
-The guest build rejects unresolved symbols and instructions that
-would use live vector registers. Run `cargo test --locked -p seedbox-pv-translator`
-in the dev shell to exercise these decisions without building Linux.
+Linux supplies mapping attributes and reads the requested words. Rust
+chooses the fetch span, reuses matching versions, packs new slots, resolves
+links and handles traps and register transitions. Its [page interface](../crates/seedbox-pv-translator/src/policy/cache.rs)
+lets Linux pin storage, synchronize instructions and publish the index
+head with release ordering. Fault recovery can only borrow an already
+pinned page. Rust restores the register frame from a private copy of the
+control values and never follows pointers from the page.
+
+The guest build checks for vector instructions and allows only scalar
+`memcpy` and `memset` dependencies in the kernel object. Run
+`cargo test --locked -p seedbox-pv-translator` in the dev shell to exercise
+the same path with in-memory pages and simulated Linux events.
 
 Short, readable blocks can start with a guard that compares the original
-bytes and mapping generation before consuming credit. Linux can link a
+bytes and mapping generation before consuming credit. Rust can link a
 direct branch when it publishes either end. It patches one instruction
 while the owning thread is in Linux and synchronizes the instruction cache.
 A small table remembers unresolved branches. Collisions leave a working

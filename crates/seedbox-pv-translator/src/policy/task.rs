@@ -17,7 +17,8 @@ pub struct Task {
     pub restart: u64,
     pub ready: u32,
     pub remaining: u32,
-    pub available: u32,
+    pub available: u8,
+    pub readable: u8,
     pub compile: u8,
     pub private_return: u8,
     pub fixed: u8,
@@ -34,7 +35,6 @@ pub struct Entry {
 
 const _: () = {
     assert!(core::mem::size_of::<Task>() == 40);
-    assert!(core::mem::offset_of!(Task, compile) == 36);
     assert!(core::mem::size_of::<Entry>() == 16);
 };
 

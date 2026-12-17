@@ -1,61 +1,162 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Freestanding ARM64 kernel entry points. Compiled directly by rustc.
-//! Arguments and results use the integer C ABI. The only borrows are
-//! private task state, a pinned read-only page and the kernel register frame.
-//! The ordinary library uses the same policy module without these exports.
+//! The ordinary library tests the same policy without these symbols.
+//!
+//! SAFETY: each exported name has exactly one definition in the guest.
+//! The declarations and layout checks are in dynamic.c and boundary.c.
+//! Linux lends the stopped task's kernel-private state, not a user pointer.
+//! Mutable control data and compiler output are copied before use.
 #![no_std]
 pub mod policy;
-use policy::arena::{self, Control, Page, Registers, Restored};
-use policy::{Build, Entry, Exit, Layout, Patch, Step, Task, EMITTED};
+use policy::{
+    arena::{Control, Page, Restored},
+    cache::{Fetch, Mapping, Pages, Stats},
+    runtime::{self, Activation, Config, Failure, Frame, Return, Runtime, Trap},
+    Block,
+};
 
+/// Linux owns all page lifetimes. A lookup may pin a new shmem page,
+/// recovery can only borrow an existing one. A page borrow is bounded
+/// by the borrow of this table, including across calls into Linux.
 #[repr(C)]
-pub struct Rows(pub [Step; EMITTED]);
-
-// SAFETY: these names are private to the boundary kernel. The C declarations
-// in dynamic.c match each repr(C) layout.
-#[unsafe(no_mangle)]
-pub extern "C" fn sb_pack(b: Build, rows: Rows) -> Layout {
-    policy::pack(b, &rows.0).unwrap_or_default()
+pub struct LinuxPages {
+    acquire: extern "C" fn(&mut Self, u32) -> &mut Page,
+    pinned: extern "C" fn(&Self, u32) -> Option<&Page>,
+    clear_index: extern "C" fn(&mut Self),
+    sync: extern "C" fn(&mut Self, u32, u32),
+    release: extern "C" fn(&mut Self, u32, u32),
 }
 
-// SAFETY: unique kernel symbol with value parameters as declared in dynamic.c.
-#[unsafe(no_mangle)]
-pub extern "C" fn sb_branch(source: u32, exit: Exit, dest: u32, target: Layout) -> Patch {
-    policy::branch(source, exit, dest, target).unwrap_or_default()
+impl Pages for LinuxPages {
+    fn page(&mut self, off: u32) -> &mut Page {
+        (self.acquire)(self, off)
+    }
+    fn pinned(&self, off: u32) -> Option<&Page> {
+        (self.pinned)(self, off)
+    }
+    fn clear_index(&mut self) {
+        (self.clear_index)(self)
+    }
+    fn sync(&mut self, off: u32, len: u32) {
+        (self.sync)(self, off, len)
+    }
+    fn release(&mut self, off: u32, value: u32) {
+        (self.release)(self, off, value)
+    }
 }
 
-// SAFETY: Linux checks and pins the page, or passes NULL for a dispatcher
-// PC. The task is stopped. Its kernel-owned integer frame is exclusively
-// borrowed until return. The writable control page is copied by value.
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_configure(period: u64, size: u64, capacity: u64) -> Config {
+    runtime::configure(period, size, capacity).unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_runtime_size() -> usize {
+    core::mem::size_of::<Runtime>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_init(state: &mut Runtime, base: u64, config: Config, period: u32) {
+    state.init(base, config, period);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_snapshot(
+    state: &mut Runtime,
+    pages: u32,
+    period: u32,
+    credits: u32,
+    resumes: u64,
+) -> &Stats {
+    state.cache.snapshot(pages, period, credits, resumes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_fetch(
+    state: &mut Runtime,
+    block: &mut Block,
+    pc: u64,
+    mapping: Mapping,
+) -> Fetch {
+    state.cache.fetch(&mut state.task, block, pc, mapping)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_fetched(
+    state: &mut Runtime,
+    pages: &mut LinuxPages,
+    block: &Block,
+    copied: i32,
+    generation: u64,
+    switches: u64,
+) -> Fetch {
+    state
+        .cache
+        .fetched(pages, &mut state.task, block, copied, generation, switches)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_publish(
+    state: &mut Runtime,
+    pages: &mut LinuxPages,
+    pc: u64,
+    error: u32,
+    block: &Block,
+    generation: u64,
+    switches: u64,
+) -> Failure {
+    state.publish(pages, pc, error, block, generation, switches)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_interrupted(state: &mut Runtime, frame: &mut Frame) -> bool {
+    state.interrupted(frame)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_restore(
-    page: Option<&Page>,
-    off: u32,
+    state: &mut Runtime,
+    pages: &LinuxPages,
+    frame: &mut Frame,
     saved: Control,
-    regs: &mut Registers,
 ) -> Restored {
-    arena::restore(page, off, &saved, regs)
+    state.recover(pages, frame, &saved)
 }
 
-// SAFETY: unique kernel symbol. Linux supplies its initialized task state
-// for the duration of this call, with no concurrent access or user alias.
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_resume(
-    task: &mut Task,
-    pc: u64,
-    reservation: u64,
-    epoch: u64,
-    switches: u64,
-    generation: u64,
-    text_changed: bool,
-) -> Entry {
-    task.resume(pc, reservation, epoch, switches, generation, text_changed)
+    state: &mut Runtime,
+    pages: &mut LinuxPages,
+    frame: &mut Frame,
+    info: Return,
+) -> Activation {
+    state.resume(pages, frame, info)
 }
 
-// SAFETY: the same task-private borrow as sb_resume.
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_transfer(task: &mut Task) {
-    task.transfer();
+pub extern "C" fn sb_syscall(
+    state: &mut Runtime,
+    frame: &mut Frame,
+    x16: u64,
+    x17: u64,
+    x18: u64,
+) -> u32 {
+    state.syscall(frame, x16, x17, x18).unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_transfer(state: &mut Runtime) {
+    state.task.transfer();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_trap(state: &mut Runtime, frame: &Frame, immediate: u32) -> Trap {
+    state.trap(frame, immediate)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_paid(state: &mut Runtime) -> u32 {
+    state.paid()
 }
 
 // SAFETY: unique kernel symbol. Linux copies the probe map into private

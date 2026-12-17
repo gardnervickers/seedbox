@@ -25,8 +25,11 @@ let
             ../seedbox-pv-translator/src/kernel.rs
             ../seedbox-pv-translator/src/policy.rs
             ../seedbox-pv-translator/src/policy/arena.rs
+            ../seedbox-pv-translator/src/policy/cache.rs
+            ../seedbox-pv-translator/src/policy/scratch.rs
             ../seedbox-pv-translator/src/policy/probe.rs
             ../seedbox-pv-translator/src/policy/recovery.rs
+            ../seedbox-pv-translator/src/policy/runtime.rs
             ../seedbox-pv-translator/src/policy/task.rs
           ];
         };
@@ -44,7 +47,13 @@ let
         # Kbuild expects one .text section and no userspace unwind tables.
         echo 'SECTIONS { .text : { *(.text .text.*) } /DISCARD/ : { *(.eh_frame) } }' > policy.lds
         ld -r -T policy.lds policy.o -o "$out/policy.o"
-        test -z "$(nm -u "$out/policy.o")" || { nm -u "$out/policy.o"; exit 1; }
+        # Frame copies and clearing a pending-link table may lower to the
+        # same scalar memory routines used by the rest of the ARM64 kernel.
+        nm -u "$out/policy.o" | awk '{print $NF}' > imports
+        if grep -Ev '^(memcpy|memset)$' imports; then
+          echo "unexpected Rust policy dependency" >&2
+          exit 1
+        fi
         bash ${../seedbox-pv-translator/guest/check-instructions.sh} "$out/policy.o"
       ''
     else if platform.isAarch64 then ./guest/kernel/arm64

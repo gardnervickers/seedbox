@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Pure decisions shared by the block compiler, host tests and guest kernel.
-//! Inputs describe one block or one saved context. No mapping is dereferenced.
+//! The page provider controls storage, pinning and instruction visibility.
 
 pub mod arena;
+pub mod cache;
 pub mod probe;
 mod recovery;
+pub mod runtime;
+mod scratch;
 mod task;
 pub use recovery::*;
+pub use scratch::Block;
 pub use task::{Entry, Task, COMPILER};
 
 pub const WORDS: usize = 64;

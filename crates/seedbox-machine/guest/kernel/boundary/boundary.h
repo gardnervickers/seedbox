@@ -38,7 +38,7 @@ struct sb_map {
 struct sb_boundary {
 	struct file *runtime;
 	struct sb_dynamic *dynamic;
-	unsigned int period, capacity;
+	unsigned int period, capacity, cache_length;
 	bool active;
 	unsigned long base, x16, logical_pc, charges, redirects;
 	bool in_cache;

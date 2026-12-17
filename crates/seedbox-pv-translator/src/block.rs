@@ -6,45 +6,14 @@ use crate::aarch64::{classify, Indirect, Instruction, Op, Relative};
 mod exclusive;
 mod guard;
 
+pub use crate::policy::{Block, Step, WORDS};
 use crate::policy::{
-    Build, Exit, Link, ANCHOR, BEFORE_DEBIT, BEFORE_RESTORE, CHECK_DEBIT, CREDIT, DIRECT_CALL,
-    EMITTED, ENTER, INDIRECT_PROBE, LEAF_RETURN, LIVE_CREDIT, LIVE_X16, RESUME, SIDE_EXITS, SLOW,
-    SYSCALL, TARGET, TRANSFER,
+    Exit, Link, ANCHOR, BEFORE_DEBIT, BEFORE_RESTORE, CHECK_DEBIT, CREDIT, DIRECT_CALL, EMITTED,
+    ENTER, INDIRECT_PROBE, LEAF_RETURN, LIVE_CREDIT, LIVE_X16, RESUME, SIDE_EXITS, SLOW, SYSCALL,
+    TARGET, TRANSFER,
 };
-pub use crate::policy::{Step, WORDS};
 
 const REMAINING: u32 = 276;
-
-#[repr(C)]
-pub struct Block {
-    pub pc: u64,
-    pub generation: u64,
-    /// Available words on input, consumed words on success.
-    pub count: u32,
-    pub allowance: u32,
-    pub emitted: u32,
-    pub error: u32,
-    pub source: [u32; WORDS],
-    pub steps: [Step; EMITTED],
-    pub results: [u8; 2],
-    pub literals: u8,
-    pub published: u8,
-    pub guard: u8,
-    // At most two terminal edges plus the earlier conditional exits.
-    pub links: [Exit; 2 + SIDE_EXITS],
-    /// Linux guarantees this text cannot change during this arena lifetime.
-    pub fixed: u8,
-    pub leaf: u8,
-    pub sides: u8,
-    pub code: [u32; 128],
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<Block>() == 1024);
-    assert!(core::mem::offset_of!(Block, source) == 32);
-    assert!(core::mem::offset_of!(Block, steps) == 288);
-    assert!(core::mem::offset_of!(Block, code) == 512);
-};
 
 impl Block {
     /// Build a compiler window for a host caller. The guest supplies this
@@ -74,23 +43,6 @@ impl Block {
             sides: 0,
             code: [0; 128],
         })
-    }
-}
-
-impl From<&Block> for Build {
-    fn from(b: &Block) -> Self {
-        Self {
-            count: b.count,
-            allowance: b.allowance,
-            emitted: b.emitted,
-            literals: b.literals,
-            guard: b.guard,
-            fixed: b.fixed,
-            published: b.published,
-            results: b.results,
-            leaf: b.leaf,
-            sides: b.sides,
-        }
     }
 }
 

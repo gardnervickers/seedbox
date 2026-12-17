@@ -45,7 +45,7 @@ const _: () = {
 impl Layout {
     // Headers are packed at variable offsets. Decode just the matching
     // one, without casting a byte slice to a native struct.
-    fn read(bytes: &[u8]) -> Option<Self> {
+    pub(super) fn read(bytes: &[u8]) -> Option<Self> {
         let &[a, b, c, d, count, allowance, emitted, x, y, flags, guard, entry] =
             bytes.first_chunk()?;
         Some(Self {

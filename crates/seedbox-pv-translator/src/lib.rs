@@ -1,5 +1,4 @@
-//! Allocation-free instruction decoding for the experimental PV guest.
-//! The boundary example owns layout, emission and the test ELF.
+//! ARM64 decoding, translation, cache management and recovery for the PV guest.
 #![no_std]
 #![forbid(unsafe_code)]
 

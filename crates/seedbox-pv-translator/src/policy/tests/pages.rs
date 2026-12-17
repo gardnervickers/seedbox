@@ -1,45 +1,9 @@
 use super::*;
 use crate::policy::arena::{restore, Control, Page, Registers, Restored, PAGE};
 
-// Construct actual guest page bytes independently of the reader. Match the
-// Linux writer, including its downward-growing scratch literal pool.
-fn put(page: &mut Page, at: usize, pc: u64, b: &Block, layout: Layout) -> usize {
-    let data = &mut page[at..at + layout.size as usize];
-    data[..8].copy_from_slice(&pc.to_le_bytes());
-    data[8..16].copy_from_slice(&b.generation.to_le_bytes());
-    data[20..22].copy_from_slice(&layout.size.to_le_bytes());
-    data[22..24].copy_from_slice(&layout.source.to_le_bytes());
-    data[24..32].copy_from_slice(&[
-        layout.count,
-        layout.allowance,
-        layout.emitted,
-        layout.results[0],
-        layout.results[1],
-        layout.flags,
-        layout.guard,
-        layout.entry,
-    ]);
-    let n = (b.emitted + u32::from(b.guard)) as usize;
-    let pool = n.next_multiple_of(2);
-    for i in 0..pool + 2 * b.literals as usize {
-        let from = if i < pool {
-            i
-        } else {
-            128 - 2 * b.literals as usize + i - pool
-        };
-        let start = 32 + 4 * i;
-        data[start..start + 4].copy_from_slice(&b.code[from].to_le_bytes());
-    }
-    let mut start = layout.source as usize;
-    for w in &b.source[..b.count as usize] {
-        data[start..start + 4].copy_from_slice(&w.to_le_bytes());
-        start += 4;
-    }
-    for step in &b.steps[..b.emitted as usize] {
-        data[start..start + 2].copy_from_slice(&[step.word, step.restore]);
-        start += 2;
-    }
-    at + data.len()
+fn put(page: &mut Page, at: usize, b: &Block, layout: Layout) -> usize {
+    cache::encode(&mut page[at..], b, layout, 0).unwrap();
+    at + usize::from(layout.size)
 }
 
 fn inputs() -> (Control, Registers) {
@@ -58,9 +22,10 @@ fn inputs() -> (Control, Registers) {
 fn packed_call_and_leaf_recover_the_logical_target_credit_and_lr() {
     let mut page = [0; PAGE];
     let (b, layout) = compiled(&[0x1000_0003, 0x9400_0003], true);
-    let second = put(&mut page, 0, PC, &b, layout);
-    let (leaf, l) = compiled(&[0xf940_0000, 0xd65f_03c0], true);
-    put(&mut page, second, TO, &leaf, l);
+    let second = put(&mut page, 0, &b, layout);
+    let (mut leaf, l) = compiled(&[0xf940_0000, 0xd65f_03c0], true);
+    leaf.pc = TO;
+    put(&mut page, second, &leaf, l);
     let (c, regs) = inputs();
     let call = CODE + (u32::from(b.links[1].site) - 7) * 4;
     let mut before = regs;
@@ -91,7 +56,7 @@ fn borrowed_registers_and_exclusive_results_have_the_right_precedence() {
     let (c, regs) = inputs();
     for (word, kind) in [(0xc87f_4810, LOADED), (0xc824_4410, CHECK_STORE)] {
         let (b, l) = compiled(&[word], true);
-        put(&mut page, 0, PC, &b, l);
+        put(&mut page, 0, &b, l);
         let offset = CODE + 4 * b.steps.iter().position(|s| s.restore == kind).unwrap() as u32;
         let mut physical = regs;
         physical[6] = 0;
@@ -109,7 +74,7 @@ fn borrowed_registers_and_exclusive_results_have_the_right_precedence() {
     }
 
     let (b, l) = compiled(&[0xf800_8612, 0xd65f_03c0], true);
-    put(&mut page, 0, PC, &b, l);
+    put(&mut page, 0, &b, l);
     let mut physical = regs;
     let r = restore(Some(&page), CODE + 4 * 11, &c, &mut physical);
     assert_eq!(r.credits, 71);
@@ -122,7 +87,7 @@ fn borrowed_registers_and_exclusive_results_have_the_right_precedence() {
 fn invalid_offsets_and_truncated_pages_do_not_change_registers() {
     let mut page = [0; PAGE];
     let (b, l) = compiled(&[0x1400_0000], true);
-    let end = put(&mut page, 0, PC, &b, l);
+    let end = put(&mut page, 0, &b, l);
     let (c, regs) = inputs();
     let invalid = |page: &Page, off| {
         let mut x = regs;
@@ -171,7 +136,7 @@ fn inlined_fallthroughs_have_independent_debits_and_restart_points() {
     let (b, l) = compiled(&input, true);
     assert_eq!((b.sides, b.count), (3, 8));
     let mut page = [0; PAGE];
-    put(&mut page, 0, PC, &b, l);
+    put(&mut page, 0, &b, l);
     let (c, regs) = inputs();
     let run = |i: u32, credit: u64| {
         let mut x = regs;

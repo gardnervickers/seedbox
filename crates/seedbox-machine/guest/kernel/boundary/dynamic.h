@@ -7,31 +7,22 @@
 
 /* Offsets within a thread's mapping. Stack grows down towards a guard
  * page at 4096. The compiler never writes executable storage. */
-#define SB_CONTROL      0
 #define SB_STACK        0x2000
 #define SB_RUNTIME      0x6000
 #define SB_INDEX        0x10000
 #define SB_TARGETS      0x20000
 #define SB_ARENA        0x60000
 #define SB_BUCKETS      16384
-#define SB_MAX_BLOCKS   65536
-#define SB_CACHE_BYTES  0x800000
 #define SB_CHAIN        12
 #define SB_BLOCK_BYTES  1024
 #define SB_CODE         32
 #define SB_WORDS        64
-#define SB_EMITTED      96
 
 /* The first instructions of the dispatcher are recoverable by position. */
-#define SB_ENTER        0
 #define SB_PAID         0x1c
 #define SB_RESUME       0x40
 #define SB_LOOKUP       0x60
 #define SB_PAY_GATE     0x140
-#define SB_MISS_GATE    0x144
-#define SB_SVC_GATE     0x148
-#define SB_PUBLISH_GATE 0x150
-#define SB_SPECIAL_GATE 0x154
 #define SB_FAST         0x160
 #define SB_SLOW         0x1a0
 #define SB_COMPILE      0x200
@@ -54,7 +45,6 @@
 #define SB_MISS         0x521
 #define SB_PUBLISH      0x522
 #define SB_SPECIAL      0x523
-#define SB_LINK_PAY     0x524
 
 #ifdef __KERNEL__
 #ifndef __ASSEMBLY__
