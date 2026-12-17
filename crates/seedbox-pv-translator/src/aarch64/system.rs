@@ -21,7 +21,7 @@ pub(super) fn decode(i: &mut Instruction) -> bool {
             i.reads = (1 << 30) | (1 << 31);
             i.writes = 1 << 30;
         }
-        0xd503_405f | 0xd503_415f => {} // MSR DIT, #imm
+        0xd503_405f | 0xd503_415f | 0xd503_403f | 0xd503_413f => {} // DIT, SSBS
         0xd500_401f | 0xd500_403f | 0xd500_405f => {
             i.reads_nzcv = true;
             i.writes_nzcv = true;
@@ -36,38 +36,42 @@ pub(super) fn decode(i: &mut Instruction) -> bool {
             i.op = Op::Publish; // DSB including nXS
         }
         _ if w & 0xffff_f0ff == 0xd503_30bf || w == 0xd503_3fdf || w == 0xd503_30ff => {}
-        _ => match w & !31 {
-            0xd53b_0020 => {
-                i.writes = rt;
-                i.op = Op::CacheType;
+        _ => {
+            match w & !31 {
+                0xd53b_0020 => {
+                    i.writes = rt;
+                    i.op = Op::CacheType;
+                }
+                0xd53b_d060 => {
+                    i.writes = rt;
+                    i.op = Op::ThreadReadOnly;
+                }
+                0xd53b_2400 | 0xd53b_2420 => i.op = Op::Undefined, // RNDR, RNDRRS
+                0xd53b_4200 => {
+                    i.reads_nzcv = true;
+                    i.writes = rt;
+                }
+                0xd51b_4200 => {
+                    i.reads = rt;
+                    i.writes_nzcv = true;
+                }
+                0xd53b_42c0 | 0xd53b_a280 | 0xd53b_d040 | 0xd53b_4400 | 0xd53b_4420
+                | 0xd53b_42a0 | 0xd53b_00e0 | 0xd53b_e000 | 0xd53b_e020 | 0xd53b_e040
+                | 0xd53b_e0a0 | 0xd53b_e0c0 => i.writes = rt,
+                0xd51b_42c0 | 0xd51b_a280 | 0xd51b_d040 | 0xd51b_4400 | 0xd51b_4420
+                | 0xd51b_42a0 => i.reads = rt,
+                0xd50b_7380 | 0xd50b_73a0 | 0xd50b_73e0 => i.reads = rt, // CFP, DVP, CPP
+                // EL0 CPU identification registers, handled by Linux.
+                _ if w & 0xffff_f000 == 0xd538_0000 => i.writes = rt,
+                0xd50b_7520 => {
+                    i.reads = rt;
+                    i.op = Op::Publish; // IC IVAU
+                }
+                0xd50b_7420 | 0xd50b_7a20 | 0xd50b_7b20 | 0xd50b_7c20 | 0xd50b_7d20
+                | 0xd50b_7e20 => i.reads = rt, // DC
+                _ => return false,
             }
-            0xd53b_d060 => {
-                i.writes = rt;
-                i.op = Op::ThreadReadOnly;
-            }
-            0xd53b_2400 | 0xd53b_2420 => i.op = Op::Undefined, // RNDR, RNDRRS
-            0xd53b_4200 => {
-                i.reads_nzcv = true;
-                i.writes = rt;
-            }
-            0xd51b_4200 => {
-                i.reads = rt;
-                i.writes_nzcv = true;
-            }
-            0xd53b_d040 | 0xd53b_4400 | 0xd53b_4420 | 0xd53b_42a0 | 0xd53b_00e0 | 0xd53b_e000
-            | 0xd53b_e020 | 0xd53b_e040 | 0xd53b_e0a0 | 0xd53b_e0c0 => i.writes = rt,
-            0xd51b_d040 | 0xd51b_4400 | 0xd51b_4420 | 0xd51b_42a0 => i.reads = rt,
-            // EL0 CPU identification registers, handled by Linux.
-            _ if w & 0xffff_f000 == 0xd538_0000 => i.writes = rt,
-            0xd50b_7520 => {
-                i.reads = rt;
-                i.op = Op::Publish; // IC IVAU
-            }
-            0xd50b_7420 | 0xd50b_7a20 | 0xd50b_7b20 | 0xd50b_7c20 | 0xd50b_7d20 | 0xd50b_7e20 => {
-                i.reads = rt
-            } // DC
-            _ => return false,
-        },
+        }
     }
     true
 }

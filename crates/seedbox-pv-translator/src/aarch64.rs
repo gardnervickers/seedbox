@@ -115,7 +115,7 @@ pub fn decode(pc: u64, bytes: &[u8]) -> Result<Instruction, Error> {
             Relative::Jump
         };
         insn.op = Op::Relative(kind, target(pc, w, 26, 2)?);
-    } else if w & 0xff00_0010 == 0x5400_0000 {
+    } else if w & 0xff00_0000 == 0x5400_0000 {
         insn.reads_nzcv = w & 14 != 14;
         insn.op = Op::Relative(Relative::Condition, target(pc, w >> 5, 19, 2)?);
     } else if w & 0x7e00_0000 == 0x3400_0000 {
@@ -190,13 +190,27 @@ pub fn decode(pc: u64, bytes: &[u8]) -> Result<Instruction, Error> {
 // authentication context. An application probing them must get a logical
 // SIGILL. Never execute an authenticated branch as an ordinary copy.
 fn disabled(w: u32) -> bool {
+    // Vector and streaming state, including the EL0 controls.
     w & 0x1e00_0000 == 0x0400_0000 // SVE
-        || w & 0xff20_0000 == 0xd920_0000 // MTE loads/stores
+        || w & 0x9e00_0000 == 0x8000_0000 // SME
+        || w & 0xffff_f8ff == 0xd503_407f // MSR SVCR*
+        || matches!(w & !0x20_001f, 0xd51b_4240 | 0xd51b_d0a0) // SVCR, TPIDR2
+        // Tagged memory and guarded control stacks.
+        || w & 0xff20_0000 == 0xd920_0000
+        || w & 0xfe40_0000 == 0x6800_0000 // STGP
+        || w & 0xbfc0_c000 == 0x9180_0000 // ADDG/SUBG
+        || w & 0xdfe0_fc00 == 0x9ac0_0000 // SUBP/SUBPS
+        || matches!(w & 0xffe0_fc00, 0x9ac0_1000 | 0x9ac0_1400) // IRG, GMI
+        || w & 0xffff_ec00 == 0xd91f_0c00 // GCSSTR, GCSSTTR
+        || matches!(w & !0x20_001f, 0xd51b_42e0 | 0xd51b_2520) // TCO, GCSPR
         || matches!(w & !31, 0xd50b_7460 | 0xd50b_7480 | 0xd50b_7740 | 0xd52b_7760 | 0xd52b_7720)
-        || w & 0xffff_f800 == 0xdac1_0000 // PAC/AUT (non-hint)
-        || w & 0xff9f_f800 == 0xd61f_0800
-        || w & 0xffbf_f800 == 0xd71f_0800
-        || matches!(w, 0xd65f_0bff | 0xd65f_0fff)
+        // Non-hint authentication, authenticated data loads and transfers.
+        || w & 0xffff_0000 == 0xdac1_0000
+        || w & 0xffe0_fc00 == 0x9ac0_3000
+        || w & 0xff20_0400 == 0xf820_0400
+        || w & 0xffdf_f81f == 0xd61f_081f
+        || w & 0xffdf_f800 == 0xd71f_0800
+        || matches!(w, 0xd65f_0bff | 0xd65f_0fff | 0xd69f_0bff | 0xd69f_0fff)
 }
 
 #[cfg(test)]

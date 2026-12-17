@@ -125,6 +125,21 @@ pub(super) fn decode(i: &mut Instruction) -> bool {
         i.writes = gpr(rm);
         i.memory = Memory::Atomic(width);
         return true;
+    } else if w & 0xffe0_0c00 == 0xf820_0000 && matches!(w >> 12 & 15, 9..=11 | 13) {
+        // LS64 transfers eight consecutive GPRs. The validating stores
+        // also write a status register. All address checks stay native.
+        let kind = w >> 12 & 15;
+        if rt > 22 || rt & 1 != 0 || (matches!(kind, 9 | 13) && rm != 31) {
+            return false;
+        }
+        if kind == 13 {
+            i.writes = 0xff << rt;
+        } else {
+            i.reads |= 0xff << rt;
+            i.writes = gpr(rm);
+        }
+        i.memory = Memory::Atomic(64);
+        return true;
     } else if w & 0x3f20_0c00 == 0x3820_0000 && w >> 12 & 15 <= 8 {
         i.reads |= gpr(rm); // LSE fetch-and-op, SWP
         i.writes = gpr(rt);

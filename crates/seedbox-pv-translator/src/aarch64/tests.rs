@@ -84,9 +84,9 @@ fn reject_partial_unaligned_and_unknown_inputs() {
         0x0a00_8000,
         0x52c0_0000,
         0x3280_0000, // invalid shifts/opc
-        0x5400_0010,
+        0x5500_0010,
         0xd61f_0001,
-        0xd400_0002, // BC.cond, malformed BR, HVC
+        0xd400_0002, // reserved branch, malformed BR, HVC
         0xf840_8400,
         0xf800_0c00, // load/store writeback overlapping Rt
         0xb9c0_0000,
@@ -191,4 +191,84 @@ fn traps_publication_and_virtual_registers() {
     }
     assert_eq!(at(0xd50b_7530).reads, 1 << 16);
     assert_eq!(at(0xd503_215f).reads, 3 << 16);
+}
+
+#[test]
+fn architectural_extensions_keep_their_register_banks_and_targets() {
+    let bc = at(0x5400_0211); // BC.NE .+64
+    assert_eq!(bc.op, Op::Relative(Relative::Condition, 0x1274));
+    assert!(bc.reads_nzcv);
+    for word in [
+        0xdac0_1a03,
+        0xdac0_1c10,
+        0xdac0_2203, // CTZ, CNT, ABS
+        0x11c3_e7f0,
+        0x91c4_be03,
+        0x91c8_0a03,
+        0x91cc_34d0, // CSSC immediate
+        0x9ac9_6203,
+        0x1ac3_6450,
+        0x1ac2_6a03,
+        0x9ad0_6c00, // CSSC register
+        0xd53b_42d0,
+        0xd51b_42d0,
+        0xd53b_a290,
+        0xd51b_a290, // SSBS, POR
+        0xd50b_7390,
+        0xd50b_73b0,
+        0xd50b_73f0, // CFP, DVP, CPP
+    ] {
+        let i = at(word);
+        assert_eq!(i.op, Op::Copy);
+        assert_ne!((i.reads | i.writes) & (1 << 16), 0, "{word:#x}");
+    }
+    assert_eq!(at(0x11c3_e7f0).reads, 0); // WZR
+    for (word, reads, writes) in [
+        (0xf83f_d208, 1 << 16, 0xff00),      // LD64B
+        (0xf83f_9208, 0x1_ff00, 0),          // ST64B
+        (0xf830_b3e8, 0x8000_ff00, 1 << 16), // ST64BV
+        (0xf830_a3e8, 0x8000_ff00, 1 << 16), // ST64BV0
+        (0xf83f_d010, 1, 0xff_0000),         // X16 implicit in a transfer group
+    ] {
+        let i = at(word);
+        assert_eq!(
+            (i.reads, i.writes, i.memory),
+            (reads, writes, Memory::Atomic(64))
+        );
+    }
+}
+
+#[test]
+fn unavailable_extensions_fault_at_the_logical_instruction() {
+    for word in [
+        0xdac1_43f0,
+        0xdac1_47f0,
+        0xdac1_0202,
+        0xdac1_0602,
+        0xdac1_1a02,
+        0xdac1_1e02,
+        0xdac1_33e3,
+        0x9ad0_3041,
+        0xf820_2601,
+        0xf8ff_ee02, // PAC, AUT and loads
+        0xd73f_0a04,
+        0xd63f_0e1f,
+        0xd65f_0bff, // BLRAA, BLRABZ, RETAA
+        0x9180_0010,
+        0xd180_07f0,
+        0x9ac0_1030,
+        0x9ad0_1422,
+        0xbac1_0202,
+        0x6900_2207,
+        0xd91f_0e0a,
+        0xd91f_1c50,
+        0xd53b_2530, // guarded stacks
+        0xd53b_d0b0,
+        0xd51b_d0b0,
+        0xe120_6200,
+        0x0430_5a10,
+        0xd503_477f, // SME, SVE
+    ] {
+        assert_eq!(at(word).op, Op::Undefined, "{word:#x}");
+    }
 }

@@ -83,13 +83,15 @@ pub(super) fn decode(i: &mut Instruction) -> bool {
         i.writes = 0;
         i.reads_nzcv = w & 0xe000 != 0xe000;
         i.writes_nzcv = true;
-    } else if w & 0x7fe0_0000 == 0x5ac0_0000 {
-        // RBIT, REV, CLZ, CLS.
-        return imms <= 5 && (imms != 3 || wide);
+    } else if w & 0x7ff0_0000 == 0x11c0_0000 {
+        // CSSC SMAX, UMAX, SMIN and UMIN immediate.
+    } else if w & 0x7fff_0000 == 0x5ac0_0000 {
+        // RBIT, REV, CLZ, CLS and CSSC CTZ, CNT, ABS.
+        return imms <= 8 && (imms != 3 || wide);
     } else if w & 0x7fe0_0000 == 0x1ac0_0000 {
         // Divide, variable shifts and CRC32.
         i.reads |= gpr(rm);
-        return matches!(imms, 2 | 3 | 8..=11)
+        return matches!(imms, 2 | 3 | 8..=11 | 24..=27)
             || ((16..=23).contains(&imms) && wide == (imms & 3 == 3));
     } else if w & 0x7f00_0000 == 0x1b00_0000 {
         i.reads |= gpr(rm);
