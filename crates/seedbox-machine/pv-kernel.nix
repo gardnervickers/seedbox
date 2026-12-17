@@ -6,7 +6,7 @@
 # and config with -g and then checks, before it is accepted, that its loaded
 # image is the shipped Image byte for byte; see guest/kernel/debug/identity.py.
 # The shipped derivation is unchanged by this option.
-{ pkgs, debug ? false }:
+{ pkgs, debug ? false, boundary ? false }:
 let
   source = builtins.fromJSON (builtins.readFile ./guest/kernel/source.json);
   archive = pkgs.fetchurl {
@@ -16,7 +16,14 @@ let
   prefix = pkgs.stdenv.cc.targetPrefix;
   platform = pkgs.stdenv.hostPlatform;
   inputs =
-    if platform.isAarch64 then ./guest/kernel/arm64
+    if boundary then assert platform.isAarch64 && !debug;
+      pkgs.runCommand "seedbox-arm64-boundary-inputs" {} ''
+        mkdir "$out"
+        cp ${./guest/kernel/arm64}/* "$out/"
+        mv "$out/apply.py" "$out/base.py"
+        cp ${./guest/kernel/boundary}/* "$out/"
+      ''
+    else if platform.isAarch64 then ./guest/kernel/arm64
     else if platform.isx86_64 then ./guest/kernel/x86_64
     else throw "seedbox-machine PV kernel supports aarch64 and x86_64 guests";
   attributes = {

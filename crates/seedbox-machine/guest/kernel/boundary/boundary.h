@@ -1,0 +1,34 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/* Private to the hand-assembled, three-page ARM64 boundary experiment. */
+#ifndef SEEDBOX_BOUNDARY_H
+#define SEEDBOX_BOUNDARY_H
+#define SB_ARM_EXEC 0x53420001
+#define SB_CHARGES  0x53420002
+#define SB_REDIRECTS 0x53420003
+#define SB_CACHE    4096
+#define SB_DISPATCH 8192
+#define SB_SYSCALL  (SB_DISPATCH + 8)
+#define SB_PROGRESS (SB_DISPATCH + 12)
+#define SB_FETCH    (SB_DISPATCH + 16)
+#define SB_BAD_PC   (SB_DISPATCH + 20)
+#define SB_PAY_BRK  0x510
+#define SB_READ_BRK 0x511
+
+#ifdef __KERNEL__
+#ifndef __ASSEMBLY__
+struct pt_regs;
+struct sb_boundary {
+	unsigned long base, x16, logical_pc, charges, redirects;
+	unsigned char armed, in_cache;
+};
+
+long sb_boundary_arm(unsigned long reserved);
+int sb_boundary_exec(unsigned long entry);
+void sb_boundary_recover(struct pt_regs *regs);
+void sb_boundary_return(struct pt_regs *regs);
+void sb_boundary_syscall(struct pt_regs *regs);
+bool sb_boundary_break(struct pt_regs *regs, unsigned long esr);
+void sb_boundary_charge(struct pt_regs *regs);
+#endif
+#endif
+#endif

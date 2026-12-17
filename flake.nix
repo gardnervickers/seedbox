@@ -126,6 +126,21 @@
           # seedbox-bench's measurement-only guest programs (bench/fixtures).
           benchFixtures = import ./bench/fixtures.nix { inherit pkgs; };
         } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isAarch64) {
+          # Test-only image pair, separate from normal PV assets.
+          machinePvBoundary = let
+            kernel = import ./crates/seedbox-machine/pv-kernel.nix {
+              inherit pkgs;
+              boundary = true;
+            };
+          in pkgs.runCommand "seedbox-arm64-boundary" {
+            nativeBuildInputs = [ pkgs.stdenv.cc ];
+          } ''
+            mkdir "$out"
+            cp ${kernel}/kernel "$out/kernel"
+            cc -nostdlib -static -no-pie -Wl,-e,_start \
+              -I${./crates/seedbox-machine/guest/kernel/boundary} \
+              ${./crates/seedbox-machine/tests/fixtures/pv-boundary.S} -o "$out/init"
+          '';
           # The shipped PV kernel's vmlinux with DWARF, for tools/guest-inspect.
           machinePvKernelDebug = machinePv.kernelDebug;
         }
