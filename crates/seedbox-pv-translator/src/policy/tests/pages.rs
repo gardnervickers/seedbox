@@ -62,7 +62,7 @@ fn packed_call_and_leaf_recover_the_logical_target_credit_and_lr() {
     let (leaf, l) = compiled(&[0xf940_0000, 0xd65f_03c0], true);
     put(&mut page, second, TO, &leaf, l);
     let (c, regs) = inputs();
-    let call = CODE + (u32::from(b.links[1][0]) - 7) * 4;
+    let call = CODE + (u32::from(b.links[1].site) - 7) * 4;
     let mut before = regs;
     let r = restore(Some(&page), call, &c, &mut before);
     assert_eq!((r.pc, r.remaining), (PC + 16, 0));
@@ -154,4 +154,84 @@ fn dispatcher_restore_uses_the_target_before_restoring_x17() {
     let r = restore(None, (SYSCALL + 4) as u32, &c, &mut regs);
     assert_eq!((r.pc, r.remaining, r.credits), (next, 0, 1));
     assert_eq!(regs[16..19], c.regs[16..19]);
+}
+
+#[test]
+fn inlined_fallthroughs_have_independent_debits_and_restart_points() {
+    let input = [
+        0x9100_0400,
+        0x5400_0101, // add, b.ne
+        0x9100_0400,
+        0x3708_0101, // add, tbnz
+        0x9100_0400,
+        0x3400_0103, // add, cbz
+        0x9100_0400,
+        0x9400_0004, // add, bl
+    ];
+    let (b, l) = compiled(&input, true);
+    assert_eq!((b.sides, b.count), (3, 8));
+    let mut page = [0; PAGE];
+    put(&mut page, 0, PC, &b, l);
+    let (c, regs) = inputs();
+    let run = |i: u32, credit: u64| {
+        let mut x = regs;
+        x[18] = credit;
+        let r = restore(Some(&page), CODE + 4 * i, &c, &mut x);
+        (r.pc, r.remaining)
+    };
+    assert_eq!(run(5 + ((b.code[5] >> 5) & 0x7ffff), 0), (PC, 0));
+    for (i, &exit) in b.links[2..5].iter().enumerate() {
+        let pc = PC + 8 * i as u64 + 4;
+        let cond = u32::from(exit.condition);
+        let gate = u32::from(exit.site);
+        let taken = decode(4 * u64::from(cond), &b.code[cond as usize].to_le_bytes()).unwrap();
+        assert!(matches!(taken.op, Op::Relative(_,to) if to==4*u64::from(gate-2)));
+        let patch = branch(BASE, exit, BASE + 4096, l).unwrap();
+        assert_eq!(patch.offset, BASE + CODE + cond * 4);
+        assert_eq!(run(cond, 4), (pc, 63));
+        for cold in gate - 2..=gate {
+            assert_eq!(run(cold, 4), (pc, 63));
+        }
+        assert_eq!(run(cond + 1, 4), (pc + 4, 0));
+        assert_eq!(run(cond + 2, 0), (pc + 4, 0));
+        assert_eq!(run(cond + 2, 3), (pc + 4, 64));
+        assert_eq!(run(cond + 3, 3), (pc + 4, 64));
+        let pay = cond + 2 + ((b.code[cond as usize + 2] >> 5) & 0x7ffff);
+        assert_eq!(run(pay, 0), (pc + 4, 0));
+    }
+    let call = u32::from(b.links[1].site) - 7;
+    assert_eq!(run(call, 3), (PC + 44, 0));
+    assert_eq!(run(call + 1, 3), (PC + 32, 0));
+}
+
+#[test]
+fn fallthroughs_keep_slot_limits_and_never_extend_mutable_code() {
+    let branches = [0x5400_0101; WORDS];
+    let (fixed, _) = compiled(&branches, true);
+    assert_eq!(fixed.sides as usize, SIDE_EXITS);
+    assert_eq!(fixed.count as usize, SIDE_EXITS + 1);
+    assert!(fixed.links.iter().all(|e| e.site != 0));
+    for w in [0x3400_0050, 0x3708_0052] {
+        let (b, _) = compiled(&[w, 0x5400_0101], true);
+        assert_eq!((b.sides, b.count), (0, 1));
+    }
+    let (checked, _) = compiled(&branches, false);
+    assert_eq!((checked.sides, checked.count), (0, 1));
+    for tail in [
+        0x9100_0400,
+        0xf800_8612,
+        0x1000_0001,
+        0x5800_0011,
+        0xc824_4410,
+    ] {
+        for stride in 1..=WORDS {
+            let mut input = [tail; WORDS];
+            for i in (stride - 1..WORDS).step_by(stride) {
+                input[i] = 0x5400_0101;
+            }
+            let (b, l) = compiled(&input, true);
+            assert!(b.emitted as usize <= EMITTED);
+            assert!(l.size <= 1024);
+        }
+    }
 }

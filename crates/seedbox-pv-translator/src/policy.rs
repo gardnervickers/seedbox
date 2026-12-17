@@ -61,6 +61,19 @@ pub const CODE: u32 = 32;
 pub const PUBLISHED: u8 = 1;
 pub const FIXED: u8 = 2;
 pub const LEAF: u8 = 4;
+pub const INLINE: u8 = 8;
+pub const SIDE_EXITS: usize = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Exit {
+    /// Last B of the slow exit, and its one-based target literal.
+    pub site: u8,
+    pub literal: u8,
+    pub kind: u8,
+    /// Original conditional instruction, when it can be patched directly.
+    pub condition: u8,
+}
 
 /// Untrusted compiler output. Check wide fields before narrowing them.
 #[repr(C)]
@@ -75,6 +88,7 @@ pub struct Build {
     pub published: u8,
     pub results: [u8; 2],
     pub leaf: u8,
+    pub sides: u8,
 }
 
 /// Packed tail of the 32-byte arena header. A zero size is never published.
@@ -110,6 +124,8 @@ pub fn layout(b: Build) -> Option<Layout> {
         || !(1..=EMITTED as u32).contains(&b.emitted)
         || b.fixed > 1
         || b.published > 1
+        || b.sides as usize > SIDE_EXITS
+        || (b.sides != 0 && (b.fixed == 0 || b.leaf != 0 || b.sides > b.literals))
         || b.leaf > 1
         || (b.leaf != 0 && (b.fixed == 0 || b.literals != 0 || b.emitted < b.count + 11))
         || (b.fixed != 0 && (!full || b.guard != 0 || b.emitted < 8))
@@ -140,7 +156,10 @@ pub fn layout(b: Build) -> Option<Layout> {
         allowance: b.allowance as u8,
         emitted: b.emitted as u8,
         results: b.results,
-        flags: (b.fixed * FIXED) | (b.published * PUBLISHED) | (b.leaf * LEAF),
+        flags: (b.fixed * FIXED)
+            | (b.published * PUBLISHED)
+            | (b.leaf * LEAF)
+            | (u8::from(b.sides != 0) * INLINE),
         guard: b.guard,
         entry: entry as u8,
     })
@@ -177,7 +196,13 @@ impl Link {
 
 /// Return a single aligned change within the source block. A checked
 /// target needs X17 and both scratch registers. Fixed text can skip them.
-pub fn branch(source: u32, site: u8, kind: u8, dest: u32, target: Layout) -> Option<Patch> {
+pub fn branch(source: u32, exit: Exit, dest: u32, target: Layout) -> Option<Patch> {
+    let Exit {
+        site,
+        kind,
+        condition,
+        ..
+    } = exit;
     if (source | dest) & 3 != 0 || target.entry == 0 || site == 0 || site as usize >= EMITTED {
         return None;
     }
@@ -204,8 +229,10 @@ pub fn branch(source: u32, site: u8, kind: u8, dest: u32, target: Layout) -> Opt
     } else {
         to = to.checked_add(8)?;
         if matches!(link, Link::Cond19 | Link::Test14) {
-            // The original conditional precedes two three-word exits.
-            let offset = code.checked_add(4 * u32::from(site.checked_sub(6)?))?;
+            if condition == 0 || condition >= site.checked_sub(2)? {
+                return None;
+            }
+            let offset = code.checked_add(4 * u32::from(condition))?;
             let delta = (i64::from(to) - i64::from(offset)) / 4;
             let limit = if link == Link::Test14 {
                 1 << 13
@@ -236,6 +263,7 @@ pub fn branch(source: u32, site: u8, kind: u8, dest: u32, target: Layout) -> Opt
 }
 
 const _: () = {
+    assert!(core::mem::size_of::<Exit>() == 4);
     assert!(core::mem::size_of::<Build>() == 20);
     assert!(core::mem::size_of::<Layout>() == 12);
     assert!(core::mem::size_of::<Patch>() == 12);

@@ -64,9 +64,9 @@ fn policy_cases(selected: impl Fn(&str) -> bool) -> Result<(), String> {
     translate(&mut b, CACHE, RUNTIME).map_err(|e| format!("loop failed with {e:?}"))?;
     let input = Build::from(&b);
     let layout = pack(input, &b.steps).ok_or("invalid layout")?;
-    let [site, _, kind] = b.links[1];
+    let exit = b.links[1];
     let base = CACHE as u32 - CODE;
-    branch(base, site, kind, base, layout).ok_or("unlinked loop")?;
+    branch(base, exit, base, layout).ok_or("unlinked loop")?;
     for &name in &OTHER[1..] {
         if !selected(name) {
             continue;
@@ -76,13 +76,7 @@ fn policy_cases(selected: impl Fn(&str) -> bool) -> Result<(), String> {
                 black_box(pack(black_box(input), black_box(&b.steps)));
             }),
             "branch" => measure(1, || {
-                black_box(branch(
-                    base,
-                    black_box(site),
-                    black_box(kind),
-                    base,
-                    black_box(layout),
-                ));
+                black_box(branch(base, black_box(exit), base, black_box(layout)));
             }),
             _ => {
                 let steps = &b.steps[..layout.emitted as usize];

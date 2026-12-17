@@ -79,20 +79,36 @@ fn lookup(page: &Page, mut off: usize, regs: &Registers) -> Option<(Recovery, [u
             continue;
         }
         let block = tail.get(..size)?;
-        let b = Layout::read(block.get(20..)?)?;
+        let mut b = Layout::read(block.get(20..)?)?;
         let local = (off - CODE as usize) / 4;
         let words = usize::from(b.emitted) + usize::from(b.guard);
         if local >= words {
             return None;
         }
-        let step = if local < usize::from(b.emitted) {
+        let mut step = if local < usize::from(b.emitted) {
             let start = usize::from(b.source) + 4 * usize::from(b.count) + 2 * local;
             let &[word, restore] = block.get(start..)?.first_chunk()?;
             Step { word, restore }
         } else {
             Step::default()
         };
-        let pc = u64::from_le_bytes(*block.first_chunk()?);
+        let mut pc = u64::from_le_bytes(*block.first_chunk()?);
+        if b.flags & super::INLINE != 0 {
+            // Only recovery needs the previous logical boundary. Taken
+            // exits and payment traps can be physically after a later one.
+            let n = step.word & !super::LIVE_CREDIT;
+            let start = usize::from(b.source) + 4 * usize::from(b.count);
+            let rows = block.get(start..start + 2 * usize::from(b.emitted))?;
+            let mut first = 0;
+            for &[word, restore] in rows.as_chunks::<2>().0 {
+                if restore == super::BEFORE_DEBIT && word <= n {
+                    first = word;
+                }
+            }
+            pc = pc.wrapping_add(4 * u64::from(first));
+            step.word -= first;
+            b.count = b.count.checked_sub(first)?;
+        }
         let mut r = recover(
             b,
             local as u32,

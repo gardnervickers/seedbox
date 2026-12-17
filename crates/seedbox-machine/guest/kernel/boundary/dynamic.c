@@ -44,7 +44,7 @@ struct sb_rows {
 
 struct sb_build {
 	u32 count, allowance, emitted;
-	u8 literals, guard, fixed, published, results[2], leaf;
+	u8 literals, guard, fixed, published, results[2], leaf, sides;
 };
 
 struct sb_layout {
@@ -67,21 +67,21 @@ static_assert(sizeof(struct sb_layout) == 12);
 static_assert(sizeof(struct sb_patch) == 12);
 static_assert(sizeof(struct sb_restored) == 16);
 extern struct sb_layout sb_pack(struct sb_build, struct sb_rows);
-extern struct sb_patch sb_branch(u32, u8, u8, u32, struct sb_layout);
+struct sb_link {
+	u8 site, literal, kind, condition;
+};
+
+extern struct sb_patch sb_branch(u32, struct sb_link, u32, struct sb_layout);
 
 /* Full PC and user entry, read together by each indirect transfer. */
 struct sb_target {
 	u64 pc, entry;
 };
 
-struct sb_link {
-	u8 site, literal, kind;
-};
-
 struct sb_pending {
 	u64 pc;
 	u32 source;
-	u8 site, kind;
+	struct sb_link link;
 };
 
 /* The compiler always gets a full, private scratch block. */
@@ -90,9 +90,9 @@ struct sb_scratch {
 	u32 count, allowance, emitted, error;
 	u32 source[SB_WORDS];
 	struct sb_rows steps;
-	u8 results[2], literals, uses[16], published, guard;
-	struct sb_link links[2];
-	u8 fixed, leaf, padding[3];
+	u8 results[2], literals, published, guard;
+	struct sb_link links[6];
+	u8 fixed, leaf, sides;
 	u32 code[128];
 };
 
@@ -453,11 +453,11 @@ static struct sb_pending *pending(struct sb_dynamic *d, u64 pc)
 static void patch_branch(struct sb_dynamic *d, struct sb_pending edge,
 			 struct sb_block *target, u32 dest, bool published)
 {
-	struct sb_patch p = sb_branch(edge.source, edge.site, edge.kind, dest, target->layout);
+	struct sb_patch p = sb_branch(edge.source, edge.link, dest, target->layout);
 	u32 *word;
 
 	if (!p.offset)
-		failed(edge.pc, "invalid branch patch", edge.site);
+		failed(edge.pc, "invalid branch patch", edge.link.site);
 	word = storage(d, p.offset);
 	WRITE_ONCE(*word, (*word & p.keep) | p.bits);
 	if (published)
@@ -467,7 +467,7 @@ static void patch_branch(struct sb_dynamic *d, struct sb_pending edge,
 static void link_branch(struct sb_dynamic *d, struct sb_scratch *out, u32 off,
 			struct sb_link link)
 {
-	struct sb_pending edge = { .kind = link.kind };
+	struct sb_pending edge = { .link = link };
 	unsigned int dest, depth;
 
 	if (!link.site)
@@ -475,7 +475,6 @@ static void link_branch(struct sb_dynamic *d, struct sb_scratch *out, u32 off,
 	if (link.site >= out->emitted || !link.literal || link.literal > out->literals)
 		failed(out->pc, "invalid branch link", link.site);
 	edge.source = off;
-	edge.site = link.site;
 	memcpy(&edge.pc, &out->code[128 - 2 * link.literal], sizeof(edge.pc));
 	dest = edge.pc == out->pc ? off : *bucket(d, edge.pc);
 	for (depth = 0; dest && depth < SB_CHAIN; depth++) {
@@ -513,7 +512,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 		.count = out.count, .allowance = out.allowance, .emitted = out.emitted,
 		.literals = out.literals, .guard = out.guard, .fixed = out.fixed,
 		.published = out.published, .results = { out.results[0], out.results[1] },
-		.leaf = out.leaf,
+		.leaf = out.leaf, .sides = out.sides,
 	}, out.steps);
 	if (out.pc != pc || out.allowance != d->task.remaining || out.fixed != d->task.fixed ||
 	    out.count > d->task.available || !layout.size || layout.size > SB_BLOCK_BYTES)
@@ -533,9 +532,9 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	d->task.has_fixed |= out.fixed;
 	memcpy(block->code, out.code, words * 4);
 	incoming = pending(d, pc);
-	if (block->layout.entry && incoming->site && incoming->pc == pc) {
+	if (block->layout.entry && incoming->link.site && incoming->pc == pc) {
 		patch_branch(d, *incoming, block, off, true);
-		incoming->site = 0;
+		incoming->link.site = 0;
 	}
 	for (i = 0; i < ARRAY_SIZE(out.links); i++)
 		link_branch(d, &out, off, out.links[i]);

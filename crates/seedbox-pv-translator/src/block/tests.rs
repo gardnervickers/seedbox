@@ -157,16 +157,12 @@ fn packed_literals_follow_code_with_at_most_one_alignment_word() {
         let start = (b.emitted + u32::from(b.guard)).next_multiple_of(2);
         let words = 2 * u32::from(b.literals);
         assert!(start + words <= b.code.len() as u32);
-        for n in 0..usize::from(b.literals) {
-            let site = b.literal_uses[n];
-            let ldr = b.code[site as usize];
-            assert_eq!(ldr & 0xff00_0000, 0x5800_0000);
-            let relative = ldr >> 5 & 0x7ffff;
-            assert_eq!(
-                u32::from(site) + relative,
-                start + words - 2 * (n as u32 + 1)
-            );
-        }
+        let targets = b.code[..b.emitted as usize]
+            .iter()
+            .enumerate()
+            .filter(|(_, ldr)| *ldr & 0xff00_0000 == 0x5800_0000)
+            .map(|(site, ldr)| site as u32 + (ldr >> 5 & 0x7ffff));
+        assert!(targets.eq((start..start + words).step_by(2).rev()));
     }
     assert_eq!(alignments, [true, true]);
     assert_eq!(build(&[0x1000_0002; 64]).literals, 16);
@@ -264,7 +260,16 @@ fn direct_links_record_the_target_literal_even_across_link_register_writes() {
         (0xd63f_03c0, [0, 0]),
     ] {
         let b = build(&[word]);
-        for ([site, literal, kind], target) in b.links.into_iter().zip(destinations) {
+        for (
+            Exit {
+                site,
+                literal,
+                kind,
+                ..
+            },
+            target,
+        ) in b.links.into_iter().zip(destinations)
+        {
             if target == 0 {
                 assert_eq!([site, literal, kind], [0; 3]);
                 continue;
@@ -286,7 +291,12 @@ fn direct_links_record_the_target_literal_even_across_link_register_writes() {
 #[test]
 fn a_direct_call_commits_lr_before_either_linked_or_slow_exit() {
     let b = build(&[0x1000_0000, 0x9400_0002]); // ADR then BL pc+8
-    let [site, literal, kind] = b.links[0];
+    let Exit {
+        site,
+        literal,
+        kind,
+        ..
+    } = b.links[0];
     assert_eq!(literal, b.literals);
     assert_eq!(kind, Link::Plain as u8);
     assert_eq!(b.code[128 - 2 * literal as usize], PC as u32 + 12);
@@ -311,7 +321,15 @@ fn linked_conditions_can_bypass_only_their_own_spills() {
         (0x3708_0052, Link::Saved),  // tbnz w18,#1
     ] {
         let b = build(&[word]);
-        let [[fall, _, first], [jump, _, second]] = b.links;
+        let [Exit {
+            site: fall,
+            kind: first,
+            ..
+        }, Exit {
+            site: jump,
+            kind: second,
+            ..
+        }, ..] = b.links;
         assert_eq!(second, taken as u8);
         if taken == Link::Saved {
             assert_eq!(first, Link::Saved as u8);

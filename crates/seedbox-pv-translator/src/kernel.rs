@@ -6,7 +6,7 @@
 #![no_std]
 pub mod policy;
 use policy::arena::{self, Control, Page, Registers, Restored};
-use policy::{Build, Entry, Layout, Patch, Step, Task, EMITTED};
+use policy::{Build, Entry, Exit, Layout, Patch, Step, Task, EMITTED};
 
 #[repr(C)]
 pub struct Rows(pub [Step; EMITTED]);
@@ -20,8 +20,8 @@ pub extern "C" fn sb_pack(b: Build, rows: Rows) -> Layout {
 
 // SAFETY: unique kernel symbol with value parameters as declared in dynamic.c.
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_branch(source: u32, site: u8, kind: u8, dest: u32, target: Layout) -> Patch {
-    policy::branch(source, site, kind, dest, target).unwrap_or_default()
+pub extern "C" fn sb_branch(source: u32, exit: Exit, dest: u32, target: Layout) -> Patch {
+    policy::branch(source, exit, dest, target).unwrap_or_default()
 }
 
 // SAFETY: Linux checks and pins the page, or passes NULL for a dispatcher

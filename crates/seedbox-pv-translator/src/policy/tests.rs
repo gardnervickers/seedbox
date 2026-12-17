@@ -38,6 +38,7 @@ fn every_valid_layout_fits_the_reserved_slot_and_needs_only_the_aligned_span() {
                     fixed: 0,
                     published: 0,
                     leaf: 0,
+                    sides: 0,
                 };
                 let end = (emitted + u32::from(guard)).div_ceil(2) * 8 + u32::from(literals) * 8;
                 let Some(p) = layout(b) else {
@@ -67,6 +68,7 @@ fn corrupted_shapes_and_recovery_rows_are_rejected_before_publication() {
         fixed: 1,
         published: 0,
         leaf: 0,
+        sides: 0,
     };
     let mut rows = [Step::default(); EMITTED];
     for bad in [
@@ -135,14 +137,15 @@ fn patched_jumps_decode_to_exact_guard_or_debit_in_both_directions() {
         0x3708_0052,
     ] {
         let (from, _) = compiled(&[w], true);
-        for [site, _, kind] in from.links {
+        for exit in from.links {
+            let Exit { site, kind, .. } = exit;
             if site == 0 {
                 continue;
             }
             for fixed in [false, true] {
                 let (_, target) = compiled(&[0x1400_0000], fixed);
                 for dest in [0x6_0000, BASE - 64, BASE, BASE + 256, 0x80_0000] {
-                    let patch = branch(BASE, site, kind, dest, target).unwrap();
+                    let patch = branch(BASE, exit, dest, target).unwrap();
                     let i = ((patch.offset - BASE - CODE) / 4) as usize;
                     let word = (from.code[i] & patch.keep) | patch.bits;
                     let op = decode(u64::from(patch.offset), &word.to_le_bytes())
@@ -175,16 +178,22 @@ fn patched_jumps_decode_to_exact_guard_or_debit_in_both_directions() {
 fn conditional_immediates_use_signed_limits_and_fall_back_to_plain_b() {
     let (_, target) = compiled(&[0x1400_0000], true);
     let base = BASE + CODE + 4 * 6;
+    let exit = |site, kind| Exit {
+        site,
+        kind,
+        literal: 1,
+        condition: 6,
+    };
     for (kind, limit) in [(Link::Cond19, 1 << 18), (Link::Test14, 1 << 13)] {
         for words in [-limit - 1, -limit, limit - 1, limit] {
             let dest = base.wrapping_add_signed(words * 4) - (u32::from(target.entry) + 2) * 4;
-            let patch = branch(BASE, 12, kind as u8, dest, target).unwrap();
+            let patch = branch(BASE, exit(12, kind as u8), dest, target).unwrap();
             assert_eq!(patch.offset == base, (-limit..limit).contains(&words));
         }
     }
-    assert!(branch(BASE, 2, 255, BASE, target).is_none());
-    assert!(branch(BASE, 1, Link::Cond19 as u8, BASE, target).is_none());
-    assert!(branch(BASE, 2, Link::Plain as u8, 0xf000_0000, target).is_none());
+    assert!(branch(BASE, exit(2, 255), BASE, target).is_none());
+    assert!(branch(BASE, exit(1, Link::Cond19 as u8), BASE, target).is_none());
+    assert!(branch(BASE, exit(2, Link::Plain as u8), 0xf000_0000, target).is_none());
 }
 
 #[test]
@@ -302,7 +311,7 @@ fn both_reserved_registers_are_live_only_during_their_own_spills() {
         let r = at(&b, l, i, 1, 0);
         assert_eq!((r.remaining, r.literal_pc, r.restore), (0, 1, ANCHOR_MASK));
     }
-    let sent = at(&b, l, b.links[1][0] as usize, 1, 0);
+    let sent = at(&b, l, b.links[1].site as usize, 1, 0);
     assert_eq!(
         (sent.pc, sent.remaining, sent.restore),
         (TO, 0, ANCHOR_MASK | (1 << 17))
@@ -353,8 +362,8 @@ fn only_an_immutable_single_block_leaf_can_hold_a_private_link() {
 #[test]
 fn direct_calls_patch_to_the_guard_the_body_or_a_private_return() {
     let (b, l) = compiled(&[0x9400_0800], true);
-    let [cont, call] = b.links;
-    assert_eq!(call[2], Link::Call as u8);
+    let [cont, call, ..] = b.links;
+    assert_eq!(call.kind, Link::Call as u8);
     let dest = BASE - 2048;
     for (input, fixed, back) in [
         (0xd65f_03c0, false, 0),
@@ -362,8 +371,8 @@ fn direct_calls_patch_to_the_guard_the_body_or_a_private_return() {
         (0xd65f_03c0, true, 7),
     ] {
         let (_, target) = compiled(&[input], fixed);
-        let p = branch(BASE, call[0], call[2], dest, target).unwrap();
-        assert_eq!(p.offset, BASE + CODE + 4 * u32::from(call[0] - back));
+        let p = branch(BASE, call, dest, target).unwrap();
+        assert_eq!(p.offset, BASE + CODE + 4 * u32::from(call.site - back));
         let op = decode(p.offset as u64, &p.bits.to_le_bytes()).unwrap().op;
         let (kind, offset) = match back {
             0 => (Relative::Jump, 4 * u32::from(target.entry - 1)),
@@ -372,10 +381,10 @@ fn direct_calls_patch_to_the_guard_the_body_or_a_private_return() {
         };
         assert_eq!(op, Op::Relative(kind, u64::from(dest + offset)));
     }
-    let next = branch(BASE, cont[0], cont[2], dest, l).unwrap();
-    assert_eq!(next.offset, BASE + CODE + 4 * u32::from(cont[0] - 2));
+    let next = branch(BASE, cont, dest, l).unwrap();
+    assert_eq!(next.offset, BASE + CODE + 4 * u32::from(cont.site - 2));
     let at_call = |i| at(&b, l, i, 4, 0);
-    let site = call[0] as usize;
+    let site = call.site as usize;
     for i in [site - 8, site - 7, site - 2, site - 1] {
         assert_eq!((at_call(i).literal_pc, at_call(i).remaining), (1, 0));
     }
