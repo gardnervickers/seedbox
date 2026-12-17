@@ -23,7 +23,7 @@
 
 /* The first instructions of the dispatcher are recoverable by position. */
 #define SB_ENTER        0
-#define SB_PAID         0x28
+#define SB_PAID         0x24
 #define SB_RESUME       0x40
 #define SB_LOOKUP       0x60
 #define SB_PAY_GATE     0x140
@@ -33,7 +33,6 @@
 #define SB_SPECIAL_GATE 0x150
 #define SB_COMPILE      0x180
 
-#define SB_NZCV         248
 #define SB_PC           256
 #define SB_GENERATION   264
 #define SB_CREDITS      272

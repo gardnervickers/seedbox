@@ -50,7 +50,7 @@ static struct sb_step *steps(struct sb_block *b)
 }
 
 struct sb_control {
-	u64 regs[31], nzcv, pc, generation;
+	u64 regs[31], reserved, pc, generation;
 	u32 credits, remaining;
 	u64 hits, ctr;
 	u64 address, shape, epoch, value[2];
@@ -67,6 +67,7 @@ static_assert(offsetof(struct sb_block, allowance) == SB_ALLOWANCE);
 static_assert(offsetof(struct sb_block, source) == SB_SOURCE);
 static_assert(offsetof(struct sb_block, code) == SB_CODE);
 static_assert(offsetof(struct sb_control, credits) == SB_CREDITS);
+static_assert(offsetof(struct sb_control, remaining) == SB_CREDITS + 4);
 static_assert(offsetof(struct sb_control, hits) == SB_HITS);
 static_assert(offsetof(struct sb_control, ctr) == 288);
 static_assert(offsetof(struct sb_control, epoch) == 312);
@@ -424,6 +425,7 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
 	unsigned int off, len, depth;
+	u32 *head, *link;
 	unsigned long generation;
 	int copied, fault;
 	bool readable;
@@ -458,7 +460,9 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 		return;
 	}
 	d->available = len / 4;
-	off = *bucket(d, pc);
+	head = bucket(d, pc);
+	link = head;
+	off = *link;
 	for (depth = 0; off && depth < SB_CHAIN; depth++) {
 		struct sb_block *block = storage(d, off);
 
@@ -466,12 +470,20 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 		    block->count <= d->available &&
 		    !memcmp(original(block), out->source, block->count * 4)) {
 			block->generation = readable ? generation : 0;
+			/* A JIT may restore an older version of the same PC. Make
+			 * the validated version the first candidate on the next hit. */
+			if (link != head) {
+				*link = block->next;
+				block->next = *head;
+				smp_store_release(head, off);
+			}
 			d->stats.refreshes++;
 			d->ready = off;
 			return;
 		}
 		d->stats.collisions++;
-		off = block->next;
+		link = &block->next;
+		off = *link;
 	}
 	out->pc = pc;
 	out->generation = readable ? generation : 0;
@@ -574,26 +586,21 @@ static void recover_dispatch(struct sb_dynamic *d, struct pt_regs *regs, unsigne
 	struct sb_control *c = d->control;
 	unsigned int i;
 
-	/* Both entry sequences save X9..X14, PC and flags in that order.
-	 * Before MRS the hardware still contains the original X9 and NZCV. */
+	/* Both sequences save X9..X14 and PC before using any scratch.
+	 * The dispatcher leaves the application flags live throughout. */
 	if (ip == SB_SVC_GATE || ip == SB_SPECIAL_GATE) {
 		regs->pc = regs->regs[17] - 4;
 		d->remaining = 1;
 	} else {
 		unsigned long start = ip < SB_RESUME ? SB_ENTER : SB_RESUME;
-		bool saved = ip >= start + 24 || ip == SB_PAY_GATE;
+		bool saved = ip >= start + 16;
 
 		regs->pc = saved ? c->pc : regs->regs[17];
-		if (saved || ip == start + 20)
+		if (saved)
 			for (i = 9; i <= 14; i++)
 				regs->regs[i] = c->regs[i];
-		if (saved)
-			regs->pstate = (regs->pstate & ~GENMASK(31, 28)) |
-				(c->nzcv & GENMASK(31, 28));
 		if (ip == SB_PAY_GATE || ip < SB_PAID)
 			d->remaining = 0;
-		else if (ip < SB_RESUME)
-			d->remaining = SB_WORDS;
 		else
 			d->remaining = clamp_t(u32, c->remaining, 1, SB_WORDS);
 	}
