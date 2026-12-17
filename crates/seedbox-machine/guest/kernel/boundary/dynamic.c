@@ -19,16 +19,35 @@ struct sb_step {
 	u8 word, restore;
 };
 
-/* Mirror of the portable compiler's Block. Only the word index and one
- * spill location are needed to reconstruct interrupted instructions. */
-struct sb_block {
+/* The compiler always gets a full, private scratch block. */
+struct sb_scratch {
 	u64 pc, generation;
 	u32 count, allowance, emitted, error;
 	u32 source[SB_WORDS];
 	struct sb_step steps[SB_EMITTED];
-	u8 results[2], padding[30];
+	u8 results[2], literals, uses[16], published, padding[12];
 	u32 code[128];
 };
+
+/* Published entries never cross a page. Code comes first so its final
+ * address is known before compilation. Then literals, source and steps. */
+struct sb_block {
+	u64 pc, generation;
+	u32 next;
+	u16 size, source;
+	u8 count, allowance, emitted, results[2], published, reserved[2];
+	u32 code[];
+};
+
+static u32 *original(struct sb_block *b)
+{
+	return (void *)b + b->source;
+}
+
+static struct sb_step *steps(struct sb_block *b)
+{
+	return (struct sb_step *)(original(b) + b->count);
+}
 
 struct sb_control {
 	u64 regs[31], nzcv, pc, generation;
@@ -36,11 +55,15 @@ struct sb_control {
 	u64 hits, ctr;
 	u64 address, shape, epoch, value[2];
 	u8 padding[SB_OUTPUT - 336];
-	struct sb_block output;
+	struct sb_scratch output;
 };
 
 static_assert(PAGE_SIZE == 4096);
-static_assert(sizeof(struct sb_block) == SB_BLOCK_BYTES);
+static_assert(sizeof(struct sb_scratch) == SB_BLOCK_BYTES);
+static_assert(offsetof(struct sb_scratch, code) == 512);
+static_assert(offsetof(struct sb_block, next) == SB_NEXT);
+static_assert(offsetof(struct sb_block, count) == SB_COUNT);
+static_assert(offsetof(struct sb_block, allowance) == SB_ALLOWANCE);
 static_assert(offsetof(struct sb_block, source) == SB_SOURCE);
 static_assert(offsetof(struct sb_block, code) == SB_CODE);
 static_assert(offsetof(struct sb_control, credits) == SB_CREDITS);
@@ -54,7 +77,9 @@ static_assert(SB_INDEX + SB_BUCKETS * 4 == SB_ARENA);
 
 struct sb_stats {
 	u64 hits, misses, compilations, resets, charges, words, emitted, refreshes;
+	u64 pages, row_bytes, peak_bytes, collisions, execute_only, abandoned;
 };
+static_assert(sizeof(struct sb_stats) == SB_STATS_BYTES);
 
 enum sb_mode { LOGICAL, DISPATCH, COMPILING };
 
@@ -66,7 +91,7 @@ struct sb_dynamic {
 	struct sb_stats stats;
 	struct user_pt_regs saved;
 	enum sb_mode mode;
-	u32 used, capacity, remaining, available;
+	u32 used, capacity, remaining, available, cursor, row_bytes;
 	bool compile, private_return;
 	unsigned long ready, restart;
 	unsigned long switches, fetched_generation;
@@ -81,6 +106,11 @@ extern u64 *seedbox_exclusive_epoch;
 static unsigned long switches(void)
 {
 	return current->nvcsw + current->nivcsw;
+}
+
+static unsigned int arena_bytes(unsigned int capacity)
+{
+	return PAGE_ALIGN(min_t(unsigned int, SB_CACHE_BYTES, capacity * SB_BLOCK_BYTES));
 }
 
 long sb_arm_dynamic(unsigned long period, unsigned long text,
@@ -158,7 +188,7 @@ static void destroy(struct sb_dynamic *d)
 	}
 	if (d->control_page)
 		put_page(d->control_page);
-	for (i = 0; i < SB_INDEX_PAGES + DIV_ROUND_UP(d->capacity, 4); i++)
+	for (i = 0; i < SB_INDEX_PAGES + arena_bytes(d->capacity) / PAGE_SIZE; i++)
 		if (d->pages[i])
 			put_page(d->pages[i]);
 	if (d->store)
@@ -194,7 +224,8 @@ static int setup(struct sb_dynamic *d)
 	int err;
 
 	d->capacity = owner.capacity;
-	d->length = PAGE_ALIGN(SB_ARENA + d->capacity * SB_BLOCK_BYTES);
+	d->length = SB_ARENA + arena_bytes(d->capacity);
+	d->cursor = SB_ARENA;
 	file = shmem_file_setup("pv-cache", d->length, VM_NORESERVE);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
@@ -252,7 +283,7 @@ static __noreturn void failed(unsigned long pc, const char *reason, unsigned int
 void sb_dynamic_prepare(void)
 {
 	struct sb_dynamic *d;
-	unsigned int n = SB_INDEX_PAGES + DIV_ROUND_UP(owner.capacity, 4);
+	unsigned int n = SB_INDEX_PAGES + arena_bytes(owner.capacity) / PAGE_SIZE;
 	int err;
 
 	d = kvzalloc(struct_size(d, pages, n), GFP_KERNEL_ACCOUNT);
@@ -289,6 +320,7 @@ static void *storage(struct sb_dynamic *d, unsigned int off)
 			failed(d->control->pc, "cache page", -PTR_ERR(page));
 		set_page_dirty(page);
 		d->pages[i] = page;
+		d->stats.pages++;
 	}
 	return page_address(page) + offset_in_page(off);
 }
@@ -310,43 +342,76 @@ static void reset(struct sb_dynamic *d)
 		if (d->pages[i])
 			clear_highpage(d->pages[i]);
 	d->used = 0;
+	d->cursor = SB_ARENA;
+	d->row_bytes = 0;
 	d->stats.resets++;
+}
+
+static unsigned int destination(struct sb_dynamic *d)
+{
+	return d->used == d->capacity || d->cursor == d->length ? SB_ARENA : d->cursor;
 }
 
 static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 {
-	struct sb_block *out = &d->control->output, *block;
-	unsigned int off, i;
+	struct sb_scratch out = d->control->output;
+	struct sb_block *block;
+	unsigned int off, i, pool, size;
 	u32 *index;
 
+	if (switches() != d->switches || d->fetched_generation != current->mm->sb_generation) {
+		d->stats.abandoned++;
+		return;
+	}
 	if (error)
-		failed(pc + 4 * min(out->count, (u32)SB_WORDS), "unsupported instruction",
-		       out->error);
-	if (d->used == d->capacity)
-		reset(d);
-	off = SB_ARENA + d->used * SB_BLOCK_BYTES;
-	index = bucket(d, pc);
-	block = storage(d, off);
-	/* Validate the final private copy. A task cannot publish instructions
-	 * without a complete, bounded recovery map for their executable part. */
-	*block = *out;
-	if (block->pc != pc || block->allowance != d->remaining ||
-	    !block->count || block->count > d->available ||
-	    !block->emitted || block->emitted > SB_EMITTED ||
-	    block->results[0] > 31 || block->results[1] > 31)
-		failed(pc, "invalid block", block->count);
-	for (i = 0; i < block->emitted; i++) {
-		struct sb_step step = block->steps[i];
+		failed(pc + 4 * min(out.count, (u32)SB_WORDS), "unsupported instruction",
+		       out.error);
+	if (out.pc != pc || out.allowance != d->remaining ||
+	    !out.count || out.count > d->available || !out.emitted ||
+	    out.emitted > SB_EMITTED || out.literals > ARRAY_SIZE(out.uses) ||
+	    out.results[0] > 31 || out.results[1] > 31)
+		failed(pc, "invalid block", out.count);
+	for (i = 0; i < out.emitted; i++) {
+		struct sb_step step = out.steps[i];
 
-		if (step.word > block->count || step.restore > 131)
+		if (step.word > out.count || step.restore > 131 ||
+		    (step.restore == 130 && step.word == out.count))
 			failed(pc, "invalid recovery step", i);
 	}
+
+	off = destination(d);
+	if (off == SB_ARENA && d->used)
+		reset(d);
+	index = bucket(d, pc);
+	block = storage(d, off);
+	pool = ALIGN(out.emitted, 2);
+	size = SB_CODE + pool * 4 + out.literals * 8;
+	block->pc = pc;
+	block->generation = out.generation;
+	block->next = *index;
+	block->source = size;
+	block->size = ALIGN(size + out.count * 4 + out.emitted * sizeof(struct sb_step), 8);
+	block->count = out.count;
+	block->allowance = out.allowance;
+	block->emitted = out.emitted;
+	block->published = out.published;
+	memcpy(block->results, out.results, sizeof(out.results));
+	memcpy(block->code, out.code, out.emitted * 4);
+	memcpy(block->code + pool, out.code + 128 - 2 * out.literals, out.literals * 8);
+	memcpy(original(block), out.source, out.count * 4);
+	memcpy(steps(block), out.steps, out.emitted * sizeof(struct sb_step));
 	sync_icache_aliases((unsigned long)block->code,
-			    (unsigned long)block->code + sizeof(block->code));
+			    (unsigned long)(block->code + out.emitted));
 	d->used++;
+	d->cursor = off + block->size;
+	if (offset_in_page(d->cursor) > PAGE_SIZE - SB_BLOCK_BYTES)
+		d->cursor = PAGE_ALIGN(d->cursor);
+	d->row_bytes += out.emitted * sizeof(struct sb_step);
+	d->stats.row_bytes = max_t(u64, d->stats.row_bytes, d->row_bytes);
+	d->stats.peak_bytes = max_t(u64, d->stats.peak_bytes, d->cursor - SB_ARENA);
 	d->stats.compilations++;
-	d->stats.words += block->count;
-	d->stats.emitted += block->emitted;
+	d->stats.words += out.count;
+	d->stats.emitted += out.emitted;
 	smp_store_release(index, off);
 	d->ready = off;
 }
@@ -355,10 +420,10 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
  * and the bytes are independent: FOLL_FORCE by itself never grants exec. */
 static void miss(struct sb_dynamic *d, unsigned long pc)
 {
-	struct sb_block *out = &d->control->output;
+	struct sb_scratch *out = &d->control->output;
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
-	unsigned int off, len;
+	unsigned int off, len, depth;
 	unsigned long generation;
 	int copied, fault;
 	bool readable;
@@ -381,6 +446,8 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 	generation = mm->sb_generation;
 	d->fetched_generation = generation;
 	readable = vma->vm_flags & VM_READ;
+	if (!readable)
+		d->stats.execute_only++;
 	mmap_read_unlock(mm);
 
 	copied = access_process_vm(current, pc, out->source, len, FOLL_FORCE);
@@ -392,17 +459,19 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 	}
 	d->available = len / 4;
 	off = *bucket(d, pc);
-	if (off) {
+	for (depth = 0; off && depth < SB_CHAIN; depth++) {
 		struct sb_block *block = storage(d, off);
 
 		if (block->pc == pc && block->allowance == d->remaining &&
 		    block->count <= d->available &&
-		    !memcmp(block->source, out->source, block->count * 4)) {
+		    !memcmp(original(block), out->source, block->count * 4)) {
 			block->generation = readable ? generation : 0;
 			d->stats.refreshes++;
 			d->ready = off;
 			return;
 		}
+		d->stats.collisions++;
+		off = block->next;
 	}
 	out->pc = pc;
 	out->generation = readable ? generation : 0;
@@ -454,23 +523,36 @@ static void recover_exclusive(struct sb_dynamic *d, struct pt_regs *regs,
 static void recover_code(struct sb_dynamic *d, struct pt_regs *regs, unsigned long off)
 {
 	struct sb_control *c = d->control;
-	unsigned int index = (off - SB_ARENA) / SB_BLOCK_BYTES;
-	unsigned int word = (off & (SB_BLOCK_BYTES - 1)) - SB_CODE;
+	unsigned int pos = 0, local = offset_in_page(off);
 	struct sb_block *block;
 	struct sb_step step;
+	void *page;
 	int reg;
 
-	if (index >= d->used || word >= 4 * SB_EMITTED)
+	if (off >= d->cursor)
 		goto invalid;
-	/* Publication pins the page. No page fault or allocation on this path. */
-	block = page_address(d->pages[(off - SB_INDEX) / PAGE_SIZE]) +
-		(offset_in_page(off) & ~(SB_BLOCK_BYTES - 1));
-	if (word / 4 >= block->emitted)
+	/* Publication pins the page. Walk just the packed headers on this
+	 * page. No allocation or second per-instruction index is needed. */
+	page = page_address(d->pages[(off - SB_INDEX) / PAGE_SIZE]);
+	for (;;) {
+		block = page + pos;
+		if (local < pos + SB_CODE || !block->size)
+			goto invalid;
+		if (local < pos + block->size)
+			break;
+		pos += block->size;
+		if (pos > PAGE_SIZE - SB_BLOCK_BYTES)
+			goto invalid;
+	}
+	local = (local - pos - SB_CODE) / 4;
+	if (local >= block->emitted)
 		goto invalid;
-	step = block->steps[word / 4];
+	step = steps(block)[local];
 	reg = (step.restore & 31) - 1;
 	regs->pc = block->pc + 4 * step.word;
 	d->remaining = block->allowance - step.word;
+	if (block->published && step.word == block->count)
+		d->remaining = 0;
 	if (step.restore >= 128)
 		return recover_exclusive(d, regs, block, step.restore);
 	if (step.restore & 64) {
@@ -568,8 +650,7 @@ void sb_dynamic_return(struct pt_regs *regs)
 		d->saved = regs->user_regs;
 		d->mode = COMPILING;
 		regs->regs[0] = d->base + SB_OUTPUT;
-		regs->regs[1] = d->base + SB_ARENA + SB_CODE +
-			(d->used == d->capacity ? 0 : d->used * SB_BLOCK_BYTES);
+		regs->regs[1] = d->base + destination(d) + SB_CODE;
 		regs->regs[2] = d->base + SB_RUNTIME;
 		regs->sp = d->base + SB_RUNTIME;
 		regs->pc = d->base + SB_RUNTIME + SB_COMPILE;

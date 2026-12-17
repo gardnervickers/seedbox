@@ -12,7 +12,7 @@
     mov w0, #(SB_STATS & 65535)
     movk w0, #(SB_STATS >> 16), lsl #16
     adr x1, \dest
-    mov x2, #64
+    mov x2, #SB_STATS_BYTES
     mov x8, #167
     svc #0
     cbnz x0, failed
@@ -150,9 +150,9 @@ digit: .ascii "?\n"
 .equ diagnostic_len, .-diagnostic
 .bss
 .balign 16
-first: .skip 64
-last: .skip 64
-child_state: .skip 64
+first: .skip SB_STATS_BYTES
+last: .skip SB_STATS_BYTES
+child_state: .skip SB_STATS_BYTES
 status: .skip 16
 .skip 16384
 stack_top:

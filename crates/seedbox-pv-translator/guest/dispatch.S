@@ -37,20 +37,24 @@ lookup:
     add x10, x16, #SB_INDEX
     add x10, x10, x9, lsl #2
     ldar w9, [x10]
+    mov w14, #SB_CHAIN
+probe:
     cbz w9, miss
     add x9, x16, x9
     ldp x10, x11, [x9]
     cmp x10, x17
-    b.ne miss
+    b.ne collision
+    ldrb w12, [x9, #SB_ALLOWANCE]
+    ldr w13, [x16, #SB_REMAINING]
+    cmp w12, w13
+    b.ne collision
     ldr x12, [x16, #SB_GENERATION]
     cmp x11, x12
     b.ne miss
-    ldp w11, w12, [x9, #SB_COUNT]
-    ldr w13, [x16, #SB_REMAINING]
-    cmp w12, w13
-    b.ne miss
     /* Never read past the last instruction or across a page boundary. */
-    add x12, x9, #SB_SOURCE
+    ldrb w11, [x9, #SB_COUNT]
+    ldrh w12, [x9, #SB_SOURCE]
+    add x12, x9, x12
     cmp w11, #2
     b.lo odd
 two:
@@ -78,6 +82,11 @@ hit:
     ldp x11, x12, [x16, #88]
     ldp x9, x10, [x16, #72]
     br x17
+collision:
+    subs w14, w14, #1
+    b.eq miss
+    ldr w9, [x9, #SB_NEXT]
+    b probe
 
 .org SB_PAY_GATE
 pay:

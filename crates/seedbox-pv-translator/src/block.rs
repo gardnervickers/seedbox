@@ -39,7 +39,10 @@ pub struct Block {
     pub source: [u32; WORDS],
     pub steps: [Step; EMITTED],
     pub results: [u8; 2],
-    pub padding: [u8; 30],
+    pub literals: u8,
+    literal_uses: [u8; 16],
+    pub published: u8,
+    pub padding: [u8; 12],
     pub code: [u32; 128],
 }
 
@@ -96,11 +99,23 @@ impl Emitter<'_> {
     }
 
     fn constant(&mut self, reg: u8, addr: u64, spill: u8) {
+        self.block.literal_uses[self.block.literals as usize] = self.block.emitted as u8;
+        self.block.literals += 1;
         self.pool -= 2;
         self.block.code[self.pool] = addr as u32;
         self.block.code[self.pool + 1] = (addr >> 32) as u32;
         let displacement = self.pool as u32 - self.block.emitted;
         self.emit(0x5800_0000 | displacement << 5 | u32::from(reg), spill);
+    }
+
+    // In scratch the literal pool grows downwards. Published entries
+    // omit the unused gap between the last instruction and the pool.
+    fn finish(&mut self) {
+        let start = self.block.emitted.next_multiple_of(2);
+        let gap = (self.pool as u32) - start;
+        for &site in &self.block.literal_uses[..self.block.literals as usize] {
+            self.block.code[site as usize] -= gap << 5;
+        }
     }
 
     fn gate(&mut self, offset: u64, spill: u8) -> Result<(), Error> {
@@ -235,7 +250,11 @@ impl Emitter<'_> {
     }
 
     fn split(&mut self) -> Result<(), Error> {
-        let left = self.block.allowance - self.block.count;
+        let left = if self.block.published != 0 {
+            0
+        } else {
+            self.block.allowance - self.block.count
+        };
         let next = self.block.pc + 4 * u64::from(self.block.count);
         self.emit(save(TARGET), 0);
         if left != 0 {
@@ -263,6 +282,9 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
     }
     block.count = 0;
     block.emitted = 0;
+    block.literals = 0;
+    block.published = 0;
+    block.results = [31; 2];
     let mut e = Emitter {
         block,
         address,
@@ -292,6 +314,9 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
             Op::CacheType => e.cache_type((w & 31) as u8),
             Op::Publish => {
                 e.copy(w, i.reads);
+                // Even an interruption during spill restoration must enter
+                // the next instruction with a fresh mapping check and debit.
+                e.block.published = 1;
                 break;
             }
             Op::ClearExclusive => e.copy(slot(false, 31, ANCHOR, exclusive::EPOCH), 0),
@@ -308,11 +333,14 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
             op => {
                 e.edge(op, w, pc + 4)?;
                 e.block.count += 1;
+                e.finish();
                 return Ok(());
             }
         }
     }
-    e.split()
+    e.split()?;
+    e.finish();
+    Ok(())
 }
 
 #[cfg(test)]

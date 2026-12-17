@@ -120,8 +120,9 @@ impl Emitter<'_> {
             self.block.code[index] |= (self.block.emitted - index as u32) << 5;
         }
         self.emit(0x5280_0026, SAVED); // fail: mov w6, #1
-                                       // Complete: once this word retires, recovery can use the saved
-                                       // status even when the application's X6 has been put back.
+
+        // Once this word retires, recovery can use the saved status even
+        // when the application's X6 has been put back.
         self.emit(slot(false, 6, ANCHOR, VALUE), CHECK_STORE);
     }
 }

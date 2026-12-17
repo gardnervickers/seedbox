@@ -13,9 +13,11 @@
 #define SB_INDEX        0x10000
 #define SB_ARENA        0x20000
 #define SB_BUCKETS      16384
-#define SB_MAX_BLOCKS   8192
+#define SB_MAX_BLOCKS   65536
+#define SB_CACHE_BYTES  0x800000
+#define SB_CHAIN        12
 #define SB_BLOCK_BYTES  1024
-#define SB_CODE         512
+#define SB_CODE         32
 #define SB_WORDS        64
 #define SB_EMITTED      96
 
@@ -39,9 +41,11 @@
 #define SB_HITS         280
 #define SB_OUTPUT       1024
 
-#define SB_SOURCE       32
-#define SB_COUNT        16
-#define SB_ALLOWANCE    20
+#define SB_NEXT         16
+#define SB_SOURCE       22
+#define SB_COUNT        24
+#define SB_ALLOWANCE    25
+#define SB_STATS_BYTES  112
 #define SB_PAY          0x520
 #define SB_MISS         0x521
 #define SB_PUBLISH      0x522
