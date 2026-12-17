@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Freestanding ARM64 kernel entry points. Compiled directly by rustc.
 //! Arguments and results use the integer C ABI. The only borrows are
-//! plain, private kernel state exclusively owned by the interrupted task.
+//! private task state, a pinned read-only page and the kernel register frame.
 //! The ordinary library uses the same policy module without these exports.
 #![no_std]
 pub mod policy;
-use policy::{Build, Entry, Layout, Patch, Recovery, Step, Task, EMITTED};
+use policy::arena::{self, Control, Page, Registers, Restored};
+use policy::{Build, Entry, Layout, Patch, Step, Task, EMITTED};
 
 #[repr(C)]
 pub struct Rows(pub [Step; EMITTED]);
@@ -23,24 +24,17 @@ pub extern "C" fn sb_branch(source: u32, site: u8, kind: u8, dest: u32, target: 
     policy::branch(source, site, kind, dest, target).unwrap_or_default()
 }
 
-// SAFETY: unique kernel symbol with value parameters as declared in dynamic.c.
+// SAFETY: Linux checks and pins the page, or passes NULL for a dispatcher
+// PC. The task is stopped. Its kernel-owned integer frame is exclusively
+// borrowed until return. The writable control page is copied by value.
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_recover_code(
-    b: Layout,
-    local: u32,
-    step: Step,
-    pc: u64,
-    target: u64,
-    credit: u32,
-    status: u64,
-) -> Recovery {
-    policy::recover(b, local, step, pc, target, credit, status)
-}
-
-// SAFETY: unique kernel symbol with value parameters as declared in dynamic.c.
-#[unsafe(no_mangle)]
-pub extern "C" fn sb_recover_dispatch(ip: u64, target: u64, pc: u64, remaining: u32) -> Recovery {
-    policy::dispatch(ip, target, pc, remaining)
+pub extern "C" fn sb_restore(
+    page: Option<&Page>,
+    off: u32,
+    saved: Control,
+    regs: &mut Registers,
+) -> Restored {
+    arena::restore(page, off, &saved, regs)
 }
 
 // SAFETY: unique kernel symbol. Linux supplies its initialized task state

@@ -71,9 +71,11 @@ On exhaustion the task clears its index before reusing the arena.
 
 The compiler, kernel and host tests share the same [Rust policy](../crates/seedbox-pv-translator/src/policy.rs).
 It validates each layout and its recovery rows, computes branch patches
-and selects the logical PC, credit and registers to restore. The kernel
-calls it with integer values, then updates its pinned pages and register
-frame. The guest build rejects unresolved symbols and instructions that
+and chooses how to resume after a task switch, signal or syscall. To
+recover a fault, Linux lends Rust one pinned read-only page and the
+integer register frame. Rust restores the registers using a private copy
+of the control values. It never follows pointers from the page.
+The guest build rejects unresolved symbols and instructions that
 would use live vector registers. Run `cargo test --locked -p seedbox-pv-translator`
 in the dev shell to exercise these decisions without building Linux.
 

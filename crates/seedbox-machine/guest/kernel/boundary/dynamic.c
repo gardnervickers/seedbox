@@ -19,8 +19,8 @@ struct sb_step {
 	u8 word, restore;
 };
 
-/* Integer ABI of the freestanding Rust policy. Only kernel-owned,
- * initialized task state may be borrowed. No user mapping crosses it. */
+/* Integer ABI of the freestanding Rust policy. The only borrowed page
+ * is read-only, pinned and immutable while this task is stopped. */
 struct sb_task {
 	u64 switches, fetched_generation, restart;
 	u32 ready, remaining, available;
@@ -56,21 +56,18 @@ struct sb_patch {
 	u32 offset, keep, bits;
 };
 
-struct sb_recovery {
+struct sb_restored {
 	u64 pc;
-	u32 restore;
-	u8 remaining, results, clear_epoch, literal_pc;
+	u32 credits;
+	u8 remaining, clear_epoch;
 };
 
 static_assert(sizeof(struct sb_build) == 20);
 static_assert(sizeof(struct sb_layout) == 12);
 static_assert(sizeof(struct sb_patch) == 12);
-static_assert(sizeof(struct sb_recovery) == 16);
+static_assert(sizeof(struct sb_restored) == 16);
 extern struct sb_layout sb_pack(struct sb_build, struct sb_rows);
 extern struct sb_patch sb_branch(u32, u8, u8, u32, struct sb_layout);
-extern struct sb_recovery sb_recover_code(struct sb_layout, u32, struct sb_step,
-					  u64, u64, u32, u64);
-extern struct sb_recovery sb_recover_dispatch(u64, u64, u64, u32);
 
 /* Full PC and user entry, read together by each indirect transfer. */
 struct sb_target {
@@ -123,9 +120,9 @@ struct sb_control {
 	u32 credits, remaining;
 	u64 resumes, ctr;
 	u64 address, shape, epoch, value[2];
-	u8 padding[SB_OUTPUT - 336];
-	struct sb_scratch output;
 };
+
+extern struct sb_restored sb_restore(const void *, u32, struct sb_control, u64 *);
 
 static_assert(PAGE_SIZE == 4096);
 static_assert(sizeof(struct sb_scratch) == SB_BLOCK_BYTES);
@@ -144,8 +141,9 @@ static_assert(offsetof(struct sb_control, resumes) == SB_RESUMES);
 static_assert(offsetof(struct sb_control, ctr) == 288);
 static_assert(offsetof(struct sb_control, epoch) == 312);
 static_assert(offsetof(struct sb_control, value) == 320);
-static_assert(offsetof(struct sb_control, output) == SB_OUTPUT);
-static_assert(sizeof(struct sb_control) <= PAGE_SIZE);
+static_assert(sizeof(struct sb_control) == 336);
+static_assert(sizeof(struct sb_control) <= SB_OUTPUT);
+static_assert(SB_OUTPUT + sizeof(struct sb_scratch) <= PAGE_SIZE);
 static_assert(SB_INDEX + SB_BUCKETS * sizeof(u32) == SB_TARGETS);
 static_assert(SB_TARGETS + SB_BUCKETS * sizeof(struct sb_target) == SB_ARENA);
 
@@ -490,9 +488,14 @@ static void link_branch(struct sb_dynamic *d, struct sb_scratch *out, u32 off,
 	*pending(d, edge.pc) = edge;
 }
 
+static struct sb_scratch *scratch(struct sb_dynamic *d)
+{
+	return page_address(d->control_page) + SB_OUTPUT;
+}
+
 static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 {
-	struct sb_scratch out = d->control->output;
+	struct sb_scratch out = *scratch(d);
 	struct sb_block *block;
 	unsigned int off, i, pool, words;
 	struct sb_layout layout;
@@ -576,7 +579,7 @@ static bool fixed_text(struct vm_area_struct *vma, unsigned long pc, unsigned in
  * and the bytes are independent: FOLL_FORCE by itself never grants exec. */
 static void miss(struct sb_dynamic *d, unsigned long pc)
 {
-	struct sb_scratch *out = &d->control->output;
+	struct sb_scratch *out = scratch(d);
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
 	unsigned int off, len, depth;
@@ -661,95 +664,49 @@ void sb_dynamic_transfer(void)
 	}
 }
 
-/* Apply the policy result to the interrupted register frame. The credit
- * is in W18 exactly when the application register needs restoration. */
-static void restore(struct sb_dynamic *d, struct pt_regs *regs, struct sb_recovery r,
-		    struct sb_block *block)
-{
-	struct sb_control *c = d->control;
-
-	c->credits = (r.restore & BIT(18)) ? (regs->regs[18] ?: 1) : c->saved_credit;
-	while (r.restore) {
-		unsigned int reg = __ffs(r.restore);
-
-		regs->regs[reg] = c->regs[reg];
-		r.restore &= r.restore - 1;
-	}
-	regs->pc = r.pc;
-	d->task.remaining = r.remaining;
-	if (r.literal_pc) {
-		unsigned int pool = ALIGN(block->layout.emitted + block->layout.guard, 2);
-
-		memcpy(&regs->pc, block->code + pool, sizeof(regs->pc));
-	}
-	if (r.clear_epoch)
-		c->epoch = 0;
-	if (r.results) {
-		pt_regs_write_reg(regs, block->layout.results[0], r.results == 3 ? 0 : c->value[0]);
-		if (r.results == 2)
-			pt_regs_write_reg(regs, block->layout.results[1], c->value[1]);
-	}
-}
-
 static void recover_credit(struct sb_control *c, struct pt_regs *regs)
 {
 	c->credits = regs->regs[18];
 	regs->regs[18] = c->regs[18];
 }
 
-static void recover_code(struct sb_dynamic *d, struct pt_regs *regs, unsigned long off)
-{
-	unsigned int pos = 0, local = offset_in_page(off);
-	struct sb_block *block;
-	struct sb_step step = {};
-	void *page;
-
-	if (off >= d->cursor)
-		goto invalid;
-	/* Publication pins the page. Walk just the packed headers on this
-	 * page. No allocation or second per-instruction index is needed. */
-	page = page_address(d->pages[(off - SB_INDEX) / PAGE_SIZE]);
-	for (;;) {
-		block = page + pos;
-		if (local < pos + SB_CODE || !block->layout.size)
-			goto invalid;
-		if (local < pos + block->layout.size)
-			break;
-		pos += block->layout.size;
-		if (pos > PAGE_SIZE - SB_BLOCK_BYTES)
-			goto invalid;
-	}
-	local = (local - pos - SB_CODE) / 4;
-	if (local >= block->layout.emitted + block->layout.guard)
-		goto invalid;
-	if (local < block->layout.emitted)
-		step = steps(block)[local];
-	restore(d, regs, sb_recover_code(block->layout, local, step, block->pc,
-		regs->regs[17], regs->regs[18], regs->regs[6]), block);
-	return;
-invalid:
-	regs->pc = 0;
-	d->task.remaining = 0;
-}
-
 void sb_dynamic_recover(struct pt_regs *regs)
 {
 	struct sb_dynamic *d = owner.dynamic;
+	struct sb_control *c = d->control;
 	unsigned long off = regs->pc - d->base;
+	const void *page = NULL;
+	struct sb_restored r;
 
 	if (d->mode == LOGICAL)
 		return;
 	if (d->mode == COMPILING) {
 		regs->user_regs = d->saved;
-	} else if (off >= SB_ARENA && off < d->length) {
-		recover_code(d, regs, off);
-	} else if (off >= SB_RUNTIME && off < SB_RUNTIME + SB_COMPILE) {
-		restore(d, regs, sb_recover_dispatch(off - SB_RUNTIME, regs->regs[17],
-			d->control->pc, d->control->remaining), NULL);
-	} else {
-		regs->pc = 0;
-		d->task.remaining = 0;
+		goto done;
 	}
+	if (off >= SB_ARENA && off < d->cursor) {
+		struct page *p = d->pages[(off - SB_INDEX) / PAGE_SIZE];
+
+		if (!p)
+			goto invalid;
+		page = page_address(p);
+		off = offset_in_page(off);
+	} else if (off >= SB_RUNTIME && off < SB_RUNTIME + SB_COMPILE) {
+		off -= SB_RUNTIME;
+	} else {
+		goto invalid;
+	}
+	r = sb_restore(page, off, *c, regs->regs);
+	regs->pc = r.pc;
+	d->task.remaining = r.remaining;
+	c->credits = r.credits;
+	if (r.clear_epoch)
+		c->epoch = 0;
+	goto done;
+invalid:
+	regs->pc = 0;
+	d->task.remaining = 0;
+done:
 	d->mode = LOGICAL;
 }
 

@@ -477,3 +477,5 @@ fn syscall_restart_and_explicit_same_pc_transfers_have_distinct_credit() {
         assert_eq!(task.remaining, 0);
     }
 }
+
+mod pages;
