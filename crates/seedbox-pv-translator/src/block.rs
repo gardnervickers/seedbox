@@ -13,7 +13,7 @@ use crate::policy::{
     RETURN_TRAP, SAVE_PAIR, SIDE_EXITS, SLOW, SYSCALL, TARGET, TRANSFER,
 };
 
-const REMAINING: u32 = 276;
+const REMAINING: u32 = core::mem::offset_of!(crate::policy::arena::Control, remaining) as u32;
 
 impl Block {
     /// Build a compiler window for a host caller. The guest supplies this
@@ -22,27 +22,13 @@ impl Block {
         if words.is_empty() || words.len() > WORDS {
             return Err(Error::InvalidWindow);
         }
-        let mut source = [0; WORDS];
-        source[..words.len()].copy_from_slice(words);
-        Ok(Self {
+        let mut block = Self {
             pc,
-            generation: 0,
             count: words.len() as u32,
-            allowance: WORDS as u32,
-            emitted: 0,
-            error: 0,
-            source,
-            steps: [Step::default(); EMITTED],
-            results: [0; 2],
-            literals: 0,
-            published: 0,
-            guard: 0,
-            links: [Exit::default(); LITERALS],
-            link_count: 0,
-            fixed: 0,
-            leaf: 0,
-            code: [0; 128],
-        })
+            ..Self::default()
+        };
+        block.source[..words.len()].copy_from_slice(words);
+        Ok(block)
     }
 }
 

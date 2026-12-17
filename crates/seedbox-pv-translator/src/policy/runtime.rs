@@ -3,7 +3,7 @@
 //! address of a kernel object or user-space reference survives a call.
 use super::{
     arena::{self, Control, Registers, Restored, PAGE},
-    cache::{Cache, Pages, Stats},
+    cache::{Cache, Fetch, Mapping, Pages, Stats},
     mapping::Config,
     Block, Task, COMPILER, SYSCALL, WORDS,
 };
@@ -21,37 +21,62 @@ pub struct Frame {
     pub pstate: u64,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Return {
     pub switches: u64,
     pub generation: u64,
     pub epoch: u64,
-    pub reservation: u64,
-    pub credits: u32,
-    pub revoked: u32,
+    pub revoked: bool,
+}
+
+/// Observed after a possibly faulting source read or a user compiler run.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Observation {
+    pub generation: u64,
+    pub switches: u64,
+}
+
+/// Only Linux can inspect VMAs, read executable memory or charge guest
+/// time. Writable EL0 storage crosses this interface by copy, never by
+/// reference. Recovery uses only the pinned pages and control snapshot.
+pub trait Guest: Pages {
+    fn control(&self) -> Control;
+    fn clear_epoch(&mut self);
+    fn mapping(&self, pc: u64) -> Mapping;
+    fn read(&mut self, pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
+    fn observe(&self) -> Observation;
+    fn stage(&mut self, block: &Block);
+    fn compiled(&self) -> Block;
+    fn charge(&mut self, frame: &mut Frame);
+}
+
+/// Linux translates fault dispositions to signals or a terminal diagnostic.
+#[repr(u32)]
+#[derive(Default, Debug, PartialEq, Eq)]
+pub enum Reason {
+    #[default]
+    Handled,
+    Application,
+    Unaligned,
+    Unmapped,
+    Denied,
+    Truncated,
+    InvalidFetch,
+    Unsupported,
+    InvalidBlock,
 }
 
 #[repr(C)]
 #[derive(Default, Debug, PartialEq, Eq)]
-pub struct Activation {
-    pub epoch: u64,
-    pub remaining: u32,
-    pub dispatch: u32,
-}
-
-#[repr(C)]
-#[derive(Default, Debug, PartialEq, Eq)]
-pub struct Failure {
+pub struct Outcome {
     pub pc: u64,
     pub word: u32,
-    pub reason: u32,
+    pub reason: Reason,
 }
 
-#[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Trap {
-    Application,
+pub(super) enum Trap {
     Miss,
     Publish,
     Pay,
@@ -64,10 +89,13 @@ pub enum Trap {
 #[derive(Default)]
 pub struct Runtime {
     pub task: Task,
+    // W18 owns the credit during translated execution. Linux and the
+    // compiler leave its recovered value in private task storage.
+    credits: u32,
+    period: u32,
+    mode: u32,
     pub cache: Cache,
     saved: Frame,
-    mode: u32,
-    period: u32,
 }
 
 const LOGICAL: u32 = 0;
@@ -77,44 +105,56 @@ const _: () = {
     assert!(core::mem::align_of::<Runtime>() <= 8);
     assert!(core::mem::size_of::<Frame>() == 272);
     assert!(core::mem::offset_of!(Frame, pc) == 256);
-    assert!(core::mem::size_of::<Return>() == 40);
-    assert!(core::mem::size_of::<Activation>() == 16);
-    assert!(core::mem::size_of::<Failure>() == 16);
+    assert!(core::mem::size_of::<Observation>() == 16);
+    assert!(core::mem::size_of::<Outcome>() == 16);
 };
 
+// The dispatcher borrows X16–X18. Pass their values as scalars across a
+// call boundary so LLVM cannot fold the transfer into a SIMD copy. Linux
+// still owns the interrupted task's vector registers at this point.
+#[inline(never)]
+fn write_borrowed(regs: &mut Registers, x16: u64, x17: u64, x18: u64) {
+    regs[16] = x16;
+    regs[17] = x17;
+    regs[18] = x18;
+}
+
 impl Runtime {
-    pub fn init(&mut self, base: u64, config: Config) {
+    pub fn init(&mut self, base: u64, config: Config, ctr: u64, control: &mut Control) {
         self.cache.init(base, config.length, config.capacity);
         self.period = config.period;
+        self.credits = config.period;
+        // Require explicit instruction-cache publication even on a CPU
+        // that advertises automatic instruction coherence (CTR_EL0.DIC).
+        control.ctr = ctr & !(1 << 29);
     }
 
-    pub fn snapshot(&mut self, pages: u32, credits: u32, resumes: u64) -> &Stats {
-        self.cache.snapshot(pages, self.period, credits, resumes)
+    pub fn snapshot(&mut self, pages: u32, resumes: u64) -> &Stats {
+        self.cache
+            .snapshot(pages, self.period, self.credits, resumes)
     }
 
     pub fn resume(
         &mut self,
         pages: &mut impl Pages,
         frame: &mut Frame,
+        control: &mut Control,
         info: Return,
-    ) -> Activation {
+    ) {
         let entry = self.task.resume(
             frame.pc,
-            info.reservation,
+            control.epoch,
             info.epoch,
             info.switches,
             info.generation,
-            info.revoked != 0,
+            info.revoked,
         );
         if entry.reset != 0 {
             self.cache.reset(pages);
         }
         let base = self.cache.base;
-        let output = Activation {
-            epoch: entry.epoch,
-            remaining: self.task.remaining,
-            dispatch: u32::from(entry.offset != COMPILER),
-        };
+        control.generation = info.generation;
+        control.epoch = entry.epoch;
         if entry.offset == COMPILER {
             self.saved = *frame;
             self.mode = COMPILING;
@@ -123,18 +163,25 @@ impl Runtime {
             frame.regs[2] = base + RUNTIME;
             frame.sp = base + RUNTIME;
         } else {
+            control.pc = frame.pc;
+            control.remaining = self.task.remaining;
+            write_borrowed(
+                &mut control.regs,
+                frame.regs[16],
+                frame.regs[17],
+                frame.regs[18],
+            );
             frame.regs[16] = base;
             frame.regs[17] = frame.pc;
-            frame.regs[18] = info.credits.into();
+            frame.regs[18] = self.credits.into();
             self.mode = DISPATCH;
         }
         frame.pc = base + u64::from(entry.offset);
-        output
     }
 
     // Don't copy control data at ordinary syscall exits or after the
     // compiler. A compiler interruption restores its entire input frame.
-    pub fn interrupted(&mut self, frame: &mut Frame) -> bool {
+    pub(super) fn interrupted(&mut self, frame: &mut Frame) -> bool {
         if self.mode == COMPILING {
             *frame = self.saved;
             self.mode = LOGICAL;
@@ -161,27 +208,122 @@ impl Runtime {
         }
         .unwrap_or_default();
         frame.pc = r.pc;
+        self.credits = r.credits;
         self.task.remaining = u32::from(r.remaining);
         self.mode = LOGICAL;
         r
     }
 
-    pub fn syscall(&mut self, frame: &mut Frame, x16: u64, x17: u64, x18: u64) -> Option<u32> {
-        if self.mode != DISPATCH || frame.pc != self.cache.base + RUNTIME + SYSCALL + 4 {
-            return None;
+    pub fn syscall(&mut self, frame: &mut Frame, control: &Control) -> bool {
+        let credits = frame.regs[18] as u32;
+        if self.mode != DISPATCH
+            || frame.pc != self.cache.base + RUNTIME + SYSCALL + 4
+            || credits == 0
+        {
+            return false;
         }
-        let credit = frame.regs[18] as u32;
+        self.credits = credits;
         frame.pc = frame.regs[17];
-        frame.regs[16] = x16;
-        frame.regs[17] = x17;
-        frame.regs[18] = x18;
+        write_borrowed(
+            &mut frame.regs,
+            control.regs[16],
+            control.regs[17],
+            control.regs[18],
+        );
         self.mode = LOGICAL;
         self.task.remaining = 0;
         self.task.restart = frame.pc.wrapping_sub(4);
-        Some(credit)
+        true
     }
 
-    pub fn trap(&mut self, pages: &mut impl Pages, frame: &Frame, immediate: u32) -> Trap {
+    pub fn transfer(&mut self, guest: &mut impl Guest) {
+        guest.clear_epoch();
+        self.task.transfer();
+    }
+
+    pub fn interrupt(&mut self, guest: &mut impl Guest, frame: &mut Frame) {
+        if self.interrupted(frame) {
+            let saved = guest.control();
+            if self.recover(guest, frame, &saved).clear_epoch != 0 {
+                guest.clear_epoch();
+            }
+        }
+    }
+
+    /// Capture the compiler status before restoring its application frame.
+    /// A real application BRK stays on Linux's normal exception path.
+    pub fn breakpoint(
+        &mut self,
+        guest: &mut impl Guest,
+        frame: &mut Frame,
+        immediate: u32,
+    ) -> Outcome {
+        let Some(trap) = self.trap(guest, frame, immediate) else {
+            return Outcome {
+                reason: Reason::Application,
+                ..Outcome::default()
+            };
+        };
+        let error = frame.regs[0] as u32;
+        self.interrupt(guest, frame);
+        match trap {
+            Trap::Miss => return self.miss(guest, frame.pc),
+            Trap::Publish => {
+                let block = guest.compiled();
+                let now = guest.observe();
+                return self.publish(guest, frame.pc, error, &block, now.generation, now.switches);
+            }
+            Trap::Pay => {
+                guest.charge(frame);
+                self.paid();
+            }
+            Trap::Linked => {}
+        }
+        Outcome::default()
+    }
+
+    fn miss(&mut self, guest: &mut impl Guest, pc: u64) -> Outcome {
+        let mut block = Block::default();
+        let mut fetch = self
+            .cache
+            .fetch(&mut self.task, &mut block, pc, guest.mapping(pc));
+        if fetch == Fetch::Read {
+            let copied = guest.read(pc, &mut block.source, block.count);
+            let now = guest.observe();
+            fetch = self.cache.fetched(
+                guest,
+                &mut self.task,
+                &block,
+                copied,
+                now.generation,
+                now.switches,
+            );
+        }
+        let reason = match fetch {
+            Fetch::Compile => {
+                guest.stage(&block);
+                return Outcome::default();
+            }
+            Fetch::Hit | Fetch::Retry => return Outcome::default(),
+            Fetch::Unaligned => Reason::Unaligned,
+            Fetch::Unmapped => Reason::Unmapped,
+            Fetch::Denied => Reason::Denied,
+            Fetch::Truncated => Reason::Truncated,
+            Fetch::Read | Fetch::Invalid => Reason::InvalidFetch,
+        };
+        Outcome {
+            pc,
+            word: fetch as u32,
+            reason,
+        }
+    }
+
+    pub(super) fn trap(
+        &mut self,
+        pages: &mut impl Pages,
+        frame: &Frame,
+        immediate: u32,
+    ) -> Option<Trap> {
         let off = frame.pc.wrapping_sub(self.cache.base);
         let ip = off.wrapping_sub(RUNTIME);
         let trap = match (self.mode, ip, immediate) {
@@ -198,19 +340,19 @@ impl Runtime {
             {
                 Trap::Linked
             }
-            _ => return Trap::Application,
+            _ => return None,
         };
         self.task.private_return = 1;
-        trap
+        Some(trap)
     }
 
-    pub fn paid(&mut self) -> u32 {
+    pub(super) fn paid(&mut self) {
         self.task.remaining = WORDS as u32;
         self.cache.stats.charges += 1;
-        self.period
+        self.credits = self.period;
     }
 
-    pub fn publish(
+    pub(super) fn publish(
         &mut self,
         pages: &mut impl Pages,
         pc: u64,
@@ -218,22 +360,22 @@ impl Runtime {
         b: &Block,
         generation: u64,
         switches: u64,
-    ) -> Failure {
+    ) -> Outcome {
         if self.task.switches != switches || self.task.fetched_generation != generation {
             self.cache.stats.abandoned += 1;
         } else if error != 0 {
-            return Failure {
+            return Outcome {
                 pc: pc.wrapping_add(4 * u64::from(b.count.min(WORDS as u32))),
                 word: b.error,
-                reason: 1,
+                reason: Reason::Unsupported,
             };
         } else if self.cache.publish(pages, &mut self.task, pc, b).is_none() {
-            return Failure {
+            return Outcome {
                 pc,
                 word: b.count,
-                reason: 2,
+                reason: Reason::InvalidBlock,
             };
         }
-        Failure::default()
+        Outcome::default()
     }
 }

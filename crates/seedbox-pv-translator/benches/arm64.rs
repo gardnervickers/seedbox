@@ -95,7 +95,8 @@ fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
     let base = CACHE - u64::from(ARENA + CODE);
     let mut pages = Memory(vec![[0; PAGE]; config.length as usize / PAGE]);
     let mut rt = Runtime::default();
-    rt.init(base, config);
+    let mut initial = Control::default();
+    rt.init(base, config, 0, &mut initial);
     rt.task.remaining = b.allowance;
     rt.task.available = b.count as u8;
     rt.task.readable = 1;
@@ -152,18 +153,25 @@ fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
                 pc: PC,
                 ..Frame::default()
             };
-            let mut info = Return {
+            let info = Return {
                 generation: b.generation,
-                credits: 97,
                 ..Return::default()
             };
-            rt.resume(&mut pages, &mut frame, info);
+            frame.regs[16..19].copy_from_slice(&[16, 17, 18]);
+            let control = &mut initial;
+            rt.resume(&mut pages, &mut frame, control, info);
             let mut round_trip = || {
                 frame.pc = RUNTIME + SYSCALL + 4;
                 frame.regs[17] = PC + 4;
-                info.credits = rt.syscall(black_box(&mut frame), 16, 17, 18)?;
-                let entry = rt.resume(&mut pages, black_box(&mut frame), black_box(info));
-                Some((frame.pc, frame.regs[17], frame.regs[18], entry.remaining))
+                rt.syscall(black_box(&mut frame), black_box(control))
+                    .then_some(())?;
+                rt.resume(
+                    &mut pages,
+                    black_box(&mut frame),
+                    black_box(control),
+                    black_box(info),
+                );
+                Some((frame.pc, frame.regs[17], frame.regs[18], control.remaining))
             };
             if round_trip() != Some((RUNTIME + ENTER, PC + 4, 97, 0)) {
                 return Err("bad syscall return".into());

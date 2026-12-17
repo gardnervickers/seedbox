@@ -26,8 +26,7 @@
 
 #define SB_PC           256
 #define SB_GENERATION   264
-#define SB_CREDITS      272
-#define SB_REMAINING    276
+#define SB_REMAINING    272
 #define SB_RESUMES      280
 #define SB_OUTPUT       1024
 

@@ -83,13 +83,20 @@ without faulting again. The application has no writable code alias.
 On exhaustion the task clears its index before reusing the arena.
 
 The compiler, kernel and host tests share the same [Rust policy](../crates/seedbox-pv-translator/src/policy.rs).
+The [runtime](../crates/seedbox-pv-translator/src/policy/runtime.rs) restores
+the application frame before requesting a charge, a source read or a
+publication. W18 holds the credit during execution. Rust saves it in
+private task state across interrupts, compiler calls and system calls.
+Linux copies writable control data and compiler output into private
+storage before Rust uses them.
+
 Linux supplies mapping attributes and reads the requested words. Rust
-chooses the fetch span, reuses matching versions, packs new slots, resolves
-links and handles traps and register transitions. Its [page interface](../crates/seedbox-pv-translator/src/policy/cache.rs)
+chooses the fetch span, rechecks the mapping generation and task switch
+count, reuses matching versions, packs new slots and resolves links.
+The [page interface](../crates/seedbox-pv-translator/src/policy/cache.rs)
 lets Linux pin storage, synchronize instructions and publish the index
 head with release ordering. Fault recovery can only borrow an already
-pinned page. Rust restores the register frame from a private copy of the
-control values and never follows pointers from the page.
+pinned page and never follows pointers from the control page.
 
 The guest build checks for vector instructions and allows only scalar
 `memcpy` and `memset` dependencies in the kernel object. Run

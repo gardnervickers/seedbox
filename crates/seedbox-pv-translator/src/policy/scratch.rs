@@ -3,6 +3,7 @@
 use super::{Build, Exit, Step, EMITTED, LITERALS, WORDS};
 
 #[repr(C)]
+#[derive(Clone)]
 pub struct Block {
     pub pc: u64,
     pub generation: u64,
@@ -32,6 +33,30 @@ const _: () = {
     assert!(core::mem::offset_of!(Block, steps) == 288);
     assert!(core::mem::offset_of!(Block, code) == 552);
 };
+
+impl Default for Block {
+    fn default() -> Self {
+        Self {
+            pc: 0,
+            generation: 0,
+            count: 0,
+            allowance: WORDS as u32,
+            emitted: 0,
+            error: 0,
+            source: [0; WORDS],
+            steps: [Step::default(); EMITTED],
+            results: [0; 2],
+            literals: 0,
+            published: 0,
+            guard: 0,
+            links: [Exit::default(); LITERALS],
+            link_count: 0,
+            fixed: 0,
+            leaf: 0,
+            code: [0; 128],
+        }
+    }
+}
 
 impl From<&Block> for Build {
     fn from(b: &Block) -> Self {

@@ -7,7 +7,7 @@ use crate::{
     policy::{
         arena::Control,
         mapping::configure,
-        runtime::{Failure, Frame, Return, Runtime, Trap},
+        runtime::{Frame, Guest, Observation, Outcome, Reason, Return, Runtime, Trap},
         COMPILER, ENTER, RESUME, SYSCALL,
     },
 };
@@ -26,13 +26,59 @@ enum Event {
     Clear,
 }
 
-// Only storage and the three Linux operations are substituted. Fetch,
+// Only storage and Linux operations are substituted. Fetch,
 // compilation, packing, linking and recovery all run the production code.
 #[derive(Default)]
 struct Host {
     pages: BTreeMap<u32, Box<Page>>,
     events: Vec<Event>,
     length: u32,
+    control: Control,
+    mapping: Mapping,
+    now: Observation,
+    source: Vec<u32>,
+    reads: Vec<(u64, u32)>,
+    scratch: Option<Block>,
+    charges: Vec<Frame>,
+}
+
+impl Guest for Host {
+    fn control(&self) -> Control {
+        self.control
+    }
+    fn clear_epoch(&mut self) {
+        self.control.epoch = 0;
+    }
+    fn mapping(&self, _: u64) -> Mapping {
+        self.mapping
+    }
+    fn observe(&self) -> Observation {
+        self.now
+    }
+    fn read(&mut self, pc: u64, dst: &mut [u32; WORDS], count: u32) -> i32 {
+        self.reads.push((pc, count));
+        let n = (count as usize).min(self.source.len());
+        dst[..n].copy_from_slice(&self.source[..n]);
+        4 * n as i32
+    }
+    fn stage(&mut self, b: &Block) {
+        self.scratch = Some(b.clone());
+    }
+    fn compiled(&self) -> Block {
+        self.scratch.clone().unwrap()
+    }
+    fn charge(&mut self, frame: &mut Frame) {
+        self.charges.push(*frame);
+    }
+}
+
+impl Host {
+    fn resume(&mut self, rt: &mut Runtime, regs: &mut Frame, e: Return) -> Control {
+        let mut control = self.control;
+        rt.resume(self, regs, &mut control, e);
+        self.control = control;
+        control
+    }
 }
 
 impl Pages for Host {
@@ -68,11 +114,13 @@ impl Pages for Host {
 fn system(capacity: u64) -> (Runtime, Host) {
     let cfg = configure(PERIOD.into(), 4096, capacity).unwrap();
     let mut state = Runtime::default();
-    state.init(BASE, cfg);
+    let mut control = Control::default();
+    state.init(BASE, cfg, u64::MAX, &mut control);
     (
         state,
         Host {
             length: cfg.length,
+            control,
             ..Host::default()
         },
     )
@@ -95,7 +143,6 @@ fn text(generation: u64) -> Mapping {
 fn entry(generation: u64) -> Return {
     Return {
         generation,
-        credits: PERIOD,
         ..Return::default()
     }
 }
@@ -122,13 +169,26 @@ fn fetch(rt: &mut Runtime, h: &mut Host, pc: u64, words: &[u32], m: Mapping) -> 
 // Exercise a whole private compiler round trip. The kernel owns neither
 // the initial application SP nor any values the compiler leaves behind.
 fn compile(rt: &mut Runtime, h: &mut Host, pc: u64, words: &[u32], m: Mapping) -> (u32, Block) {
+    compile_with_credit(rt, h, pc, words, m, PERIOD)
+}
+
+fn compile_with_credit(
+    rt: &mut Runtime,
+    h: &mut Host,
+    pc: u64,
+    words: &[u32],
+    m: Mapping,
+    credit: u32,
+) -> (u32, Block) {
     let (mut b, f) = fetch(rt, h, pc, words, m);
     assert_eq!(f, Fetch::Compile);
     let before = frame(pc);
     let mut regs = before;
     let event = entry(m.generation);
-    let a = rt.resume(h, &mut regs, event);
-    assert_eq!(a.dispatch, 0);
+    let before_control = h.control;
+    let a = h.resume(rt, &mut regs, event);
+    assert_eq!(a.regs, before_control.regs);
+    assert_eq!(a.generation, m.generation);
     assert_eq!(regs.pc, BASE + u64::from(COMPILER));
     assert_eq!(
         (regs.regs[0], regs.regs[2], regs.sp),
@@ -140,18 +200,18 @@ fn compile(rt: &mut Runtime, h: &mut Host, pc: u64, words: &[u32], m: Mapping) -
     regs = frame(IMAGE + 0x150);
     regs.regs.fill(9);
     regs.sp = IMAGE - 100;
-    assert_eq!(rt.trap(h, &regs, 0x522), Trap::Publish);
-    assert!(!rt.interrupted(&mut regs));
+    regs.regs[0] = 0;
+    h.scratch = Some(b.clone());
+    h.now.generation = m.generation;
+    assert_eq!(rt.breakpoint(h, &mut regs, 0x522), Outcome::default());
     assert_eq!(regs, before);
-    assert_eq!(
-        rt.publish(h, pc, 0, &b, m.generation, 0),
-        Failure::default()
-    );
     assert_eq!(rt.task.ready, dest);
-    let a = rt.resume(h, &mut regs, event);
-    assert_eq!(a.dispatch, 1);
+    let a = h.resume(rt, &mut regs, event);
+    assert_eq!(a.pc, before.pc);
+    assert_eq!(a.regs[16..19], before.regs[16..19]);
+    assert_eq!(a.remaining, b.allowance);
     assert_eq!(regs.pc, BASE + u64::from(dest + CODE));
-    assert_eq!(regs.regs[16..19], [BASE, pc, PERIOD.into()]);
+    assert_eq!(regs.regs[16..19], [BASE, pc, credit.into()]);
     assert_eq!((regs.pstate, regs.sp), (before.pstate, before.sp));
     (dest, b)
 }
@@ -228,51 +288,177 @@ fn miss_payment_signal_and_syscall_paths_only_change_their_own_frame() {
         remaining: 64,
         ..Control::default()
     };
-    let mut e = entry(1);
-    assert_eq!(rt.resume(&mut h, &mut regs, e).dispatch, 1);
+    let e = entry(1);
+    assert_eq!(h.resume(&mut rt, &mut regs, e).remaining, 0);
     assert_eq!(regs.pc, IMAGE + ENTER);
     let mut original = regs;
-    assert!(rt.syscall(&mut regs, 1, 2, 3).is_none());
+    assert!(!rt.syscall(&mut regs, &c));
     assert_eq!(regs, original);
-    assert_eq!(rt.trap(&mut h, &regs, 0x521), Trap::Application);
+    assert_eq!(rt.trap(&mut h, &regs, 0x521), None);
     regs.pc = IMAGE + 0x144;
     regs.regs[9..15].fill(0);
-    assert_eq!(rt.trap(&mut h, &regs, 0x521), Trap::Miss);
+    assert_eq!(rt.trap(&mut h, &regs, 0x521), Some(Trap::Miss));
     assert!(rt.interrupted(&mut regs));
     rt.recover(&h, &mut regs, &c);
     assert_eq!(regs, frame(PC));
     let (base, b) = compile(&mut rt, &mut h, PC, &[0xd400_0001], text(1));
     regs = frame(BASE + u64::from(base + CODE + (b.emitted - 1) * 4));
     regs.regs[18] = 1;
-    assert_eq!(rt.trap(&mut h, &regs, 0x524), Trap::Application);
+    assert_eq!(rt.trap(&mut h, &regs, 0x524), None);
     regs.regs[18] = 0;
-    assert_eq!(rt.trap(&mut h, &regs, 0x524), Trap::Pay);
+    assert_eq!(rt.trap(&mut h, &regs, 0x524), Some(Trap::Pay));
     assert!(rt.interrupted(&mut regs));
     let r = rt.recover(&h, &mut regs, &c);
     assert_eq!((regs.pc, r.remaining, r.credits), (PC, 0, 1));
-    e.credits = rt.paid();
-    assert_eq!(e.credits, PERIOD);
-    assert_eq!(rt.resume(&mut h, &mut regs, e).remaining, 64);
-    assert_eq!(regs.pc, IMAGE + RESUME);
+    rt.paid();
+    assert_eq!(h.resume(&mut rt, &mut regs, e).remaining, 64);
+    assert_eq!((regs.pc, regs.regs[18]), (IMAGE + RESUME, PERIOD.into()));
     regs.pc = IMAGE + SYSCALL + 4;
     regs.regs[17] = PC + 4;
-    assert_eq!(
-        rt.syscall(&mut regs, c.regs[16], c.regs[17], c.regs[18]),
-        Some(PERIOD)
-    );
+    assert!(rt.syscall(&mut regs, &c));
     assert_eq!(regs, frame(PC + 4));
     assert!(!rt.interrupted(&mut regs));
     regs.pc = PC;
-    assert_eq!(rt.resume(&mut h, &mut regs, e).remaining, 1);
+    assert_eq!(h.resume(&mut rt, &mut regs, e).remaining, 1);
     c.remaining = 1;
     assert!(rt.interrupted(&mut regs));
     rt.recover(&h, &mut regs, &c);
     assert_eq!(regs.pc, PC);
     rt.task.transfer();
     original = regs;
-    rt.resume(&mut h, &mut regs, e);
+    h.resume(&mut rt, &mut regs, e);
     assert_eq!((regs.pc, regs.regs[17]), (IMAGE + ENTER, original.pc));
     assert_eq!(rt.cache.stats.charges, 1);
+}
+
+// Model the dispatcher's exact live register set at its two BRK sites.
+fn dispatch_gate(h: &mut Host, regs: &mut Frame, offset: u64, credit: u64) {
+    h.control.pc = regs.regs[17];
+    h.control.regs[9..15].copy_from_slice(&regs.regs[9..15]);
+    regs.regs[9..15].fill(0);
+    regs.regs[18] = credit;
+    regs.pc = IMAGE + offset;
+}
+
+#[test]
+fn payment_miss_and_compiler_round_trip_charge_the_application_once() {
+    let (mut rt, mut h) = system(32);
+    assert_eq!(h.control.ctr, !(1 << 29));
+    let pc = PC + 4092;
+    let original = frame(pc);
+    let mut regs = original;
+    h.resume(&mut rt, &mut regs, entry(1));
+    let untouched = regs;
+    assert_eq!(
+        rt.breakpoint(&mut h, &mut regs, 0x520).reason,
+        Reason::Application
+    );
+    assert_eq!(regs, untouched);
+    dispatch_gate(&mut h, &mut regs, 0x140, 1);
+    assert_eq!(rt.breakpoint(&mut h, &mut regs, 0x520), Outcome::default());
+    rt.interrupt(&mut h, &mut regs);
+    assert_eq!(regs, original);
+    assert_eq!(h.charges, [original]);
+
+    let c = h.resume(&mut rt, &mut regs, entry(1));
+    assert_eq!((regs.pc, c.remaining), (IMAGE + RESUME, 64));
+    assert_eq!(regs.regs[18], u64::from(PERIOD));
+    h.mapping = text(1);
+    h.now.generation = 1;
+    h.source.push(RET);
+    dispatch_gate(&mut h, &mut regs, 0x144, PERIOD.into());
+    assert_eq!(rt.breakpoint(&mut h, &mut regs, 0x521), Outcome::default());
+    assert_eq!(regs, original);
+    assert_eq!(h.reads, [(pc, 1)]);
+    h.resume(&mut rt, &mut regs, entry(1));
+    assert_eq!(regs.pc, BASE + u64::from(COMPILER));
+    let b = h.scratch.as_mut().unwrap();
+    assert_eq!((b.pc, b.count, b.source[0], b.allowance), (pc, 1, RET, 64));
+    translate(b, regs.regs[1], regs.regs[2]).unwrap();
+    regs.pc = IMAGE + 0x150;
+    regs.regs[0] = 0;
+    assert_eq!(rt.breakpoint(&mut h, &mut regs, 0x522), Outcome::default());
+    assert_eq!(regs, original);
+    let dest = rt.task.ready;
+    assert_ne!(dest, 0);
+    h.resume(&mut rt, &mut regs, entry(1));
+    assert_eq!(regs.pc, BASE + u64::from(dest + CODE));
+    assert_eq!(regs.regs[18], u64::from(PERIOD));
+    assert_eq!(h.charges, [original]);
+    assert_eq!(rt.cache.stats.charges, 1);
+}
+
+#[test]
+fn miss_faults_and_interrupted_reads_never_stage_code_or_recharge() {
+    let pc = PC + 4092;
+    let m = text(1);
+    for (pc, mapping, generation, switches, reason, reads) in [
+        (pc + 2, m, 1, 0, Reason::Unaligned, 0),
+        (pc, Mapping::default(), 1, 0, Reason::Unmapped, 0),
+        (pc, Mapping { executable: 0, ..m }, 1, 0, Reason::Denied, 0),
+        (pc, m, 1, 0, Reason::Truncated, 1),
+        (pc, m, 2, 0, Reason::Handled, 1),
+        (pc, m, 1, 1, Reason::Handled, 1),
+    ] {
+        let (mut rt, mut h) = system(32);
+        h.mapping = mapping;
+        h.now = Observation {
+            generation,
+            switches,
+        };
+        let mut regs = frame(pc);
+        rt.task.remaining = 7;
+        h.resume(&mut rt, &mut regs, entry(1));
+        dispatch_gate(&mut h, &mut regs, 0x144, 3);
+        let result = rt.breakpoint(&mut h, &mut regs, 0x521);
+        assert_eq!(result.reason, reason);
+        assert_eq!(result.pc, if reason == Reason::Handled { 0 } else { pc });
+        assert_eq!(regs, frame(pc));
+        assert_eq!(h.reads.len(), reads);
+        assert!(h.scratch.is_none() && h.pages.is_empty() && h.charges.is_empty());
+        assert_eq!((rt.task.compile, rt.task.ready), (0, 0));
+        let c = h.resume(
+            &mut rt,
+            &mut regs,
+            Return {
+                switches,
+                ..entry(generation)
+            },
+        );
+        assert_eq!(
+            (regs.pc, regs.regs[18], c.remaining),
+            (IMAGE + RESUME, 3, 7)
+        );
+    }
+}
+
+#[test]
+fn syscall_preserves_partial_credit_through_restart_and_redirection() {
+    for (pc, transfer, left) in [(PC + 4, false, 0), (PC, false, 1), (PC, true, 0)] {
+        let (mut rt, mut h) = system(1);
+        let mut regs = frame(PC);
+        h.resume(&mut rt, &mut regs, entry(1));
+        assert_eq!(regs.regs[18], u64::from(PERIOD));
+        regs.pc = IMAGE + SYSCALL + 4;
+        regs.regs[17] = PC + 4;
+        regs.regs[18] = 0;
+        let invalid = regs;
+        assert!(!rt.syscall(&mut regs, &h.control));
+        assert_eq!(regs, invalid);
+        regs.regs[18] = 3;
+        assert!(rt.syscall(&mut regs, &h.control));
+        assert_eq!(regs, frame(PC + 4));
+        assert_eq!(rt.snapshot(0, 0).hits, u64::from(PERIOD - 3));
+        if transfer {
+            h.control.epoch = 19;
+            rt.transfer(&mut h);
+            assert_eq!(h.control.epoch, 0);
+        }
+        regs.pc = pc;
+        let a = h.resume(&mut rt, &mut regs, entry(2));
+        assert_eq!((regs.regs[17], regs.regs[18], a.remaining), (pc, 3, left));
+        assert_eq!(regs.pc, IMAGE + if left == 0 { ENTER } else { RESUME });
+    }
 }
 
 #[test]
@@ -345,25 +531,28 @@ fn a_stale_compile_cannot_publish_or_report_a_spurious_unsupported_instruction()
         let (mut rt, mut h) = system(32);
         let (mut b, _) = fetch(&mut rt, &mut h, PC, &[RET], text(7));
         let mut regs = frame(PC);
-        rt.resume(&mut h, &mut regs, entry(7));
+        h.resume(&mut rt, &mut regs, entry(7));
         assert!(!rt.interrupted(&mut regs));
         assert_eq!(regs, frame(PC));
         b.error = 0xff00_0001;
         b.count = 2;
         assert_eq!(
             rt.publish(&mut h, PC, 1, &b, generation, switches),
-            Failure::default()
+            Outcome::default()
         );
         assert_eq!(rt.cache.stats.abandoned, 1);
         assert_eq!(
             rt.publish(&mut h, PC, 1, &b, 7, 0),
-            Failure {
+            Outcome {
                 pc: PC + 8,
                 word: b.error,
-                reason: 1
+                reason: Reason::Unsupported
             }
         );
-        assert_eq!(rt.publish(&mut h, PC, 0, &b, 7, 0).reason, 2);
+        assert_eq!(
+            rt.publish(&mut h, PC, 0, &b, 7, 0).reason,
+            Reason::InvalidBlock
+        );
         assert!(h.events.is_empty());
         assert_eq!(rt.cache.destination(), ARENA);
         assert_eq!(rt.task.ready, 0);
@@ -392,12 +581,12 @@ fn capacity_reset_erases_pending_links_and_restarts_publication_at_the_first_slo
     );
     assert_eq!(rt.cache.stats.resets, 1);
     let mut info = entry(2);
-    info.revoked = 1;
+    info.revoked = true;
     let mut regs = frame(PC);
-    rt.resume(&mut h, &mut regs, info);
+    h.resume(&mut rt, &mut regs, info);
     assert_eq!(read32(&mut h, bucket(PC + 64)), Some(0));
     assert_eq!(rt.cache.stats.resets, 2);
-    rt.resume(&mut h, &mut regs, info);
+    h.resume(&mut rt, &mut regs, info);
     assert_eq!(rt.cache.stats.resets, 2);
 }
 
@@ -411,7 +600,8 @@ fn variable_slots_pack_up_to_the_last_safe_page_offset_and_recover_from_pinned_b
         let mut words = [0x9100_0400; 64];
         let count = 1 + (i as usize * 11) % 64;
         words[count - 1] = RET;
-        let (off, b) = compile(&mut rt, &mut h, pc, &words[..count], text(1));
+        let expected = if i == 0 { PERIOD } else { 7 };
+        let (off, b) = compile_with_credit(&mut rt, &mut h, pc, &words[..count], text(1), expected);
         assert!(off as usize % PAGE <= PAGE - SLOT);
         assert!(off > prev);
         if prev != 0 && off % 4096 == 0 {
@@ -484,7 +674,10 @@ fn invalid_output_cannot_reset_the_arena_or_publish_a_deferred_patch() {
             _ => b.steps[0].word = 100,
         }
         h.events.clear();
-        assert_eq!(rt.publish(&mut h, to, 0, &b, 7, 0).reason, 2);
+        assert_eq!(
+            rt.publish(&mut h, to, 0, &b, 7, 0).reason,
+            Reason::InvalidBlock
+        );
         assert!(h.events.is_empty(), "change {i}");
         assert_eq!(rt.cache.stats.resets, 0);
         assert_eq!(read32(&mut h, bucket(PC)), Some(first));
@@ -503,7 +696,15 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
                 shared: u8::from(!fixed),
                 ..text(2)
             };
-            compile(rt, h, target, &[0xd400_0001], m).0
+            compile_with_credit(
+                rt,
+                h,
+                target,
+                &[0xd400_0001],
+                m,
+                if early { PERIOD } else { 17 },
+            )
+            .0
         };
         let dest = early.then(|| publish_target(&mut rt, &mut h));
         let (at, b) = compile(&mut rt, &mut h, PC, &[0x9100_0400, RET], text(2));
@@ -523,7 +724,7 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
         regs.regs[17] = target;
         regs.regs[18] = 17;
         regs.regs[30] = target;
-        assert_eq!(rt.trap(&mut h, &regs, RETURN_TRAP), Trap::Linked);
+        assert_eq!(rt.trap(&mut h, &regs, RETURN_TRAP), Some(Trap::Linked));
         assert_eq!(read32(&mut h, trap), Some(SAVE_PAIR));
         assert!(rt.interrupted(&mut regs));
         let restored = rt.recover(&h, &mut regs, &control);

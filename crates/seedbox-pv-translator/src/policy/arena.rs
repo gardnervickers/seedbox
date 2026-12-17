@@ -8,16 +8,17 @@ pub const SLOT: usize = 1024;
 pub type Page = [u8; PAGE];
 pub type Registers = [u64; 31];
 
-/// Integer prefix of the control page. Linux passes a private copy by value.
+/// Integer prefix of the control page. Linux passes a private copy.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Control {
     pub regs: Registers,
     pub saved_credit: u64,
     pub pc: u64,
     pub generation: u64,
-    pub credits: u32,
     pub remaining: u32,
+    // The entire prefix is copied back to EL0. Keep every byte initialized.
+    pub reserved: u32,
     pub resumes: u64,
     pub ctr: u64,
     pub address: u64,
@@ -37,7 +38,12 @@ pub struct Restored {
 
 const _: () = {
     assert!(core::mem::size_of::<Control>() == 336);
-    assert!(core::mem::offset_of!(Control, remaining) == 276);
+    assert!(core::mem::offset_of!(Control, remaining) == 272);
+    assert!(core::mem::offset_of!(Control, pc) == 256);
+    assert!(core::mem::offset_of!(Control, generation) == 264);
+    assert!(core::mem::offset_of!(Control, resumes) == 280);
+    assert!(core::mem::offset_of!(Control, ctr) == 288);
+    assert!(core::mem::offset_of!(Control, epoch) == 312);
     assert!(core::mem::offset_of!(Control, value) == 320);
     assert!(core::mem::size_of::<Restored>() == 16);
 };

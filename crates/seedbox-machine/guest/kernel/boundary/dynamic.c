@@ -29,25 +29,19 @@ struct sb_mapping {
 	u8 revoked, vdso, exec_file, denied_writes, hsm;
 };
 
-struct sb_return {
-	u64 switches, generation, epoch, reservation;
-	u32 credits, revoked;
+struct sb_observation {
+	u64 generation, switches;
 };
 
-struct sb_activation {
-	u64 epoch;
-	u32 remaining, dispatch;
+enum sb_reason {
+	SB_HANDLED, SB_APPLICATION, SB_UNALIGNED, SB_UNMAPPED, SB_DENIED,
+	SB_TRUNCATED, SB_INVALID_FETCH, SB_UNSUPPORTED, SB_INVALID_BLOCK
 };
 
-struct sb_failure {
+struct sb_outcome {
 	u64 pc;
-	u32 word, reason;
-};
-
-struct sb_restored {
-	u64 pc;
-	u32 credits;
-	u8 remaining, clear_epoch;
+	u32 word;
+	enum sb_reason reason;
 };
 
 struct sb_stats {
@@ -56,46 +50,42 @@ struct sb_stats {
 
 struct sb_control {
 	u64 regs[31], saved_credit, pc, generation;
-	u32 credits, remaining;
+	u32 remaining, reserved;
 	u64 resumes, ctr;
 	u64 address, shape, epoch, value[2];
 };
 
 struct sb_scratch {
-	u64 pc, generation;
-	u32 count, allowance, emitted, error;
-	u32 source[SB_WORDS];
-	u64 output[97];
+	u64 words[SB_BLOCK_BYTES / sizeof(u64)];
 };
 
-enum sb_fetch {
-	SB_READ, SB_HIT, SB_BUILD, SB_RETRY, SB_UNALIGNED,
-	SB_UNMAPPED, SB_DENIED, SB_TRUNCATED, SB_INVALID
-};
-enum sb_trap { SB_APPLICATION, SB_MISS_TRAP, SB_PUBLISH_TRAP, SB_PAY_TRAP, SB_LINK_TRAP };
-
-struct sb_pages {
-	void *(*acquire)(struct sb_pages *, u32);
-	const void *(*pinned)(const struct sb_pages *, u32);
-	void (*clear_index)(struct sb_pages *);
-	void (*sync)(struct sb_pages *, u32, u32);
-	void (*release)(struct sb_pages *, u32, u32);
+struct sb_guest {
+	void *(*acquire)(struct sb_guest *, u32);
+	const void *(*pinned)(const struct sb_guest *, u32);
+	void (*clear_index)(struct sb_guest *);
+	void (*sync)(struct sb_guest *, u32, u32);
+	void (*release)(struct sb_guest *, u32, u32);
+	struct sb_control (*control)(const struct sb_guest *);
+	void (*clear_epoch)(struct sb_guest *);
+	struct sb_mapping (*mapping)(u64);
+	int (*read)(u64, u32 *, u32);
+	struct sb_observation (*observe)(void);
+	void (*stage)(struct sb_guest *, const struct sb_scratch *);
+	struct sb_scratch (*compiled)(const struct sb_guest *);
+	void (*charge)(struct user_pt_regs *);
 };
 
 static_assert(PAGE_SIZE == 4096);
 static_assert(PROT_READ == 1 && PROT_WRITE == 2 && PROT_EXEC == 4);
+static_assert(sizeof(struct sb_guest) == 13 * sizeof(void *));
 static_assert(sizeof(struct sb_config) == 16);
 static_assert(sizeof(struct sb_region) == 16);
 static_assert(sizeof(struct user_pt_regs) == 272);
 static_assert(offsetof(struct user_pt_regs, pc) == 256);
 static_assert(sizeof(struct sb_mapping) == 40);
-static_assert(sizeof(struct sb_return) == 40);
-static_assert(sizeof(struct sb_activation) == 16);
-static_assert(sizeof(struct sb_failure) == 16);
-static_assert(sizeof(struct sb_restored) == 16);
+static_assert(sizeof(struct sb_observation) == 16);
+static_assert(sizeof(struct sb_outcome) == 16);
 static_assert(sizeof(struct sb_scratch) == SB_BLOCK_BYTES);
-static_assert(offsetof(struct sb_scratch, source) == 32);
-static_assert(offsetof(struct sb_control, credits) == SB_CREDITS);
 static_assert(offsetof(struct sb_control, remaining) == SB_REMAINING);
 static_assert(offsetof(struct sb_control, resumes) == SB_RESUMES);
 static_assert(offsetof(struct sb_control, epoch) == 312);
@@ -107,22 +97,14 @@ static_assert(SB_OUTPUT + sizeof(struct sb_scratch) <= PAGE_SIZE);
 extern struct sb_config sb_configure(u64, u64, u64);
 extern struct sb_region sb_region(struct sb_config, u32);
 extern size_t sb_runtime_size(void);
-extern void sb_init(struct sb_runtime *, u64, struct sb_config);
-extern const struct sb_stats *sb_snapshot(struct sb_runtime *, u32, u32, u64);
-extern enum sb_fetch sb_fetch(struct sb_runtime *, struct sb_scratch *, u64, struct sb_mapping);
-extern enum sb_fetch sb_fetched(struct sb_runtime *, struct sb_pages *, const struct sb_scratch *,
-				int, u64, u64);
-extern struct sb_failure sb_publish(struct sb_runtime *, struct sb_pages *, u64, u32,
-				    const struct sb_scratch *, u64, u64);
-extern bool sb_interrupted(struct sb_runtime *, struct user_pt_regs *);
-extern struct sb_restored sb_restore(struct sb_runtime *, const struct sb_pages *,
-				     struct user_pt_regs *, struct sb_control);
-extern struct sb_activation sb_resume(struct sb_runtime *, struct sb_pages *,
-				      struct user_pt_regs *, struct sb_return);
-extern u32 sb_syscall(struct sb_runtime *, struct user_pt_regs *, u64, u64, u64);
-extern void sb_transfer(struct sb_runtime *);
-extern enum sb_trap sb_trap(struct sb_runtime *, struct sb_pages *, const struct user_pt_regs *, u32);
-extern u32 sb_paid(struct sb_runtime *);
+extern void sb_init(struct sb_runtime *, u64, struct sb_config, u64, struct sb_control *);
+extern const struct sb_stats *sb_snapshot(struct sb_runtime *, u32, u64);
+extern void sb_interrupt(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *);
+extern void sb_resume(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *,
+		      struct sb_control *, u64, bool);
+extern bool sb_syscall(struct sb_runtime *, struct user_pt_regs *, struct sb_control);
+extern void sb_transfer(struct sb_runtime *, struct sb_guest *);
+extern struct sb_outcome sb_break(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *, u32);
 
 struct sb_dynamic {
 	unsigned long base, length;
@@ -130,7 +112,7 @@ struct sb_dynamic {
 	struct page *control_page;
 	struct sb_control *control;
 	struct sb_runtime *state;
-	struct sb_pages io;
+	struct sb_guest io;
 	unsigned int pinned;
 	struct page *pages[];
 };
@@ -245,8 +227,6 @@ static int setup(struct sb_dynamic *d)
 		return PTR_ERR(page);
 	d->control_page = page;
 	d->control = page_address(page);
-	d->control->credits = owner.config.period;
-	d->control->ctr = arm64_ftr_reg_user_value(&arm64_ftr_reg_ctrel0) & ~BIT(29);
 	set_page_dirty(page);
 
 	/* Reserve before placing the pieces. Guard and unused runtime tail
@@ -291,7 +271,7 @@ static __noreturn void failed(unsigned long pc, const char *reason, unsigned int
 /* The arena is mapped read/execute and the index read-only. During a
  * call into Rust this stopped task is the only writer. Never allocate a
  * page on recovery, which can run with IRQs masked. */
-static const void *pinned_page(const struct sb_pages *io, u32 off)
+static const void *pinned_page(const struct sb_guest *io, u32 off)
 {
 	const struct sb_dynamic *d = container_of_const(io, struct sb_dynamic, io);
 	struct page *page;
@@ -302,7 +282,7 @@ static const void *pinned_page(const struct sb_pages *io, u32 off)
 	return page ? page_address(page) : NULL;
 }
 
-static void *acquire_page(struct sb_pages *io, u32 off)
+static void *acquire_page(struct sb_guest *io, u32 off)
 {
 	struct sb_dynamic *d = container_of(io, struct sb_dynamic, io);
 	struct page **slot;
@@ -323,7 +303,7 @@ static void *acquire_page(struct sb_pages *io, u32 off)
 	return page_address(page);
 }
 
-static void clear_index(struct sb_pages *io)
+static void clear_index(struct sb_guest *io)
 {
 	struct sb_dynamic *d = container_of(io, struct sb_dynamic, io);
 	unsigned int i;
@@ -333,63 +313,23 @@ static void clear_index(struct sb_pages *io)
 			clear_highpage(d->pages[i]);
 }
 
-static void sync_code(struct sb_pages *io, u32 off, u32 len)
+static void sync_code(struct sb_guest *io, u32 off, u32 len)
 {
 	unsigned long addr = (unsigned long)acquire_page(io, off) + offset_in_page(off);
 
 	sync_icache_aliases(addr, addr + len);
 }
 
-static void release_head(struct sb_pages *io, u32 off, u32 value)
+static void release_head(struct sb_guest *io, u32 off, u32 value)
 {
 	u32 *head = acquire_page(io, off) + offset_in_page(off);
 
 	smp_store_release(head, value);
 }
 
-/* Called before return work, with IRQs enabled, on the first successful
- * exec and the first return in a child. An uncommitted exec keeps its cache. */
-void sb_dynamic_prepare(void)
-{
-	struct sb_dynamic *d;
-	unsigned int n = (owner.config.length - SB_INDEX) / PAGE_SIZE;
-	int err;
-
-	d = kvzalloc(size_add(struct_size(d, pages, n), sb_runtime_size()), GFP_KERNEL_ACCOUNT);
-	if (!d)
-		failed(0, "task allocation", ENOMEM);
-	err = setup(d);
-	if (err) {
-		destroy(d);
-		failed(0, "task mapping", -err);
-	}
-	/* The opaque state follows the naturally aligned page pointer array. */
-	d->state = (void *)(d->pages + n);
-	d->io = (struct sb_pages) { acquire_page, pinned_page, clear_index, sync_code, release_head };
-	sb_init(d->state, d->base, owner.config);
-	owner.dynamic = d;
-}
-
-long sb_dynamic_stats(unsigned long out, unsigned long size)
-{
-	struct sb_dynamic *d = owner.dynamic;
-	const struct sb_stats *stats;
-
-	if (!d || size != sizeof(*stats))
-		return -EINVAL;
-	stats = sb_snapshot(d->state, d->pinned, d->control->credits,
-			    d->control->resumes);
-	return copy_to_user((void __user *)out, stats, size) ? -EFAULT : 0;
-}
-
-static struct sb_scratch *scratch(struct sb_dynamic *d)
-{
-	return page_address(d->control_page) + SB_OUTPUT;
-}
-
 /* Only Linux interprets VMAs and file ownership. The policy checks the
  * supplied facts before any force-read, including execute-only pages. */
-static struct sb_mapping mapping(struct mm_struct *mm, unsigned long pc)
+static struct sb_mapping vma_info(struct mm_struct *mm, unsigned long pc)
 {
 	struct vm_area_struct *vma = vma_lookup(mm, pc);
 	struct sb_mapping m = {};
@@ -417,131 +357,170 @@ static struct sb_mapping mapping(struct mm_struct *mm, unsigned long pc)
 	return m;
 }
 
-static void miss(struct sb_dynamic *d, unsigned long pc)
+static struct sb_mapping mapping(u64 pc)
 {
 	struct mm_struct *mm = current->mm;
-	struct sb_scratch work = {};
-	enum sb_fetch fetch;
-	int copied;
+	struct sb_mapping info;
 
 	mmap_read_lock(mm);
-	fetch = sb_fetch(d->state, &work, pc, mapping(mm, pc));
+	info = vma_info(mm, pc);
 	mmap_read_unlock(mm);
-	if (fetch == SB_READ) {
-		copied = access_process_vm(current, pc, work.source, work.count * 4, FOLL_FORCE);
-		fetch = sb_fetched(d->state, &d->io, &work, copied,
-				   READ_ONCE(mm->sb_generation), switches());
-	}
-	switch (fetch) {
-	case SB_BUILD:
-		*scratch(d) = work;
-		return;
-	case SB_HIT:
-	case SB_RETRY:
-		return;
-	case SB_UNALIGNED:
-	case SB_TRUNCATED:
-		force_sig_fault(SIGBUS, fetch == SB_UNALIGNED ? BUS_ADRALN : BUS_ADRERR,
-				(void __user *)pc);
-		return;
-	case SB_UNMAPPED:
-	case SB_DENIED:
-		force_sig_fault(SIGSEGV, fetch == SB_UNMAPPED ? SEGV_MAPERR : SEGV_ACCERR,
-				(void __user *)pc);
-		return;
-	default:
-		failed(pc, "invalid fetch", fetch);
-	}
+	return info;
 }
 
-static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
+static int read_source(u64 pc, u32 *source, u32 count)
 {
-	struct sb_scratch work = *scratch(d);
-	struct sb_failure r = sb_publish(d->state, &d->io, pc, error, &work,
-					 READ_ONCE(current->mm->sb_generation), switches());
+	if (count > SB_WORDS)
+		return -EINVAL;
+	return access_process_vm(current, pc, source, count * sizeof(*source), FOLL_FORCE);
+}
 
-	if (r.reason)
-		failed(r.pc, r.reason == 1 ? "unsupported instruction" : "invalid block", r.word);
+static struct sb_observation observe(void)
+{
+	return (struct sb_observation) { READ_ONCE(current->mm->sb_generation), switches() };
+}
+
+static struct sb_control control(const struct sb_guest *io)
+{
+	return *container_of_const(io, struct sb_dynamic, io)->control;
+}
+
+static void clear_epoch(struct sb_guest *io)
+{
+	container_of(io, struct sb_dynamic, io)->control->epoch = 0;
+}
+
+static struct sb_scratch *scratch(const struct sb_guest *io)
+{
+	return page_address(container_of_const(io, struct sb_dynamic, io)->control_page) + SB_OUTPUT;
+}
+
+static void stage(struct sb_guest *io, const struct sb_scratch *block)
+{
+	*scratch(io) = *block;
+}
+
+static struct sb_scratch compiled(const struct sb_guest *io)
+{
+	return *scratch(io);
+}
+
+static void charge(struct user_pt_regs *frame)
+{
+	sb_boundary_charge(container_of(frame, struct pt_regs, user_regs));
+}
+
+/* Called before return work, with IRQs enabled, on the first successful
+ * exec and the first return in a child. An uncommitted exec keeps its cache. */
+void sb_dynamic_prepare(void)
+{
+	struct sb_control initial = {};
+	struct sb_dynamic *d;
+	unsigned int n = (owner.config.length - SB_INDEX) / PAGE_SIZE;
+	int err;
+
+	d = kvzalloc(size_add(struct_size(d, pages, n), sb_runtime_size()), GFP_KERNEL_ACCOUNT);
+	if (!d)
+		failed(0, "task allocation", ENOMEM);
+	err = setup(d);
+	if (err) {
+		destroy(d);
+		failed(0, "task mapping", -err);
+	}
+	/* The opaque state follows the naturally aligned page pointer array. */
+	d->state = (void *)(d->pages + n);
+	d->io = (struct sb_guest) {
+		.acquire = acquire_page,
+		.pinned = pinned_page,
+		.clear_index = clear_index,
+		.sync = sync_code,
+		.release = release_head,
+		.control = control,
+		.clear_epoch = clear_epoch,
+		.mapping = mapping,
+		.read = read_source,
+		.observe = observe,
+		.stage = stage,
+		.compiled = compiled,
+		.charge = charge,
+	};
+	sb_init(d->state, d->base, owner.config,
+		arm64_ftr_reg_user_value(&arm64_ftr_reg_ctrel0), &initial);
+	*d->control = initial;
+	owner.dynamic = d;
+}
+
+long sb_dynamic_stats(unsigned long out, unsigned long size)
+{
+	struct sb_dynamic *d = owner.dynamic;
+	const struct sb_stats *stats;
+
+	if (!d || size != sizeof(*stats))
+		return -EINVAL;
+	stats = sb_snapshot(d->state, d->pinned, d->control->resumes);
+	return copy_to_user((void __user *)out, stats, size) ? -EFAULT : 0;
 }
 
 void sb_dynamic_transfer(void)
 {
 	struct sb_dynamic *d = owner.dynamic;
 
-	if (d) {
-		d->control->epoch = 0;
-		sb_transfer(d->state);
-	}
+	if (d)
+		sb_transfer(d->state, &d->io);
 }
 
 void sb_dynamic_recover(struct pt_regs *regs)
 {
 	struct sb_dynamic *d = owner.dynamic;
-	struct sb_control *c = d->control;
-	struct sb_restored r;
 
-	if (!sb_interrupted(d->state, &regs->user_regs))
-		return;
-	r = sb_restore(d->state, &d->io, &regs->user_regs, *c);
-	c->credits = r.credits;
-	if (r.clear_epoch)
-		c->epoch = 0;
+	sb_interrupt(d->state, &d->io, &regs->user_regs);
 }
 
 void sb_dynamic_return(struct pt_regs *regs)
 {
 	struct sb_dynamic *d = owner.dynamic;
-	struct sb_control *c = d->control;
-	struct sb_return info = {
-		.switches = switches(),
-		.generation = READ_ONCE(current->mm->sb_generation),
-		.reservation = READ_ONCE(c->epoch),
-		.credits = READ_ONCE(c->credits),
-		.revoked = READ_ONCE(current->mm->sb_text_changed),
-	};
-	struct sb_activation a;
-	u64 borrowed[3], pc = regs->pc;
+	struct sb_control saved = *d->control;
+	u64 epoch = saved.epoch ? READ_ONCE(*seedbox_exclusive_epoch) : 0;
 
-	if (info.reservation)
-		info.epoch = READ_ONCE(*seedbox_exclusive_epoch);
-	memcpy(borrowed, regs->regs + 16, sizeof(borrowed));
-	a = sb_resume(d->state, &d->io, &regs->user_regs, info);
-	c->generation = info.generation;
-	c->epoch = a.epoch;
-	if (a.dispatch) {
-		memcpy(c->regs + 16, borrowed, sizeof(borrowed));
-		c->remaining = a.remaining;
-		c->pc = pc;
-	}
+	/* IRQs are masked on this single-vCPU guest until the final redirect.
+	 * No other task can modify the page between snapshot and writeback. */
+	sb_resume(d->state, &d->io, &regs->user_regs, &saved, epoch,
+		  READ_ONCE(current->mm->sb_text_changed));
+	*d->control = saved;
 }
 
 void sb_dynamic_syscall(struct pt_regs *regs)
 {
 	struct sb_dynamic *d = owner.dynamic;
-	struct sb_control *c = d->control;
-	u32 credits = sb_syscall(d->state, &regs->user_regs, c->regs[16], c->regs[17], c->regs[18]);
 
-	if (!credits)
+	if (!sb_syscall(d->state, &regs->user_regs, *d->control))
 		failed(regs->pc, "invalid syscall gate", 0);
-	c->credits = credits;
 }
 
 bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 {
 	struct sb_dynamic *d = owner.dynamic;
-	enum sb_trap trap = sb_trap(d->state, &d->io, &regs->user_regs, esr_brk_comment(esr));
-	u32 error = regs->regs[0];
+	struct sb_outcome r = sb_break(d->state, &d->io, &regs->user_regs, esr_brk_comment(esr));
+	void __user *addr = (void __user *)r.pc;
 
-	if (trap == SB_APPLICATION)
+	switch (r.reason) {
+	case SB_APPLICATION:
 		return false;
-	sb_dynamic_recover(regs);
-	if (trap == SB_PUBLISH_TRAP)
-		publish(d, regs->pc, error);
-	else if (trap == SB_MISS_TRAP)
-		miss(d, regs->pc);
-	else if (trap == SB_PAY_TRAP) {
-		sb_boundary_charge(regs);
-		d->control->credits = sb_paid(d->state);
+	case SB_HANDLED:
+		return true;
+	case SB_UNALIGNED:
+	case SB_TRUNCATED:
+		force_sig_fault(SIGBUS, r.reason == SB_UNALIGNED ? BUS_ADRALN : BUS_ADRERR, addr);
+		return true;
+	case SB_UNMAPPED:
+	case SB_DENIED:
+		force_sig_fault(SIGSEGV, r.reason == SB_UNMAPPED ? SEGV_MAPERR : SEGV_ACCERR, addr);
+		return true;
+	case SB_UNSUPPORTED:
+		failed(r.pc, "unsupported instruction", r.word);
+	case SB_INVALID_BLOCK:
+		failed(r.pc, "invalid block", r.word);
+	default:
+		failed(r.pc, "invalid fetch", r.word);
 	}
-	return true;
 }
