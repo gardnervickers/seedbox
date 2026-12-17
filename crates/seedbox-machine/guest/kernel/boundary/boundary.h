@@ -60,7 +60,7 @@ void sb_boundary_recover(struct pt_regs *regs);
 void sb_boundary_return(struct pt_regs *regs);
 void sb_boundary_syscall(struct pt_regs *regs);
 bool sb_boundary_break(struct pt_regs *regs, unsigned long esr);
-void sb_boundary_charge(struct pt_regs *regs);
+void sb_boundary_charge(void);
 #endif
 #endif
 #endif

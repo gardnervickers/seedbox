@@ -7,7 +7,7 @@ use seedbox_pv_translator::{
     policy::{
         arena::{Control, Page, PAGE},
         branch,
-        cache::{Fetch, Location, Pages, ARENA, INDEX},
+        cache::{Fetch, Location, Pages, Pinned, ARENA, INDEX},
         mapping::configure,
         pack, recover,
         runtime::{Frame, Return, Runtime},
@@ -71,12 +71,9 @@ fn measure(n: usize, mut work: impl FnMut()) -> [f64; 3] {
 // or syscall time is included in these measurements.
 struct Memory(Vec<Page>);
 
-impl Pages for Memory {
+impl Pinned for Memory {
     fn length(&self) -> u32 {
         INDEX + (self.0.len() * PAGE) as u32
-    }
-    fn page(&mut self, at: Location) -> &mut Page {
-        &mut self.0[at.slot()]
     }
     fn pinned(&self, at: Location) -> Option<&Page> {
         self.0.get(at.slot())
@@ -84,12 +81,20 @@ impl Pages for Memory {
     fn clear_index(&mut self, count: u32) {
         self.0[..count as usize].fill([0; PAGE]);
     }
-    fn sync(&mut self, at: Location, len: u32) {
-        black_box((self.page(at), len));
+}
+
+impl Pages for Memory {
+    fn page(&mut self, at: Location) -> Option<&mut Page> {
+        self.0.get_mut(at.slot())
     }
-    fn release(&mut self, at: Location, value: u32) {
+    fn sync(&mut self, at: Location, len: u32) -> Option<()> {
+        black_box((self.page(at)?, len));
+        Some(())
+    }
+    fn release(&mut self, at: Location, value: u32) -> Option<()> {
         let i = at.offset() as usize % PAGE;
-        self.page(at)[i..i + 4].copy_from_slice(&value.to_le_bytes());
+        self.page(at)?[i..i + 4].copy_from_slice(&value.to_le_bytes());
+        Some(())
     }
 }
 

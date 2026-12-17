@@ -9,84 +9,111 @@
 #![no_std]
 pub mod launch;
 pub mod policy;
+use core::sync::atomic::{AtomicU32, Ordering};
 use policy::{
     arena::{Control, Page},
-    cache::{Invalidation, Location, Mapping, Pages, Stats},
+    cache::{Invalidation, Location, Mapping, Pages, Pinned, Stats},
     mapping::{self, Config, Region},
     probe::{Gate, Map, Probe},
-    runtime::{Frame, Guest, Observation, Outcome, Return, Runtime},
+    runtime::{Frame, Guest, Outcome, Return, Runtime, Stopped},
     Block, WORDS,
 };
 
-/// Linux owns all page lifetimes. A lookup may pin a new shmem page,
-/// recovery can only borrow an existing one. A page borrow is bounded
-/// by the borrow of this table, including across calls into Linux.
+/// Only Linux constructs this descriptor. The context is the original
+/// allocation pointer, never dereferenced by Rust.
 #[repr(C)]
 pub struct LinuxGuest {
+    context: *mut core::ffi::c_void,
     length: u32,
     slots: u32,
-    acquire: extern "C" fn(&mut Self, Location) -> &mut Page,
-    pinned: extern "C" fn(&Self, Location) -> Option<&Page>,
-    clear_index: extern "C" fn(&mut Self, u32),
-    sync: extern "C" fn(&mut Self, Location, u32),
-    release: extern "C" fn(&mut Self, Location, u32),
-    control: extern "C" fn(&Self) -> Control,
-    clear_epoch: extern "C" fn(&mut Self),
-    mapping: extern "C" fn(u64) -> Mapping,
-    read: extern "C" fn(u64, &mut [u32; WORDS], u32) -> i32,
-    observe: extern "C" fn() -> Observation,
-    stage: extern "C" fn(&mut Self, &Block),
-    compiled: extern "C" fn(&Self) -> Block,
-    charge: extern "C" fn(&mut Frame),
 }
 
-const _: () = assert!(core::mem::size_of::<LinuxGuest>() == 14 * 8);
+const _: () = assert!(core::mem::size_of::<LinuxGuest>() == 16);
 
-impl Pages for LinuxGuest {
+// SAFETY: dynamic.c provides these exact signatures for a stopped task.
+// The descriptor and Runtime are disjoint. Linux never accesses Runtime
+// through the context. Page loans are tied to the descriptor borrow and
+// cannot alias a writable EL0 mapping. Control and Block cross by copy.
+// The address-based flush has an additional call-site invariant.
+unsafe extern "C" {
+    safe fn sb_linux_pinned(io: &LinuxGuest, at: Location) -> Option<&Page>;
+    safe fn sb_linux_page(io: &mut LinuxGuest, at: Location, allocate: bool) -> Option<&mut Page>;
+    safe fn sb_linux_clear_index(io: &mut LinuxGuest, count: u32);
+    fn sb_linux_sync(start: *const u8, len: usize);
+    safe fn sb_linux_control(io: &LinuxGuest) -> Control;
+    safe fn sb_linux_write_control(io: &mut LinuxGuest, control: &Control);
+    safe fn sb_linux_mapping(pc: u64) -> Mapping;
+    safe fn sb_linux_read(pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
+    safe fn sb_linux_observe() -> Return;
+    safe fn sb_linux_stage(io: &mut LinuxGuest, block: &Block);
+    safe fn sb_linux_compiled(io: &LinuxGuest) -> Block;
+    safe fn sb_boundary_charge();
+}
+
+impl Pinned for LinuxGuest {
     fn length(&self) -> u32 {
         self.length
     }
-    fn page(&mut self, at: Location) -> &mut Page {
-        (self.acquire)(self, at)
-    }
     fn pinned(&self, at: Location) -> Option<&Page> {
-        (self.pinned)(self, at)
+        sb_linux_pinned(self, at)
     }
     fn clear_index(&mut self, count: u32) {
-        (self.clear_index)(self, count)
+        sb_linux_clear_index(self, count)
     }
-    fn sync(&mut self, at: Location, len: u32) {
-        (self.sync)(self, at, len)
+}
+
+impl Pages for LinuxGuest {
+    fn page(&mut self, at: Location) -> Option<&mut Page> {
+        sb_linux_page(self, at, true)
     }
-    fn release(&mut self, at: Location, value: u32) {
-        (self.release)(self, at, value)
+    fn sync(&mut self, at: Location, len: u32) -> Option<()> {
+        let page = self.pinned(at)?;
+        let bytes = page.get(at.within as usize..)?.get(..len as usize)?;
+        // SAFETY: the checked span stays pinned for the synchronous flush.
+        unsafe { sb_linux_sync(bytes.as_ptr(), bytes.len()) };
+        Some(())
+    }
+    fn release(&mut self, at: Location, value: u32) -> Option<()> {
+        let page = sb_linux_page(self, at, false)?;
+        let head = page.get_mut(at.within as usize..)?.first_chunk_mut::<4>()?;
+        if !head.as_ptr().cast::<AtomicU32>().is_aligned() {
+            return None;
+        }
+        // SAFETY: the four aligned bytes are exclusively borrowed from a
+        // pinned index page. EL0 reads this word with LDAR after return.
+        let word = unsafe { AtomicU32::from_ptr(head.as_mut_ptr().cast()) };
+        word.store(value, Ordering::Release);
+        Some(())
+    }
+}
+
+impl Stopped for LinuxGuest {
+    fn control(&self) -> Control {
+        sb_linux_control(self)
+    }
+    fn write_control(&mut self, c: &Control) {
+        sb_linux_write_control(self, c)
+    }
+    fn observe(&self) -> Return {
+        sb_linux_observe()
     }
 }
 
 impl Guest for LinuxGuest {
-    fn control(&self) -> Control {
-        (self.control)(self)
-    }
-    fn clear_epoch(&mut self) {
-        (self.clear_epoch)(self)
-    }
     fn mapping(&self, pc: u64) -> Mapping {
-        (self.mapping)(pc)
+        sb_linux_mapping(pc)
     }
     fn read(&mut self, pc: u64, source: &mut [u32; WORDS], count: u32) -> i32 {
-        (self.read)(pc, source, count)
-    }
-    fn observe(&self) -> Observation {
-        (self.observe)()
+        sb_linux_read(pc, source, count)
     }
     fn stage(&mut self, block: &Block) {
-        (self.stage)(self, block)
+        sb_linux_stage(self, block)
     }
     fn compiled(&self) -> Block {
-        (self.compiled)(self)
+        sb_linux_compiled(self)
     }
-    fn charge(&mut self, frame: &mut Frame) {
-        (self.charge)(frame)
+    fn charge(&mut self, _: &Frame) {
+        sb_boundary_charge()
     }
 }
 
@@ -121,14 +148,25 @@ pub extern "C" fn sb_init(
     base: u64,
     config: Config,
     ctr: u64,
-    control: &mut Control,
+    guest: &mut LinuxGuest,
 ) {
-    state.init(base, config, ctr, control)
+    let mut control = guest.control();
+    state.init(base, config, ctr, &mut control);
+    guest.write_control(&control);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_snapshot(state: &mut Runtime, pages: u32, resumes: u64) -> &Stats {
-    state.snapshot(pages, resumes)
+pub extern "C" fn sb_snapshot<'a>(
+    state: &'a mut Runtime,
+    guest: &LinuxGuest,
+    pages: u32,
+) -> &'a Stats {
+    state.snapshot(pages, guest.control().resumes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_fault(state: &mut Runtime, address: u64) {
+    state.memory_fault(address);
 }
 
 #[unsafe(no_mangle)]
@@ -137,31 +175,13 @@ pub extern "C" fn sb_interrupt(state: &mut Runtime, guest: &mut LinuxGuest, fram
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_resume(
-    state: &mut Runtime,
-    guest: &mut LinuxGuest,
-    frame: &mut Frame,
-    control: &mut Control,
-    epoch: u64,
-    revoked: bool,
-) {
-    let now = guest.observe();
-    state.resume(
-        guest,
-        frame,
-        control,
-        Return {
-            switches: now.switches,
-            generation: now.generation,
-            epoch,
-            revoked,
-        },
-    )
+pub extern "C" fn sb_resume(state: &mut Runtime, guest: &mut LinuxGuest, frame: &mut Frame) {
+    state.return_to_user(guest, frame)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_syscall(state: &mut Runtime, frame: &mut Frame, saved: Control) -> bool {
-    state.syscall(frame, &saved)
+pub extern "C" fn sb_syscall(state: &mut Runtime, guest: &LinuxGuest, frame: &mut Frame) -> bool {
+    state.syscall(frame, &guest.control())
 }
 
 #[unsafe(no_mangle)]

@@ -1,0 +1,14 @@
+memcpy
+memset
+sb_boundary_charge
+sb_linux_clear_index
+sb_linux_compiled
+sb_linux_control
+sb_linux_mapping
+sb_linux_observe
+sb_linux_page
+sb_linux_pinned
+sb_linux_read
+sb_linux_stage
+sb_linux_sync
+sb_linux_write_control

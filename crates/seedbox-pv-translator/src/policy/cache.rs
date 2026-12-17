@@ -26,7 +26,7 @@ const _: () = {
 pub struct Location {
     slot: u32,
     file_page: u32,
-    within: u32,
+    pub(crate) within: u32,
 }
 
 const PAGE_BYTES: u32 = PAGE as u32;
@@ -54,20 +54,24 @@ impl Location {
     }
 }
 
-/// Only release publishes a new chain head. All offsets and publication
-/// spans are checked before handing a page to the storage provider.
-pub trait Pages {
+/// Recovery and final return may only touch resident storage.
+pub trait Pinned {
     fn length(&self) -> u32;
-    fn page(&mut self, at: Location) -> &mut Page;
     fn pinned(&self, at: Location) -> Option<&Page>;
     fn clear_index(&mut self, count: u32);
-    fn sync(&mut self, at: Location, len: u32);
-    fn release(&mut self, at: Location, value: u32);
+}
+
+/// Only release publishes a new chain head. All offsets and publication
+/// spans are checked before handing a page to the storage provider.
+pub trait Pages: Pinned {
+    fn page(&mut self, at: Location) -> Option<&mut Page>;
+    fn sync(&mut self, at: Location, len: u32) -> Option<()>;
+    fn release(&mut self, at: Location, value: u32) -> Option<()>;
 }
 
 fn bytes(pages: &mut impl Pages, off: u32) -> Option<&mut [u8]> {
     let at = Location::new(off, pages.length())?;
-    pages.page(at).get_mut(at.within as usize..)
+    pages.page(at)?.get_mut(at.within as usize..)
 }
 
 fn sync(pages: &mut impl Pages, off: u32, len: u32) -> Option<()> {
@@ -75,8 +79,7 @@ fn sync(pages: &mut impl Pages, off: u32, len: u32) -> Option<()> {
     if off < ARENA || (off | len) & 3 != 0 || len == 0 || len > PAGE_BYTES - at.within {
         return None;
     }
-    pages.sync(at, len);
-    Some(())
+    pages.sync(at, len)
 }
 
 fn read32(pages: &mut impl Pages, off: u32) -> Option<u32> {
@@ -307,7 +310,11 @@ impl Cache {
         (u64::from(ARENA)..u64::from(self.cursor)).contains(&off)
     }
 
-    pub fn reset(&mut self, pages: &mut impl Pages) {
+    pub(super) fn private_address(&self, address: u64) -> bool {
+        address.wrapping_sub(self.base) < u64::from(self.length)
+    }
+
+    pub fn reset(&mut self, pages: &mut impl Pinned) {
         pages.clear_index(INDEX_PAGES);
         self.used = 0;
         self.cursor = ARENA;
@@ -327,7 +334,7 @@ impl Cache {
             write64(pages, target, pc)?;
             write64(pages, target + 8, entry)?;
         }
-        pages.release(Location::new(bucket(pc), pages.length())?, off);
+        pages.release(Location::new(bucket(pc), pages.length())?, off)?;
         Some(())
     }
 
@@ -494,10 +501,7 @@ impl Cache {
         if m.present == 0 {
             return Fetch::Unmapped;
         }
-        if m.executable == 0
-            || m.special != 0
-            || pc.wrapping_sub(self.base) < u64::from(self.length)
-        {
+        if m.executable == 0 || m.special != 0 || self.private_address(pc) {
             return Fetch::Denied;
         }
         if !(1..=WORDS as u32).contains(&task.remaining) {

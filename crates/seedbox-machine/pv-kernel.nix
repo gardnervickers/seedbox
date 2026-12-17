@@ -40,7 +40,7 @@ let
         cp ${./guest/kernel/arm64}/* "$out/"
         mv "$out/apply.py" "$out/base.py"
         cp ${./guest/kernel/boundary}/* "$out/"
-        # Compile only the freestanding value functions. The kernel keeps
+        # Compile the freestanding policy and Linux adapter. The kernel keeps
         # its existing toolchain and config, including CONFIG_RUST=n.
         rustc --edition=2021 --crate-name sb_policy --crate-type lib --emit=obj \
           -O -C panic=abort -C no-redzone=yes -C no-vectorize-loops -C no-vectorize-slp \
@@ -49,10 +49,11 @@ let
         # Kbuild expects one .text section and no userspace unwind tables.
         echo 'SECTIONS { .text : { *(.text .text.*) } /DISCARD/ : { *(.eh_frame) } }' > policy.lds
         ld -r -T policy.lds policy.o -o "$out/policy.o"
-        # Frame copies and clearing a pending-link table may lower to the
-        # same scalar memory routines used by the rest of the ARM64 kernel.
+        # Only the explicit Linux interface and scalar memory routines
+        # may be unresolved before the final kernel link.
         nm -u "$out/policy.o" | awk '{print $NF}' > imports
-        if grep -Ev '^(memcpy|memset)$' imports; then
+        grep -Fx -f "$out/policy.imports" imports > permitted
+        if ! diff -u imports permitted; then
           echo "unexpected Rust policy dependency" >&2
           exit 1
         fi

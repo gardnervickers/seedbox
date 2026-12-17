@@ -94,12 +94,15 @@ Linux supplies mapping attributes and reads the requested words. Rust
 chooses the fetch span, rechecks the mapping generation and task switch
 count, reuses matching versions, packs new slots and resolves links.
 The [page interface](../crates/seedbox-pv-translator/src/policy/cache.rs)
-lets Linux pin storage, synchronize instructions and publish the index
-head with release ordering. Fault recovery can only borrow an already
+lets Linux pin storage and synchronize instructions. Rust publishes
+the index head with a release store. Fault recovery can only borrow an already
 pinned page and never follows pointers from the control page.
 
-The guest build checks for vector instructions and allows only scalar
-`memcpy` and `memset` dependencies in the kernel object. Run
+The [kernel adapter](../crates/seedbox-pv-translator/src/kernel.rs) calls
+Linux directly. Recovery and final return use narrower Rust traits with
+no allocation, publication or charging operations. The guest build checks
+for vector instructions and limits imports to the
+[Linux interface and scalar memory routines](../crates/seedbox-machine/guest/kernel/boundary/policy.imports). Run
 `cargo test --locked -p seedbox-pv-translator` in the dev shell to exercise
 the same path with in-memory pages and simulated Linux events.
 
@@ -173,9 +176,11 @@ fresh run at different stop intervals.
 | CTR_EL0, IC IVAU and DSB | Clear DIC in the guest-visible cache type. Execute maintenance and end the logical block at publication. |
 | Load/store exclusive and CLREX | Retain the address, values, size and epoch. Compare under a fresh native exclusive pair, retry physical monitor loss, and recover successful stores without repeating them. |
 
-The guest kernel can advance a live reservation across its own private
-return only if the epoch is unchanged and no task switch intervened.
-Signals, application syscalls and genuine faults clear it. The standalone
+The guest kernel can advance a live reservation across a private trap or a
+resolved fault on a translator page only if the epoch is unchanged and no
+task switch intervened. Rust checks the fault address because translated
+instructions can fault on application data. Signals, application syscalls
+and application faults clear the reservation. The standalone
 exclusive fixtures also cover overlap, discarded results, consumption,
 read-only store faults and the original full-width status register.
 

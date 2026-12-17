@@ -3,7 +3,7 @@
 //! address of a kernel object or user-space reference survives a call.
 use super::{
     arena::{self, Control, Registers, Restored, PAGE},
-    cache::{Cache, Fetch, Location, Mapping, Pages, Stats},
+    cache::{Cache, Fetch, Location, Mapping, Pages, Pinned, Stats},
     mapping::Config,
     Block, Task, COMPILER, SYSCALL, WORDS,
 };
@@ -21,6 +21,7 @@ pub struct Frame {
     pub pstate: u64,
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Return {
     pub switches: u64,
@@ -29,26 +30,26 @@ pub struct Return {
     pub revoked: bool,
 }
 
-/// Observed after a possibly faulting source read or a user compiler run.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Observation {
-    pub generation: u64,
-    pub switches: u64,
+/// Available with IRQs masked. Writable EL0 storage crosses this
+/// interface by copy. No allocation, publication or scheduling.
+pub trait Stopped: Pinned {
+    fn observe(&self) -> Return;
+    fn control(&self) -> Control;
+    fn write_control(&mut self, control: &Control);
+    fn clear_epoch(&mut self) {
+        let mut saved = self.control();
+        saved.epoch = 0;
+        self.write_control(&saved);
+    }
 }
 
-/// Only Linux can inspect VMAs, read executable memory or charge guest
-/// time. Writable EL0 storage crosses this interface by copy, never by
-/// reference. Recovery uses only the pinned pages and control snapshot.
-pub trait Guest: Pages {
-    fn control(&self) -> Control;
-    fn clear_epoch(&mut self);
+/// Private traps may allocate, read executable memory and charge time.
+pub trait Guest: Stopped + Pages {
     fn mapping(&self, pc: u64) -> Mapping;
     fn read(&mut self, pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
-    fn observe(&self) -> Observation;
     fn stage(&mut self, block: &Block);
     fn compiled(&self) -> Block;
-    fn charge(&mut self, frame: &mut Frame);
+    fn charge(&mut self, frame: &Frame);
 }
 
 /// Linux translates fault dispositions to signals or a terminal diagnostic.
@@ -65,6 +66,7 @@ pub enum Reason {
     InvalidFetch,
     Unsupported,
     InvalidBlock,
+    CompilerFault,
 }
 
 #[repr(C)]
@@ -105,7 +107,7 @@ const _: () = {
     assert!(core::mem::align_of::<Runtime>() <= 8);
     assert!(core::mem::size_of::<Frame>() == 272);
     assert!(core::mem::offset_of!(Frame, pc) == 256);
-    assert!(core::mem::size_of::<Observation>() == 16);
+    assert!(core::mem::size_of::<Return>() == 32);
     assert!(core::mem::size_of::<Outcome>() == 16);
 };
 
@@ -134,9 +136,17 @@ impl Runtime {
             .snapshot(pages, self.period, self.credits, resumes)
     }
 
+    /// The stopped task owns this snapshot until the final masked return.
+    pub fn return_to_user(&mut self, guest: &mut impl Stopped, frame: &mut Frame) {
+        let mut saved = guest.control();
+        let info = guest.observe();
+        self.resume(guest, frame, &mut saved, info);
+        guest.write_control(&saved);
+    }
+
     pub fn resume(
         &mut self,
-        pages: &mut impl Pages,
+        pages: &mut impl Pinned,
         frame: &mut Frame,
         control: &mut Control,
         info: Return,
@@ -189,7 +199,7 @@ impl Runtime {
         self.mode == DISPATCH
     }
 
-    pub fn recover(&mut self, pages: &impl Pages, frame: &mut Frame, c: &Control) -> Restored {
+    pub fn recover(&mut self, pages: &impl Pinned, frame: &mut Frame, c: &Control) -> Restored {
         let off = frame.pc.wrapping_sub(self.cache.base);
         let r = if self.cache.contains(off) {
             Location::new(off as u32, pages.length())
@@ -207,7 +217,13 @@ impl Runtime {
         }
         .unwrap_or_default();
         frame.pc = r.pc;
-        self.credits = r.credits;
+        // An absent recovery row or a bad saved W18 must never let the
+        // next debit wrap from zero. Require payment at the next entry.
+        self.credits = if (1..=self.period).contains(&r.credits) {
+            r.credits
+        } else {
+            1
+        };
         self.task.remaining = u32::from(r.remaining);
         self.mode = LOGICAL;
         r
@@ -217,7 +233,7 @@ impl Runtime {
         let credits = frame.regs[18] as u32;
         if self.mode != DISPATCH
             || frame.pc != self.cache.base + RUNTIME + SYSCALL + 4
-            || credits == 0
+            || !(1..=self.period).contains(&credits)
         {
             return false;
         }
@@ -235,12 +251,21 @@ impl Runtime {
         true
     }
 
-    pub fn transfer(&mut self, guest: &mut impl Guest) {
+    pub fn transfer(&mut self, guest: &mut impl Stopped) {
         guest.clear_epoch();
         self.task.transfer();
     }
 
-    pub fn interrupt(&mut self, guest: &mut impl Guest, frame: &mut Frame) {
+    // A first touch of a translator page is private, just like a miss.
+    // Use the fault address, not the translated PC. A fault on application
+    // data must still break the reservation. Signal delivery clears it too.
+    pub fn memory_fault(&mut self, address: u64) {
+        if self.mode != LOGICAL && self.cache.private_address(address) {
+            self.task.private_return = 1;
+        }
+    }
+
+    pub fn interrupt(&mut self, guest: &mut impl Stopped, frame: &mut Frame) {
         if self.interrupted(frame) {
             let saved = guest.control();
             if self.recover(guest, frame, &saved).clear_epoch != 0 {
@@ -258,6 +283,16 @@ impl Runtime {
         immediate: u32,
     ) -> Outcome {
         let Some(trap) = self.trap(guest, frame, immediate) else {
+            if self.mode == COMPILING {
+                // A private compiler panic must never turn into SIGTRAP at
+                // the application's saved PC.
+                self.interrupt(guest, frame);
+                return Outcome {
+                    pc: frame.pc,
+                    word: immediate,
+                    reason: Reason::CompilerFault,
+                };
+            }
             return Outcome {
                 reason: Reason::Application,
                 ..Outcome::default()

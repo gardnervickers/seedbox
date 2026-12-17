@@ -7,7 +7,7 @@ use crate::{
     policy::{
         arena::Control,
         mapping::configure,
-        runtime::{Frame, Guest, Observation, Outcome, Reason, Return, Runtime, Trap},
+        runtime::{Frame, Guest, Outcome, Reason, Return, Runtime, Stopped, Trap},
         COMPILER, ENTER, RESUME, SYSCALL,
     },
 };
@@ -35,25 +35,29 @@ struct Host {
     length: u32,
     control: Control,
     mapping: Mapping,
-    now: Observation,
+    now: Return,
+    unavailable: bool,
     source: Vec<u32>,
     reads: Vec<(u64, u32)>,
     scratch: Option<Block>,
     charges: Vec<Frame>,
 }
 
-impl Guest for Host {
+impl Stopped for Host {
     fn control(&self) -> Control {
         self.control
     }
-    fn clear_epoch(&mut self) {
-        self.control.epoch = 0;
+    fn write_control(&mut self, control: &Control) {
+        self.control = *control;
     }
+    fn observe(&self) -> Return {
+        self.now
+    }
+}
+
+impl Guest for Host {
     fn mapping(&self, _: u64) -> Mapping {
         self.mapping
-    }
-    fn observe(&self) -> Observation {
-        self.now
     }
     fn read(&mut self, pc: u64, dst: &mut [u32; WORDS], count: u32) -> i32 {
         self.reads.push((pc, count));
@@ -67,29 +71,22 @@ impl Guest for Host {
     fn compiled(&self) -> Block {
         self.scratch.clone().unwrap()
     }
-    fn charge(&mut self, frame: &mut Frame) {
+    fn charge(&mut self, frame: &Frame) {
         self.charges.push(*frame);
     }
 }
 
 impl Host {
     fn resume(&mut self, rt: &mut Runtime, regs: &mut Frame, e: Return) -> Control {
-        let mut control = self.control;
-        rt.resume(self, regs, &mut control, e);
-        self.control = control;
-        control
+        self.now = e;
+        rt.return_to_user(self, regs);
+        self.control
     }
 }
 
-impl Pages for Host {
+impl Pinned for Host {
     fn length(&self) -> u32 {
         self.length
-    }
-    fn page(&mut self, at: Location) -> &mut Page {
-        assert!((INDEX..self.length).contains(&at.offset()));
-        self.pages
-            .entry(at.slot)
-            .or_insert_with(|| Box::new([0; PAGE]))
     }
     fn pinned(&self, at: Location) -> Option<&Page> {
         self.pages.get(&at.slot).map(Box::as_ref)
@@ -100,16 +97,32 @@ impl Pages for Host {
         }
         self.events.push(Event::Clear);
     }
-    fn sync(&mut self, at: Location, len: u32) {
+}
+
+impl Pages for Host {
+    fn page(&mut self, at: Location) -> Option<&mut Page> {
+        assert!((INDEX..self.length).contains(&at.offset()));
+        if self.unavailable && !self.pages.contains_key(&at.slot) {
+            return None;
+        }
+        Some(
+            self.pages
+                .entry(at.slot)
+                .or_insert_with(|| Box::new([0; PAGE])),
+        )
+    }
+    fn sync(&mut self, at: Location, len: u32) -> Option<()> {
         assert!(self.pinned(at).is_some());
         assert!(at.offset() >= ARENA && at.within + len <= PAGE_BYTES);
         self.events.push(Event::Sync(at.offset(), len));
+        Some(())
     }
-    fn release(&mut self, at: Location, value: u32) {
+    fn release(&mut self, at: Location, value: u32) -> Option<()> {
         let off = at.offset();
         assert!((INDEX..TARGETS).contains(&off));
-        write32(self, off, value).unwrap();
+        write32(self, off, value)?;
         self.events.push(Event::Release(off, value));
+        Some(())
     }
 }
 
@@ -435,13 +448,14 @@ fn miss_faults_and_interrupted_reads_never_stage_code_or_recharge() {
     ] {
         let (mut rt, mut h) = system(32);
         h.mapping = mapping;
-        h.now = Observation {
-            generation,
-            switches,
-        };
         let mut regs = frame(pc);
         rt.task.remaining = 7;
         h.resume(&mut rt, &mut regs, entry(1));
+        h.now = Return {
+            generation,
+            switches,
+            ..Return::default()
+        };
         dispatch_gate(&mut h, &mut regs, 0x144, 3);
         let result = rt.breakpoint(&mut h, &mut regs, 0x521);
         assert_eq!(result.reason, reason);
@@ -466,6 +480,94 @@ fn miss_faults_and_interrupted_reads_never_stage_code_or_recharge() {
 }
 
 #[test]
+fn private_faults_preserve_reservations_and_paid_work_only_across_uninterrupted_returns() {
+    let end = BASE + u64::from(configure(PERIOD.into(), 4096, 1).unwrap().length);
+    for (address, switches, signal, epoch) in [
+        (BASE, 0, false, 10),
+        (IMAGE, 0, false, 10),
+        (BASE + u64::from(INDEX), 0, false, 10),
+        (end - 1, 0, false, 10),
+        (end, 0, false, 0),
+        (BASE - 1, 0, false, 0),
+        (PC, 0, false, 0),
+        (IMAGE, 1, false, 0),
+        (IMAGE, 0, true, 0),
+    ] {
+        let (mut rt, mut h) = system(1);
+        let mut regs = frame(PC);
+        rt.task.remaining = 7;
+        h.resume(&mut rt, &mut regs, entry(1));
+        regs.regs[18] = 3;
+        h.control.epoch = 9;
+        rt.memory_fault(address);
+        rt.interrupt(&mut h, &mut regs);
+        assert_eq!(regs, frame(PC));
+        if signal {
+            rt.transfer(&mut h);
+        }
+        let c = h.resume(
+            &mut rt,
+            &mut regs,
+            Return {
+                switches,
+                epoch: 9,
+                ..entry(1)
+            },
+        );
+        assert_eq!((c.epoch, c.remaining), (epoch, if signal { 0 } else { 7 }));
+        assert_eq!(regs.regs[18], 3);
+        assert!(h.charges.is_empty());
+    }
+}
+
+#[test]
+fn a_compiler_stack_fault_retries_from_the_saved_application_frame() {
+    let (mut rt, mut h) = system(1);
+    let mut regs = frame(PC);
+    assert_eq!(
+        fetch(&mut rt, &mut h, PC, &[RET], text(1)).1,
+        Fetch::Compile
+    );
+    h.resume(&mut rt, &mut regs, entry(1));
+    assert_eq!(regs.pc, BASE + u64::from(COMPILER));
+    h.control.epoch = 9;
+    regs.regs.fill(0);
+    rt.memory_fault(regs.sp - 16);
+    rt.interrupt(&mut h, &mut regs);
+    assert_eq!(regs, frame(PC));
+    let c = h.resume(
+        &mut rt,
+        &mut regs,
+        Return {
+            epoch: 9,
+            ..entry(1)
+        },
+    );
+    assert_eq!((regs.pc, c.epoch, c.remaining), (IMAGE + RESUME, 10, 64));
+    assert!(h.charges.is_empty() && h.events.is_empty());
+}
+
+#[test]
+fn invalid_spilled_credit_cannot_wrap_the_next_debit() {
+    for (saved, expected) in [(0, 1), (7, 7), (PERIOD + 1, 1), (u32::MAX, 1)] {
+        let (mut rt, mut h) = system(1);
+        let (off, b) = compile(&mut rt, &mut h, PC, &[0xf800_8612, RET], text(1));
+        let live = b
+            .steps
+            .iter()
+            .position(|s| s.word & crate::policy::LIVE_CREDIT != 0)
+            .unwrap();
+        let mut regs = frame(BASE + u64::from(off + CODE) + 4 * live as u64);
+        h.control.saved_credit = saved.into();
+        rt.interrupt(&mut h, &mut regs);
+        assert_eq!(regs.pc, PC);
+        h.resume(&mut rt, &mut regs, entry(1));
+        assert_eq!(regs.regs[18], expected);
+        assert!(h.charges.is_empty());
+    }
+}
+
+#[test]
 fn syscall_preserves_partial_credit_through_restart_and_redirection() {
     for (pc, transfer, left) in [(PC + 4, false, 0), (PC, false, 1), (PC, true, 0)] {
         let (mut rt, mut h) = system(1);
@@ -474,10 +576,12 @@ fn syscall_preserves_partial_credit_through_restart_and_redirection() {
         assert_eq!(regs.regs[18], u64::from(PERIOD));
         regs.pc = IMAGE + SYSCALL + 4;
         regs.regs[17] = PC + 4;
-        regs.regs[18] = 0;
-        let invalid = regs;
-        assert!(!rt.syscall(&mut regs, &h.control));
-        assert_eq!(regs, invalid);
+        for credit in [0, PERIOD + 1] {
+            regs.regs[18] = credit.into();
+            let invalid = regs;
+            assert!(!rt.syscall(&mut regs, &h.control));
+            assert_eq!(regs, invalid);
+        }
         regs.regs[18] = 3;
         assert!(rt.syscall(&mut regs, &h.control));
         assert_eq!(regs, frame(PC + 4));
@@ -830,4 +934,47 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
             );
         }
     }
+}
+
+#[test]
+fn compiler_failure_is_private_and_cannot_publish_or_charge() {
+    let (mut rt, mut h) = system(1);
+    let (_, action) = fetch(&mut rt, &mut h, PC, &[RET], text(1));
+    assert_eq!(action, Fetch::Compile);
+    let mut regs = frame(PC);
+    h.resume(&mut rt, &mut regs, entry(1));
+    assert_eq!(regs.pc, BASE + u64::from(COMPILER));
+    regs.pc += 16;
+    let failure = rt.breakpoint(&mut h, &mut regs, 0x52f);
+    assert_eq!(
+        failure,
+        Outcome {
+            pc: PC,
+            word: 0x52f,
+            reason: Reason::CompilerFault
+        }
+    );
+    assert_eq!(regs, frame(PC));
+    assert!(h.events.is_empty() && h.charges.is_empty());
+    h.resume(&mut rt, &mut regs, entry(1));
+    assert_eq!(
+        rt.breakpoint(&mut h, &mut regs, 0x52f).reason,
+        Reason::Application
+    );
+}
+
+#[test]
+fn missing_storage_fails_before_publication() {
+    let (mut rt, mut h) = system(1);
+    let (mut block, action) = fetch(&mut rt, &mut h, PC, &[RET], text(1));
+    assert_eq!(action, Fetch::Compile);
+    translate(&mut block, BASE + u64::from(ARENA + CODE), IMAGE).unwrap();
+    h.unavailable = true;
+    assert_eq!(
+        rt.publish(&mut h, PC, 0, &block, 1, 0).reason,
+        Reason::InvalidBlock
+    );
+    assert_eq!(rt.task.ready, 0);
+    assert!(h.events.is_empty());
+    assert_eq!(read32(&mut h, bucket(PC)), Some(0));
 }

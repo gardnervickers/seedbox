@@ -40,7 +40,7 @@ impl Default for Block {
             pc: 0,
             generation: 0,
             count: 0,
-            allowance: WORDS as u32,
+            allowance: 0,
             emitted: 0,
             error: 0,
             source: [0; WORDS],

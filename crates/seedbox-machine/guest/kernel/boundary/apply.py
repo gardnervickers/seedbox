@@ -9,10 +9,10 @@ here = Path(__file__).parent
 files = changes(root)
 
 
-def edit(name, old, new):
+def edit(name, old, new, count=1):
     if name not in files:
         files[name] = (root / name).read_text()
-    files[name] = replace(files[name], old, new)
+    files[name] = replace(files[name], old, new, count)
 
 
 files["arch/arm64/include/asm/boundary.h"] = (here / "boundary.h").read_text()
@@ -93,6 +93,10 @@ edit(signal, "\t\thandle_signal(&ksig, regs);",
 # SVC and private BRK processing may fault or schedule. The final two
 # hooks run with IRQs masked and touch only this task and its register frame.
 entry = "arch/arm64/kernel/entry-common.c"
+# Only EL0 instruction and data aborts have a relevant fault address.
+edit(entry, "\tdo_mem_abort(far, esr, regs);\n\texit_to_user_mode(regs);",
+     "\tdo_mem_abort(far, esr, regs);\n\tsb_dynamic_fault(far);\n"
+     "\texit_to_user_mode(regs);", count=2)
 edit(entry, "\tdo_el0_svc(regs);", "\tsb_boundary_syscall(regs);\n\tdo_el0_svc(regs);")
 edit(entry, "\tdo_el0_brk64(esr, regs);",
      "\tif (!sb_boundary_break(regs, esr)) {\n"
@@ -120,24 +124,23 @@ edit("arch/arm64/kernel/seedbox_fast.c", "\tif (unlikely(!epoch))",
 # Keep the bounded charge, CPU accounting and draw shared with the PV kernel.
 pv = "arch/arm64/kernel/seedbox.c"
 progress = "void seedbox_syscall_progress(struct pt_regs *regs, unsigned int scno)"
-edit(pv, progress, """static void account_progress(struct pt_regs *regs, unsigned int scno,
-\t\t\t     bool progress)""")
+edit(pv, progress, "static void account_progress(unsigned int scno, bool progress, bool translator)")
 edit(pv, "if (scno == SEEDBOX_PROGRESS_NR && regs->regs[0] == SEEDBOX_PROGRESS_MARK)",
      "if (progress)")
-edit(pv, "if (regs->regs[7] == SEEDBOX_TRANSLATOR_MARK)",
-     "if (!current->thread.boundary.probe.base && !current->thread.boundary.active && regs->regs[7] == SEEDBOX_TRANSLATOR_MARK)")
+edit(pv, "if (regs->regs[7] == SEEDBOX_TRANSLATOR_MARK)", "if (translator)")
 files[pv] += """
 void seedbox_syscall_progress(struct pt_regs *regs, unsigned int scno)
 {
-\tbool progress = !current->thread.boundary.probe.base && !current->thread.boundary.active &&
-\t\tscno == SEEDBOX_PROGRESS_NR && regs->regs[0] == SEEDBOX_PROGRESS_MARK;
+\tbool native = !current->thread.boundary.probe.base && !current->thread.boundary.active;
 
-\taccount_progress(regs, scno, progress);
+\taccount_progress(scno,
+\t\tnative && scno == SEEDBOX_PROGRESS_NR && regs->regs[0] == SEEDBOX_PROGRESS_MARK,
+\t\tnative && regs->regs[7] == SEEDBOX_TRANSLATOR_MARK);
 }
 
-void sb_boundary_charge(struct pt_regs *regs)
+void sb_boundary_charge(void)
 {
-\taccount_progress(regs, SEEDBOX_PROGRESS_NR, true);
+\taccount_progress(SEEDBOX_PROGRESS_NR, true, false);
 }
 """
 for path, content in files.items():

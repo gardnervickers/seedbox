@@ -125,7 +125,7 @@ bool sb_boundary_break(struct pt_regs *regs, unsigned long esr)
 	case SB_APPLICATION:
 		return false;
 	case SB_PAYMENT:
-		sb_boundary_charge(regs);
+		sb_boundary_charge();
 		return true;
 	case SB_READ:
 		if (executable(addr, sizeof(word)) && !get_user(word, (u32 __user *)addr)) {

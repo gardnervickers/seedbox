@@ -25,6 +25,7 @@ impl Block {
         let mut block = Self {
             pc,
             count: words.len() as u32,
+            allowance: WORDS as u32,
             ..Self::default()
         };
         block.source[..words.len()].copy_from_slice(words);
