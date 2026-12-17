@@ -7,6 +7,10 @@
 { pkgs, withInit ? true, withFixture ? false, arm64Translator ? false }:
 let
   inherit (pkgs) lib;
+  dynamicHeader = lib.fileset.toSource {
+    root = ./guest/kernel/boundary;
+    fileset = ./guest/kernel/boundary/dynamic.h;
+  };
   launch = lib.fileset.toSource {
     root = ../seedbox-pv-translator/src;
     fileset = lib.fileset.unions [
@@ -37,7 +41,7 @@ let
           # directory. Record the sandbox's /build instead.
           flags="-target ${triple} -std=c11 -O2 -Wall -Wextra -Werror -ffile-prefix-map=$NIX_BUILD_TOP=/build"
           ${lib.optionalString arm64Translator ''
-            flags="$flags -DSBX_ARM64_TRANSLATOR -I${./guest/kernel/boundary}"
+            flags="$flags -DSBX_ARM64_TRANSLATOR -I${dynamicHeader}"
             rustc --edition=2021 --crate-name sb_launch --crate-type lib --emit=obj \
               -O -C panic=abort ${launch}/init.rs -o sb_launch.o
           ''}

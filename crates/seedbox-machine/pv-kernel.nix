@@ -37,9 +37,8 @@ let
         };
       } ''
         mkdir "$out"
-        cp ${./guest/kernel/arm64}/* "$out/"
-        mv "$out/apply.py" "$out/base.py"
-        cp ${./guest/kernel/boundary}/* "$out/"
+        cp ${./guest/kernel/boundary/boundary.c} "$out/boundary.c"
+        cp ${./guest/kernel/boundary/dynamic.c} "$out/dynamic.c"
         # Compile the freestanding policy and Linux adapter. The kernel keeps
         # its existing toolchain and config, including CONFIG_RUST=n.
         rustc --edition=2021 --crate-name sb_policy --crate-type lib --emit=obj \
@@ -52,7 +51,7 @@ let
         # Only the explicit Linux interface and scalar memory routines
         # may be unresolved before the final kernel link.
         nm -u "$out/policy.o" | awk '{print $NF}' > imports
-        grep -Fx -f "$out/policy.imports" imports > permitted
+        grep -Fx -f ${./guest/kernel/boundary/policy.imports} imports > permitted
         if ! diff -u imports permitted; then
           echo "unexpected Rust policy dependency" >&2
           exit 1
@@ -74,7 +73,28 @@ let
     HOST_CXX = "${pkgs.buildPackages.stdenv.cc}/bin/c++";
     TARGET_OBJDUMP = "${pkgs.stdenv.cc.bintools}/bin/${prefix}objdump";
   };
-  kernel = pkgs.runCommand "seedbox-machine-pv-kernel-${source.version}" attributes ''
+  boundaryAttributes = attributes // {
+    nativeBuildInputs = attributes.nativeBuildInputs ++ [ pkgs.buildPackages.zstd ];
+    # The embedded vDSO must not retain the path of the object archive
+    # (or any other build output) as a userspace library search path.
+    NIX_NO_SELF_RPATH = 1;
+  };
+  # Header and hook changes affect Linux itself. Only the final Kbuild
+  # invocation sees the two adapter sources and the Rust object.
+  hooks = pkgs.lib.fileset.toSource {
+    root = ./guest/kernel/boundary;
+    fileset = pkgs.lib.fileset.unions [
+      ./guest/kernel/boundary/apply.py
+      ./guest/kernel/boundary/boundary.h
+      ./guest/kernel/boundary/dynamic.h
+    ];
+  };
+  objects = pkgs.runCommand "seedbox-arm64-boundary-objects" boundaryAttributes ''
+    bash ${./guest/kernel/boundary/build.sh} objects ${archive} ${./guest/kernel/arm64} ${hooks}
+  '';
+  kernel = if boundary then pkgs.runCommand "seedbox-arm64-boundary-kernel" boundaryAttributes ''
+    bash ${./guest/kernel/boundary/build.sh} image ${objects} ${inputs} ${./guest/kernel/arm64}
+  '' else pkgs.runCommand "seedbox-machine-pv-kernel-${source.version}" attributes ''
     bash ${inputs}/build.sh ${archive} ${inputs} "$out"
   '';
 in

@@ -12,6 +12,13 @@ installed. The runner builds the ARM64 guest, signs a temporary PV worker
 and boots the boundary and progress fixtures under HVF. Both test flake
 outputs are independent of the production guest and its vendor checkout.
 
+The first test build caches the configured Linux tree and its objects
+before the final link. Edits to the Rust kernel policy, `boundary.c` or
+`dynamic.c` reuse that tree. Kbuild compiles the adapters and links a new
+image in a private copy. Linux sources, configuration, kernel hooks,
+shared headers and build tools are inputs to the cached tree. The kernel
+and vDSO audits still run on each newly linked image.
+
 To exercise a retained application, pass `applications clock_reboot` or
 `long_applications redis_aof etcd_lease` to the same command. Use
 `determinism` to check fresh runs, replay, stops and branching. Omit the
