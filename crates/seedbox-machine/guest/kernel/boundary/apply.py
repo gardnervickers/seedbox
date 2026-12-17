@@ -60,12 +60,17 @@ edit("include/linux/mm_types.h", "\t\tstruct rw_semaphore mmap_lock;",
 lock = "include/linux/mmap_lock.h"
 edit(lock, "\tmm_lock_seqcount_init(mm);",
      "\tmm->sb_generation = 1;\n\tmm_lock_seqcount_init(mm);")
-edit(lock, "\tdown_write(&mm->mmap_lock);",
-     "\tdown_write(&mm->mmap_lock);\n\tmm->sb_generation++;")
-edit(lock, "\tdown_write_nested(&mm->mmap_lock, subclass);",
-     "\tdown_write_nested(&mm->mmap_lock, subclass);\n\tmm->sb_generation++;")
-edit(lock, "\tif (!ret)\n\t\tmm_lock_seqcount_begin(mm);",
-     "\tif (!ret) {\n\t\tmm->sb_generation++;\n\t\tmm_lock_seqcount_begin(mm);\n\t}")
+# A proof only covers an existing executable VMA. Invalidate before
+# modifying it, under mmap_write_lock, even if a later VMA fails. The
+# detach path is shared by munmap, MAP_FIXED and mremap. A new mapping
+# in an empty range cannot invalidate a proof. Contents are checked
+# independently by the dispatcher, including for writable aliases.
+edit("mm/mprotect.c", "\tvma = vma_modify_flags(vmi, *pprev, vma, start, end, newflags);",
+     "\tif (oldflags & VM_EXEC)\n\t\tmm->sb_generation++;\n"
+     "\tvma = vma_modify_flags(vmi, *pprev, vma, start, end, newflags);")
+edit("mm/vma.c", "\tvma_start_write(next);\n\t\tmas_set(mas_detach, vms->vma_count++);",
+     "\tif (next->vm_flags & VM_EXEC)\n\t\t\tnext->vm_mm->sb_generation++;\n"
+     "\t\tvma_start_write(next);\n\t\tmas_set(mas_detach, vms->vma_count++);")
 edit("kernel/rseq.c", "\tinstruction_pointer_set(regs, (unsigned long)rseq_cs.abort_ip);",
      "\tsb_dynamic_transfer();\n\tinstruction_pointer_set(regs, (unsigned long)rseq_cs.abort_ip);")
 signal = "arch/arm64/kernel/signal.c"

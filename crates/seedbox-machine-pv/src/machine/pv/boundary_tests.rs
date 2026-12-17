@@ -162,6 +162,25 @@ fn arm64_dynamic_exclusives() {
     }
 }
 
+#[test]
+#[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
+fn arm64_dynamic_publication() {
+    for (name, periods) in [
+        ("mappings", &[0, 1, 2, 32, 97, 10_000, u32::MAX][..]),
+        ("jit-pages", &[1, 97][..]),
+    ] {
+        for &period in periods {
+            eprintln!("publication {name} period={period}");
+            let vm = boot(dynamic(name, period, 0));
+            let (result, _) = run(vm, 0, SeededRng::new(17), false);
+            assert!(result.output.ends_with("DYNAMIC PASS"));
+            if name == "mappings" {
+                assert!(result.output.starts_with("DYNAMIC MAPPINGS"));
+            }
+        }
+    }
+}
+
 fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
     let (reference, saved) = run(boot(initrd.clone()), 0, SeededRng::new(17), true);
     let (snapshot, now, rng) = saved.expect("capture in the metered loop");

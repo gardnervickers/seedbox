@@ -1,0 +1,134 @@
+/* Linux AArch64. The handler verifies the logical PC and siginfo, then
+ * either returns to the caller or retries the same instruction after repair. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#define PAGE 4096
+#define RX (PROT_READ | PROT_EXEC)
+#define RW (PROT_READ | PROT_WRITE)
+#define check(test) do { if (!(test)) { \
+    fprintf(stderr, "mapping check at line %d failed, errno=%d\n", __LINE__, errno); \
+    exit(1); \
+} } while (0)
+
+static volatile sig_atomic_t expected, code, observed, repair;
+static uintptr_t volatile address;
+
+static void fault(int signal, siginfo_t *info, void *context)
+{
+    ucontext_t *uc = context;
+    if (signal != expected || info->si_code != code ||
+        (uintptr_t)info->si_addr != address || uc->uc_mcontext.pc != address)
+        _exit(80);
+    observed++;
+    if (repair) {
+        if (mprotect((void *)address, PAGE, RX)) _exit(81);
+        repair = 0;
+    } else {
+        uc->uc_mcontext.pc = uc->uc_mcontext.regs[30];
+        uc->uc_mcontext.regs[0] = 111;
+    }
+}
+
+static void write_code(uint32_t *dst, unsigned value)
+{
+    dst[0] = 0x52800000u | (value << 5);
+    dst[1] = 0xd65f03c0u;
+    __builtin___clear_cache((char *)dst, (char *)(dst + 2));
+}
+
+static int call(void *p)
+{
+    int (*volatile function)(void) = p;
+    return function();
+}
+
+static void expect_fault(void *p, int signal, int reason, int result)
+{
+    address = (uintptr_t)p;
+    expected = signal;
+    code = reason;
+    observed = 0;
+    check(call(p) == result);
+    check(observed == 1);
+    expected = 0;
+}
+
+int main(void)
+{
+    struct sigaction sa = {.sa_sigaction = fault, .sa_flags = SA_SIGINFO};
+    sigemptyset(&sa.sa_mask);
+    check(!sigaction(SIGSEGV, &sa, NULL));
+    check(!sigaction(SIGBUS, &sa, NULL));
+    check(!sigaction(SIGILL, &sa, NULL));
+    check(!sigaction(SIGTRAP, &sa, NULL));
+
+    int fd = memfd_create("code", MFD_CLOEXEC);
+    check(fd >= 0 && !ftruncate(fd, PAGE));
+    uint32_t *rw = mmap(NULL, PAGE, RW, MAP_SHARED, fd, 0);
+    void *rx = mmap(NULL, PAGE, RX, MAP_SHARED, fd, 0);
+    check(rw != MAP_FAILED && rx != MAP_FAILED);
+    for (unsigned i = 1; i <= 256; i++) {
+        write_code(rw, i);
+        check(call(rx) == (int)i);
+    }
+    check(!mprotect(rx, PAGE, PROT_EXEC));
+    for (unsigned i = 1; i <= 32; i++) {
+        write_code(rw, i);
+        check(call(rx) == (int)i);
+    }
+    check(!mprotect(rx, PAGE, PROT_READ));
+    expect_fault(rx, SIGSEGV, SEGV_ACCERR, 111);
+    repair = 1;
+    expect_fault(rx, SIGSEGV, SEGV_ACCERR, 32);
+    check(!ftruncate(fd, 0));
+    expect_fault(rx, SIGBUS, BUS_ADRERR, 111);
+    check(!munmap(rw, PAGE) && !munmap(rx, PAGE) && !close(fd));
+
+    uint32_t *p = mmap(NULL, 2 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(p != MAP_FAILED);
+    for (unsigned i = 1; i <= 64; i++) {
+        check(!mprotect(p, PAGE, RW));
+        write_code(p, i);
+        check(!mprotect(p, PAGE, RX));
+        check(call(p) == (int)i);
+    }
+    check(!munmap((char *)p + PAGE, PAGE));
+    check(mprotect(p, 2 * PAGE, PROT_READ) == -1 && errno == ENOMEM);
+    expect_fault(p, SIGSEGV, SEGV_ACCERR, 111);
+    check(mmap(p, PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == p);
+    write_code(p, 64);
+    expect_fault(p, SIGSEGV, SEGV_ACCERR, 111);
+    check(!mprotect(p, PAGE, RX));
+    check(call(p) == 64);
+    /* Replacing an RX mapping with identical, non-executable bytes must
+     * revoke the old permission proof independently of the byte check. */
+    check(mmap(p, PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == p);
+    write_code(p, 64);
+    expect_fault(p, SIGSEGV, SEGV_ACCERR, 111);
+    check(!mprotect(p, PAGE, RX));
+    check(call(p) == 64);
+    uint32_t *replacement = mmap(NULL, PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(replacement != MAP_FAILED);
+    write_code(replacement, 64);
+    check(mremap(replacement, PAGE, PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, p) == p);
+    expect_fault(p, SIGSEGV, SEGV_ACCERR, 111);
+    check(!mprotect(p, PAGE, RW | PROT_EXEC));
+    p[0] = 0;
+    __builtin___clear_cache((char *)p, (char *)(p + 1));
+    expect_fault(p, SIGILL, ILL_ILLOPC, 111);
+    p[0] = 0xd420a400; /* Application BRK with the private pay immediate. */
+    __builtin___clear_cache((char *)p, (char *)(p + 1));
+    expect_fault(p, SIGTRAP, TRAP_BRKPT, 111);
+    check(!munmap(p, PAGE));
+    expect_fault(p, SIGSEGV, SEGV_MAPERR, 111);
+    puts("DYNAMIC MAPPINGS");
+    return 0;
+}

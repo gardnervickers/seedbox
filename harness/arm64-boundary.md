@@ -27,8 +27,19 @@ A miss fetches at most 64 executable words up to the page boundary, then
 calls the [compiler](../crates/seedbox-pv-translator/src/block.rs) on the
 private stack. The compiler writes a single scratch block in the control
 page. Linux validates its recovery steps, synchronizes the instructions and
-publishes one index offset. Code is read-only to the guest application.
-After exhausting the arena, that task clears its index before reusing slots.
+publishes one index offset. Each entry packs the emitted code, aligned
+literal pool, original instructions and recovery steps in a single page.
+The kernel pins that page, so a fault can recover by walking its headers
+without faulting again. The application has no writable code alias.
+On exhaustion the task clears its index before reusing the arena.
+
+Linux invalidates execute checks when it changes the protection of an
+executable VMA or removes it, including replacement and partial failure.
+A readable mapping still needs a byte comparison at every entry because
+another mapping can modify the same bytes. Execute-only mappings require
+a fresh kernel fetch. The mapping fixture checks both paths, including
+replacing code with identical bytes without execute permission, a signal
+handler repairing permissions, and a truncated backing file.
 
 X16 points at the control page. Instructions using application X16 borrow
 an unused register for the duration of the instruction. At a transfer,
@@ -51,7 +62,7 @@ fresh run at different stop intervals.
 | ADR, ADRP and literals | Form original addresses. Integer and vector loads still access application memory and can fault there. |
 | Branches, calls, returns, SVC | Dispatch using logical targets and link addresses. Linux sees the original syscall successor for restart. |
 | TLS, counters, flags, wait hints | Leave application TLS, NZCV and Linux counter emulation intact. Return zero for TPIDRRO_EL0. Elide waits so a thread can still reach progress. |
-| CTR_EL0, IC IVAU and DSB | Clear DIC in the guest-visible cache type. Execute maintenance and end the physical fragment at publication. |
+| CTR_EL0, IC IVAU and DSB | Clear DIC in the guest-visible cache type. Execute maintenance and end the logical block at publication. |
 | Load/store exclusive and CLREX | Retain the address, values, size and epoch. Compare under a fresh native exclusive pair, retry physical monitor loss, and recover successful stores without repeating them. |
 
 The guest kernel can advance a live reservation across its own private
