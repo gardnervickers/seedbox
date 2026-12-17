@@ -8,7 +8,9 @@ nix develop "$(bash tools/dev-flake.sh)" --command bash harness/check-arm64-boun
 ```
 
 Set `SEEDBOX_ASSET_BUILDER=docker` to select Docker when both clients are
-installed. The runner builds the ARM64 guest, signs a temporary PV worker
+installed. For application suites the runner passes the selected Docker
+context's Unix socket to the engine client unless `DOCKER_HOST` is set.
+The runner builds the ARM64 guest, signs a temporary PV worker
 and boots the boundary and progress fixtures under HVF. Both test flake
 outputs are independent of the production guest and its vendor checkout.
 
@@ -167,10 +169,11 @@ split, code miss or resolved fault resumes the paid block with its remaining
 allowance. A branch to the same address incurs a new debit.
 
 `DYNAMIC HOT` checks a period-one loop, its compilation count, direct and
-indirect calls, live flags, and X16 through X18. `DYNAMIC PRIVATE` checks
-cache turnover and independent counters after a child shares the address
-space. The host restores a checkpoint during the loop and compares another
-fresh run at different stop intervals.
+indirect calls, live flags, and X16 through X18. An indirect branch to a
+cold index page must preserve a live reservation through the first store
+attempt. `DYNAMIC PRIVATE` checks cache turnover and independent counters
+after a child shares the address space. The host restores a checkpoint
+during the loop and compares another fresh run at different stop intervals.
 
 ### ARM64 instruction handling
 

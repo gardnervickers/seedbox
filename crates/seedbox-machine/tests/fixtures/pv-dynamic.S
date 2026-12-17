@@ -90,6 +90,12 @@ after_indirect:
     mov x15, #15
     mov x17, #17
     adr x16, cold
+    // Touch the application data before taking the reservation. The
+    // indirect lookup below then faults only on private translator pages.
+    adr x19, reserved_word
+    str xzr, [x19]
+    ldxr x20, [x19]
+    add x20, x20, #1
     br x16
     b failed
 direct:
@@ -152,6 +158,13 @@ child:
     // faults with the target in X17 and the saved X14/X15 pair displaced.
     .balign 16384
 cold:
+    // With one runnable task there is no application-visible event between
+    // LDXR and STXR. A retry would hide a reservation lost on a cold lookup.
+    stxr w21, x20, [x19]
+    cbnz w21, failed
+    ldr x20, [x19]
+    cmp x20, #1
+    b.ne failed
     cmp x3, #3
     b.ne failed
     cmp x14, #14
@@ -189,6 +202,7 @@ first: .skip SB_STATS_BYTES
 last: .skip SB_STATS_BYTES
 child_state: .skip SB_STATS_BYTES
 status: .skip 16
+reserved_word: .skip 16
 .skip 16384
 stack_top:
 .section .note.GNU-stack,"",%progbits

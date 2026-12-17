@@ -114,6 +114,12 @@ cargo test --locked -p seedbox-machine-pv --features arm64-translator --test pv_
   --ignored --test-threads 1 --nocapture
 
 if [[ -n "$suite" ]]; then
+  # The Docker CLI resolves contexts, but the application tests use the
+  # engine API directly. Keep both on the selected local socket.
+  if [[ $client == docker && -z ${DOCKER_HOST:-} ]]; then
+    endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+    if [[ $endpoint == unix://* ]]; then export DOCKER_HOST="$endpoint"; fi
+  fi
   cargo build --release --locked -p seedbox --features "seedbox-machine-pv/arm64-translator,$feature"
   export SEEDBOX_TEST_CLI="$run/seedbox" SEEDBOX_ASSET_DIR="$run/sdk"
   cp "$CARGO_TARGET_DIR/release/seedbox" "$SEEDBOX_TEST_CLI"
