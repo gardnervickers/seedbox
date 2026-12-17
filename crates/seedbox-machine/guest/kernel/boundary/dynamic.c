@@ -53,10 +53,6 @@ struct sb_stats {
 	u64 values[SB_STATS_BYTES / sizeof(u64)];
 };
 
-struct sb_control {
-	u64 words[336 / sizeof(u64)];
-};
-
 struct sb_scratch {
 	u64 words[SB_BLOCK_BYTES / sizeof(u64)];
 };
@@ -68,6 +64,7 @@ struct sb_location {
 struct sb_guest {
 	struct sb_dynamic *context;
 	u32 length, slots;
+	void *control;
 };
 
 /* Direct calls from the freestanding Rust adapter. */
@@ -75,8 +72,6 @@ const void *sb_linux_pinned(const struct sb_guest *, struct sb_location);
 void *sb_linux_page(struct sb_guest *, struct sb_location, bool);
 void sb_linux_clear_index(struct sb_guest *, u32);
 void sb_linux_sync(const u8 *, size_t);
-struct sb_control sb_linux_control(const struct sb_guest *);
-void sb_linux_write_control(struct sb_guest *, const struct sb_control *);
 struct sb_mapping sb_linux_mapping(u64);
 int sb_linux_read(u64, u32 *, u32);
 struct sb_observation sb_linux_observe(void);
@@ -86,7 +81,8 @@ struct sb_scratch sb_linux_compiled(const struct sb_guest *);
 static_assert(PAGE_SIZE == 4096);
 static_assert(PROT_READ == 1 && PROT_WRITE == 2 && PROT_EXEC == 4);
 static_assert(sizeof(struct sb_location) == 12);
-static_assert(sizeof(struct sb_guest) == 16);
+static_assert(sizeof(struct sb_guest) == 24);
+static_assert(offsetof(struct sb_guest, control) == 16);
 static_assert(sizeof(struct sb_config) == 20);
 static_assert(sizeof(struct sb_region) == 16);
 static_assert(sizeof(struct user_pt_regs) == 272);
@@ -96,8 +92,6 @@ static_assert(sizeof(struct sb_invalidation) == 2);
 static_assert(sizeof(struct sb_observation) == 32);
 static_assert(sizeof(struct sb_outcome) == 16);
 static_assert(sizeof(struct sb_scratch) == SB_BLOCK_BYTES);
-static_assert(sizeof(struct sb_control) == 336);
-static_assert(sizeof(struct sb_control) <= SB_OUTPUT);
 static_assert(SB_OUTPUT + sizeof(struct sb_scratch) <= PAGE_SIZE);
 
 extern struct sb_config sb_configure(u64, u64, u64);
@@ -117,7 +111,6 @@ struct sb_dynamic {
 	unsigned long base;
 	struct file *store;
 	struct page *control_page;
-	struct sb_control *control;
 	struct sb_runtime *state;
 	struct sb_guest io;
 	unsigned int pinned;
@@ -227,7 +220,7 @@ static int setup(struct sb_dynamic *d)
 	if (IS_ERR(page))
 		return PTR_ERR(page);
 	d->control_page = page;
-	d->control = page_address(page);
+	d->io.control = page_address(page);
 	set_page_dirty(page);
 
 	/* Reserve before placing the pieces. Guard and unused runtime tail
@@ -389,19 +382,9 @@ struct sb_observation sb_linux_observe(void)
 	};
 }
 
-struct sb_control sb_linux_control(const struct sb_guest *io)
-{
-	return *io->context->control;
-}
-
-void sb_linux_write_control(struct sb_guest *io, const struct sb_control *c)
-{
-	*io->context->control = *c;
-}
-
 static struct sb_scratch *scratch(const struct sb_guest *io)
 {
-	return page_address(io->context->control_page) + SB_OUTPUT;
+	return io->control + SB_OUTPUT;
 }
 
 void sb_linux_stage(struct sb_guest *io, const struct sb_scratch *block)

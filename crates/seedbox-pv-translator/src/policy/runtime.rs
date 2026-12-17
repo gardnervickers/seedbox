@@ -35,12 +35,7 @@ pub struct Return {
 pub trait Stopped: Pinned {
     fn observe(&self) -> Return;
     fn control(&self) -> Control;
-    fn write_control(&mut self, control: &Control);
-    fn clear_epoch(&mut self) {
-        let mut saved = self.control();
-        saved.epoch = 0;
-        self.write_control(&saved);
-    }
+    fn clear_epoch(&mut self);
 }
 
 /// Private traps may allocate, read executable memory and charge time.
@@ -136,14 +131,8 @@ impl Runtime {
             .snapshot(pages, self.period, self.credits, resumes)
     }
 
-    /// The stopped task owns this snapshot until the final masked return.
-    pub fn return_to_user(&mut self, guest: &mut impl Stopped, frame: &mut Frame) {
-        let mut saved = guest.control();
-        let info = guest.observe();
-        self.resume(guest, frame, &mut saved, info);
-        guest.write_control(&saved);
-    }
-
+    /// Final masked return. Only the reservation epoch is an input from
+    /// the control page. The task retains the trusted credit and mode.
     pub fn resume(
         &mut self,
         pages: &mut impl Pinned,

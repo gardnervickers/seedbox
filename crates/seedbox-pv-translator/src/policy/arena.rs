@@ -8,7 +8,7 @@ pub const SLOT: usize = 1024;
 pub type Page = [u8; PAGE];
 pub type Registers = [u64; 31];
 
-/// Integer prefix of the control page. Linux passes a private copy.
+/// Integer prefix of the control page. Every bit pattern is valid.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Control {

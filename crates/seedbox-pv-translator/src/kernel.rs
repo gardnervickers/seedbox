@@ -5,7 +5,8 @@
 //! SAFETY: each exported name has exactly one definition in the guest.
 //! The declarations and layout checks are in dynamic.c and boundary.c.
 //! Linux lends the stopped task's kernel-private state, not a user pointer.
-//! Mutable control data and compiler output are copied before use.
+//! Compiler output and control reads use private copies. Only the final
+//! IRQ-masked return takes a short exclusive loan of the control page.
 #![no_std]
 pub mod launch;
 pub mod policy;
@@ -19,16 +20,21 @@ use policy::{
     Block, WORDS,
 };
 
-/// Only Linux constructs this descriptor. The context is the original
-/// allocation pointer, never dereferenced by Rust.
+/// Only Linux constructs this descriptor. The context is opaque. The
+/// control pointer is the kernel mapping of the task's pinned first page.
 #[repr(C)]
 pub struct LinuxGuest {
     context: *mut core::ffi::c_void,
     length: u32,
     slots: u32,
+    control: *mut Control,
 }
 
-const _: () = assert!(core::mem::size_of::<LinuxGuest>() == 16);
+const _: () = {
+    assert!(core::mem::size_of::<LinuxGuest>() == 24);
+    assert!(core::mem::offset_of!(LinuxGuest, control) == 16);
+    assert!(core::mem::size_of::<Control>() <= 1024);
+};
 
 // SAFETY: dynamic.c provides these exact signatures for a stopped task.
 // The descriptor and Runtime are disjoint. Linux never accesses Runtime
@@ -40,8 +46,6 @@ unsafe extern "C" {
     safe fn sb_linux_page(io: &mut LinuxGuest, at: Location, allocate: bool) -> Option<&mut Page>;
     safe fn sb_linux_clear_index(io: &mut LinuxGuest, count: u32);
     fn sb_linux_sync(start: *const u8, len: usize);
-    safe fn sb_linux_control(io: &LinuxGuest) -> Control;
-    safe fn sb_linux_write_control(io: &mut LinuxGuest, control: &Control);
     safe fn sb_linux_mapping(pc: u64) -> Mapping;
     safe fn sb_linux_read(pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
     safe fn sb_linux_observe() -> Return;
@@ -89,10 +93,15 @@ impl Pages for LinuxGuest {
 
 impl Stopped for LinuxGuest {
     fn control(&self) -> Control {
-        sb_linux_control(self)
+        // SAFETY: setup pins a page-aligned, initialized page until teardown.
+        // The owner is stopped on the sole vCPU. All bit patterns are valid
+        // and no reference to the EL0-writable bytes escapes this copy.
+        unsafe { self.control.read() }
     }
-    fn write_control(&mut self, c: &Control) {
-        sb_linux_write_control(self, c)
+    fn clear_epoch(&mut self) {
+        // SAFETY: the same pinned mapping is writable. Change only the
+        // reservation word, without borrowing the rest of the page.
+        unsafe { (*self.control).epoch = 0 }
     }
     fn observe(&self) -> Return {
         sb_linux_observe()
@@ -152,7 +161,8 @@ pub extern "C" fn sb_init(
 ) {
     let mut control = guest.control();
     state.init(base, config, ctr, &mut control);
-    guest.write_control(&control);
+    // SAFETY: setup has pinned the fresh control page before first use.
+    unsafe { guest.control.write(control) };
 }
 
 #[unsafe(no_mangle)]
@@ -176,7 +186,12 @@ pub extern "C" fn sb_interrupt(state: &mut Runtime, guest: &mut LinuxGuest, fram
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_resume(state: &mut Runtime, guest: &mut LinuxGuest, frame: &mut Frame) {
-    state.return_to_user(guest, frame)
+    let info = guest.observe();
+    // SAFETY: IRQs are masked on the sole guest CPU through final return.
+    // No EL0 task can access this pinned, initialized page during the loan.
+    // Index clearing touches only disjoint cache pages and cannot schedule.
+    let control = unsafe { &mut *guest.control };
+    state.resume(guest, frame, control, info);
 }
 
 #[unsafe(no_mangle)]

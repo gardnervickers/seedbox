@@ -47,8 +47,8 @@ impl Stopped for Host {
     fn control(&self) -> Control {
         self.control
     }
-    fn write_control(&mut self, control: &Control) {
-        self.control = *control;
+    fn clear_epoch(&mut self) {
+        self.control.epoch = 0;
     }
     fn observe(&self) -> Return {
         self.now
@@ -79,7 +79,9 @@ impl Guest for Host {
 impl Host {
     fn resume(&mut self, rt: &mut Runtime, regs: &mut Frame, e: Return) -> Control {
         self.now = e;
-        rt.return_to_user(self, regs);
+        let mut control = self.control;
+        rt.resume(self, regs, &mut control, e);
+        self.control = control;
         self.control
     }
 }
@@ -565,6 +567,31 @@ fn invalid_spilled_credit_cannot_wrap_the_next_debit() {
         assert_eq!(regs.regs[18], expected);
         assert!(h.charges.is_empty());
     }
+}
+
+#[test]
+fn final_return_writes_only_the_dispatch_fields_and_ignores_user_credit() {
+    let (mut rt, mut h) = system(1);
+    let mut regs = frame(PC);
+    h.control = Control {
+        regs: [u64::MAX; 31],
+        saved_credit: u64::MAX,
+        remaining: u32::MAX,
+        resumes: 27,
+        address: 0x2000,
+        shape: 8,
+        epoch: 12,
+        value: [42, 43],
+        ..h.control
+    };
+    let mut expected = h.control;
+    expected.regs[16..19].copy_from_slice(&regs.regs[16..19]);
+    expected.pc = PC;
+    expected.generation = 7;
+    expected.epoch = 0;
+    expected.remaining = 0;
+    assert_eq!(h.resume(&mut rt, &mut regs, entry(7)), expected);
+    assert_eq!(regs.regs[18], u64::from(PERIOD));
 }
 
 #[test]
