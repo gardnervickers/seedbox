@@ -138,6 +138,14 @@
           } ''
             mkdir "$out"
             cp ${kernel}/kernel "$out/kernel"
+            bash "$translator/guest/build.sh" "$translator" ${./crates/seedbox-machine/guest/kernel/boundary} "$out"
+            cp "$out/runtime" .
+            cc -nostdlib -static -no-pie -Wl,-s,-e,_start \
+              -I${./crates/seedbox-machine/guest/kernel/boundary} \
+              ${./crates/seedbox-machine/tests/fixtures/pv-dynamic-init.S} -o "$out/supervisor"
+            cc -nostdlib -static -no-pie -Wl,-s,-e,_start \
+              -I${./crates/seedbox-machine/guest/kernel/boundary} \
+              ${./crates/seedbox-machine/tests/fixtures/pv-dynamic.S} -o "$out/app"
             # Drop local symbols, including the assembler's temporary filename.
             cc -nostdlib -static -no-pie -Wl,-s,-e,_start,-z,max-page-size=4096 \
               -I${./crates/seedbox-machine/guest/kernel/boundary} \

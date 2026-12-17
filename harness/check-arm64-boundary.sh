@@ -26,6 +26,7 @@ image=docker.io/nixos/nix:latest
 id=$("$client" image inspect "$image" --format '{{.Id}}')
 id=${id#sha256:}
 COPYFILE_DISABLE=1 tar -cf - flake.nix flake.lock crates/seedbox-pv-translator \
+  crates/seedbox-machine/tests/fixtures/pv-dynamic*.S \
   crates/seedbox-machine/{pv-kernel.nix,guest/kernel,tests/fixtures/pv-boundary.S} |
   "$client" run --rm -i --platform linux/arm64 \
     --mount "type=volume,source=seedbox-nix-${id:0:24},destination=/nix" "$image" sh -ec '
@@ -35,7 +36,7 @@ COPYFILE_DISABLE=1 tar -cf - flake.nix flake.lock crates/seedbox-pv-translator \
       export NIX_CONFIG="experimental-features = nix-command flakes
 sandbox = false"
       out=$(nix build --max-jobs 1 --no-link --print-out-paths -L path:/source#machinePvBoundary)
-      tar -C "$out" -cf - kernel init template
+      tar -C "$out" -cf - kernel init template supervisor app
     ' | tar -C "$run" -xf -
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$PWD/target"}
@@ -46,7 +47,9 @@ cp "$CARGO_TARGET_DIR/debug/seedbox-pv-worker" "$SEEDBOX_PV_WORKER"
 /usr/bin/codesign --force --sign - --entitlements crates/seedbox-machine/hvf.entitlements.plist "$SEEDBOX_PV_WORKER"
 export SEEDBOX_BOUNDARY_KERNEL="$run/kernel" SEEDBOX_BOUNDARY_INIT="$run/init"
 export SEEDBOX_BOUNDARY_TEMPLATE="$run/template"
+export SEEDBOX_DYNAMIC_ASSETS="$run"
 cargo test --locked -p seedbox-machine-pv --lib -- \
-  --ignored --exact machine::pv::boundary_tests::arm64_kernel_boundary --nocapture 2>&1 | tee "$run/results"
+  --ignored machine::pv::boundary_tests:: --test-threads 1 --nocapture 2>&1 | tee "$run/results"
 # A filter matching zero tests also exits successfully.
-grep -q '^boundary reached=' "$run/results"
+grep -q '^BOUNDARY PASS' "$run/results"
+grep -q '^DYNAMIC PASS' "$run/results"

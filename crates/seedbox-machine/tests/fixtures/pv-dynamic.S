@@ -1,0 +1,159 @@
+/* No compiler symbols, relocations or gate addresses in this application.
+ * Check X16/X17, arithmetic flags, indirect calls, and a CLONE_VM child. */
+#include "dynamic.h"
+.macro write label
+    mov x0, #1
+    adr x1, \label
+    mov x2, #\label\()_len
+    mov x8, #64
+    svc #0
+.endm
+.macro stats dest
+    mov w0, #(SB_STATS & 65535)
+    movk w0, #(SB_STATS >> 16), lsl #16
+    adr x1, \dest
+    mov x2, #64
+    mov x8, #167
+    svc #0
+    cbnz x0, failed
+.endm
+.text
+.global _start
+_start:
+    mov x28, #1
+    write ready
+    mov x16, #0
+    mov x17, #4096
+    mov x18, #7
+    .rept 70
+    nop
+    .endr
+loop:
+    add x16, x16, x18
+    subs x17, x17, #1
+    b.ne loop
+    stats first
+    mov x28, #2
+    b.ne failed
+    mov x28, #3
+    mov x9, #28672
+    cmp x16, x9
+    b.ne failed
+    cbnz x17, failed
+    cmp x18, #7
+    b.ne failed
+    adr x9, first
+    mov x28, #4
+    ldr x10, [x9]                  // retries can also hit a published block
+    cmp x10, #4094
+    b.lo failed
+    ldr x10, [x9, #16]             // READY, two fragments, loop, stats
+    cmp x10, #5
+    b.ne failed
+    mov x28, #5
+    ldr x10, [x9, #32]             // READY, two blocks, 4095 entries, stats
+    mov x11, #4099
+    cmp x10, x11
+    b.ne failed
+    mov x28, #6
+    bl direct
+after_direct:
+    adr x10, after_direct
+    cmp x24, x10
+    b.ne failed
+    mov x28, #7
+    adr x30, indirect
+    blr x30
+after_indirect:
+    b.ne failed
+    adr x10, after_indirect
+    cmp x25, x10
+    b.ne failed
+    adr x16, jumped
+    br x16
+    b failed
+direct:
+    mov x24, x30
+    ret
+indirect:
+    mov x25, x30
+    ret
+jumped:
+    mov x28, #8
+    write hot
+    mov x0, #0x111                  // CLONE_VM | SIGCHLD
+    adr x1, stack_top
+    mov x2, #0
+    mov x3, #0
+    mov x4, #0
+    mov x8, #220
+    svc #0
+    cbz x0, child
+    tbnz x0, #63, failed
+    adr x1, status
+    mov x2, #0
+    mov x3, #0
+    mov x8, #260
+    svc #0
+    tbnz x0, #63, failed
+    adr x9, status
+    ldr w10, [x9]
+    cbnz w10, failed
+    adr x9, child_state
+    mov x28, #9
+    ldr x10, [x9]
+    cmp x10, #127
+    b.lo failed
+    ldr x10, [x9, #16]             // clone return, loop entry, loop, stats
+    cmp x10, #4
+    b.ne failed
+    ldr x10, [x9, #32]
+    cmp x10, #131
+    b.ne failed
+    stats last
+    adr x9, last
+    ldr x10, [x9]
+    cmp x10, #4094
+    b.lo failed
+    ldr x10, [x9, #24]
+    cbz x10, failed
+    write private_ok
+    mov x0, #0
+    b exit
+child:
+    mov x17, #129
+1:
+    subs x17, x17, #1
+    b.ne 1b
+    stats child_state
+    mov x0, #0
+    b exit
+failed:
+    adr x1, digit
+    add w28, w28, #48
+    strb w28, [x1]
+    write diagnostic
+    mov x0, #31
+exit:
+    mov x8, #93
+    svc #0
+    .inst 0
+ready: .ascii "DYNAMIC READY\n"
+.equ ready_len, .-ready
+hot: .ascii "DYNAMIC HOT\n"
+.equ hot_len, .-hot
+private_ok: .ascii "DYNAMIC PRIVATE\n"
+.equ private_ok_len, .-private_ok
+.data
+diagnostic: .ascii "DYNAMIC CHECK "
+digit: .ascii "?\n"
+.equ diagnostic_len, .-diagnostic
+.bss
+.balign 16
+first: .skip 64
+last: .skip 64
+child_state: .skip 64
+status: .skip 16
+.skip 16384
+stack_top:
+.section .note.GNU-stack,"",%progbits

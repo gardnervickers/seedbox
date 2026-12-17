@@ -7,17 +7,11 @@ use seedbox_machine::{
 use seedbox_test_time::HangGuard;
 use std::time::Duration;
 
-fn boot() -> PVMachine {
+fn boot(initrd: Vec<u8>) -> PVMachine {
     let mut vm = PVMachine::from_boot_inputs(
         &guest::input("SEEDBOX_PV_WORKER"),
         fs::read(guest::input("SEEDBOX_BOUNDARY_KERNEL")).unwrap(),
-        guest::initrd_program(
-            &fs::read(guest::input("SEEDBOX_BOUNDARY_INIT")).unwrap(),
-            &[(
-                "template",
-                &fs::read(guest::input("SEEDBOX_BOUNDARY_TEMPLATE")).unwrap(),
-            )],
-        ),
+        initrd,
     )
     .unwrap();
     vm.configure_policy(
@@ -62,6 +56,8 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
         assert!(
             upto < 5_000_000_000
                 && !console.contains("BOUNDARY FAIL")
+                && !console.contains("DYNAMIC FAIL")
+                && !console.contains("pv-translator:")
                 && !console.contains("BOUNDARY BOOT ERROR"),
             "{stop:?}: {console}"
         );
@@ -77,8 +73,12 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
             _ => panic!("{stop:?}: {console}"),
         };
         clock.set(now);
-        if save && snapshot.is_none() && console.contains("BOUNDARY READY") {
+        if save
+            && snapshot.is_none()
+            && (console.contains("BOUNDARY READY") || console.contains("DYNAMIC READY"))
+        {
             assert!(!console.contains("BOUNDARY CHARGED"));
+            assert!(!console.contains("DYNAMIC HOT"));
             snapshot = Some((env.snapshot().unwrap(), now, env.rng.clone()));
         }
     };
@@ -86,13 +86,12 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
     eprintln!("{console}");
     let output = console
         .lines()
-        .filter(|line| line.starts_with("BOUNDARY ") && !line.ends_with("READY"))
+        .filter(|line| {
+            (line.starts_with("BOUNDARY ") || line.starts_with("DYNAMIC "))
+                && !line.ends_with("READY")
+        })
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(
-        output,
-        "BOUNDARY CHARGED\nBOUNDARY RECOVERED\nBOUNDARY ROWS\nBOUNDARY DECODED\nBOUNDARY RSEQ\nBOUNDARY EINTR\nBOUNDARY RESTARTED\nBOUNDARY PASS"
-    );
     let execution = PVMachine::execution_evidence(&mut env).unwrap().unwrap();
     let state = PVMachine::state_evidence(&mut env).unwrap().unwrap().digest;
     (
@@ -109,18 +108,53 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
 #[test]
 #[ignore = "requires the ARM64 boundary experiment kernel, static init and signed PV worker"]
 fn arm64_kernel_boundary() {
-    let (reference, saved) = run(boot(), 0, SeededRng::new(17), true);
+    let initrd = guest::initrd_program(
+        &fs::read(guest::input("SEEDBOX_BOUNDARY_INIT")).unwrap(),
+        &[(
+            "template",
+            0o644,
+            &fs::read(guest::input("SEEDBOX_BOUNDARY_TEMPLATE")).unwrap(),
+        )],
+    );
+    let result = replay(initrd, 15_416);
+    assert_eq!(
+        result.output,
+        "BOUNDARY CHARGED\nBOUNDARY RECOVERED\nBOUNDARY ROWS\nBOUNDARY DECODED\nBOUNDARY RSEQ\nBOUNDARY EINTR\nBOUNDARY RESTARTED\nBOUNDARY PASS"
+    );
+}
+
+fn dynamic(app: &str, period: u32, capacity: u32) -> Vec<u8> {
+    let dir = guest::input("SEEDBOX_DYNAMIC_ASSETS");
+    let settings = [period.to_le_bytes(), capacity.to_le_bytes()].concat();
+    guest::initrd_program(
+        &fs::read(dir.join("supervisor")).unwrap(),
+        &[
+            ("app", 0o755, &fs::read(dir.join(app)).unwrap()),
+            ("settings", 0o644, &settings),
+        ],
+    )
+}
+
+#[test]
+#[ignore = "requires the ARM64 dynamic test kernel, guest programs and signed PV worker"]
+fn arm64_dynamic_cache() {
+    let result = replay(dynamic("app", 1, 8), 4096);
+    assert_eq!(result.output, "DYNAMIC HOT\nDYNAMIC PRIVATE\nDYNAMIC PASS");
+}
+
+fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
+    let (reference, saved) = run(boot(initrd.clone()), 0, SeededRng::new(17), true);
     let (snapshot, now, rng) = saved.expect("capture in the metered loop");
-    // READY is followed by 15,416 progress events. At the first 500 us
-    // barrier, at most that much of the metered work can have completed.
-    assert!(reference.reached.as_nanos() - now >= 15_416 * priced_syscall_ns(1000) - 500_000);
+    // At most one stop interval of the metered work can have completed.
+    assert!(reference.reached.as_nanos() - now >= charges * priced_syscall_ns(1000) - 500_000);
     let branch = PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
     assert_eq!(reference, run(branch, now, rng, false).0);
-    assert_eq!(reference, run(boot(), 0, SeededRng::new(17), false).0);
+    assert_eq!(reference, run(boot(initrd), 0, SeededRng::new(17), false).0);
     eprintln!(
         "boundary reached={}ns witness={} full_state={}",
         reference.reached.as_nanos(),
         reference.execution.witness,
         reference.state
     );
+    reference
 }

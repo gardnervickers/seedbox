@@ -4,3 +4,4 @@
 #![forbid(unsafe_code)]
 
 pub mod aarch64;
+pub mod block;

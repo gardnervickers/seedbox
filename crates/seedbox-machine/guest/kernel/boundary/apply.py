@@ -16,16 +16,21 @@ def edit(name, old, new):
 
 
 files["arch/arm64/include/asm/boundary.h"] = (here / "boundary.h").read_text()
+files["arch/arm64/include/asm/dynamic.h"] = (here / "dynamic.h").read_text()
 files["arch/arm64/kernel/boundary.c"] = (here / "boundary.c").read_text()
-files["arch/arm64/kernel/Makefile"] += "\nobj-y += boundary.o\n"
+files["arch/arm64/kernel/dynamic.c"] = (here / "dynamic.c").read_text()
+files["arch/arm64/kernel/Makefile"] += "\nobj-y += boundary.o dynamic.o\n"
 edit("arch/arm64/include/asm/processor.h", "struct thread_struct {",
      "#include <asm/boundary.h>\nstruct thread_struct {")
 edit("arch/arm64/include/asm/processor.h", "\tstruct cpu_context\tcpu_context;\t/* cpu context */",
      "\tstruct cpu_context\tcpu_context;\n\tstruct sb_boundary boundary;")
 
-# The parent arms a static ELF before exec. The kernel stores only values in
-# thread_struct, so clone copies state without sharing a slot or owning a page.
-edit("kernel/sys.c", "\tcase PR_SET_PDEATHSIG:", """\tcase SB_ARM_EXEC:
+# A static map or a user-mode compiler can be armed before exec.
+edit("kernel/sys.c", "\tcase PR_SET_PDEATHSIG:", """\tcase SB_ARM_DYNAMIC:
+\t\treturn sb_arm_dynamic(arg2, arg3, arg4, arg5);
+\tcase SB_STATS:
+\t\treturn sb_dynamic_stats(arg2, arg3);
+\tcase SB_ARM_EXEC:
 \t\treturn sb_boundary_arm(arg2, arg3, arg4 | arg5);
 \tcase SB_CHARGES:
 \t\treturn me->thread.boundary.base ? me->thread.boundary.charges : -EINVAL;
@@ -37,14 +42,48 @@ edit("fs/binfmt_elf.c", "\tSTART_THREAD(elf_ex, regs, elf_entry, bprm->p);\n\tre
 edit("arch/arm64/kernel/process.c", "\tfpsimd_flush_task_state(p);\n\n\tptrauth_thread_init_kernel(p);",
      "\tfpsimd_flush_task_state(p);\n\tp->thread.boundary.charges = 0;\n"
      "\tp->thread.boundary.redirects = 0;\n\n\tptrauth_thread_init_kernel(p);")
+process = "arch/arm64/kernel/process.c"
+edit(process, "\t*dst = *src;", "\t*dst = *src;\n"
+     "\tdst->thread.boundary.dynamic = NULL;\n"
+     "\tdst->thread.boundary.runtime = NULL;")
+edit(process, "\tptrace_hw_copy_thread(p);",
+     "\tif (!args->fn)\n\t\tsb_dynamic_fork(p);\n"
+     "\telse\n\t\tp->thread.boundary.active = false;\n\tptrace_hw_copy_thread(p);")
+edit(process, "\tfpsimd_release_task(tsk);",
+     "\tsb_dynamic_drop(tsk);\n\tfpsimd_release_task(tsk);")
+edit("kernel/exit.c", "\texit_mm_release(current, mm);",
+     "\tsb_dynamic_release();\n\texit_mm_release(current, mm);")
+edit("fs/exec.c", "\texec_mm_release(tsk, old_mm);",
+     "\tsb_dynamic_release();\n\texec_mm_release(tsk, old_mm);")
+edit("include/linux/mm_types.h", "\t\tstruct rw_semaphore mmap_lock;",
+     "\t\tunsigned long sb_generation;\n\t\tstruct rw_semaphore mmap_lock;")
+lock = "include/linux/mmap_lock.h"
+edit(lock, "\tmm_lock_seqcount_init(mm);",
+     "\tmm->sb_generation = 1;\n\tmm_lock_seqcount_init(mm);")
+edit(lock, "\tdown_write(&mm->mmap_lock);",
+     "\tdown_write(&mm->mmap_lock);\n\tmm->sb_generation++;")
+edit(lock, "\tdown_write_nested(&mm->mmap_lock, subclass);",
+     "\tdown_write_nested(&mm->mmap_lock, subclass);\n\tmm->sb_generation++;")
+edit(lock, "\tif (!ret)\n\t\tmm_lock_seqcount_begin(mm);",
+     "\tif (!ret) {\n\t\tmm->sb_generation++;\n\t\tmm_lock_seqcount_begin(mm);\n\t}")
+edit("kernel/rseq.c", "\tinstruction_pointer_set(regs, (unsigned long)rseq_cs.abort_ip);",
+     "\tsb_dynamic_transfer();\n\tinstruction_pointer_set(regs, (unsigned long)rseq_cs.abort_ip);")
+signal = "arch/arm64/kernel/signal.c"
+edit(signal, "\tif (restore_sigframe(regs, frame, &ua_state))",
+     "\tsb_dynamic_transfer();\n\tif (restore_sigframe(regs, frame, &ua_state))")
+edit(signal, "\t\thandle_signal(&ksig, regs);",
+     "\t\tsb_dynamic_transfer();\n\t\thandle_signal(&ksig, regs);")
 
 # SVC and private BRK processing may fault or schedule. The final two
 # hooks run with IRQs masked and touch only this task and its register frame.
 entry = "arch/arm64/kernel/entry-common.c"
 edit(entry, "\tdo_el0_svc(regs);", "\tsb_boundary_syscall(regs);\n\tdo_el0_svc(regs);")
 edit(entry, "\tdo_el0_brk64(esr, regs);",
-     "\tif (!sb_boundary_break(regs, esr))\n\t\tdo_el0_brk64(esr, regs);")
+     "\tif (!sb_boundary_break(regs, esr)) {\n"
+     "\t\tsb_boundary_recover(regs);\n\t\tdo_el0_brk64(esr, regs);\n\t}")
 edit(entry, "\tflags = read_thread_flags();\n\tif (unlikely(flags & _TIF_WORK_MASK))",
+     "\tif (unlikely(current->thread.boundary.active && !current->thread.boundary.dynamic)) {\n"
+     "\t\tlocal_irq_enable();\n\t\tsb_dynamic_prepare();\n\t\tlocal_irq_disable();\n\t}\n"
      "\tsb_boundary_recover(regs);\n\tflags = read_thread_flags();\n"
      "\tif (unlikely(flags & _TIF_WORK_MASK))")
 edit(entry, "\t\tdo_notify_resume(regs, flags);",
@@ -54,7 +93,7 @@ edit("arch/arm64/kernel/traps.c", "out_err:\n\tforce_signal_inject(SIGILL, ILL_I
      "out_err:\n\tsb_boundary_recover(regs);\n"
      "\tforce_signal_inject(SIGILL, ILL_ILLOPC, regs->pc, 0);")
 edit("arch/arm64/kernel/seedbox_fast.c", "\tif (unlikely(!epoch))",
-     "\tif (unlikely(current->thread.boundary.base || !epoch))")
+     "\tif (unlikely(current->thread.boundary.base || current->thread.boundary.active || !epoch))")
 
 # Keep the bounded charge, CPU accounting and draw shared with the PV kernel.
 pv = "arch/arm64/kernel/seedbox.c"
@@ -64,11 +103,11 @@ edit(pv, progress, """static void account_progress(struct pt_regs *regs, unsigne
 edit(pv, "if (scno == SEEDBOX_PROGRESS_NR && regs->regs[0] == SEEDBOX_PROGRESS_MARK)",
      "if (progress)")
 edit(pv, "if (regs->regs[7] == SEEDBOX_TRANSLATOR_MARK)",
-     "if (!current->thread.boundary.base && regs->regs[7] == SEEDBOX_TRANSLATOR_MARK)")
+     "if (!current->thread.boundary.base && !current->thread.boundary.active && regs->regs[7] == SEEDBOX_TRANSLATOR_MARK)")
 files[pv] += """
 void seedbox_syscall_progress(struct pt_regs *regs, unsigned int scno)
 {
-\tbool progress = !current->thread.boundary.base &&
+\tbool progress = !current->thread.boundary.base && !current->thread.boundary.active &&
 \t\tscno == SEEDBOX_PROGRESS_NR && regs->regs[0] == SEEDBOX_PROGRESS_MARK;
 
 \taccount_progress(regs, scno, progress);

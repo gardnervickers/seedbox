@@ -74,7 +74,7 @@ long sb_boundary_arm(unsigned long rows, unsigned long count, unsigned long rese
 
 	if (reserved || !count || count > SB_MAX_ROWS)
 		return -EINVAL;
-	if (b->map.count)
+	if (b->map.count || b->runtime)
 		return -EBUSY;
 	if (copy_from_user(map.rows, (void __user *)rows, count * sizeof(map.rows[0])))
 		return -EFAULT;
@@ -104,6 +104,10 @@ int sb_boundary_exec(unsigned long entry)
 {
 	struct sb_boundary *b = &current->thread.boundary;
 
+	if (b->runtime) {
+		b->active = true;
+		return 0;
+	}
 	if (!b->map.count)
 		return 0;
 	if (!entry || (entry & 3) || !executable(entry, SB_BAD_PC + 4))
@@ -140,6 +144,8 @@ void sb_boundary_recover(struct pt_regs *regs)
 	struct sb_boundary *b = &current->thread.boundary;
 	unsigned long offset;
 
+	if (b->dynamic)
+		return sb_dynamic_recover(regs);
 	if (!b->in_cache)
 		return;
 	offset = regs->pc - b->base;
@@ -162,6 +168,8 @@ void sb_boundary_return(struct pt_regs *regs)
 	struct sb_boundary *b = &current->thread.boundary;
 	int target;
 
+	if (b->dynamic)
+		return sb_dynamic_return(regs);
 	if (!b->base)
 		return;
 	target = dispatch_offset(&b->map, regs->pc - b->base);
@@ -196,6 +204,8 @@ void sb_boundary_syscall(struct pt_regs *regs)
 {
 	struct sb_boundary *b = &current->thread.boundary;
 
+	if (b->dynamic)
+		return sb_dynamic_syscall(regs);
 	if (!b->base)
 		return;
 	if (!b->in_cache || regs->pc != b->base + SB_SYSCALL + 4)
@@ -212,6 +222,8 @@ bool sb_boundary_break(struct pt_regs *regs, unsigned long esr)
 	unsigned long addr = regs->regs[0];
 	u32 word;
 
+	if (b->dynamic)
+		return sb_dynamic_break(regs, esr);
 	if (!b->in_cache)
 		return false;
 	if (pc == b->base + SB_PROGRESS && esr_brk_comment(esr) == SB_PAY_BRK) {

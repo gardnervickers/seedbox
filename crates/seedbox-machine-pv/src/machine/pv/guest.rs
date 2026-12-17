@@ -55,7 +55,7 @@ pub(super) fn initrd_source(source: String) -> Vec<u8> {
     initrd_program(&fs::read(output).unwrap(), &[])
 }
 
-pub(super) fn initrd_program(program: &[u8], files: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn initrd_program(program: &[u8], files: &[(&str, usize, &[u8])]) -> Vec<u8> {
     let mut archive = Vec::new();
     let entries = [
         ("dev", 0o040755, &[][..], 0, 0),
@@ -65,7 +65,7 @@ pub(super) fn initrd_program(program: &[u8], files: &[(&str, &[u8])]) -> Vec<u8>
     ];
     let files = files
         .iter()
-        .map(|&(name, bytes)| (name, 0o100644, bytes, 0, 0));
+        .map(|&(name, mode, bytes)| (name, 0o100000 | mode, bytes, 0, 0));
     for (name, mode, data, major, minor) in
         entries
             .into_iter()

@@ -12,7 +12,38 @@ installed. The runner builds a Linux kernel, a Rust launcher and a static
 assembly fixture, signs a temporary PV worker and boots it under HVF.
 The `machinePvBoundary` flake output is isolated from normal machine assets.
 
-## Decoder and test program
+## Dynamic translation
+
+The second guest boots an unmarked supervisor, arms a child with a compiler
+image and a nonzero period, and execs an independent ELF. Linux chooses its
+entry PC. Each thread gets its own control page, guarded compiler stack,
+index and demand-paged arena. The compiler image is shared across child
+tasks. A failed exec keeps the existing cache. A committed exec replaces it.
+
+The [dispatcher](../crates/seedbox-pv-translator/guest/dispatch.S) debits
+one credit per logical entry. A hit checks the original PC, remaining
+instruction allowance, mapping generation and source bytes in user mode.
+A miss fetches at most 64 executable words up to the page boundary, then
+calls the [compiler](../crates/seedbox-pv-translator/src/block.rs) on the
+private stack. The compiler writes a single scratch block in the control
+page. Linux validates its recovery steps, synchronizes the instructions and
+publishes one index offset. Code is read-only to the guest application.
+After exhausting the arena, that task clears its index before reusing slots.
+
+X16 points at the control page. Instructions using application X16 borrow
+an unused register for the duration of the instruction. At a transfer,
+X17 carries the original target. Each emitted word has a two-byte recovery
+step naming the original instruction and any displaced value. A physical
+split, code miss or resolved fault resumes the paid block with its remaining
+allowance. A branch to the same address incurs a new debit.
+
+`DYNAMIC HOT` checks a period-one loop, its compilation count, direct and
+indirect calls, live flags, and X16 through X18. `DYNAMIC PRIVATE` checks
+cache turnover and independent counters after a child shares the address
+space. The host restores a checkpoint during the loop and compares another
+fresh run at different stop intervals.
+
+## Fixed-layout recovery probe
 
 The [decoder](../crates/seedbox-pv-translator/src/aarch64.rs) reads one
 little-endian A64 instruction at a time. It reports the operation, original
@@ -89,8 +120,7 @@ The host requires ordered markers and shutdown. It compares simulated end
 time, execution evidence and the full-state digest across a boot, a branch
 restored during metering and another fresh boot with different stop spacing.
 
-The test emitter requires a fixed ELF, a stable 512-byte output slot and
+The fixed-layout test emitter requires a fixed ELF, a stable 512-byte output slot and
 local branches. It rejects uses of X16 and X17. The surrounding supervisor,
-progress loop, gates and signal handlers remain hand-written. Dynamic
-translation, arbitrary register allocation, cache invalidation and
-application-level replay are outside this probe.
+progress loop, gates and signal handlers remain hand-written. These
+constraints only apply to the fixed-layout fixture.

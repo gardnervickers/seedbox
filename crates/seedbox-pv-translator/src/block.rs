@@ -1,0 +1,279 @@
+//! Compile one page-bounded A64 fragment. The caller supplies the fetched
+//! words, a destination address and a scratch block. Only the kernel can
+//! make the finished block visible to the dispatcher.
+use crate::aarch64::{decode, Indirect, Op, Relative};
+
+pub const WORDS: usize = 64;
+const EMITTED: usize = 96;
+const ENTER: u64 = 0;
+const RESUME: u64 = 0x40;
+const SYSCALL: u64 = 0x148;
+
+const ANCHOR: u8 = 16;
+const TARGET: u8 = 17;
+const LIVE_X16: u8 = 32;
+const TRANSFER: u8 = 64;
+const REMAINING: u32 = 276;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub word: u8,
+    // Low five bits: borrowed GPR + 1 (zero means none). Bit 5: X16
+    // holds application data. Bit 6: the branch has committed to X17.
+    pub restore: u8,
+}
+
+#[repr(C)]
+pub struct Block {
+    pub pc: u64,
+    pub generation: u64,
+    /// Available words on input, consumed words on success.
+    pub count: u32,
+    pub allowance: u32,
+    pub emitted: u32,
+    pub error: u32,
+    pub source: [u32; WORDS],
+    pub steps: [Step; EMITTED],
+    pub padding: [u8; 32],
+    pub code: [u32; 128],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Block>() == 1024);
+    assert!(core::mem::offset_of!(Block, source) == 32);
+    assert!(core::mem::offset_of!(Block, steps) == 288);
+    assert!(core::mem::offset_of!(Block, code) == 512);
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidWindow,
+    Unsupported,
+    OutOfRange,
+}
+
+struct Emitter<'a> {
+    block: &'a mut Block,
+    address: u64,
+    runtime: u64,
+    pool: usize,
+}
+
+fn mov(dst: u8, src: u8) -> u32 {
+    0xaa00_03e0 | (u32::from(src) << 16) | u32::from(dst)
+}
+
+fn slot(load: bool, reg: u8, base: u8, index: u8) -> u32 {
+    0xf900_0000
+        | (u32::from(load) << 22)
+        | (u32::from(index) << 10)
+        | (u32::from(base) << 5)
+        | u32::from(reg)
+}
+
+fn save(r: u8) -> u32 {
+    slot(false, r, ANCHOR, r)
+}
+
+fn restore(r: u8) -> u32 {
+    slot(true, r, ANCHOR, r)
+}
+
+impl Emitter<'_> {
+    fn emit(&mut self, word: u32, restore: u8) {
+        let i = self.block.emitted as usize;
+        self.block.code[i] = word;
+        self.block.steps[i] = Step {
+            word: self.block.count as u8,
+            restore,
+        };
+        self.block.emitted += 1;
+    }
+
+    fn constant(&mut self, reg: u8, addr: u64, spill: u8) {
+        self.pool -= 2;
+        self.block.code[self.pool] = addr as u32;
+        self.block.code[self.pool + 1] = (addr >> 32) as u32;
+        let displacement = self.pool as u32 - self.block.emitted;
+        self.emit(0x5800_0000 | displacement << 5 | u32::from(reg), spill);
+    }
+
+    fn gate(&mut self, offset: u64, spill: u8) -> Result<(), Error> {
+        let pc = self.address + 4 * u64::from(self.block.emitted);
+        let delta = (self.runtime + offset).wrapping_sub(pc) as i64;
+        if !(-(1 << 27)..(1 << 27)).contains(&delta) {
+            return Err(Error::OutOfRange);
+        }
+        self.emit(0x1400_0000 | ((delta as u32 >> 2) & 0x03ff_ffff), spill);
+        Ok(())
+    }
+
+    fn copy(&mut self, w: u32, regs: u32) {
+        if regs & (1 << ANCHOR) == 0 {
+            self.emit(w, 0);
+            self.block.count += 1;
+            return;
+        }
+        // Temporarily move the anchor to a register unused by this instruction.
+        // Run the original word unchanged, including any address writeback.
+        let tmp = (!regs & 0xffff).trailing_zeros() as u8;
+        let spill = tmp + 1;
+        self.emit(save(tmp), 0);
+        self.emit(mov(tmp, ANCHOR), spill);
+        self.emit(slot(true, ANCHOR, tmp, ANCHOR), spill);
+        self.emit(w, spill | LIVE_X16);
+        self.block.count += 1;
+        self.emit(slot(false, ANCHOR, tmp, ANCHOR), spill | LIVE_X16);
+        self.emit(mov(ANCHOR, tmp), spill);
+        self.emit(restore(tmp), spill);
+    }
+
+    fn address(&mut self, rd: u8, dest: u64) {
+        if rd != ANCHOR {
+            self.constant(rd, dest, 0);
+            self.block.count += 1;
+        } else {
+            self.emit(save(TARGET), 0);
+            self.constant(TARGET, dest, TARGET + 1);
+            self.emit(slot(false, TARGET, ANCHOR, ANCHOR), TARGET + 1);
+            self.block.count += 1;
+            self.emit(restore(TARGET), TARGET + 1);
+        }
+    }
+
+    fn literal(&mut self, w: u32, dest: u64) {
+        let rd = (w & 31) as u8;
+        let tmp = if rd == TARGET { 15 } else { TARGET };
+        self.emit(save(tmp), 0);
+        self.constant(tmp, dest, tmp + 1);
+        let opcode = match w >> 30 {
+            0 => 0xb940_0000, // LDR W
+            1 => 0xf940_0000, // LDR X
+            _ => 0xb980_0000, // LDRSW
+        };
+        let rt = if rd == ANCHOR { tmp } else { rd };
+        self.emit(opcode | (u32::from(tmp) << 5) | u32::from(rt), tmp + 1);
+        if rd == ANCHOR {
+            self.emit(slot(false, tmp, ANCHOR, ANCHOR), tmp + 1);
+        }
+        self.block.count += 1;
+        self.emit(restore(tmp), tmp + 1);
+    }
+
+    fn edge(&mut self, op: Op, w: u32, next: u64) -> Result<(), Error> {
+        let spill = TARGET + 1;
+        self.emit(save(TARGET), 0);
+        match op {
+            Op::Relative(kind, dest) => {
+                if matches!(
+                    kind,
+                    Relative::Condition | Relative::Compare | Relative::TestBit
+                ) {
+                    let mut condition = w;
+                    if kind != Relative::Condition && w & 31 == u32::from(ANCHOR) {
+                        self.emit(slot(true, TARGET, ANCHOR, ANCHOR), spill);
+                        condition = (w & !31) | u32::from(TARGET);
+                    }
+                    let mask = if kind == Relative::TestBit {
+                        0x7ffe0
+                    } else {
+                        0xffffe0
+                    };
+                    self.emit((condition & !mask) | (3 << 5), spill);
+                    self.constant(TARGET, next, spill);
+                    self.gate(ENTER, spill)?;
+                }
+                self.constant(TARGET, dest, spill);
+            }
+            Op::Indirect(_, rn) => {
+                // BLR X30 must capture its target before installing the link.
+                if rn == ANCHOR {
+                    self.emit(slot(true, TARGET, ANCHOR, ANCHOR), spill);
+                } else if rn != TARGET {
+                    self.emit(mov(TARGET, rn), spill);
+                }
+            }
+            Op::Svc(_) => {
+                self.constant(TARGET, next, spill);
+                return self.gate(SYSCALL, spill);
+            }
+            _ => return Err(Error::Unsupported),
+        }
+        if matches!(
+            op,
+            Op::Relative(Relative::Call, _) | Op::Indirect(Indirect::Call, _)
+        ) {
+            self.constant(30, next, spill);
+            self.gate(ENTER, spill | TRANSFER)
+        } else {
+            self.gate(ENTER, spill)
+        }
+    }
+
+    fn split(&mut self) -> Result<(), Error> {
+        let left = self.block.allowance - self.block.count;
+        let next = self.block.pc + 4 * u64::from(self.block.count);
+        self.emit(save(TARGET), 0);
+        if left != 0 {
+            self.emit(0x5280_0011 | left << 5, TARGET + 1); // MOV W17, left
+            self.emit(0xb900_0211 | (REMAINING / 4) << 10, TARGET + 1);
+        }
+        self.constant(TARGET, next, TARGET + 1);
+        self.gate(if left == 0 { ENTER } else { RESUME }, TARGET + 1)
+    }
+}
+
+/// Compile until a control transfer, credit boundary, page end or slot limit.
+/// Errors leave only the caller's unpublished scratch block modified.
+pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Error> {
+    let limit = block.count;
+    if !(1..=WORDS as u32).contains(&block.allowance)
+        || !(1..=block.allowance).contains(&limit)
+        || (block.pc | address | runtime) & 3 != 0
+        || (block.pc & 4095) + u64::from(limit) * 4 > 4096
+        || block.pc.checked_add(4 * u64::from(limit)).is_none()
+        || address.checked_add(512).is_none()
+        || runtime.checked_add(4096).is_none()
+    {
+        return Err(Error::InvalidWindow);
+    }
+    block.count = 0;
+    block.emitted = 0;
+    let mut e = Emitter {
+        block,
+        address,
+        runtime,
+        pool: 128,
+    };
+    e.emit(restore(TARGET), TARGET + 1);
+    while e.block.count < limit {
+        // Reserve seven words for an expansion and five for a split.
+        if e.block.emitted as usize + 12 > EMITTED || e.pool < EMITTED + 4 {
+            break;
+        }
+        let pc = e.block.pc + u64::from(e.block.count) * 4;
+        let w = e.block.source[e.block.count as usize];
+        let Ok(i) = decode(pc, &w.to_le_bytes()) else {
+            if e.block.count > 0 {
+                break; // An earlier instruction can still fault or redirect.
+            }
+            e.block.error = w;
+            return Err(Error::Unsupported);
+        };
+        match i.op {
+            Op::Copy | Op::Brk(_) => e.copy(w, i.reads | i.writes),
+            Op::Relative(Relative::Adr | Relative::Adrp, dest) => e.address((w & 31) as u8, dest),
+            Op::Relative(Relative::Literal, dest) => e.literal(w, dest),
+            op => {
+                e.edge(op, w, pc + 4)?;
+                e.block.count += 1;
+                return Ok(());
+            }
+        }
+    }
+    e.split()
+}
+
+#[cfg(test)]
+mod tests;

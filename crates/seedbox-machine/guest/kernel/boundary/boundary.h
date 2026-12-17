@@ -2,6 +2,7 @@
 /* Private to the hand-assembled, three-page ARM64 boundary experiment. */
 #ifndef SEEDBOX_BOUNDARY_H
 #define SEEDBOX_BOUNDARY_H
+#include "dynamic.h"
 #define SB_ARM_EXEC 0x53420001
 #define SB_CHARGES  0x53420002
 #define SB_REDIRECTS 0x53420003
@@ -35,6 +36,10 @@ struct sb_map {
 };
 
 struct sb_boundary {
+	struct file *runtime;
+	struct sb_dynamic *dynamic;
+	unsigned int period, capacity;
+	bool active;
 	unsigned long base, x16, logical_pc, charges, redirects;
 	bool in_cache;
 	struct sb_map map;
