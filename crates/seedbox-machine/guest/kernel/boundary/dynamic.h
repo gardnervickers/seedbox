@@ -31,7 +31,8 @@
 #define SB_SVC_GATE     0x148
 #define SB_PUBLISH_GATE 0x14c
 #define SB_SPECIAL_GATE 0x150
-#define SB_COMPILE      0x180
+#define SB_FAST         0x160
+#define SB_COMPILE      0x200
 
 #define SB_PC           256
 #define SB_GENERATION   264
@@ -44,6 +45,7 @@
 #define SB_SOURCE       22
 #define SB_COUNT        24
 #define SB_ALLOWANCE    25
+#define SB_GUARD        31
 #define SB_STATS_BYTES  112
 #define SB_PAY          0x520
 #define SB_MISS         0x521

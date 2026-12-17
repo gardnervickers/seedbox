@@ -97,6 +97,28 @@ publish:
     brk #SB_PUBLISH
     brk #SB_SPECIAL
 
+/* Indirect branches and forward edges check the full PC before entering
+ * the same guard as a direct link. Only a full allowance gets a guard. */
+.org SB_FAST
+    stp x14, x15, [x16, #112]
+    eor x14, x17, x17, lsr #14
+    and x14, x14, #((SB_BUCKETS - 1) << 2)
+    add x15, x16, #SB_INDEX
+    add x15, x15, x14
+    ldar w14, [x15]
+    cbz w14, slow
+    add x14, x16, x14
+    ldr x15, [x14]
+    eor x15, x15, x17
+    cbnz x15, slow
+    ldrb w15, [x14, #SB_GUARD]
+    cbz w15, slow
+    add x14, x14, x15, lsl #2
+    br x14
+slow:
+    ldp x14, x15, [x16, #112]
+    b _start
+
 .org SB_COMPILE
     bl compile
     b publish

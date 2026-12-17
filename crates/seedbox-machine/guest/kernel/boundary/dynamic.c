@@ -25,7 +25,7 @@ struct sb_scratch {
 	u32 count, allowance, emitted, error;
 	u32 source[SB_WORDS];
 	struct sb_step steps[SB_EMITTED];
-	u8 results[2], literals, uses[16], published, padding[12];
+	u8 results[2], literals, uses[16], published, guard, links[2][2], padding[7];
 	u32 code[128];
 };
 
@@ -35,7 +35,7 @@ struct sb_block {
 	u64 pc, generation;
 	u32 next;
 	u16 size, source;
-	u8 count, allowance, emitted, results[2], published, reserved[2];
+	u8 count, allowance, emitted, results[2], published, guard, guard_entry;
 	u32 code[];
 };
 
@@ -66,6 +66,7 @@ static_assert(offsetof(struct sb_block, count) == SB_COUNT);
 static_assert(offsetof(struct sb_block, allowance) == SB_ALLOWANCE);
 static_assert(offsetof(struct sb_block, source) == SB_SOURCE);
 static_assert(offsetof(struct sb_block, code) == SB_CODE);
+static_assert(offsetof(struct sb_block, guard_entry) == SB_GUARD);
 static_assert(offsetof(struct sb_control, credits) == SB_CREDITS);
 static_assert(offsetof(struct sb_control, remaining) == SB_CREDITS + 4);
 static_assert(offsetof(struct sb_control, hits) == SB_HITS);
@@ -353,11 +354,38 @@ static unsigned int destination(struct sb_dynamic *d)
 	return d->used == d->capacity || d->cursor == d->length ? SB_ARENA : d->cursor;
 }
 
+/* Only patch unpublished branches. Neither the target nor the source can
+ * move until the entire task cache is reset. A stale link runs the normal
+ * validation path before any application instruction or debit. */
+static void link_branch(struct sb_dynamic *d, struct sb_block *block, u32 off,
+			struct sb_scratch *out, unsigned int site, unsigned int literal)
+{
+	struct sb_block *target;
+	unsigned int dest;
+	u64 pc;
+
+	if (!site)
+		return;
+	if (site >= out->emitted || !literal || literal > out->literals)
+		failed(out->pc, "invalid branch link", site);
+	memcpy(&pc, &out->code[128 - 2 * literal], sizeof(pc));
+	dest = pc == block->pc ? off : *bucket(d, pc);
+	if (!dest)
+		return;
+	target = storage(d, dest);
+	if (target->pc == pc && target->guard_entry) {
+		u32 to = dest / 4 + target->guard_entry - 1;
+		u32 from = (off + SB_CODE) / 4 + site;
+
+		block->code[site] = 0x14000000 | ((to - from) & 0x03ffffff);
+	}
+}
+
 static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 {
 	struct sb_scratch out = d->control->output;
 	struct sb_block *block;
-	unsigned int off, i, pool, size;
+	unsigned int off, i, pool, size, words;
 	u32 *index;
 
 	if (switches() != d->switches || d->fetched_generation != current->mm->sb_generation) {
@@ -370,6 +398,8 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	if (out.pc != pc || out.allowance != d->remaining ||
 	    !out.count || out.count > d->available || !out.emitted ||
 	    out.emitted > SB_EMITTED || out.literals > ARRAY_SIZE(out.uses) ||
+	    out.emitted + out.guard + 2 * out.literals > ARRAY_SIZE(out.code) ||
+	    (out.guard && (out.guard < 4 || out.allowance != SB_WORDS)) ||
 	    out.results[0] > 31 || out.results[1] > 31)
 		failed(pc, "invalid block", out.count);
 	for (i = 0; i < out.emitted; i++) {
@@ -385,7 +415,8 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 		reset(d);
 	index = bucket(d, pc);
 	block = storage(d, off);
-	pool = ALIGN(out.emitted, 2);
+	words = out.emitted + out.guard;
+	pool = ALIGN(words, 2);
 	size = SB_CODE + pool * 4 + out.literals * 8;
 	block->pc = pc;
 	block->generation = out.generation;
@@ -396,13 +427,17 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	block->allowance = out.allowance;
 	block->emitted = out.emitted;
 	block->published = out.published;
+	block->guard = out.guard;
+	block->guard_entry = out.guard ? SB_CODE / 4 + out.emitted + 1 : 0;
 	memcpy(block->results, out.results, sizeof(out.results));
-	memcpy(block->code, out.code, out.emitted * 4);
+	memcpy(block->code, out.code, words * 4);
+	for (i = 0; i < ARRAY_SIZE(out.links); i++)
+		link_branch(d, block, off, &out, out.links[i][0], out.links[i][1]);
 	memcpy(block->code + pool, out.code + 128 - 2 * out.literals, out.literals * 8);
 	memcpy(original(block), out.source, out.count * 4);
 	memcpy(steps(block), out.steps, out.emitted * sizeof(struct sb_step));
 	sync_icache_aliases((unsigned long)block->code,
-			    (unsigned long)(block->code + out.emitted));
+			    (unsigned long)(block->code + words));
 	d->used++;
 	d->cursor = off + block->size;
 	if (offset_in_page(d->cursor) > PAGE_SIZE - SB_BLOCK_BYTES)
@@ -412,7 +447,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	d->stats.peak_bytes = max_t(u64, d->stats.peak_bytes, d->cursor - SB_ARENA);
 	d->stats.compilations++;
 	d->stats.words += out.count;
-	d->stats.emitted += out.emitted;
+	d->stats.emitted += words;
 	smp_store_release(index, off);
 	d->ready = off;
 }
@@ -557,8 +592,23 @@ static void recover_code(struct sb_dynamic *d, struct pt_regs *regs, unsigned lo
 			goto invalid;
 	}
 	local = (local - pos - SB_CODE) / 4;
-	if (local >= block->emitted)
-		goto invalid;
+	if (local >= block->emitted) {
+		unsigned int end = block->emitted + block->guard;
+
+		if (local >= end)
+			goto invalid;
+		/* Only the successful restore and branch follow the debit.
+		 * The last two words are the uncharged slow exit. */
+		d->remaining = local == end - 4 || local == end - 3 ? SB_WORDS : 0;
+		regs->pc = block->pc;
+		if (local != block->emitted) {
+			regs->regs[14] = c->regs[14];
+			regs->regs[15] = c->regs[15];
+		}
+		regs->regs[16] = c->regs[16];
+		regs->regs[17] = c->regs[17];
+		return;
+	}
 	step = steps(block)[local];
 	reg = (step.restore & 31) - 1;
 	regs->pc = block->pc + 4 * step.word;
@@ -588,7 +638,14 @@ static void recover_dispatch(struct sb_dynamic *d, struct pt_regs *regs, unsigne
 
 	/* Both sequences save X9..X14 and PC before using any scratch.
 	 * The dispatcher leaves the application flags live throughout. */
-	if (ip == SB_SVC_GATE || ip == SB_SPECIAL_GATE) {
+	if (ip >= SB_FAST) {
+		regs->pc = regs->regs[17];
+		d->remaining = 0;
+		if (ip != SB_FAST) {
+			regs->regs[14] = c->regs[14];
+			regs->regs[15] = c->regs[15];
+		}
+	} else if (ip == SB_SVC_GATE || ip == SB_SPECIAL_GATE) {
 		regs->pc = regs->regs[17] - 4;
 		d->remaining = 1;
 	} else {

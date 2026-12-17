@@ -4,10 +4,11 @@
 use crate::aarch64::{decode, Indirect, Op, Relative};
 
 mod exclusive;
+mod guard;
 
 pub const WORDS: usize = 64;
 const EMITTED: usize = 96;
-const ENTER: u64 = 0;
+const ENTER: u64 = 0x160;
 const RESUME: u64 = 0x40;
 const SYSCALL: u64 = 0x148;
 
@@ -42,7 +43,10 @@ pub struct Block {
     pub literals: u8,
     literal_uses: [u8; 16],
     pub published: u8,
-    pub padding: [u8; 12],
+    pub guard: u8,
+    // Branch site and 1-based target literal for each direct successor.
+    pub links: [[u8; 2]; 2],
+    pub padding: [u8; 7],
     pub code: [u32; 128],
 }
 
@@ -111,11 +115,17 @@ impl Emitter<'_> {
     // In scratch the literal pool grows downwards. Published entries
     // omit the unused gap between the last instruction and the pool.
     fn finish(&mut self) {
-        let start = self.block.emitted.next_multiple_of(2);
+        self.guard();
+        let start = (self.block.emitted + u32::from(self.block.guard)).next_multiple_of(2);
         let gap = (self.pool as u32) - start;
         for &site in &self.block.literal_uses[..self.block.literals as usize] {
             self.block.code[site as usize] -= gap << 5;
         }
+    }
+
+    fn link(&mut self) {
+        let index = usize::from(self.block.links[0][0] != 0);
+        self.block.links[index] = [self.block.emitted as u8, self.block.literals];
     }
 
     fn gate(&mut self, offset: u64, spill: u8) -> Result<(), Error> {
@@ -220,9 +230,14 @@ impl Emitter<'_> {
                     };
                     self.emit((condition & !mask) | (3 << 5), spill);
                     self.constant(TARGET, next, spill);
+                    self.link();
                     self.gate(ENTER, spill)?;
                 }
                 self.constant(TARGET, dest, spill);
+                self.link();
+                if kind == Relative::Call {
+                    self.block.links[0][0] += 1; // skip the X30 assignment
+                }
             }
             Op::Indirect(_, rn) => {
                 // BLR X30 must capture its target before installing the link.
@@ -262,6 +277,9 @@ impl Emitter<'_> {
             self.emit(0xb900_0211 | (REMAINING / 4) << 10, TARGET + 1);
         }
         self.constant(TARGET, next, TARGET + 1);
+        if left == 0 {
+            self.link();
+        }
         self.gate(if left == 0 { ENTER } else { RESUME }, TARGET + 1)
     }
 }
@@ -284,6 +302,8 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
     block.emitted = 0;
     block.literals = 0;
     block.published = 0;
+    block.guard = 0;
+    block.links = [[0; 2]; 2];
     block.results = [31; 2];
     let mut e = Emitter {
         block,

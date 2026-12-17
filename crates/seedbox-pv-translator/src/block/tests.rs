@@ -22,7 +22,9 @@ fn window(input: &[u32]) -> Block {
         literals: 0,
         literal_uses: [0; 16],
         published: 0,
-        padding: [0; 12],
+        guard: 0,
+        links: [[0; 2]; 2],
+        padding: [0; 7],
         code: [0; 128],
     };
     block.source[..input.len()].copy_from_slice(input);
@@ -136,7 +138,7 @@ fn packed_literals_follow_code_with_at_most_one_alignment_word() {
         build(&[0x1000_0002; 64]),
     ] {
         alignments[b.emitted as usize % 2] = true;
-        let start = b.emitted.next_multiple_of(2);
+        let start = (b.emitted + u32::from(b.guard)).next_multiple_of(2);
         let words = 2 * u32::from(b.literals);
         assert!(start + words <= b.code.len() as u32);
         for n in 0..usize::from(b.literals) {
@@ -195,4 +197,72 @@ fn exclusive_commit_is_recoverable_before_and_after_status_save() {
     assert_eq!(branch & 0xff00_001f, 0x3500_0006);
     let delta = ((branch << 8) as i32) >> 13;
     assert_eq!(code[(physical as i32 + 1 + delta) as usize], 0xc87f_1c06);
+}
+
+#[test]
+fn short_guards_check_exact_words_then_branch_to_the_body_or_ordinary_debit() {
+    for n in 1..=WORDS {
+        let mut b = window(&[NOP; WORDS][..n]);
+        b.pc += 4096 - (4 * n) as u64;
+        b.source[n - 1] = 0x1400_0000;
+        translate(&mut b, CACHE, RUNTIME).unwrap();
+        if n > 16 {
+            assert_eq!(b.guard, 0);
+            continue;
+        }
+        let first = b.emitted as usize;
+        let end = first + b.guard as usize;
+        let fail = end - 2;
+        let target = |site: usize| {
+            let pc = CACHE + 4 * site as u64;
+            let instruction = decode(pc, &b.code[site].to_le_bytes()).unwrap();
+            let Op::Relative(_, dest) = instruction.op else {
+                panic!("not relative at {site}")
+            };
+            dest
+        };
+        let at = |i: usize| CACHE + i as u64 * 4;
+        // The first check references the generation in the packed header.
+        assert_eq!(target(first + 2), CACHE - 24);
+        let source = end.next_multiple_of(2) + 2 * b.literals as usize;
+        for pair in 0..n.div_ceil(2) {
+            let load = first + 5 + pair * 4;
+            let bytes = if pair * 2 + 1 == n { 4 } else { 8 };
+            let instruction = decode(at(load), &b.code[load].to_le_bytes()).unwrap();
+            assert_eq!(instruction.word >> 30, if bytes == 4 { 2 } else { 3 });
+            assert_eq!(target(load + 1), at(source + pair * 2));
+            assert_eq!(target(load + 3), at(fail));
+        }
+        assert_eq!(target(end - 7), at(fail));
+        assert_eq!(target(end - 3), CACHE);
+        assert_eq!(target(end - 1), RUNTIME);
+    }
+}
+
+#[test]
+fn direct_links_record_the_target_literal_even_across_link_register_writes() {
+    for (word, destinations) in [
+        (0x1400_0002, [PC + 8, 0]),
+        (0x9400_0002, [PC + 8, 0]),
+        (0x5400_0040, [PC + 4, PC + 8]),
+        (0xd63f_03c0, [0, 0]),
+    ] {
+        let b = build(&[word]);
+        for ([site, literal], target) in b.links.into_iter().zip(destinations) {
+            if target == 0 {
+                assert_eq!([site, literal], [0; 2]);
+                continue;
+            }
+            assert_eq!(b.code[site as usize] >> 26, 5);
+            assert_eq!(b.code[128 - 2 * literal as usize], target as u32);
+        }
+    }
+    let mut page = window(&[NOP]);
+    page.generation = 0;
+    translate(&mut page, CACHE, RUNTIME).unwrap();
+    assert_eq!(page.guard, 0);
+    page.generation = 1;
+    page.allowance = 12;
+    translate(&mut page, CACHE, RUNTIME).unwrap();
+    assert_eq!(page.guard, 0);
 }
