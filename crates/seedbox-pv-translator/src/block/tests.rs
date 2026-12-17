@@ -36,7 +36,7 @@ fn build(input: &[u32]) -> Block {
     translate(&mut b, CACHE, RUNTIME).unwrap();
     assert!(b.count > 0 && b.count as usize <= input.len());
     for step in &b.steps[..b.emitted as usize] {
-        assert!(u32::from(step.word) <= b.count);
+        assert!(u32::from(step.word & !LIVE_CREDIT) <= b.count);
         assert!(step.restore <= 132);
     }
     b
@@ -232,7 +232,7 @@ fn short_guards_check_exact_words_then_branch_to_the_body_or_ordinary_debit() {
             assert_eq!(target(load + 1), at(source + pair * 2));
             assert_eq!(target(load + 3), at(fail));
         }
-        assert_eq!(target(end - 7), at(fail));
+        assert_eq!(target(end - 6), at(fail));
         assert_eq!(target(end - 3), CACHE);
         assert_eq!(target(end - 1), RUNTIME);
     }
@@ -264,4 +264,30 @@ fn direct_links_record_the_target_literal_even_across_link_register_writes() {
     page.allowance = 12;
     translate(&mut page, CACHE, RUNTIME).unwrap();
     assert_eq!(page.guard, 0);
+}
+
+#[test]
+fn simultaneous_anchor_and_counter_spills_preserve_writeback() {
+    let b = build(&[0xf800_8612, 0xd61f_0240]); // STR X18,[X16],#8; BR X18
+    let store = b.code.iter().position(|w| *w == 0xf800_8612).unwrap();
+    assert_eq!(
+        b.steps[store],
+        Step {
+            word: LIVE_CREDIT,
+            restore: LIVE_X16 | 1
+        }
+    );
+    assert_eq!(
+        b.steps[store + 1],
+        Step {
+            word: LIVE_CREDIT | 1,
+            restore: LIVE_X16 | 1
+        }
+    );
+    assert_eq!(b.steps[store + 5].word, LIVE_CREDIT | 1);
+    assert_eq!(b.steps[store + 6].word, 1);
+    assert_eq!(b.code[store + 7], slot(true, TARGET, ANCHOR, CREDIT));
+    let dense = build(&[0xf800_8612; 64]);
+    assert_eq!(last_gate(&dense), RESUME);
+    assert!(dense.count > 0 && dense.count < 64);
 }

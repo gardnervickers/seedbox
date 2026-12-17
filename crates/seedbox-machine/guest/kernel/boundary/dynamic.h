@@ -23,7 +23,7 @@
 
 /* The first instructions of the dispatcher are recoverable by position. */
 #define SB_ENTER        0
-#define SB_PAID         0x24
+#define SB_PAID         0x1c
 #define SB_RESUME       0x40
 #define SB_LOOKUP       0x60
 #define SB_PAY_GATE     0x140
@@ -39,7 +39,8 @@
 #define SB_GENERATION   264
 #define SB_CREDITS      272
 #define SB_REMAINING    276
-#define SB_HITS         280
+#define SB_RESUMES      280
+#define SB_LIVE_X18     128
 #define SB_OUTPUT       1024
 
 #define SB_NEXT         16

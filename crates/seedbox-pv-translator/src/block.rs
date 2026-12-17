@@ -15,6 +15,8 @@ const SYSCALL: u64 = 0x148;
 
 const ANCHOR: u8 = 16;
 const TARGET: u8 = 17;
+const CREDIT: u8 = 18;
+const LIVE_CREDIT: u8 = 0x80;
 const LIVE_X16: u8 = 32;
 const TRANSFER: u8 = 64;
 const REMAINING: u32 = 276;
@@ -22,6 +24,8 @@ const REMAINING: u32 = 276;
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Step {
+    // The low seven bits index the original word. The high bit means the
+    // application has X18 live, with the credit saved in the control page.
     pub word: u8,
     // Low five bits: borrowed GPR + 1 (zero means none). Bit 5: X16
     // holds application data. Bit 6: the branch has committed to X17.
@@ -71,6 +75,7 @@ struct Emitter<'a> {
     address: u64,
     runtime: u64,
     pool: usize,
+    live_credit: bool,
 }
 
 fn mov(dst: u8, src: u8) -> u32 {
@@ -98,7 +103,7 @@ impl Emitter<'_> {
         let i = self.block.emitted as usize;
         self.block.code[i] = word;
         self.block.steps[i] = Step {
-            word: self.block.count as u8,
+            word: self.block.count as u8 | if self.live_credit { LIVE_CREDIT } else { 0 },
             restore,
         };
         self.block.emitted += 1;
@@ -141,6 +146,21 @@ impl Emitter<'_> {
     }
 
     fn copy(&mut self, w: u32, regs: u32) {
+        if regs & (1 << CREDIT) == 0 {
+            return self.copy_with_anchor(w, regs);
+        }
+        // Keep the original instruction, even for pair accesses and
+        // writeback involving both reserved registers.
+        self.emit(slot(false, CREDIT, ANCHOR, 31), 0);
+        self.emit(restore(CREDIT), 0);
+        self.live_credit = true;
+        self.copy_with_anchor(w, regs);
+        self.emit(save(CREDIT), 0);
+        self.emit(slot(true, CREDIT, ANCHOR, 31), 0);
+        self.live_credit = false;
+    }
+
+    fn copy_with_anchor(&mut self, w: u32, regs: u32) {
         if regs & (1 << ANCHOR) == 0 {
             self.emit(w, 0);
             self.block.count += 1;
@@ -161,13 +181,13 @@ impl Emitter<'_> {
     }
 
     fn address(&mut self, rd: u8, dest: u64) {
-        if rd != ANCHOR {
+        if !matches!(rd, ANCHOR | CREDIT) {
             self.constant(rd, dest, 0);
             self.block.count += 1;
         } else {
             self.emit(save(TARGET), 0);
             self.constant(TARGET, dest, TARGET + 1);
-            self.emit(slot(false, TARGET, ANCHOR, ANCHOR), TARGET + 1);
+            self.emit(slot(false, TARGET, ANCHOR, rd), TARGET + 1);
             self.block.count += 1;
             self.emit(restore(TARGET), TARGET + 1);
         }
@@ -187,10 +207,11 @@ impl Emitter<'_> {
             (false, 1) => 0xf940_0000, // LDR X
             _ => 0xb980_0000,          // LDRSW
         };
-        let rt = if !simd && rd == ANCHOR { tmp } else { rd };
+        let reserved = !simd && matches!(rd, ANCHOR | CREDIT);
+        let rt = if reserved { tmp } else { rd };
         self.emit(opcode | (u32::from(tmp) << 5) | u32::from(rt), tmp + 1);
-        if !simd && rd == ANCHOR {
-            self.emit(slot(false, tmp, ANCHOR, ANCHOR), tmp + 1);
+        if reserved {
+            self.emit(slot(false, tmp, ANCHOR, rd), tmp + 1);
         }
         self.block.count += 1;
         self.emit(restore(tmp), tmp + 1);
@@ -199,10 +220,10 @@ impl Emitter<'_> {
     fn cache_type(&mut self, rd: u8) {
         // The kernel provides its user-visible CTR_EL0 with DIC cleared.
         const CTR: u8 = 36;
-        if rd == ANCHOR {
+        if matches!(rd, ANCHOR | CREDIT) {
             self.emit(save(TARGET), 0);
             self.emit(slot(true, TARGET, ANCHOR, CTR), TARGET + 1);
-            self.emit(slot(false, TARGET, ANCHOR, ANCHOR), TARGET + 1);
+            self.emit(slot(false, TARGET, ANCHOR, rd), TARGET + 1);
             self.block.count += 1;
             self.emit(restore(TARGET), TARGET + 1);
         } else {
@@ -221,8 +242,9 @@ impl Emitter<'_> {
                     Relative::Condition | Relative::Compare | Relative::TestBit
                 ) {
                     let mut condition = w;
-                    if kind != Relative::Condition && w & 31 == u32::from(ANCHOR) {
-                        self.emit(slot(true, TARGET, ANCHOR, ANCHOR), spill);
+                    let rn = (w & 31) as u8;
+                    if kind != Relative::Condition && matches!(rn, ANCHOR | CREDIT) {
+                        self.emit(slot(true, TARGET, ANCHOR, rn), spill);
                         condition = (w & !31) | u32::from(TARGET);
                     }
                     let mask = if kind == Relative::TestBit {
@@ -243,8 +265,8 @@ impl Emitter<'_> {
             }
             Op::Indirect(_, rn) => {
                 // BLR X30 must capture its target before installing the link.
-                if rn == ANCHOR {
-                    self.emit(slot(true, TARGET, ANCHOR, ANCHOR), spill);
+                if matches!(rn, ANCHOR | CREDIT) {
+                    self.emit(slot(true, TARGET, ANCHOR, rn), spill);
                 } else if rn != TARGET {
                     self.emit(mov(TARGET, rn), spill);
                 }
@@ -338,11 +360,12 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
         address,
         runtime,
         pool: 128,
+        live_credit: false,
     };
     e.emit(restore(TARGET), TARGET + 1);
     while e.block.count < limit {
-        // Reserve seven words for an expansion and five for a split.
-        if e.block.emitted as usize + 12 > EMITTED || e.pool < EMITTED + 4 {
+        // Allow simultaneous X16/X18 spills plus the longest split.
+        if e.block.emitted as usize + 16 > EMITTED || e.pool < EMITTED + 4 {
             break;
         }
         let pc = e.block.pc + u64::from(e.block.count) * 4;

@@ -57,9 +57,9 @@ static struct sb_step *steps(struct sb_block *b)
 }
 
 struct sb_control {
-	u64 regs[31], reserved, pc, generation;
+	u64 regs[31], saved_credit, pc, generation;
 	u32 credits, remaining;
-	u64 hits, ctr;
+	u64 resumes, ctr;
 	u64 address, shape, epoch, value[2];
 	u8 padding[SB_OUTPUT - 336];
 	struct sb_scratch output;
@@ -76,7 +76,8 @@ static_assert(offsetof(struct sb_block, code) == SB_CODE);
 static_assert(offsetof(struct sb_bucket, head) == SB_HEAD);
 static_assert(offsetof(struct sb_control, credits) == SB_CREDITS);
 static_assert(offsetof(struct sb_control, remaining) == SB_CREDITS + 4);
-static_assert(offsetof(struct sb_control, hits) == SB_HITS);
+static_assert(offsetof(struct sb_control, saved_credit) == 31 * sizeof(u64));
+static_assert(offsetof(struct sb_control, resumes) == SB_RESUMES);
 static_assert(offsetof(struct sb_control, ctr) == 288);
 static_assert(offsetof(struct sb_control, epoch) == 312);
 static_assert(offsetof(struct sb_control, value) == 320);
@@ -312,7 +313,10 @@ long sb_dynamic_stats(unsigned long out, unsigned long size)
 
 	if (!d || size != sizeof(d->stats))
 		return -EINVAL;
-	d->stats.hits = d->control->hits;
+	/* A paid entry is looked up on resume. Each of the other period-1
+	 * entries decremented W18 directly. No counter store on hot edges. */
+	d->stats.hits = d->control->resumes + d->stats.charges * (owner.period - 1) +
+		(owner.period - d->control->credits) - d->stats.misses;
 	return copy_to_user((void __user *)out, &d->stats, size) ? -EFAULT : 0;
 }
 
@@ -421,6 +425,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	for (i = 0; i < out.emitted; i++) {
 		struct sb_step step = out.steps[i];
 
+		step.word &= ~SB_LIVE_X18;
 		if (step.word > out.count || step.restore > 132 ||
 		    (step.restore == 130 && step.word == out.count))
 			failed(pc, "invalid recovery step", i);
@@ -602,6 +607,12 @@ static void recover_fast(struct sb_dynamic *d, struct pt_regs *regs,
 	regs->regs[17] = c->regs[17];
 }
 
+static void recover_credit(struct sb_control *c, struct pt_regs *regs)
+{
+	c->credits = regs->regs[18];
+	regs->regs[18] = c->regs[18];
+}
+
 static void recover_code(struct sb_dynamic *d, struct pt_regs *regs, unsigned long off)
 {
 	struct sb_control *c = d->control;
@@ -632,12 +643,19 @@ static void recover_code(struct sb_dynamic *d, struct pt_regs *regs, unsigned lo
 
 		if (local >= end)
 			goto invalid;
+		recover_credit(c, regs);
 		/* Only the successful restore and branch follow the debit.
 		 * The last two words are the uncharged slow exit. */
 		return recover_fast(d, regs, block->pc, local != block->emitted,
 				    local == end - 4 || local == end - 3);
 	}
 	step = steps(block)[local];
+	if (step.word & SB_LIVE_X18) {
+		c->credits = c->saved_credit;
+		step.word &= ~SB_LIVE_X18;
+	} else {
+		recover_credit(c, regs);
+	}
 	if (step.restore == 132)
 		return recover_fast(d, regs, regs->regs[17], true, false);
 	regs->pc = block->pc + 4 * step.word;
@@ -666,6 +684,7 @@ static void recover_dispatch(struct sb_dynamic *d, struct pt_regs *regs, unsigne
 	struct sb_control *c = d->control;
 	unsigned int i;
 
+	recover_credit(c, regs);
 	/* Both sequences save X9..X14 and PC before using any scratch.
 	 * The dispatcher leaves the application flags live throughout. */
 	if (ip >= SB_FAST)
@@ -683,6 +702,8 @@ static void recover_dispatch(struct sb_dynamic *d, struct pt_regs *regs, unsigne
 				regs->regs[i] = c->regs[i];
 		if (ip == SB_PAY_GATE || ip < SB_PAID)
 			d->remaining = 0;
+		else if (ip < SB_RESUME)
+			d->remaining = SB_WORDS;
 		else
 			d->remaining = clamp_t(u32, c->remaining, 1, SB_WORDS);
 	}
@@ -747,10 +768,12 @@ void sb_dynamic_return(struct pt_regs *regs)
 	}
 	c->regs[16] = regs->regs[16];
 	c->regs[17] = regs->regs[17];
+	c->regs[18] = regs->regs[18];
 	c->remaining = d->remaining;
 	c->pc = pc;
 	regs->regs[16] = d->base;
 	regs->regs[17] = pc;
+	regs->regs[18] = c->credits;
 	if (d->ready) {
 		regs->pc = d->base + d->ready + SB_CODE;
 		d->ready = 0;
@@ -767,6 +790,7 @@ void sb_dynamic_syscall(struct pt_regs *regs)
 
 	if (d->mode != DISPATCH || regs->pc != d->base + SB_RUNTIME + SB_SVC_GATE + 4)
 		failed(regs->pc, "invalid syscall gate", 0);
+	recover_credit(d->control, regs);
 	regs->regs[16] = d->control->regs[16];
 	regs->regs[17] = d->control->regs[17];
 	regs->pc = next;

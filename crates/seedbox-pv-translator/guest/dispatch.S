@@ -1,4 +1,4 @@
-/* The only reserved register in generated code is X16, the control page.
+/* X16 points at the control page. W18 holds the remaining credits.
  * X17 carries a successor at transfers. The destination restores it.
  * Offset assertions below keep the kernel's recovery points exact. */
 #include "dynamic.h"
@@ -13,20 +13,22 @@ _start:
 .endm
     /* No instruction on this path changes NZCV. */
     save
-    ldr w9, [x16, #SB_CREDITS]
-    sub w9, w9, #1
+    sub w9, w18, #1
     cbz w9, pay
-    /* One aligned store commits the debit and the fresh allowance. */
-    orr x9, x9, #(SB_WORDS << 32)
-    str x9, [x16, #SB_CREDITS]
+    mov w18, w9
 .if (. - _start) != SB_PAID
 .error "debit point"
 .endif
+    mov w9, #SB_WORDS
+    str w9, [x16, #SB_REMAINING]
     b lookup
 
 .org SB_RESUME
 resume:
     save
+    ldr x9, [x16, #SB_RESUMES]
+    add x9, x9, #1
+    str x9, [x16, #SB_RESUMES]
     b lookup
 
 .org SB_LOOKUP
@@ -74,9 +76,6 @@ odd:
     eor w13, w13, w14
     cbnz w13, miss
 hit:
-    ldr x10, [x16, #SB_HITS]
-    add x10, x10, #1
-    str x10, [x16, #SB_HITS]
     add x17, x9, #SB_CODE
     ldp x13, x14, [x16, #104]
     ldp x11, x12, [x16, #88]

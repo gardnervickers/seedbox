@@ -2,7 +2,7 @@
 //! compare-and-store uses the physical monitor. No access to scratch or
 //! guest memory intervenes between that load and store. EOR/CBNZ preserve
 //! the application's flags, including carry across an exclusive sequence.
-use super::{mov, slot, Emitter, ANCHOR};
+use super::{mov, slot, Emitter, ANCHOR, CREDIT};
 
 pub(super) const MAX_WORDS: usize = 48;
 const ADDRESS: u8 = 37; // address and shape
@@ -25,7 +25,7 @@ fn pair(load: bool, r1: u8, r2: u8, index: u8) -> u32 {
 }
 
 fn input(to: u8, reg: u8) -> u32 {
-    if reg < 8 || reg == ANCHOR {
+    if reg < 8 || matches!(reg, ANCHOR | CREDIT) {
         slot(true, to, ANCHOR, reg)
     } else {
         mov(to, reg)
@@ -33,7 +33,7 @@ fn input(to: u8, reg: u8) -> u32 {
 }
 
 fn result(from: u8, reg: u8) -> u32 {
-    if reg < 8 || reg == ANCHOR {
+    if reg < 8 || matches!(reg, ANCHOR | CREDIT) {
         slot(false, from, ANCHOR, reg)
     } else {
         mov(reg, from)
