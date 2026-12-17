@@ -9,6 +9,7 @@ mod guard;
 pub const WORDS: usize = 64;
 const EMITTED: usize = 96;
 const ENTER: u64 = 0x160;
+const SLOW: u64 = 0x1a0;
 const RESUME: u64 = 0x40;
 const SYSCALL: u64 = 0x148;
 
@@ -24,7 +25,8 @@ pub struct Step {
     pub word: u8,
     // Low five bits: borrowed GPR + 1 (zero means none). Bit 5: X16
     // holds application data. Bit 6: the branch has committed to X17.
-    // Bit 7 selects a fixed exclusive sequence instead (see exclusive.rs).
+    // Bit 7 selects a fixed sequence. 128..131 are exclusive operations
+    // (see exclusive.rs), 132 is a transfer with X14 and X15 displaced.
     pub restore: u8,
 }
 
@@ -253,15 +255,41 @@ impl Emitter<'_> {
             }
             _ => return Err(Error::Unsupported),
         }
-        if matches!(
+        let committed = matches!(
             op,
             Op::Relative(Relative::Call, _) | Op::Indirect(Indirect::Call, _)
-        ) {
+        );
+        if committed {
             self.constant(30, next, spill);
-            self.gate(ENTER, spill | TRANSFER)
-        } else {
-            self.gate(ENTER, spill)
         }
+        let recovery = if committed { spill | TRANSFER } else { spill };
+        if matches!(op, Op::Indirect(..)) && self.block.emitted as usize + 12 <= EMITTED {
+            self.indirect(recovery)
+        } else {
+            self.gate(ENTER, recovery)
+        }
+    }
+
+    // Keep the branch predictor's history local to this application site.
+    // This is the same lookup as SB_FAST in dispatch.S. The cold branch
+    // restores the pair there before the full lookup and permission check.
+    fn indirect(&mut self, recovery: u8) -> Result<(), Error> {
+        self.emit(0xa907_3e0e, recovery); // stp x14,x15,[x16,#112]
+        for insn in [
+            0xca51_3a2e, // eor x14,x17,x17,lsr #14
+            0x927e_35ce, // and x14,x14,#0xfffc
+            0x9140_420f, // add x15,x16,#SB_INDEX
+            0x8b0e_09ee, // add x14,x15,x14,lsl #2
+            0xa940_39cf, // ldp x15,x14,[x14]
+            0xca11_01ef, // eor x15,x15,x17
+            0xb500_008f, // cbnz x15,cold
+            0x3400_006e, // cbz w14,cold
+            0x8b2e_420e, // add x14,x16,w14,uxtw
+            0xd61f_01c0, // br x14
+        ] {
+            self.emit(insn, 132);
+        }
+        self.gate(SLOW, 132)
     }
 
     fn split(&mut self) -> Result<(), Error> {

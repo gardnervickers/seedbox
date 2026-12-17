@@ -19,6 +19,13 @@ struct sb_step {
 	u8 word, restore;
 };
 
+/* One aligned read supplies both the tag and the checked entry. A zero
+ * guard means slow dispatch, including continuations and execute-only code. */
+struct sb_bucket {
+	u64 pc;
+	u32 guard, head;
+};
+
 /* The compiler always gets a full, private scratch block. */
 struct sb_scratch {
 	u64 pc, generation;
@@ -66,7 +73,7 @@ static_assert(offsetof(struct sb_block, count) == SB_COUNT);
 static_assert(offsetof(struct sb_block, allowance) == SB_ALLOWANCE);
 static_assert(offsetof(struct sb_block, source) == SB_SOURCE);
 static_assert(offsetof(struct sb_block, code) == SB_CODE);
-static_assert(offsetof(struct sb_block, guard_entry) == SB_GUARD);
+static_assert(offsetof(struct sb_bucket, head) == SB_HEAD);
 static_assert(offsetof(struct sb_control, credits) == SB_CREDITS);
 static_assert(offsetof(struct sb_control, remaining) == SB_CREDITS + 4);
 static_assert(offsetof(struct sb_control, hits) == SB_HITS);
@@ -75,7 +82,7 @@ static_assert(offsetof(struct sb_control, epoch) == 312);
 static_assert(offsetof(struct sb_control, value) == 320);
 static_assert(offsetof(struct sb_control, output) == SB_OUTPUT);
 static_assert(sizeof(struct sb_control) <= PAGE_SIZE);
-static_assert(SB_INDEX + SB_BUCKETS * 4 == SB_ARENA);
+static_assert(SB_INDEX + SB_BUCKETS * sizeof(struct sb_bucket) == SB_ARENA);
 
 struct sb_stats {
 	u64 hits, misses, compilations, resets, charges, words, emitted, refreshes;
@@ -327,11 +334,20 @@ static void *storage(struct sb_dynamic *d, unsigned int off)
 	return page_address(page) + offset_in_page(off);
 }
 
-static u32 *bucket(struct sb_dynamic *d, u64 pc)
+static struct sb_bucket *bucket(struct sb_dynamic *d, u64 pc)
 {
 	unsigned int i = ((pc ^ (pc >> 14)) >> 2) & (SB_BUCKETS - 1);
 
-	return storage(d, SB_INDEX + i * sizeof(u32));
+	return storage(d, SB_INDEX + i * sizeof(struct sb_bucket));
+}
+
+static void set_head(struct sb_bucket *index, struct sb_block *b, u32 off)
+{
+	/* This is the only writer and execution cannot resume until after
+	 * returning from the kernel. No other thread shares this index. */
+	index->pc = b->pc;
+	index->guard = b->guard_entry ? off + b->guard_entry * 4 : 0;
+	smp_store_release(&index->head, off);
 }
 
 static void reset(struct sb_dynamic *d)
@@ -369,7 +385,7 @@ static void link_branch(struct sb_dynamic *d, struct sb_block *block, u32 off,
 	if (site >= out->emitted || !literal || literal > out->literals)
 		failed(out->pc, "invalid branch link", site);
 	memcpy(&pc, &out->code[128 - 2 * literal], sizeof(pc));
-	dest = pc == block->pc ? off : *bucket(d, pc);
+	dest = pc == block->pc ? off : bucket(d, pc)->head;
 	if (!dest)
 		return;
 	target = storage(d, dest);
@@ -386,7 +402,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	struct sb_scratch out = d->control->output;
 	struct sb_block *block;
 	unsigned int off, i, pool, size, words;
-	u32 *index;
+	struct sb_bucket *index;
 
 	if (switches() != d->switches || d->fetched_generation != current->mm->sb_generation) {
 		d->stats.abandoned++;
@@ -405,7 +421,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	for (i = 0; i < out.emitted; i++) {
 		struct sb_step step = out.steps[i];
 
-		if (step.word > out.count || step.restore > 131 ||
+		if (step.word > out.count || step.restore > 132 ||
 		    (step.restore == 130 && step.word == out.count))
 			failed(pc, "invalid recovery step", i);
 	}
@@ -420,7 +436,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	size = SB_CODE + pool * 4 + out.literals * 8;
 	block->pc = pc;
 	block->generation = out.generation;
-	block->next = *index;
+	block->next = index->head;
 	block->source = size;
 	block->size = ALIGN(size + out.count * 4 + out.emitted * sizeof(struct sb_step), 8);
 	block->count = out.count;
@@ -448,7 +464,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	d->stats.compilations++;
 	d->stats.words += out.count;
 	d->stats.emitted += words;
-	smp_store_release(index, off);
+	set_head(index, block, off);
 	d->ready = off;
 }
 
@@ -460,7 +476,8 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
 	unsigned int off, len, depth;
-	u32 *head, *link;
+	struct sb_bucket *index;
+	u32 *link;
 	unsigned long generation;
 	int copied, fault;
 	bool readable;
@@ -495,8 +512,8 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 		return;
 	}
 	d->available = len / 4;
-	head = bucket(d, pc);
-	link = head;
+	index = bucket(d, pc);
+	link = &index->head;
 	off = *link;
 	for (depth = 0; off && depth < SB_CHAIN; depth++) {
 		struct sb_block *block = storage(d, off);
@@ -507,10 +524,10 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 			block->generation = readable ? generation : 0;
 			/* A JIT may restore an older version of the same PC. Make
 			 * the validated version the first candidate on the next hit. */
-			if (link != head) {
+			if (link != &index->head) {
 				*link = block->next;
-				block->next = *head;
-				smp_store_release(head, off);
+				block->next = index->head;
+				set_head(index, block, off);
 			}
 			d->stats.refreshes++;
 			d->ready = off;
@@ -567,6 +584,24 @@ static void recover_exclusive(struct sb_dynamic *d, struct pt_regs *regs,
 	}
 }
 
+/* The inline indirect probe, common lookup and destination guard all
+ * displace the same pair. They never borrow any application register
+ * encoded by the low bits of a normal recovery row. */
+static void recover_fast(struct sb_dynamic *d, struct pt_regs *regs,
+			 unsigned long pc, bool saved, bool paid)
+{
+	struct sb_control *c = d->control;
+
+	d->remaining = paid ? SB_WORDS : 0;
+	regs->pc = pc;
+	if (saved) {
+		regs->regs[14] = c->regs[14];
+		regs->regs[15] = c->regs[15];
+	}
+	regs->regs[16] = c->regs[16];
+	regs->regs[17] = c->regs[17];
+}
+
 static void recover_code(struct sb_dynamic *d, struct pt_regs *regs, unsigned long off)
 {
 	struct sb_control *c = d->control;
@@ -599,24 +634,19 @@ static void recover_code(struct sb_dynamic *d, struct pt_regs *regs, unsigned lo
 			goto invalid;
 		/* Only the successful restore and branch follow the debit.
 		 * The last two words are the uncharged slow exit. */
-		d->remaining = local == end - 4 || local == end - 3 ? SB_WORDS : 0;
-		regs->pc = block->pc;
-		if (local != block->emitted) {
-			regs->regs[14] = c->regs[14];
-			regs->regs[15] = c->regs[15];
-		}
-		regs->regs[16] = c->regs[16];
-		regs->regs[17] = c->regs[17];
-		return;
+		return recover_fast(d, regs, block->pc, local != block->emitted,
+				    local == end - 4 || local == end - 3);
 	}
 	step = steps(block)[local];
-	reg = (step.restore & 31) - 1;
+	if (step.restore == 132)
+		return recover_fast(d, regs, regs->regs[17], true, false);
 	regs->pc = block->pc + 4 * step.word;
 	d->remaining = block->allowance - step.word;
 	if (block->published && step.word == block->count)
 		d->remaining = 0;
 	if (step.restore >= 128)
 		return recover_exclusive(d, regs, block, step.restore);
+	reg = (step.restore & 31) - 1;
 	if (step.restore & 64) {
 		regs->pc = regs->regs[17];
 		d->remaining = 0;
@@ -638,14 +668,9 @@ static void recover_dispatch(struct sb_dynamic *d, struct pt_regs *regs, unsigne
 
 	/* Both sequences save X9..X14 and PC before using any scratch.
 	 * The dispatcher leaves the application flags live throughout. */
-	if (ip >= SB_FAST) {
-		regs->pc = regs->regs[17];
-		d->remaining = 0;
-		if (ip != SB_FAST) {
-			regs->regs[14] = c->regs[14];
-			regs->regs[15] = c->regs[15];
-		}
-	} else if (ip == SB_SVC_GATE || ip == SB_SPECIAL_GATE) {
+	if (ip >= SB_FAST)
+		return recover_fast(d, regs, regs->regs[17], ip != SB_FAST, false);
+	if (ip == SB_SVC_GATE || ip == SB_SPECIAL_GATE) {
 		regs->pc = regs->regs[17] - 4;
 		d->remaining = 1;
 	} else {

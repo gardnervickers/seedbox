@@ -69,7 +69,11 @@ after_indirect:
     adr x10, after_indirect
     cmp x25, x10
     b.ne failed
-    adr x16, jumped
+    mov x3, #3
+    mov x14, #14
+    mov x15, #15
+    mov x17, #17
+    adr x16, cold
     br x16
     b failed
 direct:
@@ -128,6 +132,21 @@ child:
     stats child_state
     mov x0, #0
     b exit
+    // Select a different, still unpopulated index page. The first lookup
+    // faults with the target in X17 and the saved X14/X15 pair displaced.
+    .balign 16384
+cold:
+    cmp x3, #3
+    b.ne failed
+    cmp x14, #14
+    b.ne failed
+    cmp x15, #15
+    b.ne failed
+    cmp x17, #17
+    b.ne failed
+    adr x9, cold
+    cmp x16, x9
+    b.eq jumped
 failed:
     adr x1, digit
     add w28, w28, #48

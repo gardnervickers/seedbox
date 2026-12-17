@@ -37,7 +37,7 @@ fn build(input: &[u32]) -> Block {
     assert!(b.count > 0 && b.count as usize <= input.len());
     for step in &b.steps[..b.emitted as usize] {
         assert!(u32::from(step.word) <= b.count);
-        assert!(step.restore <= 131);
+        assert!(step.restore <= 132);
     }
     b
 }
@@ -90,28 +90,27 @@ fn store_writeback_and_link_have_exact_commit_points() {
         (1, 18),
         (1, 18 | 64),
     ];
-    assert_eq!(b.emitted as usize, expected.len());
+    assert_eq!(b.emitted as usize, expected.len() + 11);
     for (i, (word, restore)) in expected.into_iter().enumerate() {
         assert_eq!(b.steps[i], Step { word, restore }, "offset {}", i * 4);
     }
     assert_eq!(b.code[4], 0xf800_8601);
     assert_eq!(b.code[9], 0xaa1e_03f1); // capture X30 before updating it
     assert_eq!(b.code[126], PC as u32 + 8);
-    assert_eq!(last_gate(&b), ENTER);
+    assert!(b.steps[12..b.emitted as usize]
+        .iter()
+        .all(|s| s.restore == 132));
+    assert_eq!(last_gate(&b), SLOW);
 }
 
 #[test]
 fn stop_before_unreachable_bytes_and_reject_invalid_source() {
-    for edge in [
-        0x1400_0000,
-        0xd61f_0200,
-        0x5400_0000,
-        0x3410_0010,
-        0x3708_0011,
-    ] {
+    for edge in [0x1400_0000, 0x5400_0000, 0x3410_0010, 0x3708_0011] {
         let b = build(&[edge, 0xffff_ffff]);
         assert_eq!((b.count, last_gate(&b)), (1, ENTER));
     }
+    let b = build(&[0xd61f_0200, 0xffff_ffff]);
+    assert_eq!((b.count, last_gate(&b)), (1, SLOW));
     let b = build(&[0xd400_0001, 0xffff_ffff]);
     assert_eq!((b.count, last_gate(&b)), (1, SYSCALL));
     let mut b = window(&[NOP, NOP]);

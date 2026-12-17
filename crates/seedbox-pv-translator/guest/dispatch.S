@@ -34,7 +34,8 @@ lookup:
     eor x9, x17, x17, lsr #14
     and x9, x9, #((SB_BUCKETS - 1) << 2)
     add x10, x16, #SB_INDEX
-    add x10, x10, x9
+    add x10, x10, x9, lsl #2
+    add x10, x10, #SB_HEAD
     ldar w9, [x10]
     mov w14, #SB_CHAIN
 probe:
@@ -104,17 +105,14 @@ publish:
     eor x14, x17, x17, lsr #14
     and x14, x14, #((SB_BUCKETS - 1) << 2)
     add x15, x16, #SB_INDEX
-    add x15, x15, x14
-    ldar w14, [x15]
-    cbz w14, slow
-    add x14, x16, x14
-    ldr x15, [x14]
+    add x14, x15, x14, lsl #2
+    ldp x15, x14, [x14]
     eor x15, x15, x17
     cbnz x15, slow
-    ldrb w15, [x14, #SB_GUARD]
-    cbz w15, slow
-    add x14, x14, x15, lsl #2
+    cbz w14, slow
+    add x14, x16, w14, uxtw
     br x14
+.org SB_SLOW
 slow:
     ldp x14, x15, [x16, #112]
     b _start
