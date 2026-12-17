@@ -73,6 +73,26 @@ __asm__(".pushsection .text.probe,\"ax\"\n"
         ".popsection\n");
 extern uint32_t text_page[];
 
+/* Revisit both directions of each conditional after the destination
+ * has been published. Both arms need X17 and the flags set by CMP. */
+__asm__(".pushsection .text.links,\"ax\"\n"
+        ".balign 4\n"
+        "linked_loop: mov w17, #200\n"
+        "mov w0, wzr\n"
+        "1: cmp w17, #1\n"
+        "tbz w17, #0, 2f\n"
+        "add w0, w0, #1\n"
+        "b 3f\n"
+        "2: add w0, w0, #2\n"
+        "3: sub w17, w17, #1\n"
+        "cbnz w17, 1b\n"
+        "b.ne 4f\n"
+        "ret\n"
+        "4: mov w0, #-1\n"
+        "ret\n"
+        ".popsection\n");
+extern int linked_loop(void);
+
 static void replace_program_text(void)
 {
     uint64_t before[SB_STATS_BYTES / 8], after[SB_STATS_BYTES / 8];
@@ -100,7 +120,9 @@ int main(void)
     check(!sigaction(SIGILL, &sa, NULL));
     check(!sigaction(SIGTRAP, &sa, NULL));
 
+    check(linked_loop() == 300);
     replace_program_text();
+    check(linked_loop() == 300);
     int fd = memfd_create("code", MFD_CLOEXEC);
     check(fd >= 0 && !ftruncate(fd, PAGE));
     uint32_t *rw = mmap(NULL, PAGE, RW, MAP_SHARED, fd, 0);

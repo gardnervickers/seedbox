@@ -33,13 +33,27 @@ struct sb_bucket {
 	u32 guard, head;
 };
 
+enum sb_link_kind { SB_SAVED, SB_PLAIN, SB_COND19, SB_TEST14 };
+
+struct sb_link {
+	u8 site, literal, kind;
+};
+
+struct sb_pending {
+	u64 pc;
+	u32 site;
+	u8 kind;
+};
+
 /* The compiler always gets a full, private scratch block. */
 struct sb_scratch {
 	u64 pc, generation;
 	u32 count, allowance, emitted, error;
 	u32 source[SB_WORDS];
 	struct sb_step steps[SB_EMITTED];
-	u8 results[2], literals, uses[16], published, guard, links[2][2], fixed, padding[6];
+	u8 results[2], literals, uses[16], published, guard;
+	struct sb_link links[2];
+	u8 fixed, padding[4];
 	u32 code[128];
 };
 
@@ -112,6 +126,8 @@ struct sb_dynamic {
 	bool compile, private_return, fixed, has_fixed;
 	unsigned long ready, restart;
 	unsigned long switches, fetched_generation;
+	/* One forward edge per bucket. A collision just keeps a slow exit. */
+	struct sb_pending pending[256];
 	/* Retain kernel aliases only for pages actually populated. */
 	struct page *pages[];
 };
@@ -374,6 +390,7 @@ static void reset(struct sb_dynamic *d)
 	d->cursor = SB_ARENA;
 	d->row_bytes = 0;
 	d->has_fixed = false;
+	memset(d->pending, 0, sizeof(d->pending));
 	d->stats.resets++;
 }
 
@@ -382,31 +399,71 @@ static unsigned int destination(struct sb_dynamic *d)
 	return d->used == d->capacity || d->cursor == d->length ? SB_ARENA : d->cursor;
 }
 
-/* Only patch unpublished branches. Neither the target nor the source can
- * move until the entire task cache is reset. A stale link runs the normal
- * validation path before any application instruction or debit. */
-static void link_branch(struct sb_dynamic *d, struct sb_block *block, u32 off,
-			struct sb_scratch *out, unsigned int site, unsigned int literal)
+static struct sb_pending *pending(struct sb_dynamic *d, u64 pc)
 {
-	struct sb_block *target;
-	unsigned int dest;
-	u64 pc;
+	return &d->pending[(pc >> 2) % ARRAY_SIZE(d->pending)];
+}
 
-	if (!site)
-		return;
-	if (site >= out->emitted || !literal || literal > out->literals)
-		failed(out->pc, "invalid branch link", site);
-	memcpy(&pc, &out->code[128 - 2 * literal], sizeof(pc));
-	dest = pc == block->pc ? off : bucket(d, pc)->head;
-	if (!dest)
-		return;
-	target = storage(d, dest);
-	if (target->pc == pc && target->guard_entry) {
-		u32 to = dest / 4 + target->guard_entry + (target->guard ? -1 : 1);
-		u32 from = (off + SB_CODE) / 4 + site;
+/* Patch one instruction while this task is in Linux at a logical PC.
+ * A mutable destination always needs X17 and the full byte check. Fixed
+ * text can skip X17 setup and branch straight to the debit. */
+static void patch_branch(struct sb_dynamic *d, struct sb_pending edge,
+			 struct sb_block *target, u32 dest, bool published)
+{
+	u32 site = edge.site, to = dest + 4 * target->guard_entry;
+	u32 *word, insn;
 
-		block->code[site] = 0x14000000 | ((to - from) & 0x03ffffff);
+	if (target->guard) {
+		to -= 4; /* save X14 and X15 */
+	} else if (edge.kind == SB_SAVED) {
+		to += 4; /* restore X17 */
+	} else {
+		to += 8;
+		if (edge.kind == SB_COND19 || edge.kind == SB_TEST14) {
+			/* The conditional is followed by two three-word exits. */
+			int delta = ((int)to - (int)site) / 4 + 6;
+			int limit = edge.kind == SB_TEST14 ? BIT(13) : BIT(18);
+			u32 mask = (2 * limit - 1) << 5;
+
+			if (delta >= -limit && delta < limit) {
+				word = storage(d, site - 6 * 4);
+				insn = (*word & ~mask) | (((u32)delta << 5) & mask);
+				goto patch;
+			}
+		}
+		site -= 2 * 4; /* branch in place of the X17 save */
 	}
+	word = storage(d, site);
+	insn = 0x14000000 | (((to - site) >> 2) & 0x03ffffff);
+patch:
+	WRITE_ONCE(*word, insn);
+	if (published)
+		sync_icache_aliases((unsigned long)word, (unsigned long)(word + 1));
+}
+
+static void link_branch(struct sb_dynamic *d, struct sb_scratch *out, u32 off,
+			struct sb_link link)
+{
+	struct sb_pending edge = { .kind = link.kind };
+	unsigned int dest, depth;
+
+	if (!link.site)
+		return;
+	if (link.site >= out->emitted || !link.literal || link.literal > out->literals ||
+	    link.kind > SB_TEST14 || (link.kind == SB_PLAIN && link.site < 2) ||
+	    (link.kind >= SB_COND19 && link.site < 6))
+		failed(out->pc, "invalid branch link", link.site);
+	edge.site = off + SB_CODE + 4 * link.site;
+	memcpy(&edge.pc, &out->code[128 - 2 * link.literal], sizeof(edge.pc));
+	dest = edge.pc == out->pc ? off : bucket(d, edge.pc)->head;
+	for (depth = 0; dest && depth < SB_CHAIN; depth++) {
+		struct sb_block *target = storage(d, dest);
+
+		if (target->pc == edge.pc && target->guard_entry)
+			return patch_branch(d, edge, target, dest, false);
+		dest = target->next;
+	}
+	*pending(d, edge.pc) = edge;
 }
 
 static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
@@ -415,6 +472,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	struct sb_block *block;
 	unsigned int off, i, pool, size, words;
 	struct sb_bucket *index;
+	struct sb_pending *incoming;
 
 	if (switches() != d->switches || d->fetched_generation != current->mm->sb_generation) {
 		d->stats.abandoned++;
@@ -463,8 +521,13 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	d->has_fixed |= out.fixed;
 	memcpy(block->results, out.results, sizeof(out.results));
 	memcpy(block->code, out.code, words * 4);
+	incoming = pending(d, pc);
+	if (block->guard_entry && incoming->site && incoming->pc == pc) {
+		patch_branch(d, *incoming, block, off, true);
+		incoming->site = 0;
+	}
 	for (i = 0; i < ARRAY_SIZE(out.links); i++)
-		link_branch(d, block, off, &out, out.links[i][0], out.links[i][1]);
+		link_branch(d, &out, off, out.links[i]);
 	memcpy(block->code + pool, out.code + 128 - 2 * out.literals, out.literals * 8);
 	memcpy(original(block), out.source, out.count * 4);
 	memcpy(steps(block), out.steps, out.emitted * sizeof(struct sb_step));

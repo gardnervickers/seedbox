@@ -23,9 +23,9 @@ fn window(input: &[u32]) -> Block {
         literal_uses: [0; 16],
         published: 0,
         guard: 0,
-        links: [[0; 2]; 2],
+        links: [[0; 3]; 2],
         fixed: 0,
-        padding: [0; 6],
+        padding: [0; 4],
         code: [0; 128],
     };
     block.source[..input.len()].copy_from_slice(input);
@@ -278,9 +278,9 @@ fn direct_links_record_the_target_literal_even_across_link_register_writes() {
         (0xd63f_03c0, [0, 0]),
     ] {
         let b = build(&[word]);
-        for ([site, literal], target) in b.links.into_iter().zip(destinations) {
+        for ([site, literal, kind], target) in b.links.into_iter().zip(destinations) {
             if target == 0 {
-                assert_eq!([site, literal], [0; 2]);
+                assert_eq!([site, literal, kind], [0; 3]);
                 continue;
             }
             assert_eq!(b.code[site as usize] >> 26, 5);
@@ -295,6 +295,38 @@ fn direct_links_record_the_target_literal_even_across_link_register_writes() {
     page.allowance = 12;
     translate(&mut page, CACHE, RUNTIME).unwrap();
     assert_eq!(page.guard, 0);
+}
+
+#[test]
+fn linked_conditions_can_bypass_only_their_own_spills() {
+    for (word, taken) in [
+        (0x5400_0041, Link::Cond19), // b.ne
+        (0x3400_0051, Link::Cond19), // cbz w17
+        (0x3708_0051, Link::Test14), // tbnz w17,#1
+        (0x3400_0050, Link::Saved),  // cbz w16
+        (0x3708_0052, Link::Saved),  // tbnz w18,#1
+    ] {
+        let b = build(&[word]);
+        let [[fall, _, first], [jump, _, second]] = b.links;
+        assert_eq!(second, taken as u8);
+        if taken == Link::Saved {
+            assert_eq!(first, Link::Saved as u8);
+            assert_eq!(jump - fall, 2);
+            assert_eq!(b.steps[jump as usize].restore, TARGET + 1);
+            assert_eq!(b.code[fall as usize - 2] & 31, u32::from(TARGET));
+        } else {
+            assert_eq!(first, Link::Plain as u8);
+            assert_eq!(jump - fall, 3);
+            for site in [fall, jump] {
+                let i = site as usize - 2;
+                assert_eq!(b.code[i], save(TARGET));
+                assert_eq!(b.steps[i], Step::default());
+            }
+            let branch = jump as usize - 6;
+            assert_eq!(b.code[branch], word + (2 << 5));
+            assert_eq!(b.steps[branch], Step::default());
+        }
+    }
 }
 
 #[test]

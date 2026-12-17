@@ -40,9 +40,11 @@ without faulting again. The application has no writable code alias.
 On exhaustion the task clears its index before reusing the arena.
 
 Short, readable blocks can start with a guard that compares the original
-bytes and mapping generation before consuming credit. When the target is
-already present, a direct branch can point at its guard. Links are made
-before publication and last only until the whole arena is reset. A failed
+bytes and mapping generation before consuming credit. Linux can link a
+direct branch when it publishes either end. It patches one instruction
+while the owning thread is in Linux and synchronizes the instruction cache.
+A small table remembers unresolved branches. Collisions leave a working
+dispatcher exit. Reset clears that table and the index together. A failed
 guard takes the ordinary dispatcher with the original target and credit.
 
 Linux invalidates execute checks when it changes the protection of an

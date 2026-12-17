@@ -25,6 +25,18 @@ const BEFORE_RESTORE: u8 = 133;
 const BEFORE_DEBIT: u8 = 134;
 const CHECK_DEBIT: u8 = 135;
 
+// A link always describes the last B in its exit. If X17 is live,
+// Linux can branch before the save. A taken arm can also retarget
+// the original condition when the destination fits its immediate.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Saved,
+    Plain,
+    Cond19,
+    Test14,
+}
+
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Step {
@@ -54,11 +66,11 @@ pub struct Block {
     literal_uses: [u8; 16],
     pub published: u8,
     pub guard: u8,
-    // Branch site and 1-based target literal for each direct successor.
-    pub links: [[u8; 2]; 2],
+    // Branch site, 1-based target literal and Link for each direct successor.
+    pub links: [[u8; 3]; 2],
     /// Linux guarantees this text cannot change during this arena lifetime.
     pub fixed: u8,
-    pub padding: [u8; 6],
+    pub padding: [u8; 4],
     pub code: [u32; 128],
 }
 
@@ -157,9 +169,9 @@ impl Emitter<'_> {
         }
     }
 
-    fn link(&mut self) {
+    fn link(&mut self, kind: Link, literal: u8) {
         let index = usize::from(self.block.links[0][0] != 0);
-        self.block.links[index] = [self.block.emitted as u8, self.block.literals];
+        self.block.links[index] = [self.block.emitted as u8, literal, kind as u8];
     }
 
     fn gate(&mut self, offset: u64, spill: u8) -> Result<(), Error> {
@@ -259,63 +271,92 @@ impl Emitter<'_> {
         }
     }
 
+    fn conditional(&mut self, kind: Relative, w: u32, next: u64) -> Result<Link, Error> {
+        let test = kind == Relative::TestBit;
+        let mask = if test { 0x7ffe0 } else { 0xffffe0 };
+        let rn = (w & 31) as u8;
+        let borrowed = kind != Relative::Condition && matches!(rn, ANCHOR | CREDIT);
+        let spill = TARGET + 1;
+        if borrowed {
+            self.emit(save(TARGET), 0);
+            self.emit(slot(true, TARGET, ANCHOR, rn), spill);
+            self.emit((w & !(mask | 31)) | (3 << 5) | u32::from(TARGET), spill);
+        } else {
+            self.emit((w & !mask) | (4 << 5), 0);
+            self.emit(save(TARGET), 0);
+        }
+        self.constant(TARGET, next, spill);
+        self.link(
+            if borrowed { Link::Saved } else { Link::Plain },
+            self.block.literals,
+        );
+        self.gate(ENTER, spill)?;
+        if borrowed {
+            return Ok(Link::Saved);
+        }
+        self.emit(save(TARGET), 0);
+        Ok(if test { Link::Test14 } else { Link::Cond19 })
+    }
+
     fn edge(&mut self, op: Op, w: u32, next: u64) -> Result<(), Error> {
         let spill = TARGET + 1;
-        self.emit(save(TARGET), 0);
         match op {
             Op::Relative(kind, dest) => {
-                if matches!(
-                    kind,
-                    Relative::Condition | Relative::Compare | Relative::TestBit
-                ) {
-                    let mut condition = w;
-                    let rn = (w & 31) as u8;
-                    if kind != Relative::Condition && matches!(rn, ANCHOR | CREDIT) {
-                        self.emit(slot(true, TARGET, ANCHOR, rn), spill);
-                        condition = (w & !31) | u32::from(TARGET);
+                let link = match kind {
+                    Relative::Condition | Relative::Compare | Relative::TestBit => {
+                        self.conditional(kind, w, next)?
                     }
-                    let mask = if kind == Relative::TestBit {
-                        0x7ffe0
-                    } else {
-                        0xffffe0
-                    };
-                    self.emit((condition & !mask) | (3 << 5), spill);
-                    self.constant(TARGET, next, spill);
-                    self.link();
-                    self.gate(ENTER, spill)?;
-                }
+                    Relative::Call | Relative::Jump => {
+                        self.emit(save(TARGET), 0);
+                        if kind == Relative::Call {
+                            Link::Saved
+                        } else {
+                            Link::Plain
+                        }
+                    }
+                    _ => return Err(Error::Unsupported),
+                };
                 self.constant(TARGET, dest, spill);
-                self.link();
+                let literal = self.block.literals;
                 if kind == Relative::Call {
-                    self.block.links[0][0] += 1; // skip the X30 assignment
+                    self.constant(30, next, spill);
                 }
+                self.link(link, literal);
+                self.gate(
+                    ENTER,
+                    if kind == Relative::Call {
+                        spill | TRANSFER
+                    } else {
+                        spill
+                    },
+                )
             }
-            Op::Indirect(_, rn) => {
+            Op::Indirect(kind, rn) => {
+                self.emit(save(TARGET), 0);
                 // BLR X30 must capture its target before installing the link.
                 if matches!(rn, ANCHOR | CREDIT) {
                     self.emit(slot(true, TARGET, ANCHOR, rn), spill);
                 } else if rn != TARGET {
                     self.emit(mov(TARGET, rn), spill);
                 }
+                let recovery = if kind == Indirect::Call {
+                    self.constant(30, next, spill);
+                    spill | TRANSFER
+                } else {
+                    spill
+                };
+                if self.block.emitted as usize + 13 <= EMITTED {
+                    self.indirect(recovery)
+                } else {
+                    self.gate(ENTER, recovery)
+                }
             }
             Op::Svc(_) => {
+                self.emit(save(TARGET), 0);
                 self.constant(TARGET, next, spill);
-                return self.gate(SYSCALL, spill);
+                self.gate(SYSCALL, spill)
             }
-            _ => return Err(Error::Unsupported),
-        }
-        let committed = matches!(
-            op,
-            Op::Relative(Relative::Call, _) | Op::Indirect(Indirect::Call, _)
-        );
-        if committed {
-            self.constant(30, next, spill);
-        }
-        let recovery = if committed { spill | TRANSFER } else { spill };
-        if matches!(op, Op::Indirect(..)) && self.block.emitted as usize + 13 <= EMITTED {
-            self.indirect(recovery)
-        } else {
-            self.gate(ENTER, recovery)
+            _ => Err(Error::Unsupported),
         }
     }
 
@@ -355,7 +396,7 @@ impl Emitter<'_> {
         }
         self.constant(TARGET, next, TARGET + 1);
         if left == 0 {
-            self.link();
+            self.link(Link::Plain, self.block.literals);
         }
         self.gate(if left == 0 { ENTER } else { RESUME }, TARGET + 1)
     }
@@ -381,7 +422,7 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
     block.literals = 0;
     block.published = 0;
     block.guard = 0;
-    block.links = [[0; 2]; 2];
+    block.links = [[0; 3]; 2];
     block.results = [31; 2];
     let mut e = Emitter {
         block,
