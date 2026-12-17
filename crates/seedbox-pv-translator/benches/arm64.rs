@@ -10,8 +10,8 @@ use seedbox_pv_translator::{
         cache::{Fetch, Pages, ARENA},
         mapping::configure,
         pack, recover,
-        runtime::{Frame, Runtime},
-        Build, CODE,
+        runtime::{Frame, Return, Runtime},
+        Build, CODE, ENTER, SYSCALL,
     },
 };
 use std::{hint::black_box, mem::size_of_val, time::Instant};
@@ -31,7 +31,7 @@ const LOOP: &[u32] = &[
 ];
 
 const OTHER: &[&str] = &[
-    "decode", "pack", "branch", "recover", "publish", "reuse", "restore",
+    "decode", "pack", "branch", "recover", "publish", "reuse", "restore", "syscall",
 ];
 
 // Keep the same input for the checked and write-denied text paths.
@@ -143,6 +143,33 @@ fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
             }
             measure(1, || {
                 black_box(restore());
+            })
+        }
+        "syscall" => {
+            // Only the Rust register and credit transitions at an ordinary
+            // SVC. Linux handles a logical frame between the two calls.
+            let mut frame = Frame {
+                pc: PC,
+                ..Frame::default()
+            };
+            let mut info = Return {
+                generation: b.generation,
+                credits: 97,
+                ..Return::default()
+            };
+            rt.resume(&mut pages, &mut frame, info);
+            let mut round_trip = || {
+                frame.pc = RUNTIME + SYSCALL + 4;
+                frame.regs[17] = PC + 4;
+                info.credits = rt.syscall(black_box(&mut frame), 16, 17, 18)?;
+                let entry = rt.resume(&mut pages, black_box(&mut frame), black_box(info));
+                Some((frame.pc, frame.regs[17], frame.regs[18], entry.remaining))
+            };
+            if round_trip() != Some((RUNTIME + ENTER, PC + 4, 97, 0)) {
+                return Err("bad syscall return".into());
+            }
+            measure(1, || {
+                black_box(round_trip());
             })
         }
         _ => return Err(format!("unknown cache case {name}")),

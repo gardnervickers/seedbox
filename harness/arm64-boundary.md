@@ -13,7 +13,8 @@ and boots the boundary and progress fixtures under HVF. Both test flake
 outputs are independent of the production guest and its vendor checkout.
 
 To exercise a retained application, pass `applications clock_reboot` or
-`long_applications redis_aof etcd_lease` to the same command. Omit the
+`long_applications redis_aof etcd_lease` to the same command. Use
+`determinism` to check fresh runs, replay, stops and branching. Omit the
 names to run the selected suite. This builds a release test CLI with
 `seedbox-machine-pv/arm64-translator` and a private PV-only runtime package.
 Each run keeps its application reports under the private Cargo target.
@@ -28,12 +29,13 @@ median and range of nine samples. Omit the names for all cases.
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- --list
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- decode loop checked indirect return
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- pack branch recover
-cargo bench --locked -p seedbox-pv-translator --bench arm64 -- publish reuse restore
+cargo bench --locked -p seedbox-pv-translator --bench arm64 -- publish reuse restore syscall
 ```
 
 `publish` packs and links a precompiled loop, including periodic arena
 resets. `reuse` refreshes a matching version. `restore` finds the packed
 block and restores the frame, while `recover` measures one recovery rule.
+`syscall` measures the register and credit transitions on an ordinary SVC.
 The host supplies resident pages and omits Linux calls and cache maintenance.
 
 For execution on Apple Silicon, `bench` refreshes a private release worker,
@@ -58,9 +60,14 @@ with a reference build. Single samples carry no performance verdict.
 
 The second guest boots an unmarked supervisor, arms a child with a compiler
 image and a nonzero period, and execs an independent ELF. Linux chooses its
-entry PC. Each thread gets its own control page, guarded compiler stack,
-index and demand-paged arena. The compiler image is shared across child
-tasks. A failed exec keeps the existing cache. A committed exec replaces it.
+entry PC. The host, guest init and kernel share the [launch rules](../crates/seedbox-pv-translator/src/launch.rs).
+The image must include the first compiler instruction and fit below the
+index. The [mapping plan](../crates/seedbox-pv-translator/src/policy/mapping.rs)
+gives each thread a writable control page and stack, a read-only index
+and an executable arena. Linux reserves the span before mapping the
+regions, leaving the guard page and unused compiler pages inaccessible.
+Child tasks share the executable compiler image. A failed exec keeps the
+existing cache. A committed exec replaces it.
 
 The [dispatcher](../crates/seedbox-pv-translator/guest/dispatch.S) debits
 one credit per logical entry. Ordinary hits check the original PC, remaining

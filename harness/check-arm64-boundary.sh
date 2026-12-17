@@ -14,8 +14,8 @@ case "$suite" in
   bench) shift ;;
   rerun) shift; measure "$@"; exit ;;
   applications) feature=application-tests; shift ;;
-  long_applications) feature=long-application-tests; shift ;;
-  *) echo "usage: $0 [applications|long_applications [test names...] | bench|rerun case...]" >&2; exit 1 ;;
+  long_applications|determinism) feature=long-application-tests; shift ;;
+  *) echo "usage: $0 [applications|long_applications|determinism [test names...] | bench|rerun case...]" >&2; exit 1 ;;
 esac
 if [[ $(uname -sm) != "Darwin arm64" ]]; then
   echo "the boundary runner requires an Apple Silicon HVF host" >&2
@@ -95,6 +95,7 @@ PY
 fi
 
 cargo test --locked -p seedbox-pv-translator
+cargo test --locked -p seedbox-machine-pv --features arm64-translator --lib machine::pv::factory::tests::archive_bytes
 cargo build --locked -p seedbox-machine-pv --features arm64-translator --bin seedbox-pv-worker
 export SEEDBOX_PV_WORKER="$run/worker"
 cp "$CARGO_TARGET_DIR/debug/seedbox-pv-worker" "$SEEDBOX_PV_WORKER"
@@ -113,7 +114,7 @@ cargo test --locked -p seedbox-machine-pv --features arm64-translator --test pv_
   --ignored --test-threads 1 --nocapture
 
 if [[ -n "$suite" ]]; then
-  cargo build --release --locked -p seedbox --features seedbox-machine-pv/arm64-translator
+  cargo build --release --locked -p seedbox --features "seedbox-machine-pv/arm64-translator,$feature"
   export SEEDBOX_TEST_CLI="$run/seedbox" SEEDBOX_ASSET_DIR="$run/sdk"
   cp "$CARGO_TARGET_DIR/release/seedbox" "$SEEDBOX_TEST_CLI"
   /usr/bin/codesign --force --sign - --entitlements crates/seedbox-machine/hvf.entitlements.plist "$SEEDBOX_TEST_CLI"
