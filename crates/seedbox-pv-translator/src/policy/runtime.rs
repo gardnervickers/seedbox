@@ -85,6 +85,7 @@ pub enum Trap {
     Miss,
     Publish,
     Pay,
+    Linked,
 }
 
 // Always valid in zeroed kernel storage. The state has no pointers and
@@ -206,7 +207,7 @@ impl Runtime {
         Some(credit)
     }
 
-    pub fn trap(&mut self, frame: &Frame, immediate: u32) -> Trap {
+    pub fn trap(&mut self, pages: &mut impl Pages, frame: &Frame, immediate: u32) -> Trap {
         let off = frame.pc.wrapping_sub(self.cache.base);
         let ip = off.wrapping_sub(RUNTIME);
         let trap = match (self.mode, ip, immediate) {
@@ -214,6 +215,15 @@ impl Runtime {
             (DISPATCH, 0x144, 0x521) => Trap::Miss,
             (DISPATCH, 0x140, 0x520) => Trap::Pay,
             (DISPATCH, _, 0x524) if frame.regs[18] == 0 && self.cache.contains(off) => Trap::Pay,
+            (DISPATCH, _, super::RETURN_TRAP)
+                if self.cache.contains(off)
+                    && self
+                        .cache
+                        .learn(pages, off as u32, frame.regs[17])
+                        .is_some() =>
+            {
+                Trap::Linked
+            }
             _ => return Trap::Application,
         };
         self.task.private_return = 1;

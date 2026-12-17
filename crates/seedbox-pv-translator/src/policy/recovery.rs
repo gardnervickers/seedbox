@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Recovery consumes one immutable row and the interrupted scalar values.
-//! Only Linux applies the resulting register mask and result writes.
+//! The arena reader applies the resulting mask to the application frame.
 use super::*;
 
 pub const SAVED: u8 = 128;

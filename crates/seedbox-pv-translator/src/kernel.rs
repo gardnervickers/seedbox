@@ -151,8 +151,13 @@ pub extern "C" fn sb_transfer(state: &mut Runtime) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_trap(state: &mut Runtime, frame: &Frame, immediate: u32) -> Trap {
-    state.trap(frame, immediate)
+pub extern "C" fn sb_trap(
+    state: &mut Runtime,
+    pages: &mut LinuxPages,
+    frame: &Frame,
+    immediate: u32,
+) -> Trap {
+    state.trap(pages, frame, immediate)
 }
 
 #[unsafe(no_mangle)]

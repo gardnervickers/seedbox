@@ -139,7 +139,7 @@ fn compile(rt: &mut Runtime, h: &mut Host, pc: u64, words: &[u32], m: Mapping) -
     regs = frame(IMAGE + 0x150);
     regs.regs.fill(9);
     regs.sp = IMAGE - 100;
-    assert_eq!(rt.trap(&regs, 0x522), Trap::Publish);
+    assert_eq!(rt.trap(h, &regs, 0x522), Trap::Publish);
     assert!(!rt.interrupted(&mut regs));
     assert_eq!(regs, before);
     assert_eq!(
@@ -233,19 +233,19 @@ fn miss_payment_signal_and_syscall_paths_only_change_their_own_frame() {
     let mut original = regs;
     assert!(rt.syscall(&mut regs, 1, 2, 3).is_none());
     assert_eq!(regs, original);
-    assert_eq!(rt.trap(&regs, 0x521), Trap::Application);
+    assert_eq!(rt.trap(&mut h, &regs, 0x521), Trap::Application);
     regs.pc = IMAGE + 0x144;
     regs.regs[9..15].fill(0);
-    assert_eq!(rt.trap(&regs, 0x521), Trap::Miss);
+    assert_eq!(rt.trap(&mut h, &regs, 0x521), Trap::Miss);
     assert!(rt.interrupted(&mut regs));
     rt.recover(&h, &mut regs, &c);
     assert_eq!(regs, frame(PC));
     let (base, b) = compile(&mut rt, &mut h, PC, &[0xd400_0001], text(1));
     regs = frame(BASE + u64::from(base + CODE + (b.emitted - 1) * 4));
     regs.regs[18] = 1;
-    assert_eq!(rt.trap(&regs, 0x524), Trap::Application);
+    assert_eq!(rt.trap(&mut h, &regs, 0x524), Trap::Application);
     regs.regs[18] = 0;
-    assert_eq!(rt.trap(&regs, 0x524), Trap::Pay);
+    assert_eq!(rt.trap(&mut h, &regs, 0x524), Trap::Pay);
     assert!(rt.interrupted(&mut regs));
     let r = rt.recover(&h, &mut regs, &c);
     assert_eq!((regs.pc, r.remaining, r.credits), (PC, 0, 1));
@@ -508,5 +508,81 @@ fn invalid_output_cannot_reset_the_arena_or_publish_a_deferred_patch() {
         assert_eq!(rt.cache.stats.resets, 0);
         assert_eq!(read32(&mut h, bucket(PC)), Some(first));
         assert_eq!(rt.cache.pending(to).pc, to);
+    }
+}
+
+#[test]
+fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
+    use crate::policy::{RETURN_PROBE, RETURN_TRAP, SAVE_PAIR};
+    for (early, fixed) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (mut rt, mut h) = system(16);
+        let target = PC + 64;
+        let publish_target = |rt: &mut Runtime, h: &mut Host| {
+            let m = Mapping {
+                shared: u8::from(!fixed),
+                ..text(2)
+            };
+            compile(rt, h, target, &[0xd400_0001], m).0
+        };
+        let dest = early.then(|| publish_target(&mut rt, &mut h));
+        let (at, b) = compile(&mut rt, &mut h, PC, &[0x9100_0400, RET], text(2));
+        let i = b
+            .code
+            .windows(RETURN_PROBE.len())
+            .position(|a| a == RETURN_PROBE)
+            .unwrap();
+        let first = at + CODE + i as u32 * 4;
+        let trap = first + 16;
+        assert_eq!(read32(&mut h, trap), Some(0xd420_0000 | (RETURN_TRAP << 5)));
+        let control = Control {
+            regs: frame(PC).regs,
+            ..Control::default()
+        };
+        let mut regs = frame(BASE + u64::from(trap));
+        regs.regs[17] = target;
+        regs.regs[18] = 17;
+        regs.regs[30] = target;
+        assert_eq!(rt.trap(&mut h, &regs, RETURN_TRAP), Trap::Linked);
+        assert_eq!(read32(&mut h, trap), Some(SAVE_PAIR));
+        assert!(rt.interrupted(&mut regs));
+        let restored = rt.recover(&h, &mut regs, &control);
+        assert_eq!(
+            (restored.pc, restored.remaining, restored.credits),
+            (target, 0, 17)
+        );
+        assert_eq!(regs.regs[17], control.regs[17]);
+        assert_eq!(regs.regs[30], target);
+        let dest = dest.unwrap_or_else(|| publish_target(&mut rt, &mut h));
+        if !fixed {
+            assert_eq!(read32(&mut h, first), Some(RETURN_PROBE[0]));
+            continue;
+        }
+        for (site, op, addr) in [
+            (first, Relative::Literal, dest),
+            (first + 8, Relative::Compare, dest + CODE + 12),
+        ] {
+            let w = read32(&mut h, site).unwrap();
+            assert_eq!(
+                decode(site.into(), &w.to_le_bytes()).unwrap().op,
+                Op::Relative(op, addr.into())
+            );
+        }
+        for ip in (first..=trap).step_by(4) {
+            let mut regs = frame(BASE + u64::from(ip));
+            regs.regs[17] = if ip == trap { target + 4 } else { 0 };
+            regs.regs[18] = 7;
+            regs.regs[30] = target + 4;
+            let r = rt.recover(&h, &mut regs, &control);
+            assert_eq!(regs.regs[30], target + 4);
+            assert_eq!(regs.regs[17], control.regs[17]);
+            assert_eq!(
+                (r.pc, r.remaining),
+                if ip == trap {
+                    (target + 4, 0)
+                } else {
+                    (PC + 4, 63)
+                }
+            );
+        }
     }
 }

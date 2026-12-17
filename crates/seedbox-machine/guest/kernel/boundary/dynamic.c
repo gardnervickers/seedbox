@@ -72,7 +72,7 @@ enum sb_fetch {
 	SB_READ, SB_HIT, SB_BUILD, SB_RETRY, SB_UNALIGNED,
 	SB_UNMAPPED, SB_DENIED, SB_TRUNCATED, SB_INVALID
 };
-enum sb_trap { SB_APPLICATION, SB_MISS_TRAP, SB_PUBLISH_TRAP, SB_PAY_TRAP };
+enum sb_trap { SB_APPLICATION, SB_MISS_TRAP, SB_PUBLISH_TRAP, SB_PAY_TRAP, SB_LINK_TRAP };
 
 struct sb_pages {
 	void *(*acquire)(struct sb_pages *, u32);
@@ -117,7 +117,7 @@ extern struct sb_activation sb_resume(struct sb_runtime *, struct sb_pages *,
 				      struct user_pt_regs *, struct sb_return);
 extern u32 sb_syscall(struct sb_runtime *, struct user_pt_regs *, u64, u64, u64);
 extern void sb_transfer(struct sb_runtime *);
-extern enum sb_trap sb_trap(struct sb_runtime *, const struct user_pt_regs *, u32);
+extern enum sb_trap sb_trap(struct sb_runtime *, struct sb_pages *, const struct user_pt_regs *, u32);
 extern u32 sb_paid(struct sb_runtime *);
 
 struct sb_dynamic {
@@ -536,7 +536,7 @@ void sb_dynamic_syscall(struct pt_regs *regs)
 bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 {
 	struct sb_dynamic *d = owner.dynamic;
-	enum sb_trap trap = sb_trap(d->state, &regs->user_regs, esr_brk_comment(esr));
+	enum sb_trap trap = sb_trap(d->state, &d->io, &regs->user_regs, esr_brk_comment(esr));
 	u32 error = regs->regs[0];
 
 	if (trap == SB_APPLICATION)
@@ -546,7 +546,7 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 		publish(d, regs->pc, error);
 	else if (trap == SB_MISS_TRAP)
 		miss(d, regs->pc);
-	else {
+	else if (trap == SB_PAY_TRAP) {
 		sb_boundary_charge(regs);
 		d->control->credits = sb_paid(d->state);
 	}

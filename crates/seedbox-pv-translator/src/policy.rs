@@ -33,6 +33,15 @@ pub const CHECK_DEBIT: u8 = 135;
 pub const DIRECT_CALL: u8 = 136;
 pub const LEAF_RETURN: u8 = 137;
 
+pub const SAVE_PAIR: u32 = 0xa907_3e0e;
+pub const RETURN_TRAP: u32 = 0x525;
+pub const RETURN_PROBE: [u32; 4] = [
+    0x1400_0003, // b fallback, replaced by ldr x17, target.pc
+    0xca1e_0231, // eor x17,x17,x30
+    0xd503_201f, // nop, replaced by cbz x17, target.restore
+    0xaa1e_03f1, // fallback: mov x17, x30
+];
+
 // A link always describes the last B in its exit. If X17 is live,
 // Linux can branch before the save. A taken arm can also retarget
 // the original condition when the destination fits its immediate.

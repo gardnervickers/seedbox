@@ -56,10 +56,26 @@ loop:
     cmp x10, x11
     b.ne failed
     mov x28, #6
+    mov x21, #3
+    mov x17, #17
+repeat_direct:
+    cmp x17, #17
     bl direct
 after_direct:
+    b.ne failed
     adr x10, after_direct
     cmp x24, x10
+    b.ne failed
+    sub x21, x21, #1
+    cbnz x21, repeat_direct
+    // Same return instruction, a different logical link, unchanged flags.
+    bl direct
+other_return:
+    b.ne failed
+    adr x10, other_return
+    cmp x24, x10
+    b.ne failed
+    cmp x17, #17
     b.ne failed
     mov x28, #7
     adr x30, indirect

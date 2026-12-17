@@ -110,6 +110,13 @@ link in the control page before a native BL. Recovery restores that link
 at every point inside the leaf and at the return site. Indirect callers
 and interrupted work use the ordinary entry with a logical link.
 
+On its first ordinary return an immutable block traps after capturing
+X30. Rust replaces that trap with the normal indirect lookup's register
+save. When the first destination is immutable and within reach, a guard
+compares X30 with its full logical PC and branches to its X17 restore.
+All other callers keep the normal lookup. Both instructions and the
+destination belong to the same per-task arena and expire together.
+
 Linux invalidates execute checks when it changes the protection of an
 executable VMA or removes it, including replacement and partial failure.
 Readable mappings generally need a byte comparison at every entry because

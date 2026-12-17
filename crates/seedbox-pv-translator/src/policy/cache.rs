@@ -171,6 +171,8 @@ impl Exit {
 #[derive(Clone, Copy, Default)]
 struct Pending {
     pc: u64,
+    // Zero means empty. A static link names a block, a return with no
+    // static exit names its first guard instruction.
     source: u32,
     exit: Exit,
 }
@@ -183,6 +185,23 @@ impl Pending {
         dest: u32,
         published: bool,
     ) -> Option<()> {
+        // A return probe has no static exit. Load the expected logical
+        // PC from the destination header. A match branches straight to
+        // its X17 restore. Keep the general lookup if either is too far.
+        if self.exit.site == 0 {
+            let probe = self.source;
+            let load = (i64::from(dest) - i64::from(probe)) / 4;
+            // The third guard word branches one word past the pair load.
+            let jump = load + i64::from(target.entry) - 1;
+            let near = -(1 << 18)..(1 << 18);
+            if target.flags & super::FIXED != 0 && near.contains(&load) && near.contains(&jump) {
+                let imm = |d: i64| (d as u32 & 0x7ffff) << 5;
+                write32(pages, probe, 0x5800_0011 | imm(load))?;
+                write32(pages, probe + 8, 0xb400_0011 | imm(jump))?;
+                pages.sync(probe, 12);
+            }
+            return Some(());
+        }
         let p = branch(self.source, self.exit, dest, target)?;
         let word = read32(pages, p.offset)?;
         write32(pages, p.offset, (word & p.keep) | p.bits)?;
@@ -273,24 +292,52 @@ impl Cache {
         let start = 128 - 2 * usize::from(exit.literal);
         let &[lo, hi] = b.code.get(start..)?.first_chunk()?;
         let pc = u64::from(lo) | (u64::from(hi) << 32);
-        let edge = Pending { pc, source, exit };
-        let mut dest = if pc == b.pc {
+        let dest = if pc == b.pc {
             source
         } else {
             read32(pages, bucket(pc))?
         };
+        self.connect(pages, pc, source, exit, dest)
+    }
+
+    // The first return has already captured X30 in X17. Restore the
+    // normal indirect lookup permanently, even if the hint cannot link.
+    pub(super) fn learn(&mut self, pages: &mut impl Pages, off: u32, pc: u64) -> Option<()> {
+        if off as usize % PAGE < CODE as usize + 16 {
+            return None;
+        }
+        let probe = off - 16;
+        for (i, word) in super::RETURN_PROBE.into_iter().enumerate() {
+            if read32(pages, probe + 4 * i as u32)? != word {
+                return None;
+            }
+        }
+        write32(pages, off, super::SAVE_PAIR)?;
+        pages.sync(off, 4);
+        let dest = read32(pages, bucket(pc))?;
+        self.connect(pages, pc, probe, Exit::default(), dest)
+    }
+
+    fn connect(
+        &mut self,
+        pages: &mut impl Pages,
+        pc: u64,
+        source: u32,
+        exit: Exit,
+        mut dest: u32,
+    ) -> Option<()> {
         for _ in 0..CHAIN {
             if dest == 0 {
                 break;
             }
             let target = Header::read(pages, dest)?;
             if target.pc == pc && target.layout.entry != 0 {
-                return edge.patch(pages, target.layout, dest, false);
+                return Pending { pc, source, exit }.patch(pages, target.layout, dest, false);
             }
             dest = target.next;
         }
         // Collisions can only leave the older caller taking its slow exit.
-        *self.pending(pc) = edge;
+        *self.pending(pc) = Pending { pc, source, exit };
         Some(())
     }
 
@@ -325,9 +372,9 @@ impl Cache {
         let next = read32(pages, bucket(pc))?;
         encode(bytes(pages, off), b, l, next)?;
         let incoming = *self.pending(pc);
-        if l.entry != 0 && incoming.exit.site != 0 && incoming.pc == pc {
+        if l.entry != 0 && incoming.source != 0 && incoming.pc == pc {
             incoming.patch(pages, l, off, true)?;
-            self.pending(pc).exit.site = 0;
+            self.pending(pc).source = 0;
         }
         for &exit in &b.links {
             self.link(pages, b, off, exit)?;

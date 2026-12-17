@@ -9,8 +9,8 @@ mod guard;
 pub use crate::policy::{Block, Step, WORDS};
 use crate::policy::{
     Exit, Link, ANCHOR, BEFORE_DEBIT, BEFORE_RESTORE, CHECK_DEBIT, CREDIT, DIRECT_CALL, EMITTED,
-    ENTER, INDIRECT_PROBE, LEAF_RETURN, LIVE_CREDIT, LIVE_X16, RESUME, SIDE_EXITS, SLOW, SYSCALL,
-    TARGET, TRANSFER,
+    ENTER, INDIRECT_PROBE, LEAF_RETURN, LIVE_CREDIT, LIVE_X16, RESUME, RETURN_PROBE, RETURN_TRAP,
+    SAVE_PAIR, SIDE_EXITS, SLOW, SYSCALL, TARGET, TRANSFER,
 };
 
 const REMAINING: u32 = 276;
@@ -397,10 +397,16 @@ impl Emitter<'_> {
             }
             Op::Indirect(kind, rn) => {
                 self.emit(save(TARGET), 0);
-                // BLR X30 must capture its target before installing the link.
-                if matches!(rn, ANCHOR | CREDIT) {
+                let train =
+                    self.block.fixed != 0 && kind == Indirect::Return && rn == 30 && self.fits(16);
+                if train {
+                    for word in RETURN_PROBE {
+                        self.emit(word, spill);
+                    }
+                } else if matches!(rn, ANCHOR | CREDIT) {
                     self.emit(slot(true, TARGET, ANCHOR, rn), spill);
                 } else if rn != TARGET {
+                    // BLR X30 must capture its target before installing the link.
                     self.emit(mov(TARGET, rn), spill);
                 }
                 let recovery = if kind == Indirect::Call {
@@ -409,8 +415,8 @@ impl Emitter<'_> {
                 } else {
                     spill
                 };
-                if self.fits(13) {
-                    self.indirect(recovery)
+                if train || self.fits(13) {
+                    self.indirect(recovery, train)
                 } else {
                     self.gate(ENTER, recovery)
                 }
@@ -427,8 +433,12 @@ impl Emitter<'_> {
     // Keep the branch predictor's history local to this application site.
     // This is the same lookup as SB_FAST in dispatch.S. The cold branch
     // restores the pair there before the full lookup and permission check.
-    fn indirect(&mut self, recovery: u8) -> Result<(), Error> {
-        self.emit(0xa907_3e0e, recovery); // stp x14,x15,[x16,#112]
+    fn indirect(&mut self, recovery: u8, train: bool) -> Result<(), Error> {
+        if train {
+            self.emit(0xd420_0000 | (RETURN_TRAP << 5), recovery | TRANSFER);
+        } else {
+            self.emit(SAVE_PAIR, recovery);
+        }
         for insn in [
             0x927e_362e, // and x14,x17,#0xfffc
             0x9140_820f, // add x15,x16,#SB_TARGETS
