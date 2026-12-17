@@ -8,9 +8,15 @@ nix develop "$(bash tools/dev-flake.sh)" --command bash harness/check-arm64-boun
 ```
 
 Set `SEEDBOX_ASSET_BUILDER=docker` to select Docker when both clients are
-installed. The runner builds a Linux kernel, a Rust launcher and a static
-assembly fixture, signs a temporary PV worker and boots it under HVF.
-The `machinePvBoundary` flake output is isolated from normal machine assets.
+installed. The runner builds the ARM64 guest, signs a temporary PV worker
+and boots the boundary and progress fixtures under HVF. Both test flake
+outputs are independent of the production guest and its vendor checkout.
+
+To exercise a retained application, pass `applications clock_reboot` or
+`long_applications redis_aof etcd_lease` to the same command. Omit the
+names to run the selected suite. This builds a release test CLI with
+`seedbox-machine-pv/arm64-translator` and a private PV-only runtime package.
+Each run keeps its application reports under the private Cargo target.
 
 ## Dynamic translation
 
@@ -32,6 +38,12 @@ literal pool, original instructions and recovery steps in a single page.
 The kernel pins that page, so a fault can recover by walking its headers
 without faulting again. The application has no writable code alias.
 On exhaustion the task clears its index before reusing the arena.
+
+Short, readable blocks can start with a guard that compares the original
+bytes and mapping generation before consuming credit. When the target is
+already present, a direct branch can point at its guard. Links are made
+before publication and last only until the whole arena is reset. A failed
+guard takes the ordinary dispatcher with the original target and credit.
 
 Linux invalidates execute checks when it changes the protection of an
 executable VMA or removes it, including replacement and partial failure.

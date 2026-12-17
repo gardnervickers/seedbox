@@ -2,6 +2,13 @@
 # From the Seedbox dev shell on Apple Silicon, with Docker or Podman running.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+suite=${1:-}
+case "$suite" in
+  '') ;;
+  applications) feature=application-tests; shift ;;
+  long_applications) feature=long-application-tests; shift ;;
+  *) echo "usage: $0 [applications|long_applications [test names...]]" >&2; exit 1 ;;
+esac
 if [[ $(uname -sm) != "Darwin arm64" ]]; then
   echo "the boundary runner requires an Apple Silicon HVF host" >&2
   exit 1
@@ -25,10 +32,11 @@ image=docker.io/nixos/nix:latest
 "$client" image inspect "$image" >/dev/null 2>&1 || "$client" pull --platform linux/arm64 "$image"
 id=$("$client" image inspect "$image" --format '{{.Id}}')
 id=${id#sha256:}
-COPYFILE_DISABLE=1 tar -cf - flake.nix flake.lock crates/seedbox-pv-translator \
+COPYFILE_DISABLE=1 tar -cf - flake.nix flake.lock nix/filesystem-tools.nix crates/seedbox-pv-translator \
   harness/acceptance/images/exclusives \
-  crates/seedbox-machine/tests/fixtures/pv-dynamic*.{S,c} \
-  crates/seedbox-machine/{pv-kernel.nix,guest/kernel,tests/fixtures/pv-boundary.S} |
+  crates/seedbox-machine/{pv-kernel.nix,guest/kernel,tests/fixtures,src/pv} \
+  crates/seedbox-machine/{guest.nix,guest-static-elf.sh,guest-initramfs.py} \
+  crates/seedbox-machine/{disk-test-fixtures.nix,pv-test-fixtures.nix,guest/progress/fixtures/cpu-loop.c} |
   "$client" run --rm -i --platform linux/arm64 \
     --mount "type=volume,source=seedbox-nix-${id:0:24},destination=/nix" "$image" sh -ec '
       mkdir /source
@@ -36,13 +44,25 @@ COPYFILE_DISABLE=1 tar -cf - flake.nix flake.lock crates/seedbox-pv-translator \
       tar -xf -
       export NIX_CONFIG="experimental-features = nix-command flakes
 sandbox = false"
-      out=$(nix build --max-jobs 1 --no-link --print-out-paths -L path:/source#machinePvBoundary)
-      tar -C "$out" -cf - kernel init template supervisor app epoch overlap consume discard fault fault-pair mappings jit-pages
+      build_guest() { nix build --max-jobs 1 --no-link --print-out-paths -L "path:/source#$1"; }
+      probe=$(build_guest machinePvBoundary)
+      translator=$(build_guest machinePvTranslator)
+      fixtures=$(build_guest machinePvTestFixtures)
+      mkdir -p /result/pv/aarch64 /result/sdk/aarch64
+      cd /result
+      cp "$probe"/* .
+      cp "$fixtures/bin/cpu-loop" .
+      cp "$translator"/* pv/aarch64/
+      printf %s aarch64-darwin >host-system
+      tar --format=ustar --mtime=@0 --owner=0 --group=0 --mode=0444 \
+        -cf runtime.tar host-system pv/aarch64/*
+      gzip -n -1 <runtime.tar > sdk/aarch64/driver-runtime.tar.gz
+      tar -cf - --exclude=runtime.tar .
     ' | tar -C "$run" -xf -
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$PWD/target"}
 cargo test --locked -p seedbox-pv-translator
-cargo build --locked -p seedbox-machine-pv --bin seedbox-pv-worker
+cargo build --locked -p seedbox-machine-pv --features arm64-translator --bin seedbox-pv-worker
 export SEEDBOX_PV_WORKER="$run/worker"
 cp "$CARGO_TARGET_DIR/debug/seedbox-pv-worker" "$SEEDBOX_PV_WORKER"
 /usr/bin/codesign --force --sign - --entitlements crates/seedbox-machine/hvf.entitlements.plist "$SEEDBOX_PV_WORKER"
@@ -54,3 +74,20 @@ cargo test --locked -p seedbox-machine-pv --lib -- \
 # A filter matching zero tests also exits successfully.
 grep -q '^BOUNDARY PASS' "$run/results"
 grep -q '^DYNAMIC PASS' "$run/results"
+
+export SEEDBOX_PV_ASSETS="$run/pv/aarch64" SEEDBOX_PV_PROGRESS_FIXTURE="$run/cpu-loop"
+cargo test --locked -p seedbox-machine-pv --features arm64-translator --test pv_progress -- \
+  --ignored --test-threads 1 --nocapture
+
+if [[ -n "$suite" ]]; then
+  cargo build --release --locked -p seedbox --features seedbox-machine-pv/arm64-translator
+  export SEEDBOX_TEST_CLI="$run/seedbox" SEEDBOX_ASSET_DIR="$run/sdk"
+  cp "$CARGO_TARGET_DIR/release/seedbox" "$SEEDBOX_TEST_CLI"
+  /usr/bin/codesign --force --sign - --entitlements crates/seedbox-machine/hvf.entitlements.plist "$SEEDBOX_TEST_CLI"
+  SEEDBOX_TEST_REPORT_DIR=$(mktemp -d "$CARGO_TARGET_DIR/arm64-application.XXXXXX")
+  export SEEDBOX_TEST_REPORT_DIR
+  echo "Application reports in $SEEDBOX_TEST_REPORT_DIR"
+  cargo test --locked -p seedbox --features "$feature" --test "$suite" -- \
+    --test-threads 1 --nocapture --exact "$@" 2>&1 | tee "$run/application-results"
+  grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$run/application-results"
+fi

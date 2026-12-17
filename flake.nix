@@ -88,19 +88,19 @@
               inherit pkgs;
               withFixture = true;
             }).${if arm then "aarch64" else "x86_64"};
+            # Avoid a second, smaller tmpfs quota during initramfs unpacking;
+            # the VM's configured physical RAM remains the memory limit.
+            # ARM: virtio-net without TX NAPI asks for no used-buffer
+            # interrupt after a transmit. The device completes frames inside
+            # the kick, and every interrupt it then raised cost two more
+            # trapped MMIO accesses (status, acknowledge).
+            commandLine = if arm
+              then "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init rootfstype=ramfs nokaslr nosmp maxcpus=1 random.trust_cpu=off random.trust_bootloader=on mitigations=off panic=-1 loglevel=4 virtio_net.napi_tx=0"
+              else "console=ttyS0 rdinit=/init rootfstype=ramfs random.trust_cpu=off random.trust_bootloader=on panic=-1 loglevel=4";
             assets = import ./crates/seedbox-machine/guest-assets.nix {
-              inherit pkgs progress;
+              inherit pkgs progress commandLine;
               kernel = "${kernel}/kernel";
               init = "${guest}/bin/init";
-              # Avoid a second, smaller tmpfs quota during initramfs unpacking;
-              # the VM's configured physical RAM remains the memory limit.
-              # ARM: virtio-net without TX NAPI asks for no used-buffer
-              # interrupt after a transmit. The device completes frames inside
-              # the kick, and every interrupt it then raised cost two more
-              # trapped MMIO accesses (status, acknowledge).
-              commandLine = if arm
-                then "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init rootfstype=ramfs nokaslr nosmp maxcpus=1 random.trust_cpu=off random.trust_bootloader=on mitigations=off panic=-1 loglevel=4 virtio_net.napi_tx=0"
-                else "console=ttyS0 rdinit=/init rootfstype=ramfs random.trust_cpu=off random.trust_bootloader=on panic=-1 loglevel=4";
             };
             testFixtures = import ./crates/seedbox-machine/pv-test-fixtures.nix { inherit pkgs guest; };
           };
@@ -137,6 +137,8 @@
             mkdir "$out"
             cp ${probe}/kernel "$out/kernel"
             cp ${armGuest}/bin/init "$out/init"
+            cp ${self.packages.${system}.machineGuestFormatter}/bin/mke2fs "$out/mke2fs"
+            printf %s '${machinePv.commandLine}' > "$out/command-line"
             cp ${probe}/runtime arm64-compiler
             tar --format=ustar --mtime=@0 --owner=0 --group=0 --mode=0444 \
               -cf "$out/progress.tar" arm64-compiler
