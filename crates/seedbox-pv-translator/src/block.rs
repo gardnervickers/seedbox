@@ -20,6 +20,10 @@ const LIVE_CREDIT: u8 = 0x80;
 const LIVE_X16: u8 = 32;
 const TRANSFER: u8 = 64;
 const REMAINING: u32 = 276;
+const INDIRECT_PROBE: u8 = 132;
+const BEFORE_RESTORE: u8 = 133;
+const BEFORE_DEBIT: u8 = 134;
+const CHECK_DEBIT: u8 = 135;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +34,7 @@ pub struct Step {
     // Low five bits: borrowed GPR + 1 (zero means none). Bit 5: X16
     // holds application data. Bit 6: the branch has committed to X17.
     // Bit 7 selects a fixed sequence. 128..131 are exclusive operations
-    // (see exclusive.rs), 132 is a transfer with X14 and X15 displaced.
+    // (see exclusive.rs), 132..135 are fast dispatch and debit points.
     pub restore: u8,
 }
 
@@ -52,7 +56,9 @@ pub struct Block {
     pub guard: u8,
     // Branch site and 1-based target literal for each direct successor.
     pub links: [[u8; 2]; 2],
-    pub padding: [u8; 7],
+    /// Linux guarantees this text cannot change during this arena lifetime.
+    pub fixed: u8,
+    pub padding: [u8; 6],
     pub code: [u32; 128],
 }
 
@@ -122,11 +128,32 @@ impl Emitter<'_> {
     // In scratch the literal pool grows downwards. Published entries
     // omit the unused gap between the last instruction and the pool.
     fn finish(&mut self) {
-        self.guard();
+        if self.block.fixed != 0 {
+            // Keep the payment trap out of the fallthrough path.
+            self.block.code[5] |= (self.block.emitted - 5) << 5;
+            self.emit(0xd420_0000 | (0x524 << 5), CHECK_DEBIT);
+        } else {
+            self.guard();
+        }
         let start = (self.block.emitted + u32::from(self.block.guard)).next_multiple_of(2);
         let gap = (self.pool as u32) - start;
         for &site in &self.block.literal_uses[..self.block.literals as usize] {
             self.block.code[site as usize] -= gap << 5;
+        }
+    }
+
+    fn entry(&mut self) {
+        // A kernel return or a slow lookup has already consumed a credit.
+        self.emit(restore(TARGET), TARGET + 1);
+        if self.block.fixed != 0 {
+            self.emit(0x1400_0005, 0); // b body
+
+            // The hash lookup saved X14, X15 and X17. Linked edges can
+            // enter later if fewer registers need to be restored.
+            self.emit(0xa947_3e0e, INDIRECT_PROBE); // ldp x14,x15,[x16,#112]
+            self.emit(restore(TARGET), BEFORE_RESTORE);
+            self.emit(0x5100_0652, BEFORE_DEBIT); // sub w18,w18,#1
+            self.emit(0x3400_0012, CHECK_DEBIT); // cbz w18,pay
         }
     }
 
@@ -285,7 +312,7 @@ impl Emitter<'_> {
             self.constant(30, next, spill);
         }
         let recovery = if committed { spill | TRANSFER } else { spill };
-        if matches!(op, Op::Indirect(..)) && self.block.emitted as usize + 12 <= EMITTED {
+        if matches!(op, Op::Indirect(..)) && self.block.emitted as usize + 13 <= EMITTED {
             self.indirect(recovery)
         } else {
             self.gate(ENTER, recovery)
@@ -309,9 +336,9 @@ impl Emitter<'_> {
             0x8b2e_420e, // add x14,x16,w14,uxtw
             0xd61f_01c0, // br x14
         ] {
-            self.emit(insn, 132);
+            self.emit(insn, INDIRECT_PROBE);
         }
-        self.gate(SLOW, 132)
+        self.gate(SLOW, INDIRECT_PROBE)
     }
 
     fn split(&mut self) -> Result<(), Error> {
@@ -340,6 +367,7 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
     let limit = block.count;
     if !(1..=WORDS as u32).contains(&block.allowance)
         || !(1..=block.allowance).contains(&limit)
+        || (block.fixed != 0 && (block.generation == 0 || block.allowance != WORDS as u32))
         || (block.pc | address | runtime) & 3 != 0
         || (block.pc & 4095) + u64::from(limit) * 4 > 4096
         || block.pc.checked_add(4 * u64::from(limit)).is_none()
@@ -362,10 +390,10 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
         pool: 128,
         live_credit: false,
     };
-    e.emit(restore(TARGET), TARGET + 1);
+    e.entry();
     while e.block.count < limit {
         // Allow simultaneous X16/X18 spills plus the longest split.
-        if e.block.emitted as usize + 16 > EMITTED || e.pool < EMITTED + 4 {
+        if e.block.emitted as usize + 17 > EMITTED || e.pool < EMITTED + 4 {
             break;
         }
         let pc = e.block.pc + u64::from(e.block.count) * 4;
@@ -394,7 +422,7 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
             Op::LoadExclusive | Op::StoreExclusive => {
                 // One pair of recovery destinations per fragment. A split
                 // continues the same logical block and the same debit.
-                if (e.block.emitted as usize) + exclusive::MAX_WORDS + 5 <= EMITTED {
+                if (e.block.emitted as usize) + exclusive::MAX_WORDS + 6 <= EMITTED {
                     e.exclusive(w, i.op == Op::LoadExclusive);
                 }
                 break;

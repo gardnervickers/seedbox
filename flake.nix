@@ -171,6 +171,7 @@
             cc -nostdlib -static -no-pie -Wl,-s,-e,_start -Wa,--defsym,PAIR=1 \
               "$exclusives/exclusive-fault.S" -o "$out/fault-pair"
             cc -O2 -Wall -Wextra -Werror -static -L${pkgs.glibc.static}/lib \
+              -I${./crates/seedbox-machine/guest/kernel/boundary} \
               ${./crates/seedbox-machine/tests/fixtures/pv-dynamic-mappings.c} -o "$out/mappings"
             cc -O2 -static -pthread -L${pkgs.glibc.static}/lib \
               "$exclusives/jit-pages.c" -o "$out/jit-pages"

@@ -19,6 +19,13 @@ struct sb_step {
 	u8 word, restore;
 };
 
+enum sb_entry_step {
+	SB_INDIRECT_PROBE = 132,
+	SB_BEFORE_RESTORE,
+	SB_BEFORE_DEBIT,
+	SB_CHECK_DEBIT,
+};
+
 /* One aligned read supplies both the tag and the checked entry. A zero
  * guard means slow dispatch, including continuations and execute-only code. */
 struct sb_bucket {
@@ -32,7 +39,7 @@ struct sb_scratch {
 	u32 count, allowance, emitted, error;
 	u32 source[SB_WORDS];
 	struct sb_step steps[SB_EMITTED];
-	u8 results[2], literals, uses[16], published, guard, links[2][2], padding[7];
+	u8 results[2], literals, uses[16], published, guard, links[2][2], fixed, padding[6];
 	u32 code[128];
 };
 
@@ -102,7 +109,7 @@ struct sb_dynamic {
 	struct user_pt_regs saved;
 	enum sb_mode mode;
 	u32 used, capacity, remaining, available, cursor, row_bytes;
-	bool compile, private_return;
+	bool compile, private_return, fixed, has_fixed;
 	unsigned long ready, restart;
 	unsigned long switches, fetched_generation;
 	/* Retain kernel aliases only for pages actually populated. */
@@ -366,6 +373,7 @@ static void reset(struct sb_dynamic *d)
 	d->used = 0;
 	d->cursor = SB_ARENA;
 	d->row_bytes = 0;
+	d->has_fixed = false;
 	d->stats.resets++;
 }
 
@@ -394,7 +402,7 @@ static void link_branch(struct sb_dynamic *d, struct sb_block *block, u32 off,
 		return;
 	target = storage(d, dest);
 	if (target->pc == pc && target->guard_entry) {
-		u32 to = dest / 4 + target->guard_entry - 1;
+		u32 to = dest / 4 + target->guard_entry + (target->guard ? -1 : 1);
 		u32 from = (off + SB_CODE) / 4 + site;
 
 		block->code[site] = 0x14000000 | ((to - from) & 0x03ffffff);
@@ -415,7 +423,8 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	if (error)
 		failed(pc + 4 * min(out.count, (u32)SB_WORDS), "unsupported instruction",
 		       out.error);
-	if (out.pc != pc || out.allowance != d->remaining ||
+	if (out.pc != pc || out.allowance != d->remaining || out.fixed != d->fixed ||
+	    (out.fixed && (out.guard || out.emitted < 8 || out.allowance != SB_WORDS)) ||
 	    !out.count || out.count > d->available || !out.emitted ||
 	    out.emitted > SB_EMITTED || out.literals > ARRAY_SIZE(out.uses) ||
 	    out.emitted + out.guard + 2 * out.literals > ARRAY_SIZE(out.code) ||
@@ -426,7 +435,7 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 		struct sb_step step = out.steps[i];
 
 		step.word &= ~SB_LIVE_X18;
-		if (step.word > out.count || step.restore > 132 ||
+		if (step.word > out.count || step.restore > SB_CHECK_DEBIT ||
 		    (step.restore == 130 && step.word == out.count))
 			failed(pc, "invalid recovery step", i);
 	}
@@ -449,7 +458,9 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	block->emitted = out.emitted;
 	block->published = out.published;
 	block->guard = out.guard;
-	block->guard_entry = out.guard ? SB_CODE / 4 + out.emitted + 1 : 0;
+	block->guard_entry = out.fixed ? SB_CODE / 4 + 2 :
+		out.guard ? SB_CODE / 4 + out.emitted + 1 : 0;
+	d->has_fixed |= out.fixed;
 	memcpy(block->results, out.results, sizeof(out.results));
 	memcpy(block->code, out.code, words * 4);
 	for (i = 0; i < ARRAY_SIZE(out.links); i++)
@@ -505,6 +516,16 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 	generation = mm->sb_generation;
 	d->fetched_generation = generation;
 	readable = vma->vm_flags & VM_READ;
+	/* The initial ELF text is private and backed by the same file that
+	 * Linux denies writes to throughout exec. No new denial is taken.
+	 * Revoking the proof below clears every link before EL0 can run. */
+	d->fixed = readable && d->remaining == SB_WORDS &&
+		pc >= mm->start_code && pc + len <= mm->end_code &&
+		!(vma->vm_flags & (VM_WRITE | VM_SHARED)) &&
+		vma->vm_file && vma->vm_file == rcu_access_pointer(mm->exe_file) &&
+		!FMODE_FSNOTIFY_HSM(vma->vm_file->f_mode) &&
+		atomic_read(&file_inode(vma->vm_file)->i_writecount) < 0 &&
+		!READ_ONCE(mm->sb_text_changed);
 	if (!readable)
 		d->stats.execute_only++;
 	mmap_read_unlock(mm);
@@ -543,6 +564,7 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 		off = *link;
 	}
 	out->pc = pc;
+	out->fixed = d->fixed;
 	out->generation = readable ? generation : 0;
 	out->count = d->available;
 	out->allowance = d->remaining;
@@ -656,8 +678,19 @@ static void recover_code(struct sb_dynamic *d, struct pt_regs *regs, unsigned lo
 	} else {
 		recover_credit(c, regs);
 	}
-	if (step.restore == 132)
+	if (step.restore == SB_INDIRECT_PROBE)
 		return recover_fast(d, regs, regs->regs[17], true, false);
+	if (step.restore >= SB_BEFORE_RESTORE) {
+		/* Before SUB no debit has occurred. Zero after SUB means the
+		 * trap still owes payment, so a retry starts with one credit. */
+		regs->pc = block->pc;
+		d->remaining = step.restore == SB_CHECK_DEBIT && c->credits ? SB_WORDS : 0;
+		c->credits = c->credits ?: 1;
+		regs->regs[16] = c->regs[16];
+		if (step.restore == SB_BEFORE_RESTORE)
+			regs->regs[17] = c->regs[17];
+		return;
+	}
 	regs->pc = block->pc + 4 * step.word;
 	d->remaining = block->allowance - step.word;
 	if (block->published && step.word == block->count)
@@ -741,6 +774,15 @@ void sb_dynamic_return(struct pt_regs *regs)
 		d->remaining = 1;
 	d->restart = 0;
 	c->generation = READ_ONCE(current->mm->sb_generation);
+	if ((d->has_fixed || d->fixed) && READ_ONCE(current->mm->sb_text_changed)) {
+		/* A one-way transition for this mm. Reset touches only pinned
+		 * index pages, and no physical application PC survives here. */
+		d->compile = false;
+		d->ready = 0;
+		d->fixed = false;
+		if (d->has_fixed)
+			reset(d);
+	}
 	/* The regular EL0 exit increments the PV epoch once. Carry a live
 	 * reservation over that one increment only, and never over a guest
 	 * switch, signal, syscall, device rendezvous or ordinary fault. */
@@ -821,7 +863,9 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 		miss(d, regs->pc);
 		return true;
 	}
-	if (ip == SB_PAY_GATE && imm == SB_PAY) {
+	if ((ip == SB_PAY_GATE && imm == SB_PAY) ||
+	    (imm == SB_LINK_PAY && !regs->regs[18] &&
+	     regs->pc - d->base >= SB_ARENA && regs->pc - d->base < d->cursor)) {
 		sb_dynamic_recover(regs);
 		d->private_return = true;
 		sb_boundary_charge(regs);

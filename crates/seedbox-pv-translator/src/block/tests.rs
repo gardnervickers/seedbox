@@ -24,7 +24,8 @@ fn window(input: &[u32]) -> Block {
         published: 0,
         guard: 0,
         links: [[0; 2]; 2],
-        padding: [0; 7],
+        fixed: 0,
+        padding: [0; 6],
         code: [0; 128],
     };
     block.source[..input.len()].copy_from_slice(input);
@@ -51,6 +52,36 @@ fn last_gate(b: &Block) -> u64 {
         panic!("missing exit")
     };
     dest - RUNTIME
+}
+
+#[test]
+fn fixed_text_has_precise_recovery_before_and_after_the_debit() {
+    for n in 1..=WORDS {
+        let mut b = window(&[NOP; WORDS][..n]);
+        b.fixed = 1;
+        b.source[n - 1] = 0x1400_0000;
+        translate(&mut b, CACHE, RUNTIME).unwrap();
+        assert_eq!(b.count as usize, n);
+        assert_eq!(b.guard, 0);
+        assert_eq!(b.code[1], 0x1400_0005);
+        assert!(b.steps[2..6].iter().map(|s| s.restore).eq([
+            INDIRECT_PROBE,
+            BEFORE_RESTORE,
+            BEFORE_DEBIT,
+            CHECK_DEBIT
+        ]));
+        assert_eq!(b.code[5] & 0xff00_001f, 0x3400_0012);
+        assert_eq!(5 + ((b.code[5] >> 5) & 0x7ffff), b.emitted - 1);
+        assert_eq!(b.steps[b.emitted as usize - 1].restore, CHECK_DEBIT);
+        assert_eq!(b.code[b.emitted as usize - 1], 0xd420_0000 | (0x524 << 5));
+    }
+    for (generation, allowance) in [(0, 64), (1, 63)] {
+        let mut b = window(&[NOP]);
+        b.fixed = 1;
+        b.generation = generation;
+        b.allowance = allowance;
+        assert_eq!(translate(&mut b, CACHE, RUNTIME), Err(Error::InvalidWindow));
+    }
 }
 
 #[test]

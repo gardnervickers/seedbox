@@ -7,8 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include "dynamic.h"
 
 #define PAGE 4096
 #define RX (PROT_READ | PROT_EXEC)
@@ -61,6 +63,34 @@ static void expect_fault(void *p, int signal, int reason, int result)
     expected = 0;
 }
 
+/* Keep the whole page in the original executable, with no other code on
+ * it. This enters through the normal program-text path before revocation. */
+__asm__(".pushsection .text.probe,\"ax\"\n"
+        ".balign 4096\n"
+        "text_page: mov w0, #37\n"
+        "ret\n"
+        ".balign 4096\n"
+        ".popsection\n");
+extern uint32_t text_page[];
+
+static void replace_program_text(void)
+{
+    uint64_t before[SB_STATS_BYTES / 8], after[SB_STATS_BYTES / 8];
+    check(call(text_page) == 37);
+    check(call(text_page) == 37);
+    int translated = prctl(SB_STATS, before, sizeof(before), 0, 0) == 0;
+    check(!mprotect(text_page, PAGE, PROT_READ));
+    expect_fault(text_page, SIGSEGV, SEGV_ACCERR, 111);
+    check(!mprotect(text_page, PAGE, RW));
+    write_code(text_page, 52);
+    check(!mprotect(text_page, PAGE, RX));
+    check(call(text_page) == 52);
+    if (translated) {
+        check(!prctl(SB_STATS, after, sizeof(after), 0, 0));
+        check(after[3] == before[3] + 1); /* The task discarded its links. */
+    }
+}
+
 int main(void)
 {
     struct sigaction sa = {.sa_sigaction = fault, .sa_flags = SA_SIGINFO};
@@ -70,6 +100,7 @@ int main(void)
     check(!sigaction(SIGILL, &sa, NULL));
     check(!sigaction(SIGTRAP, &sa, NULL));
 
+    replace_program_text();
     int fd = memfd_create("code", MFD_CLOEXEC);
     check(fd >= 0 && !ftruncate(fd, PAGE));
     uint32_t *rw = mmap(NULL, PAGE, RW, MAP_SHARED, fd, 0);
@@ -125,6 +156,9 @@ int main(void)
     __builtin___clear_cache((char *)p, (char *)(p + 1));
     expect_fault(p, SIGILL, ILL_ILLOPC, 111);
     p[0] = 0xd420a400; /* Application BRK with the private pay immediate. */
+    __builtin___clear_cache((char *)p, (char *)(p + 1));
+    expect_fault(p, SIGTRAP, TRAP_BRKPT, 111);
+    p[0] = 0xd420a480; /* The in-block payment immediate is private too. */
     __builtin___clear_cache((char *)p, (char *)(p + 1));
     expect_fault(p, SIGTRAP, TRAP_BRKPT, 111);
     check(!munmap(p, PAGE));

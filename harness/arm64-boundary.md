@@ -27,7 +27,7 @@ index and demand-paged arena. The compiler image is shared across child
 tasks. A failed exec keeps the existing cache. A committed exec replaces it.
 
 The [dispatcher](../crates/seedbox-pv-translator/guest/dispatch.S) debits
-one credit per logical entry. A hit checks the original PC, remaining
+one credit per logical entry. Ordinary hits check the original PC, remaining
 instruction allowance, mapping generation and source bytes in user mode.
 A miss fetches at most 64 executable words up to the page boundary, then
 calls the [compiler](../crates/seedbox-pv-translator/src/block.rs) on the
@@ -47,14 +47,19 @@ guard takes the ordinary dispatcher with the original target and credit.
 
 Linux invalidates execute checks when it changes the protection of an
 executable VMA or removes it, including replacement and partial failure.
-A readable mapping still needs a byte comparison at every entry because
-another mapping can modify the same bytes. Execute-only mappings require
+Readable mappings generally need a byte comparison at every entry because
+another mapping can modify the same bytes. Private, read-only text in the
+initial executable can skip this check while Linux holds its existing
+write denial. A protection change, removal or forced write to that text
+disables this shortcut for the address space. Each thread discards its
+affected arena before resuming user code. Execute-only mappings require
 a fresh kernel fetch. The mapping fixture checks both paths, including
 replacing code with identical bytes without execute permission, a signal
 handler repairing permissions, and a truncated backing file.
 
-X16 points at the control page. Instructions using application X16 borrow
-an unused register for the duration of the instruction. At a transfer,
+X16 points at the control page and W18 counts remaining credits. Instructions
+using application X16 temporarily borrow an unused register. Application
+X18 accesses spill the credit to the control page while X18 is live. At a transfer,
 X17 carries the original target. Each emitted word has a two-byte recovery
 step naming the original instruction and any displaced value. A physical
 split, code miss or resolved fault resumes the paid block with its remaining
@@ -70,7 +75,7 @@ fresh run at different stop intervals.
 
 | Instruction family | Guest behavior |
 | --- | --- |
-| Integer, FP, Advanced SIMD, crypto, address modes, acquire/release and LSE | Execute the original word. Expose application X16 for explicit and implicit operands. FP and SIMD never spill into the compiler. |
+| Integer, FP, Advanced SIMD, crypto, address modes, acquire/release and LSE | Execute the original word. Expose application X16 and X18 for explicit and implicit operands. FP and SIMD never spill into the compiler. |
 | ADR, ADRP and literals | Form original addresses. Integer and vector loads still access application memory and can fault there. |
 | Branches, calls, returns, SVC | Dispatch using logical targets and link addresses. Linux sees the original syscall successor for restart. |
 | TLS, counters, flags, wait hints | Leave application TLS, NZCV and Linux counter emulation intact. Return zero for TPIDRRO_EL0. Elide waits so a thread can still reach progress. |

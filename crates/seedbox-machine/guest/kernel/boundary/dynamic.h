@@ -53,6 +53,7 @@
 #define SB_MISS         0x521
 #define SB_PUBLISH      0x522
 #define SB_SPECIAL      0x523
+#define SB_LINK_PAY     0x524
 
 #ifdef __KERNEL__
 #ifndef __ASSEMBLY__
