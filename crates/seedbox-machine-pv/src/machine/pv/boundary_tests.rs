@@ -142,6 +142,26 @@ fn arm64_dynamic_cache() {
     assert_eq!(result.output, "DYNAMIC HOT\nDYNAMIC PRIVATE\nDYNAMIC PASS");
 }
 
+#[test]
+#[ignore = "requires the ARM64 translator, exclusive fixtures and signed PV worker"]
+fn arm64_dynamic_exclusives() {
+    for name in [
+        "epoch",
+        "overlap",
+        "consume",
+        "discard",
+        "fault",
+        "fault-pair",
+    ] {
+        for period in [1, 97] {
+            eprintln!("exclusive {name} period={period}");
+            let vm = boot(dynamic(name, period, 8));
+            let (result, _) = run(vm, 0, SeededRng::new(17), false);
+            assert_eq!(result.output, "DYNAMIC PASS");
+        }
+    }
+}
+
 fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
     let (reference, saved) = run(boot(initrd.clone()), 0, SeededRng::new(17), true);
     let (snapshot, now, rng) = saved.expect("capture in the metered loop");

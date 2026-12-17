@@ -11,6 +11,7 @@
 #include <linux/uaccess.h>
 #include <asm/boundary.h>
 #include <asm/cacheflush.h>
+#include <asm/cpufeature.h>
 #include <asm/esr.h>
 #include <asm/ptrace.h>
 
@@ -25,15 +26,16 @@ struct sb_block {
 	u32 count, allowance, emitted, error;
 	u32 source[SB_WORDS];
 	struct sb_step steps[SB_EMITTED];
-	u8 padding[32];
+	u8 results[2], padding[30];
 	u32 code[128];
 };
 
 struct sb_control {
 	u64 regs[31], nzcv, pc, generation;
 	u32 credits, remaining;
-	u64 hits;
-	u8 padding[SB_OUTPUT - SB_HITS - 8];
+	u64 hits, ctr;
+	u64 address, shape, epoch, value[2];
+	u8 padding[SB_OUTPUT - 336];
 	struct sb_block output;
 };
 
@@ -43,6 +45,9 @@ static_assert(offsetof(struct sb_block, source) == SB_SOURCE);
 static_assert(offsetof(struct sb_block, code) == SB_CODE);
 static_assert(offsetof(struct sb_control, credits) == SB_CREDITS);
 static_assert(offsetof(struct sb_control, hits) == SB_HITS);
+static_assert(offsetof(struct sb_control, ctr) == 288);
+static_assert(offsetof(struct sb_control, epoch) == 312);
+static_assert(offsetof(struct sb_control, value) == 320);
 static_assert(offsetof(struct sb_control, output) == SB_OUTPUT);
 static_assert(sizeof(struct sb_control) <= PAGE_SIZE);
 static_assert(SB_INDEX + SB_BUCKETS * 4 == SB_ARENA);
@@ -62,14 +67,21 @@ struct sb_dynamic {
 	struct user_pt_regs saved;
 	enum sb_mode mode;
 	u32 used, capacity, remaining, available;
-	bool compile;
+	bool compile, private_return;
 	unsigned long ready, restart;
+	unsigned long switches, fetched_generation;
 	/* Retain kernel aliases only for pages actually populated. */
 	struct page *pages[];
 };
 
 #define owner (current->thread.boundary)
 #define SB_INDEX_PAGES ((SB_ARENA - SB_INDEX) / PAGE_SIZE)
+extern u64 *seedbox_exclusive_epoch;
+
+static unsigned long switches(void)
+{
+	return current->nvcsw + current->nivcsw;
+}
 
 long sb_arm_dynamic(unsigned long period, unsigned long text,
 		    unsigned long size, unsigned long capacity)
@@ -132,8 +144,18 @@ static void destroy(struct sb_dynamic *d)
 {
 	unsigned int i;
 
-	if (d->base)
-		vm_munmap(d->base, d->length);
+	if (d->base) {
+		struct mm_struct *mm = current->mm;
+		struct vm_area_struct *vma;
+		VMA_ITERATOR(vmi, mm, d->base);
+
+		mmap_write_lock(mm);
+		for_each_vma_range(vmi, vma, d->base + d->length)
+			if (vma->vm_file == d->store || vma->vm_file == owner.runtime)
+				vm_flags_clear(vma, VM_SEALED);
+		do_munmap(mm, d->base, d->length, NULL);
+		mmap_write_unlock(mm);
+	}
 	if (d->control_page)
 		put_page(d->control_page);
 	for (i = 0; i < SB_INDEX_PAGES + DIV_ROUND_UP(d->capacity, 4); i++)
@@ -183,6 +205,7 @@ static int setup(struct sb_dynamic *d)
 	d->control_page = page;
 	d->control = page_address(page);
 	d->control->credits = owner.period;
+	d->control->ctr = arm64_ftr_reg_user_value(&arm64_ftr_reg_ctrel0) & ~BIT(29);
 	set_page_dirty(page);
 
 	/* Reserve before placing the pieces. Guard and unused runtime tail
@@ -211,7 +234,7 @@ static int setup(struct sb_dynamic *d)
 			err = -EINVAL;
 			break;
 		}
-		vm_flags_set(vma, VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND);
+		vm_flags_set(vma, VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_SEALED);
 	}
 	mmap_write_unlock(current->mm);
 	return err;
@@ -309,12 +332,13 @@ static void publish(struct sb_dynamic *d, unsigned long pc, u32 error)
 	*block = *out;
 	if (block->pc != pc || block->allowance != d->remaining ||
 	    !block->count || block->count > d->available ||
-	    !block->emitted || block->emitted > SB_EMITTED)
+	    !block->emitted || block->emitted > SB_EMITTED ||
+	    block->results[0] > 31 || block->results[1] > 31)
 		failed(pc, "invalid block", block->count);
 	for (i = 0; i < block->emitted; i++) {
 		struct sb_step step = block->steps[i];
 
-		if (step.word > block->count || step.restore & 0x80)
+		if (step.word > block->count || step.restore > 131)
 			failed(pc, "invalid recovery step", i);
 	}
 	sync_icache_aliases((unsigned long)block->code,
@@ -355,11 +379,12 @@ static void miss(struct sb_dynamic *d, unsigned long pc)
 		return;
 	}
 	generation = mm->sb_generation;
+	d->fetched_generation = generation;
 	readable = vma->vm_flags & VM_READ;
 	mmap_read_unlock(mm);
 
 	copied = access_process_vm(current, pc, out->source, len, FOLL_FORCE);
-	if (generation != READ_ONCE(mm->sb_generation))
+	if (generation != READ_ONCE(mm->sb_generation) || switches() != d->switches)
 		return;
 	if (copied != len) {
 		force_sig_fault(SIGBUS, BUS_ADRERR, (void __user *)pc);
@@ -393,10 +418,36 @@ void sb_dynamic_transfer(void)
 	struct sb_dynamic *d = owner.dynamic;
 
 	if (d) {
+		d->control->epoch = 0;
 		d->remaining = 0;
 		d->compile = false;
 		d->ready = 0;
 		d->restart = 0;
+	}
+}
+
+/* Fixed spills around a software exclusive. A successful STXR is the
+ * commit point, even if the next instruction has not yet read its status.
+ * No path reissues a completed store or decodes application memory here. */
+static void recover_exclusive(struct sb_dynamic *d, struct pt_regs *regs,
+			      struct sb_block *block, u8 action)
+{
+	struct sb_control *c = d->control;
+	bool success = regs->regs[6] == 0;
+
+	memcpy(regs->regs, c->regs, 8 * sizeof(u64));
+	regs->regs[16] = c->regs[16];
+	if (action == 129) {
+		pt_regs_write_reg(regs, block->results[0], c->value[0]);
+		pt_regs_write_reg(regs, block->results[1], c->value[1]);
+	} else if (action == 130 && success) {
+		c->epoch = 0;
+		pt_regs_write_reg(regs, block->results[0], 0);
+		regs->pc += 4;
+		d->remaining--;
+	} else if (action == 131) {
+		c->epoch = 0;
+		pt_regs_write_reg(regs, block->results[0], c->value[0]);
 	}
 }
 
@@ -420,6 +471,8 @@ static void recover_code(struct sb_dynamic *d, struct pt_regs *regs, unsigned lo
 	reg = (step.restore & 31) - 1;
 	regs->pc = block->pc + 4 * step.word;
 	d->remaining = block->allowance - step.word;
+	if (step.restore >= 128)
+		return recover_exclusive(d, regs, block, step.restore);
 	if (step.restore & 64) {
 		regs->pc = regs->regs[17];
 		d->remaining = 0;
@@ -496,6 +549,20 @@ void sb_dynamic_return(struct pt_regs *regs)
 		d->remaining = 1;
 	d->restart = 0;
 	c->generation = READ_ONCE(current->mm->sb_generation);
+	/* The regular EL0 exit increments the PV epoch once. Carry a live
+	 * reservation over that one increment only, and never over a guest
+	 * switch, signal, syscall, device rendezvous or ordinary fault. */
+	if (d->private_return && d->switches == switches() && c->epoch &&
+	    c->epoch == READ_ONCE(*seedbox_exclusive_epoch))
+		c->epoch++;
+	else
+		c->epoch = 0;
+	d->private_return = false;
+	if (d->switches != switches() || c->generation != d->fetched_generation) {
+		d->compile = false;
+		d->ready = 0;
+	}
+	d->switches = switches();
 	if (d->compile) {
 		d->compile = false;
 		d->saved = regs->user_regs;
@@ -548,6 +615,7 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 		u32 error = regs->regs[0];
 
 		sb_dynamic_recover(regs);
+		d->private_return = true;
 		publish(d, regs->pc, error);
 		return true;
 	}
@@ -555,11 +623,13 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 		return false;
 	if (ip == SB_MISS_GATE && imm == SB_MISS) {
 		sb_dynamic_recover(regs);
+		d->private_return = true;
 		miss(d, regs->pc);
 		return true;
 	}
 	if (ip == SB_PAY_GATE && imm == SB_PAY) {
 		sb_dynamic_recover(regs);
+		d->private_return = true;
 		sb_boundary_charge(regs);
 		d->control->credits = owner.period;
 		d->remaining = SB_WORDS;

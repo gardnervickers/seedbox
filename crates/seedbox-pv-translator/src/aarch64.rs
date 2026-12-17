@@ -2,6 +2,11 @@
 //! Every copyable class has an explicit mask. Unknown encodings never become
 //! copies just because they do not look like branches.
 
+mod integer;
+mod memory;
+mod system;
+mod vector;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Unaligned,
@@ -36,6 +41,14 @@ pub enum Op {
     Indirect(Indirect, u8),
     Svc(u16),
     Brk(u16),
+    Skip,
+    Undefined,
+    CacheType,
+    ThreadReadOnly,
+    Publish,
+    ClearExclusive,
+    LoadExclusive,
+    StoreExclusive,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,6 +56,9 @@ pub enum Memory {
     None,
     Load(u8),
     Store(u8),
+    Atomic(u8),
+    /// CPY and SET use the count in Rn and update the address registers.
+    Block,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,9 +95,7 @@ pub fn decode(pc: u64, bytes: &[u8]) -> Result<Instruction, Error> {
     let w = u32::from_le_bytes(*bytes.first_chunk().ok_or(Error::Truncated)?);
     let rd = w & 31;
     let rn = (w >> 5) & 31;
-    let rm = (w >> 16) & 31;
     let wide = w >> 31 != 0;
-    let opc = (w >> 29) & 3;
     let mut insn = Instruction {
         word: w,
         op: Op::Copy,
@@ -138,61 +152,51 @@ pub fn decode(pc: u64, bytes: &[u8]) -> Result<Instruction, Error> {
             Op::Relative(Relative::Adr, target(pc, imm, 21, 0)?)
         };
         insn.writes = gpr(rd);
-    } else if w & 0x3f00_0000 == 0x1800_0000 && w >> 30 != 3 {
-        // Integer LDR W, LDR X, LDRSW. Exclude SIMD and PRFM.
-        insn.op = Op::Relative(Relative::Literal, target(pc, w >> 5, 19, 2)?);
-        insn.writes = gpr(rd);
-        insn.memory = Memory::Load(if w >> 30 == 1 { 8 } else { 4 });
-    } else if w & 0x1f80_0000 == 0x1100_0000 {
-        // ADD/SUB immediate. Register 31 in Rd is SP unless setting flags.
-        insn.writes_nzcv = opc & 1 != 0;
-        insn.reads = 1 << rn;
-        insn.writes = if insn.writes_nzcv { gpr(rd) } else { 1 << rd };
-    } else if w & 0x1f20_0000 == 0x0b00_0000 || w & 0x1f00_0000 == 0x0a00_0000 {
-        // Shifted-register arithmetic and logic. ROR is logical only.
-        let arithmetic = w & (1 << 24) != 0;
-        if (!wide && w & (1 << 15) != 0) || (arithmetic && (w >> 22) & 3 == 3) {
-            return Err(Error::Unsupported(w));
-        }
-        insn.reads = gpr(rn) | gpr(rm);
-        insn.writes = gpr(rd);
-        insn.writes_nzcv = if arithmetic { opc & 1 != 0 } else { opc == 3 };
-    } else if w & 0x1f80_0000 == 0x1280_0000 {
-        // MOVN, MOVZ, MOVK. Only MOVK reads the previous value.
-        if opc == 1 || (!wide && w & (1 << 22) != 0) {
-            return Err(Error::Unsupported(w));
-        }
-        insn.reads = if opc == 3 { gpr(rd) } else { 0 };
-        insn.writes = gpr(rd);
-    } else if w & 0x3f00_0000 == 0x3900_0000 || w & 0x3f20_0000 == 0x3800_0000 {
-        // Integer loads and stores with unsigned, unscaled or indexed offsets.
-        let unsigned = w & (1 << 24) != 0;
-        let mode = (w >> 10) & 3;
-        let writeback = !unsigned && mode & 1 != 0;
+    } else if w & 0x3b00_0000 == 0x1800_0000 {
         let size = w >> 30;
-        let op = (w >> 22) & 3;
-        if (!unsigned && mode == 2)
-            || (writeback && rn == rd && rn != 31)
-            || (op >= 2 && size + op > 4)
-        {
+        let vector = w & 0x0400_0000 != 0;
+        if size == 3 {
+            if vector {
+                return Err(Error::Unsupported(w));
+            }
+            insn.op = Op::Skip; // literal PRFM
+        } else {
+            insn.op = Op::Relative(Relative::Literal, target(pc, w >> 5, 19, 2)?);
+            insn.memory = if vector {
+                Memory::Load(4 << size)
+            } else {
+                insn.writes = gpr(rd);
+                Memory::Load(if size == 1 { 8 } else { 4 })
+            };
+        }
+    } else if w < 0x10000 || w & 0xffe0_001f == 0xd440_0000 || disabled(w) {
+        insn.op = Op::Undefined; // UDF, HLT or an unavailable extension
+    } else {
+        let known = match (w >> 25) & 15 {
+            5 | 8 | 9 | 13 => integer::decode(&mut insn),
+            4 | 6 | 12 | 14 => memory::decode(&mut insn),
+            7 | 15 => vector::decode(&mut insn),
+            10 | 11 => system::decode(&mut insn),
+            _ => false,
+        };
+        if !known {
             return Err(Error::Unsupported(w));
         }
-        insn.reads = 1 << rn;
-        if writeback {
-            insn.writes = 1 << rn;
-        }
-        if op == 0 {
-            insn.reads |= gpr(rd);
-            insn.memory = Memory::Store(1 << size);
-        } else {
-            insn.writes |= gpr(rd);
-            insn.memory = Memory::Load(1 << size);
-        }
-    } else if w != 0xd503_201f {
-        // Only NOP is safe among hints, system instructions and barriers.
-        return Err(Error::Unsupported(w));
     }
     Ok(insn)
+}
+
+// The pinned PV kernel has no SVE/SME, tagged memory, GCS or pointer
+// authentication context. An application probing them must get a logical
+// SIGILL. Never execute an authenticated branch as an ordinary copy.
+fn disabled(w: u32) -> bool {
+    w & 0x1e00_0000 == 0x0400_0000 // SVE
+        || w & 0xff20_0000 == 0xd920_0000 // MTE loads/stores
+        || matches!(w & !31, 0xd50b_7460 | 0xd50b_7480 | 0xd50b_7740 | 0xd52b_7760 | 0xd52b_7720)
+        || w & 0xffff_f800 == 0xdac1_0000 // PAC/AUT (non-hint)
+        || w & 0xff9f_f800 == 0xd61f_0800
+        || w & 0xffbf_f800 == 0xd71f_0800
+        || matches!(w, 0xd65f_0bff | 0xd65f_0fff)
 }
 
 #[cfg(test)]

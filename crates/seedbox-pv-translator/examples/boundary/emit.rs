@@ -198,7 +198,7 @@ pub fn translate(layout: Layout, source: &[u8]) -> Result<Output, &'static str> 
                 out.code
                     .push(branch(0x1400_0000, start + 4, layout.syscall, 26)?);
             }
-            Op::Svc(_) | Op::Brk(_) => return Err("unsupported trap"),
+            _ => return Err("unsupported by the static probe"),
         }
         let end = here(&out.code);
         if end + 4 > layout.done {

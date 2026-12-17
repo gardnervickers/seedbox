@@ -43,6 +43,23 @@ cache turnover and independent counters after a child shares the address
 space. The host restores a checkpoint during the loop and compares another
 fresh run at different stop intervals.
 
+### ARM64 instruction handling
+
+| Instruction family | Guest behavior |
+| --- | --- |
+| Integer, FP, Advanced SIMD, crypto, address modes, acquire/release and LSE | Execute the original word. Expose application X16 for explicit and implicit operands. FP and SIMD never spill into the compiler. |
+| ADR, ADRP and literals | Form original addresses. Integer and vector loads still access application memory and can fault there. |
+| Branches, calls, returns, SVC | Dispatch using logical targets and link addresses. Linux sees the original syscall successor for restart. |
+| TLS, counters, flags, wait hints | Leave application TLS, NZCV and Linux counter emulation intact. Return zero for TPIDRRO_EL0. Elide waits so a thread can still reach progress. |
+| CTR_EL0, IC IVAU and DSB | Clear DIC in the guest-visible cache type. Execute maintenance and end the physical fragment at publication. |
+| Load/store exclusive and CLREX | Retain the address, values, size and epoch. Compare under a fresh native exclusive pair, retry physical monitor loss, and recover successful stores without repeating them. |
+
+The guest kernel can advance a live reservation across its own private
+return only if the epoch is unchanged and no task switch intervened.
+Signals, application syscalls and genuine faults clear it. The standalone
+exclusive fixtures also cover overlap, discarded results, consumption,
+read-only store faults and the original full-width status register.
+
 ## Fixed-layout recovery probe
 
 The [decoder](../crates/seedbox-pv-translator/src/aarch64.rs) reads one

@@ -135,6 +135,7 @@
           in pkgs.runCommand "seedbox-arm64-boundary" {
             nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc ];
             translator = ./crates/seedbox-pv-translator;
+            exclusives = ./harness/acceptance/images/exclusives;
           } ''
             mkdir "$out"
             cp ${kernel}/kernel "$out/kernel"
@@ -146,6 +147,12 @@
             cc -nostdlib -static -no-pie -Wl,-s,-e,_start \
               -I${./crates/seedbox-machine/guest/kernel/boundary} \
               ${./crates/seedbox-machine/tests/fixtures/pv-dynamic.S} -o "$out/app"
+            for scenario in epoch overlap consume discard fault; do
+              cc -nostdlib -static -no-pie -Wl,-s,-e,_start \
+                "$exclusives/exclusive-$scenario.S" -o "$out/$scenario"
+            done
+            cc -nostdlib -static -no-pie -Wl,-s,-e,_start -Wa,--defsym,PAIR=1 \
+              "$exclusives/exclusive-fault.S" -o "$out/fault-pair"
             # Drop local symbols, including the assembler's temporary filename.
             cc -nostdlib -static -no-pie -Wl,-s,-e,_start,-z,max-page-size=4096 \
               -I${./crates/seedbox-machine/guest/kernel/boundary} \

@@ -3,6 +3,8 @@
 //! make the finished block visible to the dispatcher.
 use crate::aarch64::{decode, Indirect, Op, Relative};
 
+mod exclusive;
+
 pub const WORDS: usize = 64;
 const EMITTED: usize = 96;
 const ENTER: u64 = 0;
@@ -21,6 +23,7 @@ pub struct Step {
     pub word: u8,
     // Low five bits: borrowed GPR + 1 (zero means none). Bit 5: X16
     // holds application data. Bit 6: the branch has committed to X17.
+    // Bit 7 selects a fixed exclusive sequence instead (see exclusive.rs).
     pub restore: u8,
 }
 
@@ -35,7 +38,8 @@ pub struct Block {
     pub error: u32,
     pub source: [u32; WORDS],
     pub steps: [Step; EMITTED],
-    pub padding: [u8; 32],
+    pub results: [u8; 2],
+    pub padding: [u8; 30],
     pub code: [u32; 128],
 }
 
@@ -144,21 +148,40 @@ impl Emitter<'_> {
 
     fn literal(&mut self, w: u32, dest: u64) {
         let rd = (w & 31) as u8;
+        let simd = w & 0x0400_0000 != 0;
         let tmp = if rd == TARGET { 15 } else { TARGET };
         self.emit(save(tmp), 0);
         self.constant(tmp, dest, tmp + 1);
-        let opcode = match w >> 30 {
-            0 => 0xb940_0000, // LDR W
-            1 => 0xf940_0000, // LDR X
-            _ => 0xb980_0000, // LDRSW
+        let opcode = match (simd, w >> 30) {
+            (true, 0) => 0xbd40_0000,  // LDR S
+            (true, 1) => 0xfd40_0000,  // LDR D
+            (true, _) => 0x3dc0_0000,  // LDR Q
+            (false, 0) => 0xb940_0000, // LDR W
+            (false, 1) => 0xf940_0000, // LDR X
+            _ => 0xb980_0000,          // LDRSW
         };
-        let rt = if rd == ANCHOR { tmp } else { rd };
+        let rt = if !simd && rd == ANCHOR { tmp } else { rd };
         self.emit(opcode | (u32::from(tmp) << 5) | u32::from(rt), tmp + 1);
-        if rd == ANCHOR {
+        if !simd && rd == ANCHOR {
             self.emit(slot(false, tmp, ANCHOR, ANCHOR), tmp + 1);
         }
         self.block.count += 1;
         self.emit(restore(tmp), tmp + 1);
+    }
+
+    fn cache_type(&mut self, rd: u8) {
+        // The kernel provides its user-visible CTR_EL0 with DIC cleared.
+        const CTR: u8 = 36;
+        if rd == ANCHOR {
+            self.emit(save(TARGET), 0);
+            self.emit(slot(true, TARGET, ANCHOR, CTR), TARGET + 1);
+            self.emit(slot(false, TARGET, ANCHOR, ANCHOR), TARGET + 1);
+            self.block.count += 1;
+            self.emit(restore(TARGET), TARGET + 1);
+        } else {
+            self.emit(slot(true, rd, ANCHOR, CTR), 0);
+            self.block.count += 1;
+        }
     }
 
     fn edge(&mut self, op: Op, w: u32, next: u64) -> Result<(), Error> {
@@ -263,6 +286,23 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
         };
         match i.op {
             Op::Copy | Op::Brk(_) => e.copy(w, i.reads | i.writes),
+            Op::Skip => e.copy(0xd503_201f, 0),
+            Op::Undefined => e.copy(0, 0),
+            Op::ThreadReadOnly => e.copy(mov((w & 31) as u8, 31), i.writes),
+            Op::CacheType => e.cache_type((w & 31) as u8),
+            Op::Publish => {
+                e.copy(w, i.reads);
+                break;
+            }
+            Op::ClearExclusive => e.copy(slot(false, 31, ANCHOR, exclusive::EPOCH), 0),
+            Op::LoadExclusive | Op::StoreExclusive => {
+                // One pair of recovery destinations per fragment. A split
+                // continues the same logical block and the same debit.
+                if (e.block.emitted as usize) + exclusive::MAX_WORDS + 5 <= EMITTED {
+                    e.exclusive(w, i.op == Op::LoadExclusive);
+                }
+                break;
+            }
             Op::Relative(Relative::Adr | Relative::Adrp, dest) => e.address((w & 31) as u8, dest),
             Op::Relative(Relative::Literal, dest) => e.literal(w, dest),
             op => {

@@ -92,6 +92,9 @@ edit(entry, "\t\tdo_notify_resume(regs, flags);",
 edit("arch/arm64/kernel/traps.c", "out_err:\n\tforce_signal_inject(SIGILL, ILL_ILLOPC, regs->pc, 0);",
      "out_err:\n\tsb_boundary_recover(regs);\n"
      "\tforce_signal_inject(SIGILL, ILL_ILLOPC, regs->pc, 0);")
+# Linux rewinds to the copy/set prologue using application instruction sizes.
+edit("arch/arm64/kernel/traps.c", "\tarm64_mops_reset_regs(&regs->user_regs, esr);",
+     "\tsb_boundary_recover(regs);\n\tarm64_mops_reset_regs(&regs->user_regs, esr);")
 edit("arch/arm64/kernel/seedbox_fast.c", "\tif (unlikely(!epoch))",
      "\tif (unlikely(current->thread.boundary.base || current->thread.boundary.active || !epoch))")
 

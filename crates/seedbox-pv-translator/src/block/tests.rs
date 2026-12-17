@@ -18,7 +18,8 @@ fn window(input: &[u32]) -> Block {
             word: 255,
             restore: 255,
         }; EMITTED],
-        padding: [0; 32],
+        results: [0; 2],
+        padding: [0; 30],
         code: [0; 128],
     };
     block.source[..input.len()].copy_from_slice(input);
@@ -31,7 +32,7 @@ fn build(input: &[u32]) -> Block {
     assert!(b.count > 0 && b.count as usize <= input.len());
     for step in &b.steps[..b.emitted as usize] {
         assert!(u32::from(step.word) <= b.count);
-        assert!(step.restore < 128);
+        assert!(step.restore <= 131);
     }
     b
 }

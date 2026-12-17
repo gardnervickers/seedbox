@@ -26,6 +26,7 @@ image=docker.io/nixos/nix:latest
 id=$("$client" image inspect "$image" --format '{{.Id}}')
 id=${id#sha256:}
 COPYFILE_DISABLE=1 tar -cf - flake.nix flake.lock crates/seedbox-pv-translator \
+  harness/acceptance/images/exclusives \
   crates/seedbox-machine/tests/fixtures/pv-dynamic*.S \
   crates/seedbox-machine/{pv-kernel.nix,guest/kernel,tests/fixtures/pv-boundary.S} |
   "$client" run --rm -i --platform linux/arm64 \
@@ -36,7 +37,7 @@ COPYFILE_DISABLE=1 tar -cf - flake.nix flake.lock crates/seedbox-pv-translator \
       export NIX_CONFIG="experimental-features = nix-command flakes
 sandbox = false"
       out=$(nix build --max-jobs 1 --no-link --print-out-paths -L path:/source#machinePvBoundary)
-      tar -C "$out" -cf - kernel init template supervisor app
+      tar -C "$out" -cf - kernel init template supervisor app epoch overlap consume discard fault fault-pair
     ' | tar -C "$run" -xf -
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$PWD/target"}

@@ -74,13 +74,12 @@ fn reject_partial_unaligned_and_unknown_inputs() {
     assert_eq!(decode(4092, &nop).unwrap().op, Op::Copy);
     assert_eq!(decode(4094, &nop), Err(Error::Unaligned));
     for word in [
-        0u32,
-        0xffff_ffff,
-        0xd503_207f,
-        0xd53b_e040, // UDF, WFI, counter
-        0xc85f_7c00,
-        0xc800_7c01,
-        0xd503_3f5f, // LDXR, STXR, CLREX
+        0xffff_ffffu32,
+        0xc840_7c00,             // LDXR with a status field
+        0xc800_0001,             // STXR with two data registers
+        0x1240_0400,             // logical W with N set
+        0x9240_fc00,             // all-ones logical immediate
+        0x9340_0000 ^ (1 << 22), // SBFM with N clear
         0x0bc0_0000,
         0x0a00_8000,
         0x52c0_0000,
@@ -90,10 +89,8 @@ fn reject_partial_unaligned_and_unknown_inputs() {
         0xd400_0002, // BC.cond, malformed BR, HVC
         0xf840_8400,
         0xf800_0c00, // load/store writeback overlapping Rt
-        0xf880_0000,
         0xb9c0_0000,
-        0xf980_0000,
-        0x9c00_0000, // prefetch, reserved, SIMD
+        0xdc00_0000, // reserved SIMD literal
     ] {
         assert_eq!(
             decode(0, &word.to_le_bytes()),
@@ -127,4 +124,71 @@ fn pc_relative_limits_sign_extend_before_scaling() {
             Err(Error::AddressOverflow)
         );
     }
+}
+
+#[test]
+fn scalar_vector_and_memory_register_banks() {
+    use Memory::*;
+    let anchor = 1 << 16;
+    let sp = 1 << 31;
+    for (w, reads, writes, memory) in [
+        (0x927c_ec1f, 1, sp, None),              // and sp,x0,#-16
+        (0x331e_0830, anchor | 2, anchor, None), // bfi w16,w1,#2,#3
+        (0x1e27_0210, anchor, 0, None),          // fmov s16,w16
+        (0x9e66_0030, 0, anchor, None),          // fmov x16,d1
+        (0x9e78_0210, 0, anchor, None),          // fcvtzs x16,d16
+        (0x4e18_1e10, anchor, 0, None),          // ins v16.d[1],x16
+        (0x4e18_3e10, 0, anchor, None),          // umov x16,v16.d[1]
+        (0x4e04_0e0b, anchor, 0, None),          // dup v11.4s,w16
+        (0xf940_9200, anchor, 1, Load(8)),
+        (0xa914_0a01, anchor | 6, 0, Store(8)),
+        (0xa954_1203, anchor, 24, Load(8)),
+        (0x9900_53f0, sp | anchor, 0, Store(4)),
+        (0x9940_0210, anchor, anchor, Load(4)),
+        (0x38bf_c210, anchor, anchor, Load(1)),
+        (0x489f_7e10, anchor, 0, Store(2)),
+        (0x4830_7fe0, sp | 3 | (3 << 16), 3 << 16, Atomic(16)),
+        (0xc87f_8801, 1, 6, Load(16)),
+        (0xc826_8801, 7, 64, Store(16)),
+        (0x885f_fc01, 1, 2, Load(4)),
+        (0x8806_fc01, 3, 64, Store(4)),
+    ] {
+        let i = at(w);
+        assert_eq!(
+            (i.reads, i.writes, i.memory),
+            (reads, writes, memory),
+            "{w:#x}"
+        );
+    }
+    let q = at(0x9c00_0010);
+    assert_eq!((q.memory, q.writes), (Load(16), 0));
+    assert!(at(0x1e62_cc20).reads_nzcv);
+    assert!(at(0x1e63_2210).writes_nzcv);
+    assert!(at(0x7a51_8200).reads_nzcv);
+    assert!(at(0x7a51_8200).writes_nzcv);
+}
+
+#[test]
+fn traps_publication_and_virtual_registers() {
+    for (word, op) in [
+        (0, Op::Undefined),
+        (0xd53b_2400, Op::Undefined),
+        (0xd503_205f, Op::Skip),
+        (0xd503_207f, Op::Skip),
+        (0xd503_1020, Op::Skip),
+        (0xd503_1000, Op::Skip),
+        (0xd53b_0030, Op::CacheType),
+        (0xd53b_d070, Op::ThreadReadOnly),
+        (0xd53b_d041, Op::Copy),
+        (0xd53b_e040, Op::Copy),
+        (0xd503_3f5f, Op::ClearExclusive),
+        (0xd503_3f9f, Op::Publish),
+        (0xd50b_7530, Op::Publish),
+        (0xc85f_7c00, Op::LoadExclusive),
+        (0xc800_7c01, Op::StoreExclusive),
+    ] {
+        assert_eq!(at(word).op, op, "{word:#x}");
+    }
+    assert_eq!(at(0xd50b_7530).reads, 1 << 16);
+    assert_eq!(at(0xd503_215f).reads, 3 << 16);
 }
