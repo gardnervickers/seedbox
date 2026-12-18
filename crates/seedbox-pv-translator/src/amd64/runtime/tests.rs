@@ -293,6 +293,24 @@ fn partial_rep_restores_full_counter_and_only_charges_new_pieces() {
 }
 
 #[test]
+fn zero_count_addr32_rep_preserves_the_native_counter_result() {
+    // An address-size override selects ECX. With zero iterations we did
+    // not replace RCX, so recovery must leave the hardware result alone.
+    let original = 0x1234_5678_0000_0000;
+    for completed in [original, 0] {
+        let mut t = Task::new(&[0x67, 0xf3, 0xa4], 1);
+        t.frame.cx = original;
+        let id = t.enter();
+        assert_eq!(t.frame.cx, original);
+        t.frame.cx = completed;
+        t.stop(id, emit::STRING_DONE, Entry::Break);
+        assert_eq!(t.frame.cx, completed);
+        assert_eq!(t.frame.ip, PC + 3);
+        assert_eq!(t.linux.charges, 1);
+    }
+}
+
+#[test]
 fn rep_compare_can_stop_exactly_at_a_piece_boundary() {
     for (prefix, flags) in [(0xf2, ZF), (0xf3, 0)] {
         let mut t = Task::new(&[prefix, 0xa6], 1);

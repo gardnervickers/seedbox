@@ -419,17 +419,19 @@ impl State {
 
     fn recover_string(&mut self, frame: &mut Frame, slot: &Slot, row: Row) -> Option<()> {
         let left = count(frame.cx, slot.repeat);
-        if row.how == emit::STRING {
-            // A fault can occur before the first iteration of an addr32
-            // string. In that case the upper half has not been cleared yet.
-            frame.cx = if left == self.piece {
+        // Only a split replaced RCX. In particular, a zero-count addr32
+        // string can leave the high half intact. Preserve the native result.
+        if self.tail != 0 {
+            frame.cx = if row.how == emit::STRING && left == self.piece {
+                // A fault before the first iteration still sees all 64 bits.
                 self.original_count
             } else {
                 self.tail.checked_add(left)?
             };
+        }
+        if row.how == emit::STRING {
             self.piece = left;
         } else {
-            frame.cx = self.tail.checked_add(left)?;
             self.piece = 0;
             self.stats.pieces += 1;
             let more = slot.repeat & emit::COMPARE == 0

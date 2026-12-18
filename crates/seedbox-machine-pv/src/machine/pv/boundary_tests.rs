@@ -301,11 +301,14 @@ fn amd64_publication_and_instruction_fetch_exceptions() {
 #[test]
 #[ignore = "requires the AMD64 translator kernel, fixtures and KVM worker"]
 fn amd64_architectural_state_at_transfers_and_partial_string_faults() {
-    for period in [0, 1, 97] {
-        eprintln!("instructions period={period}");
+    let instructions = |period| {
         let vm = boot(dynamic("instructions", period, 0));
-        let (result, _) = run(vm, 0, SeededRng::new(17), false);
-        assert_eq!(result.output, "DYNAMIC INSTRUCTIONS\nDYNAMIC PASS");
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    let native = instructions(0);
+    assert!(native.starts_with("DYNAMIC INSTRUCTIONS ") && native.ends_with("\nDYNAMIC PASS"));
+    for period in [1, 97] {
+        assert_eq!(instructions(period), native, "period {period}");
     }
 }
 

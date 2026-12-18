@@ -175,6 +175,10 @@ int main(void)
     CHECK(calls() == 71 && identifier() == getpid());
     CHECK(divide() == 554 && faults == 1);
     strings();
-    puts("DYNAMIC INSTRUCTIONS");
+    /* ECX is zero. Compare the complete register with an untranslated
+     * execution on the same CPU, including any retained upper bits. */
+    uint64_t count = 0x1234567800000000, src = 0, dst = 0;
+    __asm__ volatile("addr32 rep movsb" : "+c"(count), "+S"(src), "+D"(dst) : : "memory");
+    printf("DYNAMIC INSTRUCTIONS %016lx\n", count);
     return 0;
 }
