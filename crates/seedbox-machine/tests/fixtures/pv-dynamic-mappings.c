@@ -30,6 +30,8 @@
     exit(1); \
 } } while (0)
 
+enum { RESETS = 3, CHARGES = 4 };
+static uint32_t period;
 static volatile sig_atomic_t expected, code, observed, repair;
 static uintptr_t volatile address;
 
@@ -146,6 +148,15 @@ static void clock_gates(void)
     check(syscall(SYS_clock_gettime, -1, &ts) == -1 && errno == EINVAL);
 }
 
+static uint64_t counter(unsigned index)
+{
+    uint64_t stats[SB_STATS_BYTES / 8];
+    if (!period)
+        return 0;
+    check(!prctl(SB_STATS, stats, sizeof(stats), 0, 0));
+    return stats[index];
+}
+
 /* A vDSO change revokes the child's proof. The parent still has its
  * own unmodified mappings for the program-text check below. */
 static void change_vdso(void)
@@ -155,16 +166,13 @@ static void change_vdso(void)
     if (!pid) {
         void *vdso = (void *)getauxval(AT_SYSINFO_EHDR);
         struct timespec ts;
-        uint64_t before[SB_STATS_BYTES / 8], after[SB_STATS_BYTES / 8];
         check(vdso && !clock_gettime(CLOCK_MONOTONIC, &ts));
-        int translated = prctl(SB_STATS, before, sizeof(before), 0, 0) == 0;
+        uint64_t before = counter(RESETS);
         check(!mprotect(vdso, PAGE, PROT_READ));
         check(!mprotect(vdso, PAGE, RX));
         check(!clock_gettime(CLOCK_MONOTONIC, &ts));
-        if (translated) {
-            check(!prctl(SB_STATS, after, sizeof(after), 0, 0));
-            check(after[3] == before[3] + 1);
-        }
+        if (period)
+            check(counter(RESETS) == before + 1);
         _exit(0);
     }
     int status;
@@ -209,20 +217,17 @@ static void page_tails(uint32_t *rw, uint32_t *rx)
 
 static void replace_program_text(void)
 {
-    uint64_t before[SB_STATS_BYTES / 8], after[SB_STATS_BYTES / 8];
     check(call(text_page) == 37);
     check(call(text_page) == 37);
-    int translated = prctl(SB_STATS, before, sizeof(before), 0, 0) == 0;
+    uint64_t before = counter(RESETS);
     check(!mprotect(text_page, PAGE, PROT_READ));
     expect_fault(text_page, SIGSEGV, SEGV_ACCERR, 111);
     check(!mprotect(text_page, PAGE, RW));
     write_code(text_page, 52);
     check(!mprotect(text_page, PAGE, RX));
     check(call(text_page) == 52);
-    if (translated) {
-        check(!prctl(SB_STATS, after, sizeof(after), 0, 0));
-        check(after[3] == before[3] + 1); /* The task discarded its links. */
-    }
+    if (period)
+        check(counter(RESETS) == before + 1);
 }
 
 static uint32_t *warm_file(const char *path)
@@ -236,33 +241,75 @@ static uint32_t *warm_file(const char *path)
     return p;
 }
 
-static void change_library_text(void)
+/* At period one this measures every logical charge at the same call sites
+ * before and after granting write access to the unchanged file. */
+__attribute__((noinline))
+static uint64_t charged_calls(uint32_t *p)
+{
+    uint64_t before = counter(CHARGES);
+    for (int i = 0; i < 16; i++)
+        check(call(p) == 37);
+    uint64_t after = counter(CHARGES);
+    check(after > before);
+    return after - before;
+}
+
+static void change_library_text(int ramfs)
 {
     uint32_t word = 0x52800000u | (52 << 5);
     uint32_t *p = warm_file("/library");
+
+    /* Open the same inode twice. Dropping execute permission on q can
+     * invalidate a fixed link only after we have called through q. */
+    int fd = open("/library", O_RDONLY);
+    check(fd >= 0);
+    uint32_t *q = mmap(NULL, PAGE, RX, MAP_PRIVATE, fd, 0);
+    check(q != MAP_FAILED && !close(fd));
+    uint64_t before = counter(RESETS);
+    check(!mprotect(q, PAGE, PROT_READ));
+    check(counter(RESETS) == before);
+    check(!mprotect(q, PAGE, RX));
+    check(call(q) == 37);
+    check(!mprotect(q, PAGE, PROT_READ));
+    if (period)
+        check(counter(RESETS) == before + ramfs);
+    expect_fault(q, SIGSEGV, SEGV_ACCERR, 111);
+    check(!munmap(q, PAGE));
+    check(call(p) == 37);
+
     check(!link("/library", "/other"));
+    before = counter(RESETS);
     pid_t child = fork();
     check(child >= 0);
     if (!child) {
         /* The parent neither changes its VMA nor opens a writer. */
-        int fd = open("/other", O_WRONLY);
+        fd = open("/other", O_WRONLY);
         check(fd >= 0 && pwrite(fd, &word, 4, 0) == 4 && !close(fd));
         _exit(0);
     }
     int status;
     check(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    if (period)
+        check(counter(RESETS) == before + ramfs);
     __builtin___clear_cache((char *)p, (char *)(p + 1));
     check(call(p) == 52);
 
     p = warm_file("/truncated");
-    int fd = open("/truncated", O_RDONLY | O_TRUNC);
+    before = counter(RESETS);
+    fd = open("/truncated", O_RDONLY | O_TRUNC);
     check(fd >= 0 && !close(fd));
+    if (period)
+        check(counter(RESETS) == before + ramfs);
     expect_fault(p, SIGBUS, BUS_ADRERR, 111);
 
     /* A writable alias survives close. The private mapping still reads
      * file pages until the first copy on write. */
+    p = warm_file("/shared");
+    uint64_t charges = period == 1 ? charged_calls(p) : 0;
     fd = open("/shared", O_RDWR);
     check(fd >= 0);
+    if (period == 1)
+        check(charged_calls(p) == charges);
     uint32_t *alias = mmap(NULL, PAGE, RW, MAP_SHARED, fd, 0);
     check(alias != MAP_FAILED && !close(fd));
     p = warm_file("/shared");
@@ -273,6 +320,10 @@ static void change_library_text(void)
     fd = open("/proc/self/mem", O_WRONLY);
     check(fd >= 0);
     p = warm_file("/private");
+    check(!mprotect(p, PAGE, PROT_READ));
+    expect_fault(p, SIGSEGV, SEGV_ACCERR, 111);
+    check(!mprotect(p, PAGE, RX));
+    check(call(p) == 37);
     check(pwrite(fd, &word, 4, (off_t)(uintptr_t)p) == 4 && !close(fd));
     __builtin___clear_cache((char *)p, (char *)(p + 1));
     check(call(p) == 52);
@@ -298,8 +349,14 @@ int main(void)
     check(tiny_call(NULL) == value);
     check(observed == 1);
     clock_gates();
+    int settings = open("/settings", O_RDONLY);
+    check(settings >= 0 && read(settings, &period, sizeof(period)) == sizeof(period));
+    check(!close(settings));
+    struct statfs fs;
+    check(!statfs("/library", &fs));
+    check(fs.f_type == RAMFS_MAGIC || fs.f_type == TMPFS_MAGIC);
     change_vdso();
-    change_library_text();
+    change_library_text(fs.f_type == RAMFS_MAGIC);
     replace_program_text();
     check(linked_loop() == 300);
     int fd = memfd_create("code", MFD_CLOEXEC);
@@ -380,9 +437,6 @@ int main(void)
     expect_fault(p, SIGTRAP, TRAP_BRKPT, 111);
     check(!munmap(p, PAGE));
     expect_fault(p, SIGSEGV, SEGV_MAPERR, 111);
-    struct statfs fs;
-    check(!statfs("/library", &fs));
-    check(fs.f_type == RAMFS_MAGIC || fs.f_type == TMPFS_MAGIC);
     puts("DYNAMIC MAPPINGS");
     puts(fs.f_type == RAMFS_MAGIC ? "DYNAMIC RAMFS" : "DYNAMIC TMPFS");
     return 0;

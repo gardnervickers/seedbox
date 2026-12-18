@@ -139,7 +139,7 @@ fn dynamic(app: &str, period: u32, capacity: u32) -> Vec<u8> {
         ("app", 0o755, program.as_slice()),
         ("settings", 0o644, settings.as_slice()),
     ];
-    // Independent ramfs inodes with no open writers at startup. Each
+    // Independent boot files with no open writers at startup. Each
     // contains the same two instructions, MOV W0,#37 and RET.
     let code = [0x5280_04a0_u32, 0xd65f_03c0].map(u32::to_le_bytes);
     if app == "mappings" {

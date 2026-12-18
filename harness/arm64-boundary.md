@@ -205,17 +205,34 @@ destination belong to the same per-task arena and expire together.
 Linux invalidates execute checks when it changes the protection of an
 executable VMA or removes it, including replacement and partial failure.
 Readable mappings generally need a byte comparison at every entry because
-another mapping can modify the same bytes. Two mappings can skip this check,
-the kernel's vDSO code and private, read-only text in the initial executable
-while Linux holds its existing write denial. The vDSO check uses the actual
-kernel mapping object. A protection change, removal or forced write to either
-disables this shortcut for the address space. Each thread discards its
-affected arena before resuming user code. Execute-only mappings require
-a fresh kernel fetch. The mapping fixture checks both paths, including
-replacing code with identical bytes without execute permission, a signal
-handler repairing permissions, and a truncated backing file. A misaligned
-indirect target must report its original address in both the saved PC and
-the SIGBUS record, even after a hit on the aligned address.
+another mapping can modify the same bytes. The kernel's vDSO and private,
+read-only text in the initial executable can skip the comparison. Linux
+identifies the vDSO by its mapping object and denies writes to the running
+executable. A protection change, removal or forced write to either disables
+fixed links for the address space.
+
+The opt-in kernel also marks regular ramfs files unpacked from the boot
+archive. A private, readable, executable mapping can use fixed links while
+the file remains marked and there is no write permission, writer, writable
+shared alias or private copy. Granting write access through any name
+permanently clears the inode mark and advances a guest-wide counter before
+the writer proceeds. Changes to executable mappings and forced private
+writes advance a local counter for affected text. A file mapping cannot
+have links before the first instruction fetch through that open file.
+VMA splits and merges preserve that file reference.
+
+On the single guest CPU, each task checks both counters on the final
+interrupt-masked return, including syscall returns. It recovers any stopped
+instruction before discarding stale links and keeps the unused part of a
+paid block. Execute-only mappings require a fresh kernel fetch.
+
+The mapping fixture runs on both tmpfs and ramfs. It checks a write through
+a hard link from another process, shared writes after close, private copies,
+truncation and the charge count across a write grant. It also replaces code
+with identical bytes without execute permission and tests a signal handler
+that repairs permissions. A misaligned indirect target must report its
+original address in both the saved PC and the SIGBUS record, even after
+a hit on the aligned address.
 
 X16 points at the control page and W18 counts remaining credits. Instructions
 using application X16 temporarily borrow an unused register. Application
