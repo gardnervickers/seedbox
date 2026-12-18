@@ -8,19 +8,11 @@
 #include <sys/prctl.h>
 #include <ucontext.h>
 #include <unistd.h>
-#include "amd64.h"
-
-struct stats {
-    uint64_t charges, compiled, hits, links, resets, draws, pieces, debits;
-};
-_Static_assert(sizeof(struct stats) == SB_AMD64_STATS_BYTES, "stats layout");
+#include "guest_amd64_stats.h"
 
 extern long region(int, struct stats *, unsigned long);
 __asm__(".text\n"
-        "region: mov $157,%eax\n" /* __NR_prctl */
-        "xor %r10d,%r10d\n"
-        "xor %r8d,%r8d\n"
-        "syscall\n"
+        "region: " QUERY
         "jmp 1f\n"
         ".balign 4096\n"
         ".fill 4093,1,0x90\n"
@@ -37,7 +29,6 @@ __asm__(".text\n"
 
 #define TEXT1(x) #x
 #define TEXT(x) TEXT1(x)
-#define QUERY "mov $157,%eax\nxor %r10d,%r10d\nxor %r8d,%r8d\nsyscall\n"
 
 extern void fault_region(int, struct stats *, unsigned long, void *);
 extern void measure_fault(int, siginfo_t *, void *);

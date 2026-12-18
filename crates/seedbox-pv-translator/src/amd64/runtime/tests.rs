@@ -11,6 +11,7 @@ struct Linux {
     switch_on_read: bool,
     reads: usize,
     charges: usize,
+    clock_reads: core::cell::Cell<u64>,
     pages: usize,
     executable: bool,
     readable: bool,
@@ -51,7 +52,9 @@ impl Guest for Linux {
         self.charges += 1;
     }
     fn clock(&self) -> u64 {
-        0x1234_5678_9012_3456
+        let n = self.clock_reads.get();
+        self.clock_reads.set(n + 1);
+        0x1234_5678_9012_3456 + n
     }
 }
 
@@ -73,6 +76,7 @@ impl Task {
                 switch_on_read: false,
                 reads: 0,
                 charges: 0,
+                clock_reads: core::cell::Cell::new(0),
                 pages: 2,
                 executable: true,
                 readable: true,
@@ -323,6 +327,34 @@ fn rep_compare_can_stop_exactly_at_a_piece_boundary() {
         assert_eq!(t.frame.cx, 768);
         assert_eq!(t.linux.charges, 1);
     }
+}
+
+#[test]
+fn interrupted_clock_reads_advance_time_once_without_splitting_a_logical_block() {
+    // RDTSC, RDTSCP, SYSCALL. Keep only one slot so resuming at a new
+    // instruction also exercises cache turnover between clock reads.
+    let mut t = Task::new(&[0x0f, 0x31, 0x0f, 0x01, 0xf9, 0x0f, 0x05], 1);
+    t.state.capacity = 1;
+    t.frame.cx = 77;
+    for (reads, how, offset) in [(0, emit::RDTSC, 2), (1, emit::RDTSCP, 5)] {
+        let before = t.frame;
+        let id = t.enter();
+        t.stop(id, how, Entry::Interrupt);
+        assert_eq!(t.frame, before);
+        assert_eq!(t.linux.clock_reads.get(), reads);
+
+        let id = t.enter();
+        t.stop(id, how, Entry::Break);
+        assert_eq!(t.linux.clock_reads.get(), reads + 1);
+        assert_eq!(t.frame.ip, PC + offset);
+        assert_eq!(t.frame.ax, 0x9012_3456 + reads);
+        assert_eq!(t.frame.dx, 0x1234_5678);
+        assert_eq!(t.frame.cx, if how == emit::RDTSCP { 0 } else { 77 });
+    }
+    let id = t.enter();
+    t.stop(id, emit::SYSCALL, Entry::Syscall);
+    assert_eq!(t.linux.charges, 1);
+    assert_eq!(t.state.stats(&t.ctl).debits, 1);
 }
 
 #[test]

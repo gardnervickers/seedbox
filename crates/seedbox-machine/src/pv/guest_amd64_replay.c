@@ -1,12 +1,28 @@
 /* Keep the architectural result and both entropy streams observable across
  * a mid-loop checkpoint. CPUID deliberately does not advertise either draw. */
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "amd64.h"
+#include "guest_amd64_stats.h"
+
+/* A taken link back to the ADD costs exactly one debit. Include the
+ * fallthrough block that takes the final sample, for 4097 debits in all. */
+extern long measured_loop(int, struct stats *, unsigned long);
+__asm__(".text\n"
+        "measured_loop: " QUERY
+        "xor %r9d,%r9d\n"
+        "mov $4096,%r8d\n"
+        "1: add %r8,%r9\n"
+        "dec %r8\n"
+        "jnz 1b\n"
+        "add %rdx,%rsi\n"
+        QUERY
+        "mov %r9,%rax\n"
+        "ret\n");
 
 static uint64_t draw(void)
 {
@@ -21,18 +37,22 @@ static uint64_t draw(void)
 int main(void)
 {
     uint64_t a = UINT64_MAX, b = UINT64_MAX, flags, c, child;
-    uint64_t stats[SB_AMD64_STATS_BYTES / 8];
+    struct stats samples[2] = {0}, final;
     int pipefd[2], status;
+    uint32_t period;
+    int fd = open("/settings", O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || read(fd, &period, sizeof(period)) != sizeof(period) || !period || close(fd))
+        return 8;
     setbuf(stdout, NULL);
     __asm__ volatile("std\nrdrand %w0\npushfq\npop %1\ncld"
                      : "+r"(a), "=r"(flags) :: "cc");
     if ((flags & 0xcd5) != 0x401 || (a >> 16) != (UINT64_MAX >> 16))
         return 1;
     puts("DYNAMIC READY");
-    uint64_t count = 4096, sum = 0;
-    __asm__ volatile("1: add %1,%0\ndec %1\njnz 1b"
-                     : "+&r"(sum), "+r"(count) :: "cc");
-    if (sum != 8390656)
+    if (measured_loop(SB_AMD64_STATS, samples, sizeof(*samples)) != 8390656 ||
+        !samples[0].debits || samples[1].debits - samples[0].debits != 4097 ||
+        samples[1].charges - samples[0].charges != (samples[0].debits % period + 4097) / period ||
+        samples[1].links <= samples[0].links)
         return 2;
     __asm__ volatile("rdrand %k0\npushfq\npop %1"
                      : "+r"(b), "=r"(flags) :: "cc");
@@ -51,8 +71,8 @@ int main(void)
     if (pid < 0 || read(pipefd[0], &child, sizeof(child)) != sizeof(child) ||
         waitpid(pid, &status, 0) != pid || status || c == child)
         return 6;
-    if (prctl(SB_AMD64_STATS, stats, sizeof(stats), 0UL, 0UL) ||
-        stats[5] != 3 || stats[0] != stats[7] || !stats[3])
+    if (prctl(SB_AMD64_STATS, &final, sizeof(final), 0UL, 0UL) ||
+        final.draws != 3 || final.charges != final.debits / period)
         return 7;
     printf("DYNAMIC ENTROPY %lx %lx %lx %lx\n", a, b, c, child);
     return 0;

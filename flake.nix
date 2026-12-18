@@ -140,6 +140,7 @@
               root = ./crates/seedbox-machine/src/pv;
               fileset = pkgs.lib.fileset.unions [
                 ./crates/seedbox-machine/src/pv/guest_translator_transitions.c
+                ./crates/seedbox-machine/src/pv/guest_amd64_stats.h
                 (pkgs.lib.fileset.fileFilter
                   (f: f.hasExt "c" && pkgs.lib.hasPrefix "guest_amd64_" f.name)
                   ./crates/seedbox-machine/src/pv)

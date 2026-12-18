@@ -260,17 +260,21 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
 #[test]
 #[ignore = "requires the AMD64 translator kernel, fixtures and KVM worker"]
 fn amd64_restores_mid_loop_with_independent_entropy_streams() {
-    let initrd = dynamic("replay", 1, 0);
-    let reference = replay(initrd.clone(), 4096);
-    assert!(reference
-        .output
-        .starts_with("DYNAMIC HOT\nDYNAMIC ENTROPY "));
-    assert!(reference.output.ends_with("DYNAMIC PASS"));
+    // The larger period exercises linked entries between payments. Even
+    // at seven blocks per charge the loop spans a complete stop interval.
+    for period in [1, 7] {
+        let initrd = dynamic("replay", period, 0);
+        let reference = replay(initrd.clone(), 4096 / u64::from(period));
+        assert!(reference
+            .output
+            .starts_with("DYNAMIC HOT\nDYNAMIC ENTROPY "));
+        assert!(reference.output.ends_with("DYNAMIC PASS"));
 
-    let (other, _) = run(boot(initrd), 0, SeededRng::new(18), false);
-    assert!(other.output.starts_with("DYNAMIC HOT\nDYNAMIC ENTROPY "));
-    assert!(other.output.ends_with("DYNAMIC PASS"));
-    assert_ne!(reference.output, other.output);
+        let (other, _) = run(boot(initrd), 0, SeededRng::new(18), false);
+        assert!(other.output.starts_with("DYNAMIC HOT\nDYNAMIC ENTROPY "));
+        assert!(other.output.ends_with("DYNAMIC PASS"));
+        assert_ne!(reference.output, other.output);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
