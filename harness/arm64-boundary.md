@@ -117,9 +117,17 @@ The [runtime](../crates/seedbox-pv-translator/src/policy/runtime.rs) restores
 the application frame before requesting a charge, a source read or a
 publication. W18 holds the credit during execution. Rust saves it in
 private task state across interrupts, compiler calls and system calls.
-Recovery and compiler output use private snapshots. During the final
-return, IRQs are masked on the sole vCPU. The Rust adapter briefly borrows
-the pinned control page to update the dispatch fields in place.
+Linux sees the logical frame before syscall handling and pending return
+work. These paths use a private snapshot for recovery. On the final
+return, IRQs are masked on the sole vCPU. Rust can recover an interrupted
+translation and set up dispatch in one short borrow of the pinned control
+page.
+
+The per-thread cache remembers one syscall successor in immutable text.
+An exact hit keeps the application's X17 live and enters the destination
+at its usual debit. A restart resumes the already paid syscall. Signal
+delivery cancels the restart, and revoking text or clearing the cache
+invalidates the link.
 
 Linux supplies mapping attributes and reads the requested words. Rust
 chooses the fetch span, rechecks the mapping generation and task switch
@@ -178,7 +186,9 @@ disables this shortcut for the address space. Each thread discards its
 affected arena before resuming user code. Execute-only mappings require
 a fresh kernel fetch. The mapping fixture checks both paths, including
 replacing code with identical bytes without execute permission, a signal
-handler repairing permissions, and a truncated backing file.
+handler repairing permissions, and a truncated backing file. A misaligned
+indirect target must report its original address in both the saved PC and
+the SIGBUS record, even after a hit on the aligned address.
 
 X16 points at the control page and W18 counts remaining credits. Instructions
 using application X16 temporarily borrow an unused register. Application

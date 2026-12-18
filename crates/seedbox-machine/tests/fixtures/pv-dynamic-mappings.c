@@ -212,6 +212,12 @@ int main(void)
         write_code(rw, i);
         check(call(rx) == (int)i);
     }
+    /* A warm index must reject all three misaligned forms of the same
+     * target, even at the last byte of a page. Check PC and si_addr. */
+    for (unsigned byte = 1; byte <= 3; byte++)
+        expect_fault((char *)rx + byte, SIGBUS, BUS_ADRALN, 111);
+    expect_fault((char *)rx + PAGE - 1, SIGBUS, BUS_ADRALN, 111);
+    check(call(rx) == 256);
     check(!mprotect(rx, PAGE, PROT_EXEC));
     for (unsigned i = 1; i <= 32; i++) {
         write_code(rw, i);
