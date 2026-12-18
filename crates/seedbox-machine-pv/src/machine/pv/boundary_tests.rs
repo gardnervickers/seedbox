@@ -1,4 +1,4 @@
-//! Boots the test-only ARM64 kernel directly, without an application runtime.
+//! Boot opt-in PV kernels directly and compare witnesses after restore and fresh boots.
 use super::*;
 use seedbox_machine::{
     clock::SimulationClock, machine::ExecutionEvidence, rng::SeededRng,
@@ -113,6 +113,7 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
     )
 }
 
+#[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 boundary experiment kernel, static init and signed PV worker"]
 fn arm64_kernel_boundary() {
@@ -142,7 +143,7 @@ fn dynamic(app: &str, period: u32, capacity: u32) -> Vec<u8> {
     // Independent boot files with no open writers at startup. Each
     // contains the same two instructions, MOV W0,#37 and RET.
     let code = [0x5280_04a0_u32, 0xd65f_03c0].map(u32::to_le_bytes);
-    if app == "mappings" {
+    if cfg!(target_arch = "aarch64") && app == "mappings" {
         for file in ["library", "truncated", "private", "shared"] {
             files.push((file, 0o644, code.as_flattened()));
         }
@@ -152,6 +153,7 @@ fn dynamic(app: &str, period: u32, capacity: u32) -> Vec<u8> {
     guest::initrd_program(&fs::read(dir.join("supervisor")).unwrap(), &files)
 }
 
+#[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 dynamic test kernel, guest programs and signed PV worker"]
 fn arm64_dynamic_cache() {
@@ -162,6 +164,7 @@ fn arm64_dynamic_cache() {
     );
 }
 
+#[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, charge fixture and signed PV worker"]
 fn arm64_dynamic_charges_survive_cache_turnover_and_physical_splits() {
@@ -172,6 +175,7 @@ fn arm64_dynamic_charges_survive_cache_turnover_and_physical_splits() {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, exclusive fixtures and signed PV worker"]
 fn arm64_dynamic_exclusives() {
@@ -193,8 +197,8 @@ fn arm64_dynamic_exclusives() {
 }
 
 #[test]
-#[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
-fn arm64_dynamic_transitions() {
+#[ignore = "requires a translator kernel, transition fixtures and native PV worker"]
+fn dynamic_transitions() {
     for period in [0, 1, 97] {
         eprintln!("transitions period={period}");
         let vm = boot(dynamic("transitions", period, 0));
@@ -203,6 +207,7 @@ fn arm64_dynamic_transitions() {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
 fn arm64_dynamic_publication() {
@@ -249,4 +254,69 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
         reference.state
     );
     reference
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires the AMD64 translator kernel, fixtures and KVM worker"]
+fn amd64_restores_mid_loop_with_independent_entropy_streams() {
+    let initrd = dynamic("replay", 1, 0);
+    let reference = replay(initrd.clone(), 4096);
+    assert!(reference
+        .output
+        .starts_with("DYNAMIC HOT\nDYNAMIC ENTROPY "));
+    assert!(reference.output.ends_with("DYNAMIC PASS"));
+
+    let (other, _) = run(boot(initrd), 0, SeededRng::new(18), false);
+    assert!(other.output.starts_with("DYNAMIC HOT\nDYNAMIC ENTROPY "));
+    assert!(other.output.ends_with("DYNAMIC PASS"));
+    assert_ne!(reference.output, other.output);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires the AMD64 translator kernel, fixtures and KVM worker"]
+fn amd64_charges_logical_blocks_across_page_splits_and_evictions() {
+    for period in [1, 97, u32::MAX] {
+        for capacity in [1, 0] {
+            let vm = boot(dynamic("charges", period, capacity));
+            let (result, _) = run(vm, 0, SeededRng::new(17), false);
+            assert_eq!(result.output, "DYNAMIC CHARGES 202\nDYNAMIC PASS");
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires the AMD64 translator kernel, fixtures and KVM worker"]
+fn amd64_publication_and_instruction_fetch_exceptions() {
+    for period in [0, 1, 97] {
+        let vm = boot(dynamic("memory", period, 0));
+        let (result, _) = run(vm, 0, SeededRng::new(17), false);
+        assert_eq!(result.output, "DYNAMIC MEMORY\nDYNAMIC PASS");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires the AMD64 translator kernel, fixtures and KVM worker"]
+fn amd64_architectural_state_at_transfers_and_partial_string_faults() {
+    for period in [0, 1, 97] {
+        eprintln!("instructions period={period}");
+        let vm = boot(dynamic("instructions", period, 0));
+        let (result, _) = run(vm, 0, SeededRng::new(17), false);
+        assert_eq!(result.output, "DYNAMIC INSTRUCTIONS\nDYNAMIC PASS");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires the AMD64 translator kernel, fixtures and KVM worker"]
+fn amd64_rseq_and_interrupted_syscall_frames() {
+    for period in [0, 1, 97] {
+        eprintln!("signals period={period}");
+        let vm = boot(dynamic("signals", period, 0));
+        let (result, _) = run(vm, 0, SeededRng::new(17), false);
+        assert_eq!(result.output, "DYNAMIC SIGNALS\nDYNAMIC PASS");
+    }
 }

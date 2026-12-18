@@ -25,6 +25,9 @@ lists the native suites. On Linux x86-64, `bash harness/check-machine-tcg.sh`
 prepares the native TCG fixtures and retained runtime, then runs portable and
 native machine/public-service checks without KVM or an image engine.
 
+For the opt-in PV translator, see the [AMD64 KVM checks](harness/amd64-boundary.md)
+and [ARM64 HVF checks](harness/arm64-boundary.md).
+
 ## Run the etcd example
 
 PV uses hardware virtualization (KVM on Linux, HVF on macOS); TCG emulates the

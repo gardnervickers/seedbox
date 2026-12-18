@@ -804,36 +804,51 @@ pub fn boot_runtime_configured(
 
 enum Runtime<'a> {
     Overlay(&'a FilesystemArchive),
-    #[cfg(feature = "arm64-translator")]
-    Arm64 {
+    #[cfg(feature = "pv-translator")]
+    Translated {
         launch: seedbox_pv_translator::launch::Launch,
         image: &'a [u8],
     },
 }
 
-#[cfg(feature = "arm64-translator")]
+#[cfg(feature = "pv-translator")]
 pub use seedbox_pv_translator::launch::IMAGE_SIZE as ARM64_COMPILER_SIZE;
 
-/// Test runtime supplied as guest bytes, independent of the image filesystem.
+/// The opt-in kernel uses an embedded AMD64 compiler or a retained ARM64
+/// compiler image. Neither is installed in the application's filesystem.
+#[cfg(feature = "pv-translator")]
+pub enum Translator {
+    Arm64(Vec<u8>),
+    Amd64,
+}
+
 /// Only the application child arms its next successful native exec.
-#[cfg(feature = "arm64-translator")]
+#[cfg(feature = "pv-translator")]
 pub fn boot_translated(
     application: &PreparedApplication,
     bootstrap: &GuestBootstrap,
     environment: Option<&GuestEnvironment>,
     formatter: Option<&[u8]>,
     period: u32,
-    image: &[u8],
+    translator: &Translator,
 ) -> Result<BootSegments, DefinitionError> {
-    let launch = seedbox_pv_translator::launch::Launch::new(period.into(), image.len() as u64)
-        .ok_or_else(|| invalid("invalid ARM64 progress period or compiler image length"))?;
+    use seedbox_pv_translator::launch::Launch;
+    let (launch, image) = match translator {
+        Translator::Arm64(image) => (
+            Launch::new(period.into(), image.len() as u64),
+            image.as_slice(),
+        ),
+        Translator::Amd64 => (Launch::amd64(period), &[][..]),
+    };
+    let launch =
+        launch.ok_or_else(|| invalid("invalid PV progress period or compiler image length"))?;
     package(
         application,
         bootstrap,
         &[],
         environment,
         formatter,
-        Some(Runtime::Arm64 { launch, image }),
+        Some(Runtime::Translated { launch, image }),
         ALIGNED_FILE_BYTES,
     )
 }
@@ -924,8 +939,8 @@ fn package(
     let plain = recipe(&application.launch, prefix)?;
     let (runtime, launch) = match runtime {
         Some(Runtime::Overlay(tree)) => (Some(tree), plain),
-        #[cfg(feature = "arm64-translator")]
-        Some(Runtime::Arm64 { launch, image }) => {
+        #[cfg(feature = "pv-translator")]
+        Some(Runtime::Translated { launch, image }) => {
             let header = launch.encode();
             let mut bytes = Vec::with_capacity(header.len() + image.len() + plain.len());
             bytes.extend_from_slice(&header);

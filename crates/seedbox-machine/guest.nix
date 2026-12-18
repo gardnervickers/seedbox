@@ -4,12 +4,15 @@
 # Build on Linux (including the project's persistent Nix container on macOS).
 # Each result provides bin/init and lib/libseedbox-guest.a. Its mkInitramfs
 # passthru accepts a target-architecture static /application executable.
-{ pkgs, withInit ? true, withFixture ? false, arm64Translator ? false }:
+{ pkgs, withInit ? true, withFixture ? false, pvTranslator ? false }:
 let
   inherit (pkgs) lib;
   dynamicHeader = lib.fileset.toSource {
     root = ./guest/kernel/boundary;
-    fileset = ./guest/kernel/boundary/dynamic.h;
+    fileset = lib.fileset.unions [
+      ./guest/kernel/boundary/dynamic.h
+      ./guest/kernel/boundary/amd64.h
+    ];
   };
   launch = lib.fileset.toSource {
     root = ../seedbox-pv-translator/src;
@@ -30,7 +33,8 @@ let
         src = sources;
         # llvm-objcopy reads both guest architectures on either build host.
         nativeBuildInputs = [ pkgs.zig pkgs.binutils pkgs.llvmPackages.llvm ]
-          ++ lib.optional arm64Translator pkgs.rustc;
+          ++ lib.optional pvTranslator (if target == "x86_64" && pkgs.stdenv.hostPlatform.isAarch64
+            then pkgs.pkgsCross.gnu64.rustc else pkgs.rustc);
         dontConfigure = true;
         dontStrip = true;
         buildPhase = ''
@@ -40,9 +44,9 @@ let
           # Builds outside a Nix sandbox (the Mac builder) run in a random
           # directory. Record the sandbox's /build instead.
           flags="-target ${triple} -std=c11 -O2 -Wall -Wextra -Werror -ffile-prefix-map=$NIX_BUILD_TOP=/build"
-          ${lib.optionalString arm64Translator ''
-            flags="$flags -DSBX_ARM64_TRANSLATOR -I${dynamicHeader}"
-            rustc --edition=2021 --crate-name sb_launch --crate-type lib --emit=obj \
+          ${lib.optionalString pvTranslator ''
+            flags="$flags -DSBX_PV_TRANSLATOR -I${dynamicHeader}"
+            rustc --edition=2021 --target ${target}-unknown-linux-gnu --crate-name sb_launch --crate-type lib --emit=obj \
               -O -C panic=abort ${launch}/init.rs -o sb_launch.o
           ''}
           zig cc $flags -c guest_supervisor.c -o guest_supervisor.o
@@ -51,7 +55,7 @@ let
           zig cc $flags -c guest_properties.c -o guest_properties.o
           zig cc $flags -c guest_application.c -o guest_application.o
           zig ar rcs libseedbox-guest.a guest_supervisor.o guest_service.o guest_oracle.o guest_properties.o guest_application.o
-          ${lib.optionalString arm64Translator "zig ar rcs libseedbox-guest.a sb_launch.o"}
+          ${lib.optionalString pvTranslator "zig ar rcs libseedbox-guest.a sb_launch.o"}
         '' + lib.optionalString withInit ''
           zig cc $flags -static guest_service_init.c libseedbox-guest.a -o init.debug
           # zig's own libc objects record the build directory in their debug

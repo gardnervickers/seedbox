@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-arm64-translator = ["seedbox-machine/arm64-translator"]
+pv-translator = ["seedbox-machine/pv-translator"]
 transport-bench = []
 test-support = [
     "seedbox-machine/test-support",

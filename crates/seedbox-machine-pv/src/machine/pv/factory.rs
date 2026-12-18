@@ -1,4 +1,6 @@
 use super::{boot, PVMachine, Retention};
+#[cfg(feature = "pv-translator")]
+use seedbox_machine::application::Translator;
 use seedbox_machine::application::{
     boot_derived, boot_runtime_configured, with_runtime, BootSegments, GuestBootstrap,
     GuestEnvironment, Kernel,
@@ -25,32 +27,48 @@ pub struct Factory {
 }
 enum Runtime {
     Archive(FilesystemArchive),
-    #[cfg(all(feature = "arm64-translator", target_arch = "aarch64"))]
-    Arm64(Vec<u8>),
+    #[cfg(feature = "pv-translator")]
+    Translated(Translator),
 }
 
 impl Runtime {
-    fn load(bytes: Vec<u8>) -> io::Result<Self> {
-        #[cfg(all(feature = "arm64-translator", target_arch = "aarch64"))]
-        {
-            let mut tar = tar::Archive::new(bytes.as_slice());
-            let mut entries = tar.entries()?;
-            if let Some(Ok(mut entry)) = entries.next() {
-                if entry.path()?.as_ref() == Path::new("arm64-compiler") {
-                    if !entry.header().entry_type().is_file()
-                        || !seedbox_machine::application::ARM64_COMPILER_SIZE
-                            .contains(&entry.size())
-                    {
-                        return Err(io::Error::other("invalid ARM64 compiler"));
-                    }
-                    let mut image = Vec::new();
-                    std::io::Read::read_to_end(&mut entry, &mut image)?;
-                    if entries.next().is_some() {
-                        return Err(io::Error::other("unexpected ARM64 runtime entry"));
-                    }
-                    return Ok(Self::Arm64(image));
-                }
+    #[cfg(feature = "pv-translator")]
+    fn translator(bytes: &[u8], machine: u16) -> io::Result<Option<Translator>> {
+        let mut tar = tar::Archive::new(bytes);
+        let mut entries = tar.entries()?;
+        let Some(mut entry) = entries.next().transpose()? else {
+            return Ok(None);
+        };
+        let file = entry.header().entry_type().is_file();
+        let kind = entry.path()?.into_owned();
+        let translator = if kind == Path::new("arm64-compiler") {
+            if machine != 183
+                || !file
+                || !seedbox_machine::application::ARM64_COMPILER_SIZE.contains(&entry.size())
+            {
+                return Err(io::Error::other("invalid ARM64 compiler"));
             }
+            let mut image = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut image)?;
+            Translator::Arm64(image)
+        } else if kind == Path::new("amd64-kernel") {
+            if machine != 62 || !file || entry.size() != 0 {
+                return Err(io::Error::other("invalid AMD64 translator marker"));
+            }
+            Translator::Amd64
+        } else {
+            return Ok(None);
+        };
+        if entries.next().is_some() {
+            return Err(io::Error::other("unexpected PV translator runtime entry"));
+        }
+        Ok(Some(translator))
+    }
+
+    fn load(bytes: Vec<u8>) -> io::Result<Self> {
+        #[cfg(feature = "pv-translator")]
+        if let Some(translator) = Self::translator(&bytes, guest::ELF_MACHINE)? {
+            return Ok(Self::Translated(translator));
         }
         validate_runtime(&bytes)?;
         Ok(Self::Archive(
@@ -196,12 +214,12 @@ impl Factory {
             .map_err(io::Error::other)?;
         self.assemble_configured(definition, environment)
     }
-    #[cfg(all(feature = "arm64-translator", target_arch = "aarch64"))]
+    #[cfg(feature = "pv-translator")]
     fn translated(
         &self,
         definition: &MachineDefinition,
         environment: Option<&GuestEnvironment>,
-        image: &[u8],
+        translator: &Translator,
     ) -> io::Result<BootSegments> {
         seedbox_machine::application::boot_translated(
             &definition.application,
@@ -209,7 +227,7 @@ impl Factory {
             environment,
             self.formatter.as_deref(),
             self.progress_budget.get(),
-            image,
+            translator,
         )
         .map_err(io::Error::other)
     }
@@ -220,8 +238,10 @@ impl Factory {
         environment: &GuestEnvironment,
     ) -> io::Result<BootSegments> {
         match &self.runtime {
-            #[cfg(all(feature = "arm64-translator", target_arch = "aarch64"))]
-            Runtime::Arm64(image) => self.translated(definition, Some(environment), image),
+            #[cfg(feature = "pv-translator")]
+            Runtime::Translated(translator) => {
+                self.translated(definition, Some(environment), translator)
+            }
             Runtime::Archive(runtime) => boot_runtime_configured(
                 &definition.application,
                 runtime,
@@ -255,8 +275,10 @@ impl Factory {
                 &self.bootstrap,
             )
             .map_err(io::Error::other)?,
-            #[cfg(all(feature = "arm64-translator", target_arch = "aarch64"))]
-            (Runtime::Arm64(image), None) => self.translated(definition, None, image)?.concat(),
+            #[cfg(feature = "pv-translator")]
+            (Runtime::Translated(translator), None) => {
+                self.translated(definition, None, translator)?.concat()
+            }
             (_, Some(environment)) => self.assemble_configured(definition, environment)?.concat(),
         };
         self.construct_archive(definition, initrd)

@@ -1,8 +1,8 @@
-/* Exercise Linux transitions both natively and through the ARM64 dispatcher. */
+/* Exercise Linux transitions with and without the PV translator. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <sched.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,13 +13,20 @@
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
+#if defined(__aarch64__)
 #include "dynamic.h"
+#else
+#include "amd64.h"
+#define SB_STATS SB_AMD64_STATS
+#define SB_STATS_BYTES SB_AMD64_STATS_BYTES
+#endif
 
 #define check(test) do { if (!(test)) { \
     fprintf(stderr, "transition check at line %d failed, errno=%d\n", __LINE__, errno); \
     _exit(1); \
 } } while (0)
 
+#if defined(__aarch64__)
 /* The PV clock advances at kernel accounting points. Bound both trapped
  * reads by ordinary reads in the same straight-line sequence. */
 static void system_registers(void)
@@ -140,6 +147,18 @@ static void mops(void)
     puts("MOPS rewind recovered");
 }
 
+#else
+static void system_registers(void)
+{
+    uint32_t lo, hi, aux;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    uint64_t first = ((uint64_t)hi << 32) | lo;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
+    uint64_t last = ((uint64_t)hi << 32) | lo;
+    check(first && last > first && !aux);
+}
+#endif
+
 static void wait_success(pid_t child)
 {
     int status;
@@ -174,22 +193,22 @@ static void vfork_exec(char **args)
 
 /* A new sibling may still be waiting to make its first user return when
  * exec or exit_group kills it. If scheduled, it waits on the open pipe. */
-static int sibling(void *arg)
+static void *sibling(void *arg)
 {
     char byte;
-    ssize_t n = read(*(int *)arg, &byte, 1);
-    return n == 0;
+    if (read(*(int *)arg, &byte, 1) == 0)
+        _exit(4);
+    return NULL;
 }
 
 static void replace_group(char **args, int replace)
 {
     pid_t pid = fork();
     if (!pid) {
-        static _Alignas(16) char stack[65536];
+        pthread_t thread;
         int fd[2];
         check(!pipe2(fd, O_CLOEXEC));
-        check(clone(sibling, stack + sizeof(stack), CLONE_VM | CLONE_THREAD | CLONE_SIGHAND,
-                    &fd[0]) > 0);
+        check(!pthread_create(&thread, NULL, sibling, &fd[0]));
         if (replace) {
             execv(args[0], args);
             _exit(3);
@@ -208,8 +227,10 @@ int main(int argc, char **argv)
         check(open(argv[0], O_RDONLY) == -1 && errno == EACCES);
         return 0;
     }
+#if defined(__aarch64__)
     floating_point();
     mops();
+#endif
     check(!setuid(1000));
     uint32_t period;
     int settings = open("/settings", O_RDONLY);

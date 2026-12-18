@@ -111,6 +111,58 @@
             };
             testFixtures = import ./crates/seedbox-machine/tcg-test-fixtures.nix { inherit pkgs guest; };
           };
+          amd64Pkgs = if pkgs.stdenv.hostPlatform.isx86_64 then pkgs else pkgs.pkgsCross.gnu64;
+          amd64CommandLine = "console=ttyS0 rdinit=/init rootfstype=ramfs random.trust_cpu=off random.trust_bootloader=on panic=-1 loglevel=4";
+          amd64TranslatorKernel = import ./crates/seedbox-machine/pv-kernel.nix {
+            pkgs = amd64Pkgs;
+            boundary = true;
+          };
+          amd64Translator = let
+            guest = (import ./crates/seedbox-machine/guest.nix {
+              inherit pkgs;
+              pvTranslator = true;
+            }).x86_64;
+          in pkgs.runCommand "seedbox-amd64-translator-assets" {} ''
+            mkdir "$out"
+            cp ${amd64TranslatorKernel}/kernel "$out/kernel"
+            cp ${guest}/bin/init "$out/init"
+            cp ${self.packages.${system}.machineGuestFormatterX86}/bin/mke2fs "$out/mke2fs"
+            printf %s '${amd64CommandLine}' > "$out/command-line"
+            # The matching kernel contains the compiler. This single marker
+            # selects the private launch record without a filesystem overlay.
+            touch amd64-kernel
+            tar --format=ustar --mtime=@0 --owner=0 --group=0 --mode=0444 \
+              -cf "$out/progress.tar" amd64-kernel
+          '';
+          amd64Boundary = pkgs.runCommand "seedbox-amd64-boundary" {
+            nativeBuildInputs = [ pkgs.zig ];
+            src = pkgs.lib.fileset.toSource {
+              root = ./crates/seedbox-machine/src/pv;
+              fileset = pkgs.lib.fileset.unions [
+                ./crates/seedbox-machine/src/pv/guest_translator_transitions.c
+                (pkgs.lib.fileset.fileFilter
+                  (f: f.hasExt "c" && pkgs.lib.hasPrefix "guest_amd64_" f.name)
+                  ./crates/seedbox-machine/src/pv)
+              ];
+            };
+          } ''
+            mkdir "$out"
+            export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
+            export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
+            build() {
+              zig cc -target x86_64-linux-musl -O2 -static -s -pthread -mno-red-zone \
+                -Wall -Wextra -Werror -I${boundaryHeaders} "$1" -o "$out/$2"
+            }
+            for file in "$src"/guest_amd64_*.c; do
+              name=''${file##*amd64_}
+              build "$file" "''${name%.c}"
+            done
+            build "$src/guest_translator_transitions.c" transitions
+            # The public Driver test compiles its freestanding application
+            # on the host before giving it to the guest.
+            ln -s ${pkgs.llvmPackages.clang-unwrapped}/bin/clang "$out/clang"
+            ln -s ${pkgs.llvmPackages.lld}/bin/ld.lld "$out/ld.lld"
+          '';
           machinePv = rec {
             arm = pkgs.stdenv.hostPlatform.isAarch64;
             kernel = import ./crates/seedbox-machine/pv-kernel.nix { inherit pkgs; };
@@ -129,7 +181,7 @@
             # trapped MMIO accesses (status, acknowledge).
             commandLine = if arm
               then "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init rootfstype=ramfs nokaslr nosmp maxcpus=1 random.trust_cpu=off random.trust_bootloader=on mitigations=off panic=-1 loglevel=4 virtio_net.napi_tx=0"
-              else "console=ttyS0 rdinit=/init rootfstype=ramfs random.trust_cpu=off random.trust_bootloader=on panic=-1 loglevel=4";
+              else amd64CommandLine;
             assets = import ./crates/seedbox-machine/guest-assets.nix {
               inherit pkgs progress commandLine;
               kernel = "${kernel}/kernel";
@@ -143,6 +195,9 @@
           dynamorioTestFixtures = import ./crates/seedbox-machine/dynamorio-test-fixtures.nix { inherit pkgs; };
           dynamorioDebugTestFixtures = import ./crates/seedbox-machine/dynamorio-test-fixtures.nix { inherit pkgs; debug = true; };
           machineTcgAssets = machineTcg.assets;
+          # Also available to Linux AArch64 cross-builders for guest tests.
+          machinePvTranslatorX86 = amd64Translator;
+          machinePvBoundaryX86 = amd64Boundary;
           machineTcgTestFixtures = machineTcg.testFixtures;
           # These executables run INSIDE the configured Linux guest. TCG always
           # needs x86-64, including when its QEMU host is AArch64.
@@ -150,7 +205,7 @@
           drgn = import ./tools/guest-inspect/drgn.nix { inherit pkgs; };
           machineGuestFormatter = (import ./nix/filesystem-tools.nix { inherit pkgs; }).filesystemTools.bin;
           machineGuestFormatterX86 = (import ./nix/filesystem-tools.nix {
-            pkgs = if pkgs.stdenv.hostPlatform.isx86_64 then pkgs else pkgs.pkgsCross.gnu64;
+            pkgs = amd64Pkgs;
           }).filesystemTools.bin;
         } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isAarch64 || pkgs.stdenv.hostPlatform.isx86_64) {
           # seedbox-machine's own native PV guest inputs, for this host's architecture.
@@ -158,12 +213,15 @@
           machinePvTestFixtures = machinePv.testFixtures;
           # seedbox-bench's measurement-only guest programs (bench/fixtures).
           benchFixtures = import ./bench/fixtures.nix { inherit pkgs; };
+        } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isx86_64) {
+          machinePvTranslator = amd64Translator;
+          machinePvBoundary = amd64Boundary;
         } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isAarch64) {
           # Candidate application assets are selected only by a test build.
           machinePvTranslator = let
             armGuest = (import ./crates/seedbox-machine/guest.nix {
               inherit pkgs;
-              arm64Translator = true;
+              pvTranslator = true;
             }).aarch64;
           in pkgs.runCommand "seedbox-arm64-translator-assets" {} ''
             mkdir "$out"
@@ -209,9 +267,9 @@
               cc -O2 -Wall -Wextra -Werror -static -L${pkgs.glibc.static}/lib \
                 -I${boundaryHeaders} \
                 ${./crates/seedbox-machine/tests/fixtures/pv-dynamic-mappings.c} -o "$out/mappings"
-              cc -O2 -Wall -Wextra -Werror -static -L${pkgs.glibc.static}/lib \
+              cc -O2 -Wall -Wextra -Werror -pthread -static -L${pkgs.glibc.static}/lib \
                 -I${boundaryHeaders} \
-                ${./crates/seedbox-machine/src/pv/guest_arm64_transitions.c} -o "$out/transitions"
+                ${./crates/seedbox-machine/src/pv/guest_translator_transitions.c} -o "$out/transitions"
               cc -O2 -static -pthread -L${pkgs.glibc.static}/lib \
                 "$exclusives/jit-pages.c" -o "$out/jit-pages"
               # Drop local symbols, including the assembler's temporary filename.
