@@ -23,6 +23,7 @@ let
           root = ../seedbox-pv-translator/src;
           fileset = pkgs.lib.fileset.unions [
             ../seedbox-pv-translator/src/kernel.rs
+            ../seedbox-pv-translator/src/text.rs
             ../seedbox-pv-translator/src/launch.rs
             ../seedbox-pv-translator/src/policy/mapping.rs
             ../seedbox-pv-translator/src/policy.rs
@@ -39,6 +40,8 @@ let
         mkdir "$out"
         cp ${./guest/kernel/boundary/boundary.c} "$out/boundary.c"
         cp ${./guest/kernel/boundary/dynamic.c} "$out/dynamic.c"
+        cp ${./guest/kernel/boundary/sb_text.c} "$out/sb_text.c"
+        cp ${./guest/kernel/boundary/sb_text.h} "$out/sb_text.h"
         # Compile the freestanding policy and Linux adapter. The kernel keeps
         # its existing toolchain and config, including CONFIG_RUST=n.
         rustc --edition=2021 --crate-name sb_policy --crate-type lib --emit=obj \
@@ -86,6 +89,7 @@ let
     root = ./guest/kernel/boundary;
     fileset = pkgs.lib.fileset.unions [
       ./guest/kernel/boundary/apply.py
+      ./guest/kernel/boundary/sb_text.py
       ./guest/kernel/boundary/boundary.h
       ./guest/kernel/boundary/dynamic.h
     ];

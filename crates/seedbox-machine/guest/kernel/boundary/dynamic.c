@@ -14,6 +14,7 @@
 #include <asm/cpufeature.h>
 #include <asm/esr.h>
 #include <asm/ptrace.h>
+#include "sb_text.h"
 
 /* The task state is opaque, zero-initialized and owned exclusively by
  * this thread. Only the final masked return borrows the pinned control page. */
@@ -21,17 +22,6 @@ struct sb_runtime;
 
 struct sb_region {
 	u32 offset, length, protection, image;
-};
-
-struct sb_mapping {
-	u64 generation, start_code, end_code;
-	u8 present, executable, readable, writable, shared, special;
-	u8 revoked, vdso, exec_file, denied_writes, hsm;
-	u8 boot_file, writer, writable_alias, private_copy, fetched;
-};
-
-struct sb_invalidation {
-	bool revoke_text, advance_generation, revoke_library;
 };
 
 struct sb_observation {
@@ -68,7 +58,6 @@ const void *sb_linux_pinned(const struct sb_guest *, struct sb_location);
 void *sb_linux_page(struct sb_guest *, struct sb_location, bool);
 void sb_linux_clear_index(struct sb_guest *, u32);
 void sb_linux_sync(const u8 *, size_t);
-struct sb_mapping sb_linux_mapping(u64);
 int sb_linux_read(u64, u32 *, u32);
 struct sb_observation sb_linux_observe(void);
 
@@ -81,14 +70,11 @@ static_assert(sizeof(struct sb_config) == 20);
 static_assert(sizeof(struct sb_region) == 16);
 static_assert(sizeof(struct user_pt_regs) == 272);
 static_assert(offsetof(struct user_pt_regs, pc) == 256);
-static_assert(sizeof(struct sb_mapping) == 40);
-static_assert(sizeof(struct sb_invalidation) == 3);
 static_assert(sizeof(struct sb_observation) == 32);
 static_assert(sizeof(struct sb_outcome) == 16);
 
 extern struct sb_config sb_configure(u64, u64, u64);
 extern struct sb_region sb_region(struct sb_config, u32);
-extern struct sb_invalidation sb_invalidate(struct sb_mapping, u64, u64, bool);
 extern size_t sb_runtime_size(void);
 extern void sb_init(struct sb_runtime *, u64, struct sb_config, u64, struct sb_guest *);
 extern const struct sb_stats *sb_snapshot(struct sb_runtime *, const struct sb_guest *, u32);
@@ -303,85 +289,6 @@ void sb_linux_sync(const u8 *start, size_t len)
 	sync_icache_aliases((unsigned long)start, (unsigned long)start + len);
 }
 
-/* Only this opt-in, single-CPU kernel grants the boot-file proof. A new
- * writer may belong to a different mm or have no current user mm at all.
- * Revoke before the writer gets access, even if it never changes the file. */
-static atomic64_t sb_file_changes = ATOMIC64_INIT(0);
-
-void sb_file_write(struct inode *inode)
-{
-	WRITE_ONCE(inode->sb_boot_file, false);
-	atomic64_inc(&sb_file_changes);
-}
-
-static struct sb_mapping text_info(const struct vm_area_struct *vma)
-{
-	return (struct sb_mapping) {
-		.start_code = vma->vm_mm->start_code,
-		.end_code = vma->vm_mm->end_code,
-		.executable = !!(vma->vm_flags & VM_EXEC),
-		.vdso = sb_vdso_text(vma),
-		.boot_file = vma->vm_file && READ_ONCE(file_inode(vma->vm_file)->sb_boot_file),
-		.fetched = vma->vm_file && READ_ONCE(vma->vm_file->sb_fetched),
-	};
-}
-
-/* Only mapping changes hold mmap_write_lock. A forced write can
- * revoke the text proof under a read lock, so that flag is one-way. */
-void sb_vma_change(const struct vm_area_struct *vma, bool mapping_change)
-{
-	struct mm_struct *mm = vma->vm_mm;
-	struct sb_invalidation change = sb_invalidate(text_info(vma), vma->vm_start,
-						   vma->vm_end, mapping_change);
-
-	if (change.revoke_text)
-		WRITE_ONCE(mm->sb_text_changed, true);
-	if (change.revoke_text || change.revoke_library)
-		atomic64_inc(&mm->sb_text_generation);
-	if (change.advance_generation)
-		mm->sb_generation++;
-}
-
-/* Only Linux interprets VMAs and file ownership. The policy checks the
- * supplied facts before any force-read, including execute-only pages. */
-struct sb_mapping sb_linux_mapping(u64 pc)
-{
-	struct mm_struct *mm = current->mm;
-	struct sb_mapping m = {};
-	struct vm_area_struct *vma;
-	struct file *file;
-
-	mmap_read_lock(mm);
-	vma = vma_lookup(mm, pc);
-	if (!vma)
-		goto out;
-	m = text_info(vma);
-	m.present = 1;
-	m.generation = mm->sb_generation;
-	m.readable = !!(vma->vm_flags & VM_READ);
-	m.writable = !!(vma->vm_flags & VM_WRITE);
-	m.shared = !!(vma->vm_flags & (VM_SHARED | VM_MAYSHARE));
-	m.special = !!(vma->vm_flags & (VM_IO | VM_PFNMAP));
-	m.revoked = READ_ONCE(mm->sb_text_changed);
-	file = vma->vm_file;
-	if (file) {
-		int writers = atomic_read(&file_inode(file)->i_writecount);
-
-		/* Publish under mmap_lock before even the first code read. */
-		if (m.boot_file && !m.fetched)
-			WRITE_ONCE(file->sb_fetched, true);
-		m.exec_file = file == rcu_access_pointer(mm->exe_file);
-		m.denied_writes = writers < 0;
-		m.writer = writers > 0;
-		m.writable_alias = mapping_writably_mapped(file->f_mapping);
-		m.private_copy = vma->anon_vma != NULL;
-		m.hsm = !!FMODE_FSNOTIFY_HSM(file->f_mode);
-	}
-out:
-	mmap_read_unlock(mm);
-	return m;
-}
-
 int sb_linux_read(u64 pc, u32 *source, u32 count)
 {
 	if (count > SB_WORDS)
@@ -395,8 +302,7 @@ struct sb_observation sb_linux_observe(void)
 		.switches = current->nvcsw + current->nivcsw,
 		.generation = READ_ONCE(current->mm->sb_generation),
 		.epoch = seedbox_exclusive_epoch ? READ_ONCE(*seedbox_exclusive_epoch) : 0,
-		.text_generation = atomic64_read(&current->mm->sb_text_generation) +
-				   atomic64_read(&sb_file_changes),
+		.text_generation = sb_text_generation(),
 	};
 }
 

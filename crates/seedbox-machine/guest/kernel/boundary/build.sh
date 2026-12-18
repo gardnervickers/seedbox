@@ -30,9 +30,9 @@ fi
 [[ $1 == image ]]
 tar --zstd -xf "$2"
 kernel=source/arch/arm64/kernel
-cp "$3"/{boundary,dynamic}.c "$kernel/"
+cp "$3"/{boundary,dynamic,sb_text}.c "$3/sb_text.h" "$kernel/"
 cp "$3/policy.o" "$kernel/sb_policy.o_shipped"
-printf '\nobj-y += boundary.o dynamic.o sb_policy.o\n' >> "$kernel/Makefile"
+printf '\nobj-y += boundary.o dynamic.o sb_text.o sb_policy.o\n' >> "$kernel/Makefile"
 kernel_make -j"${NIX_BUILD_CORES:-4}" Image
 mkdir -p "$out/licenses"
 python3 "$4/audit.py" --objdump "$TARGET_OBJDUMP" source/build/vmlinux \

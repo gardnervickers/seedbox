@@ -6,3 +6,4 @@ pub mod aarch64;
 pub mod block;
 pub mod launch;
 pub mod policy;
+pub mod text;
