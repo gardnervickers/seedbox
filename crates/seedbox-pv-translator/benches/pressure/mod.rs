@@ -37,6 +37,14 @@ pub(super) const CASES: &[Case] = &[
         passes: 3,
         versions: 1,
     },
+    // More sites than the entry limit, even with space left in the arena.
+    Case {
+        name: "cache-overflow",
+        repeated: 73728,
+        fresh: 0,
+        passes: 2,
+        versions: 1,
+    },
     Case {
         name: "cache-phases",
         repeated: 15360,

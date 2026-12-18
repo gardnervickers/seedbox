@@ -60,7 +60,7 @@ cargo bench --locked -p seedbox-pv-translator --bench arm64 -- --list
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- decode loop checked indirect return
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- pack branch recover
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- publish reuse restore syscall syscall-hit
-cargo bench --locked -p seedbox-pv-translator --bench arm64 -- cache-fit cache-cycle cache-phases cache-stream cache-versions
+cargo bench --locked -p seedbox-pv-translator --bench arm64 -- cache-fit cache-cycle cache-overflow cache-phases cache-stream cache-versions
 ```
 
 `publish` packs and links a precompiled loop, including periodic arena
@@ -75,8 +75,9 @@ The `cache-*` cases start each sample with an empty index. Each pass changes
 the mapping generation to force checked source lookups. Times include the
 Rust lookup, translation on a miss and publication. They exclude EL0 execution.
 Compare compilations with distinct input versions to see repeated work.
-`cache-fit` and `cache-cycle` revisit 8,192 and 24,576 sites. `cache-phases`
-revisits 15,360 and adds 5,120 new sites per pass. `cache-stream` visits
+`cache-fit` and `cache-cycle` revisit 8,192 and 24,576 sites. `cache-overflow`
+cycles through 73,728 sites to exceed the entry limit even in a large arena.
+`cache-phases` revisits 15,360 and adds 5,120 new sites per pass. `cache-stream` visits
 each site once. `cache-versions` cycles through 13 versions at each of 512
 sites to exercise the bounded chain without filling the arena. Every sample
 must reproduce the warm-up counters exactly.
