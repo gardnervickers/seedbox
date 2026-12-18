@@ -84,6 +84,40 @@ fn borrowed_registers_and_exclusive_results_have_the_right_precedence() {
 }
 
 #[test]
+fn an_interrupted_load_can_only_expose_x16_after_it_commits() {
+    for fixed in [false, true] {
+        for (load, pair) in [(0xf940_0010, false), (0xa940_4810, true)] {
+            // LDR X16,[X0] or LDP X16,X18,[X0]. X16 holds the anchor
+            // before a pure output. The page still holds the old value
+            // immediately after the load, before its first spill.
+            let (b, l) = compiled(&[load, 0xd65f_03c0], fixed);
+            let mut page = [0; PAGE];
+            put(&mut page, 0, &b, l);
+            let i = b.code.iter().position(|&w| w == load).unwrap();
+            let (control, regs) = inputs();
+            for committed in [false, true] {
+                let mut physical = regs;
+                let mut expected = regs;
+                expected[1] = control.regs[1]; // X1 borrowed around the load
+                if !committed {
+                    physical[16] = u64::from(BASE);
+                    expected[16] = control.regs[16];
+                }
+                if !pair {
+                    expected[18] = control.regs[18];
+                }
+                let off = CODE + 4 * (i as u32 + u32::from(committed));
+                let r = restore(Some(&page), off, &control, &mut physical);
+                assert_eq!(physical, expected);
+                assert_eq!(r.pc, PC + 4 * u64::from(committed));
+                assert_eq!(r.remaining, 64 - u8::from(committed));
+                assert_eq!(r.credits, if pair { 71 } else { regs[18] as u32 });
+            }
+        }
+    }
+}
+
+#[test]
 fn invalid_offsets_and_truncated_pages_do_not_change_registers() {
     let mut page = [0; PAGE];
     let (b, l) = compiled(&[0x1400_0000], true);
