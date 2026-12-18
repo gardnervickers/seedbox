@@ -16,7 +16,7 @@
 #include <asm/ptrace.h>
 
 /* The task state is opaque, zero-initialized and owned exclusively by
- * this thread. Linux lends Rust only private copies of writable EL0 data. */
+ * this thread. Only the final masked return borrows the pinned control page. */
 struct sb_runtime;
 
 struct sb_region {
@@ -105,6 +105,9 @@ extern void sb_interrupt(struct sb_runtime *, struct sb_guest *, struct user_pt_
 extern void sb_resume(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *);
 extern bool sb_syscall(struct sb_runtime *, const struct sb_guest *, struct user_pt_regs *);
 extern void sb_transfer(struct sb_runtime *, struct sb_guest *);
+extern void sb_probe_enter(struct sb_probe *, struct user_pt_regs *);
+extern void sb_probe_recover(struct sb_probe *, struct user_pt_regs *);
+extern bool sb_probe_syscall(struct sb_probe *, struct user_pt_regs *);
 extern struct sb_outcome sb_break(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *, u32);
 
 struct sb_dynamic {
@@ -446,27 +449,37 @@ void sb_dynamic_fault(unsigned long address)
 		sb_fault(owner.dynamic->state, address);
 }
 
-void sb_dynamic_recover(struct pt_regs *regs)
+void sb_boundary_recover(struct pt_regs *regs)
 {
 	struct sb_dynamic *d = owner.dynamic;
 
-	sb_interrupt(d->state, &d->io, &regs->user_regs);
+	if (d)
+		sb_interrupt(d->state, &d->io, &regs->user_regs);
+	else
+		sb_probe_recover(&owner.probe, &regs->user_regs);
 }
 
-void sb_dynamic_return(struct pt_regs *regs)
+void sb_boundary_return(struct pt_regs *regs)
 {
 	struct sb_dynamic *d = owner.dynamic;
 
 	/* IRQs stay masked until the final redirect. */
-	sb_resume(d->state, &d->io, &regs->user_regs);
+	if (d)
+		sb_resume(d->state, &d->io, &regs->user_regs);
+	else
+		sb_probe_enter(&owner.probe, &regs->user_regs);
 }
 
-void sb_dynamic_syscall(struct pt_regs *regs)
+void sb_boundary_syscall(struct pt_regs *regs)
 {
 	struct sb_dynamic *d = owner.dynamic;
 
-	if (!sb_syscall(d->state, &d->io, &regs->user_regs))
-		failed(regs->pc, "invalid syscall gate", 0);
+	if (d) {
+		if (!sb_syscall(d->state, &d->io, &regs->user_regs))
+			failed(regs->pc, "invalid syscall gate", 0);
+	} else if (!sb_probe_syscall(&owner.probe, &regs->user_regs)) {
+		do_exit(125 << 8);
+	}
 }
 
 bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)

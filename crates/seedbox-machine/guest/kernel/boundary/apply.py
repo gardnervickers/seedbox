@@ -86,8 +86,9 @@ edit(signal, "\tif (restore_sigframe(regs, frame, &ua_state))",
 edit(signal, "\t\thandle_signal(&ksig, regs);",
      "\t\tsb_dynamic_transfer();\n\t\thandle_signal(&ksig, regs);")
 
-# SVC and private BRK processing may fault or schedule. The final two
-# hooks run with IRQs masked and touch only this task and its register frame.
+# SVC and private BRK processing may fault or schedule. Restore the
+# application frame before pending work. Otherwise the masked final
+# return can do recovery and dispatch together.
 entry = "arch/arm64/kernel/entry-common.c"
 # Only EL0 instruction and data aborts have a relevant fault address.
 edit(entry, "\tdo_mem_abort(far, esr, regs);\n\texit_to_user_mode(regs);",
@@ -97,13 +98,14 @@ edit(entry, "\tdo_el0_svc(regs);", "\tsb_boundary_syscall(regs);\n\tdo_el0_svc(r
 edit(entry, "\tdo_el0_brk64(esr, regs);",
      "\tif (!sb_boundary_break(regs, esr)) {\n"
      "\t\tsb_boundary_recover(regs);\n\t\tdo_el0_brk64(esr, regs);\n\t}")
-edit(entry, "\tflags = read_thread_flags();\n\tif (unlikely(flags & _TIF_WORK_MASK))",
+edit(entry, "\tflags = read_thread_flags();\n\tif (unlikely(flags & _TIF_WORK_MASK))\n"
+     "\t\tdo_notify_resume(regs, flags);",
      "\tif (unlikely(current->thread.boundary.active && !current->thread.boundary.dynamic)) {\n"
      "\t\tlocal_irq_enable();\n\t\tsb_dynamic_prepare();\n\t\tlocal_irq_disable();\n\t}\n"
-     "\tsb_boundary_recover(regs);\n\tflags = read_thread_flags();\n"
-     "\tif (unlikely(flags & _TIF_WORK_MASK))")
-edit(entry, "\t\tdo_notify_resume(regs, flags);",
-     "\t\tdo_notify_resume(regs, flags);\n\tsb_boundary_return(regs);")
+     "\tflags = read_thread_flags();\n"
+     "\tif (unlikely(flags & _TIF_WORK_MASK)) {\n"
+     "\t\tsb_boundary_recover(regs);\n\t\tdo_notify_resume(regs, flags);\n"
+     "\t}\n\tsb_boundary_return(regs);")
 # Preserve the original PC in the synchronous fault record as well as ucontext.
 edit("arch/arm64/kernel/traps.c", "out_err:\n\tforce_signal_inject(SIGILL, ILL_ILLOPC, regs->pc, 0);",
      "out_err:\n\tsb_boundary_recover(regs);\n"

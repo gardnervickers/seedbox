@@ -57,9 +57,6 @@ void sb_dynamic_release(void);
 void sb_dynamic_prepare(void);
 void sb_dynamic_transfer(void);
 void sb_dynamic_fault(unsigned long address);
-void sb_dynamic_recover(struct pt_regs *regs);
-void sb_dynamic_return(struct pt_regs *regs);
-void sb_dynamic_syscall(struct pt_regs *regs);
 bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr);
 #endif
 #endif

@@ -21,9 +21,6 @@ extern u32 sb_probe_rows(u64, u64);
 extern bool sb_probe_install(struct sb_probe *, const struct sb_map *);
 extern u32 sb_probe_span(u64);
 extern void sb_probe_start(struct sb_probe *, u64);
-extern void sb_probe_enter(struct sb_probe *, struct user_pt_regs *);
-extern void sb_probe_recover(struct sb_probe *, struct user_pt_regs *);
-extern bool sb_probe_syscall(struct sb_probe *, struct user_pt_regs *);
 extern enum sb_gate sb_probe_break(struct sb_probe *, struct user_pt_regs *, u32);
 
 long sb_boundary_arm(unsigned long rows, unsigned long count, unsigned long reserved)
@@ -83,34 +80,6 @@ void sb_boundary_fork(struct task_struct *child)
 		b->runtime = get_file(current->thread.boundary.runtime);
 	else if (b->probe.base)
 		sb_probe_start(&b->probe, b->probe.base);
-}
-
-void sb_boundary_recover(struct pt_regs *regs)
-{
-	struct sb_boundary *b = &current->thread.boundary;
-
-	if (b->dynamic)
-		return sb_dynamic_recover(regs);
-	sb_probe_recover(&b->probe, &regs->user_regs);
-}
-
-void sb_boundary_return(struct pt_regs *regs)
-{
-	struct sb_boundary *b = &current->thread.boundary;
-
-	if (b->dynamic)
-		return sb_dynamic_return(regs);
-	sb_probe_enter(&b->probe, &regs->user_regs);
-}
-
-void sb_boundary_syscall(struct pt_regs *regs)
-{
-	struct sb_boundary *b = &current->thread.boundary;
-
-	if (b->dynamic)
-		return sb_dynamic_syscall(regs);
-	if (!sb_probe_syscall(&b->probe, &regs->user_regs))
-		do_exit(125 << 8);
 }
 
 bool sb_boundary_break(struct pt_regs *regs, unsigned long esr)

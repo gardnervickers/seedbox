@@ -595,6 +595,40 @@ fn final_return_writes_only_the_dispatch_fields_and_ignores_user_credit() {
 }
 
 #[test]
+fn final_recovery_preserves_a_frame_already_edited_by_linux() {
+    for work in [false, true] {
+        for credit in [1, PERIOD] {
+            let (mut rt, mut h) = system(1);
+            let mut logical = frame(PC);
+            let mut regs = logical;
+            h.resume(&mut rt, &mut regs, entry(1));
+            regs.regs[18] = credit.into();
+            if work {
+                rt.interrupt(&mut h, &mut regs);
+                assert_eq!(regs, logical);
+                rt.transfer(&mut h);
+                logical = Frame {
+                    pc: PC + 4,
+                    sp: logical.sp - 16,
+                    regs: core::array::from_fn(|i| u64::MAX - i as u64),
+                    pstate: 0xa000_0000,
+                };
+                regs = logical;
+            }
+            // The masked return also runs on the path with no pending work.
+            rt.interrupt(&mut h, &mut regs);
+            assert_eq!(regs, logical);
+            let c = h.resume(&mut rt, &mut regs, entry(1));
+            assert_eq!((regs.pc, c.pc, c.remaining), (IMAGE + ENTER, logical.pc, 0));
+            assert_eq!(regs.regs[18], u64::from(credit));
+            rt.interrupt(&mut h, &mut regs);
+            assert_eq!(regs, logical);
+            assert!(h.charges.is_empty());
+        }
+    }
+}
+
+#[test]
 fn syscall_preserves_partial_credit_through_restart_and_redirection() {
     for (pc, transfer, left) in [(PC + 4, false, 0), (PC, false, 1), (PC, true, 0)] {
         let (mut rt, mut h) = system(1);

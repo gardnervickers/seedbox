@@ -187,6 +187,9 @@ pub extern "C" fn sb_interrupt(state: &mut Runtime, guest: &mut LinuxGuest, fram
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_resume(state: &mut Runtime, guest: &mut LinuxGuest, frame: &mut Frame) {
+    // Pending work may already have restored the application frame.
+    // Recovery is a no-op in that state, including after a syscall.
+    state.interrupt(guest, frame);
     let info = guest.observe();
     // SAFETY: IRQs are masked on the sole guest CPU through final return.
     // No EL0 task can access this pinned, initialized page during the loan.
@@ -240,6 +243,7 @@ pub extern "C" fn sb_probe_start(p: &mut Probe, base: u64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_probe_enter(p: &mut Probe, frame: &mut Frame) {
+    p.recover(frame);
     p.enter(frame);
 }
 
