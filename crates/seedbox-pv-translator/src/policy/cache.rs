@@ -633,6 +633,7 @@ pub struct Mapping {
     pub writer: u8,
     pub writable_alias: u8,
     pub private_copy: u8,
+    pub fetched: u8,
 }
 
 /// Executable mappings are checked by generation and source bytes.
@@ -652,7 +653,9 @@ impl Mapping {
         Invalidation {
             revoke_text: self.vdso != 0
                 || (area.start < self.end_code && area.end > self.start_code),
-            revoke_library: self.executable != 0 && self.boot_file != 0,
+            // The loader can replace parts of a file mapping before any
+            // code was fetched from it. There are no links to retire yet.
+            revoke_library: self.executable != 0 && self.boot_file != 0 && self.fetched != 0,
             // Forced writes leave the mapping intact. Mutable code still
             // has to match the source bytes.
             advance_generation: mapping_change && self.executable != 0,

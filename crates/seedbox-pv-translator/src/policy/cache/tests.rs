@@ -914,6 +914,7 @@ fn fetch_checks_execution_before_reading_and_never_crosses_a_page() {
 fn library() -> Mapping {
     Mapping {
         boot_file: 1,
+        fetched: 1,
         exec_file: 0,
         denied_writes: 0,
         start_code: 0,
@@ -931,6 +932,7 @@ fn boot_text_requires_a_clean_private_mapping_and_no_writer() {
         (m, 64, 1),
         (m, 63, 0),
         (Mapping { boot_file: 0, ..m }, 64, 0),
+        (Mapping { fetched: 0, ..m }, 64, 1),
         (Mapping { exec_file: 1, ..m }, 64, 0),
         (Mapping { writer: 1, ..m }, 64, 0),
         (
@@ -966,6 +968,7 @@ fn boot_text_requires_a_clean_private_mapping_and_no_writer() {
         assert_eq!(affected.advance_generation, change);
         for other in [
             Mapping { boot_file: 0, ..m },
+            Mapping { fetched: 0, ..m },
             Mapping { executable: 0, ..m },
         ] {
             assert!(!other.invalidate(PC..PC + 4096, change).revoke_library);

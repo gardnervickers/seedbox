@@ -27,7 +27,7 @@ struct sb_mapping {
 	u64 generation, start_code, end_code;
 	u8 present, executable, readable, writable, shared, special;
 	u8 revoked, vdso, exec_file, denied_writes, hsm;
-	u8 boot_file, writer, writable_alias, private_copy;
+	u8 boot_file, writer, writable_alias, private_copy, fetched;
 };
 
 struct sb_invalidation {
@@ -322,6 +322,7 @@ static struct sb_mapping text_info(const struct vm_area_struct *vma)
 		.executable = !!(vma->vm_flags & VM_EXEC),
 		.vdso = sb_vdso_text(vma),
 		.boot_file = vma->vm_file && READ_ONCE(file_inode(vma->vm_file)->sb_boot_file),
+		.fetched = vma->vm_file && READ_ONCE(vma->vm_file->sb_fetched),
 	};
 }
 
@@ -366,6 +367,9 @@ struct sb_mapping sb_linux_mapping(u64 pc)
 	if (file) {
 		int writers = atomic_read(&file_inode(file)->i_writecount);
 
+		/* Publish under mmap_lock before even the first code read. */
+		if (m.boot_file && !m.fetched)
+			WRITE_ONCE(file->sb_fetched, true);
 		m.exec_file = file == rcu_access_pointer(mm->exe_file);
 		m.denied_writes = writers < 0;
 		m.writer = writers > 0;

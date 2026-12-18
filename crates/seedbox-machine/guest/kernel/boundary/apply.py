@@ -56,6 +56,12 @@ edit("include/linux/fs.h", "\t/* 32-bit hole */\n\tstruct rw_semaphore\ti_rwsem;
      "\tbool\t\t\tsb_boot_file;\n\tstruct rw_semaphore\ti_rwsem;")
 edit("fs/inode.c", "\tinode->i_state = 0;",
      "\tinode->i_state = 0;\n\tinode->sb_boot_file = false;")
+# A mapped file stays alive through VMA splits. Linux can only merge
+# file-backed mappings with identical file pointers.
+edit("include/linux/fs.h", "\t/* --- cacheline 3 boundary (192 bytes) --- */",
+     "\t/* --- cacheline 3 boundary (192 bytes) --- */\n\tbool\t\t\t\tsb_fetched;")
+edit("fs/file_table.c", "\tf->f_mode = OPEN_FMODE(flags);",
+     "\tf->f_mode = OPEN_FMODE(flags);\n\tf->sb_fetched = false;")
 edit("init/initramfs.c", "#include <linux/file.h>",
      "#include <linux/file.h>\n#include <linux/ramfs.h>")
 edit("init/initramfs.c", "\t\tfput(wfile);",
