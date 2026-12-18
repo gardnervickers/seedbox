@@ -80,7 +80,7 @@ impl Host {
     fn resume(&mut self, rt: &mut Runtime, regs: &mut Frame, e: Return) -> Control {
         self.now = e;
         let mut control = self.control;
-        rt.resume(self, regs, &mut control, e);
+        rt.resume_logical(self, regs, &mut control, e);
         self.control = control;
         self.control
     }
@@ -660,6 +660,93 @@ fn syscall_preserves_partial_credit_through_restart_and_redirection() {
 }
 
 #[test]
+fn masked_return_recovers_a_compiler_fault_before_reusing_the_credit() {
+    let (mut rt, mut h) = system(1);
+    let mut regs = frame(PC);
+    let mut control = h.control;
+    assert_eq!(
+        fetch(&mut rt, &mut h, PC, &[RET], text(1)).1,
+        Fetch::Compile
+    );
+    rt.resume(&mut h, &mut regs, &mut control, entry(1));
+    assert_eq!(regs.pc, BASE + u64::from(COMPILER));
+    rt.memory_fault(regs.sp - 16);
+    regs.regs.fill(u64::MAX);
+    control.epoch = 9;
+    rt.resume(
+        &mut h,
+        &mut regs,
+        &mut control,
+        Return {
+            epoch: 9,
+            ..entry(1)
+        },
+    );
+    assert_eq!(
+        (regs.pc, control.epoch, control.remaining),
+        (IMAGE + RESUME, 10, 64)
+    );
+    h.control = control;
+    rt.interrupt(&mut h, &mut regs);
+    assert_eq!(regs, frame(PC));
+    assert!(h.charges.is_empty());
+}
+
+#[test]
+fn masked_return_matches_separate_interrupt_and_resume() {
+    for (syscall, restart, transfer) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        for revoked in [false, true] {
+            let run = |combined| {
+                let (mut rt, mut h) = system(8);
+                compile(&mut rt, &mut h, PC, &[RET], text(1));
+                let mut regs = frame(PC);
+                h.resume(&mut rt, &mut regs, entry(1));
+                regs.regs[18] = 3;
+                if syscall {
+                    regs.pc = IMAGE + SYSCALL + 4;
+                    regs.regs[17] = PC + 4;
+                    assert!(rt.syscall(&mut regs, &h.control));
+                    if restart {
+                        regs.pc = PC;
+                    }
+                }
+                if transfer {
+                    rt.interrupt(&mut h, &mut regs);
+                    rt.transfer(&mut h);
+                }
+                if syscall || transfer {
+                    regs.regs[16..19].copy_from_slice(&[111, 222, 333]);
+                    regs.pstate = 0xd000_0000;
+                }
+                let info = Return {
+                    switches: 7,
+                    generation: 4,
+                    epoch: 9,
+                    revoked,
+                };
+                h.control.epoch = 9;
+                let c = if combined {
+                    let mut c = h.control;
+                    rt.resume(&mut h, &mut regs, &mut c, info);
+                    c
+                } else {
+                    rt.interrupt(&mut h, &mut regs);
+                    h.resume(&mut rt, &mut regs, info)
+                };
+                (regs, c, rt.task, rt.cache.stats.resets, h.charges)
+            };
+            assert_eq!(run(true), run(false));
+        }
+    }
+}
+
+#[test]
 fn syscall_return_rechecks_text_and_cannot_carry_a_reservation() {
     for revoked in [false, true] {
         for switches in [0, 3] {
@@ -1077,4 +1164,79 @@ fn missing_storage_fails_before_publication() {
     assert_eq!(rt.task.ready, 0);
     assert!(h.events.is_empty());
     assert_eq!(read32(&mut h, bucket(PC)), Some(0));
+}
+
+#[test]
+fn a_link_through_linux_pays_the_last_credit_before_executing_the_successor() {
+    let (mut rt, mut h) = system(8);
+    assert!(rt.cache.continuation(PC).is_none());
+    let (off, b) = compile(&mut rt, &mut h, PC, &[RET], text(1));
+    let mut regs = frame(PC - 4);
+    h.resume(&mut rt, &mut regs, entry(1));
+    regs.pc = IMAGE + SYSCALL + 4;
+    regs.regs[17] = PC;
+    regs.regs[18] = 1;
+    assert!(rt.syscall(&mut regs, &h.control));
+    let logical = regs;
+    let mut c = h.control;
+    rt.resume(&mut h, &mut regs, &mut c, entry(1));
+    assert_eq!(regs.pc, BASE + u64::from(off + CODE + 16));
+    assert_eq!(regs.regs[18], 1);
+    let cbz = b.code[5];
+    assert_eq!(cbz & 0xff00_001f, 0x3400_0012);
+    regs.regs[18] -= 1;
+    regs.pc += 4 + 4 * u64::from((cbz >> 5) & 0x7ffff);
+    h.control = c;
+    assert_eq!(rt.breakpoint(&mut h, &mut regs, 0x524), Outcome::default());
+    assert_eq!(regs, logical);
+    assert_eq!(h.charges, [logical]);
+    assert_eq!(rt.task.remaining, 64);
+}
+
+#[test]
+fn only_an_immutable_syscall_successor_can_link_to_a_fresh_debit() {
+    for (fixed, revoke, restart, other) in [
+        (true, false, false, false),
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (true, false, false, true),
+    ] {
+        let (mut rt, mut h) = system(8);
+        assert_eq!(rt.cache.continuation(PC), None);
+        let mut m = text(1);
+        m.writable = u8::from(!fixed);
+        let (off, b) = compile(&mut rt, &mut h, PC, &[RET], m);
+        assert_eq!(b.fixed != 0, fixed);
+        let mut regs = frame(PC);
+        h.resume(&mut rt, &mut regs, entry(1));
+        regs.pc = IMAGE + SYSCALL + 4;
+        let next = PC + if other { 8 } else { 0 };
+        regs.regs[17] = next;
+        regs.regs[18] = 3;
+        assert!(rt.syscall(&mut regs, &h.control));
+        if restart {
+            regs.pc -= 4;
+        }
+        let logical = regs;
+        let info = Return {
+            revoked: revoke,
+            ..entry(2)
+        };
+        let mut c = h.control;
+        rt.resume(&mut h, &mut regs, &mut c, info);
+        h.control = c;
+        if fixed && !revoke && !restart && !other {
+            assert_eq!(regs.pc, BASE + u64::from(off + CODE + 16));
+            assert_eq!(regs.regs[17], logical.regs[17]);
+            rt.interrupt(&mut h, &mut regs);
+            assert_eq!(regs, logical);
+            assert_eq!(rt.task.remaining, 0);
+            rt.cache.reset(&mut h);
+            assert_eq!(rt.cache.continuation(PC), None);
+        } else {
+            assert_eq!(regs.pc, IMAGE + if restart { RESUME } else { ENTER });
+            assert_eq!(regs.regs[17], logical.pc);
+        }
+    }
 }

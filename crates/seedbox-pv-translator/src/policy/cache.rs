@@ -271,6 +271,8 @@ pub struct Cache {
     used: u32,
     cursor: u32,
     row_bytes: u32,
+    continuation: u32,
+    successor: u64,
     pub stats: Stats,
     pending: [Pending; PENDING],
 }
@@ -284,6 +286,8 @@ impl Default for Cache {
             used: 0,
             cursor: 0,
             row_bytes: 0,
+            continuation: 0,
+            successor: 0,
             stats: Stats::default(),
             pending: [Pending::default(); PENDING],
         }
@@ -319,6 +323,7 @@ impl Cache {
         self.used = 0;
         self.cursor = ARENA;
         self.row_bytes = 0;
+        self.continuation = 0;
         self.pending.fill(Pending::default());
         self.stats.resets += 1;
     }
@@ -327,7 +332,17 @@ impl Cache {
         &mut self.pending[(pc as usize >> 2) % PENDING]
     }
 
-    fn install(&self, pages: &mut impl Pages, pc: u64, off: u32, layout: Layout) -> Option<()> {
+    // Remember one edge through Linux. It may only target immutable text
+    // for a full allowance, and the destination still performs its debit.
+    pub(super) fn continuation(&mut self, pc: u64) -> Option<u32> {
+        if self.successor != pc {
+            self.successor = pc;
+            self.continuation = 0;
+        }
+        (self.continuation != 0).then_some(self.continuation)
+    }
+
+    fn install(&mut self, pages: &mut impl Pages, pc: u64, off: u32, layout: Layout) -> Option<()> {
         if layout.entry != 0 {
             let target = TARGETS + 16 * ((pc as u32 >> 2) & (BUCKETS - 1));
             let entry = self.base + u64::from(off) + 4 * u64::from(layout.entry);
@@ -335,6 +350,10 @@ impl Cache {
             write64(pages, target + 8, entry)?;
         }
         pages.release(Location::new(bucket(pc), pages.length())?, off)?;
+        if pc == self.successor && layout.entry != 0 && layout.flags & super::FIXED != 0 {
+            // Skip the two restores. Linux still has live X14, X15, X17.
+            self.continuation = off + 4 * (u32::from(layout.entry) + 2);
+        }
         Some(())
     }
 

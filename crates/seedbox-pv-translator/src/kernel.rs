@@ -186,14 +186,16 @@ pub extern "C" fn sb_interrupt(state: &mut Runtime, guest: &mut LinuxGuest, fram
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_resume(state: &mut Runtime, guest: &mut LinuxGuest, frame: &mut Frame) {
-    // Pending work may already have restored the application frame.
-    // Recovery is a no-op in that state, including after a syscall.
-    state.interrupt(guest, frame);
-    let info = guest.observe();
+pub extern "C" fn sb_resume(
+    state: &mut Runtime,
+    guest: &mut LinuxGuest,
+    frame: &mut Frame,
+    info: Return,
+) {
     // SAFETY: IRQs are masked on the sole guest CPU through final return.
     // No EL0 task can access this pinned, initialized page during the loan.
-    // Index clearing touches only disjoint cache pages and cannot schedule.
+    // Recovery and index clearing touch only disjoint cache pages and
+    // cannot schedule.
     let control = unsafe { &mut *guest.control };
     state.resume(guest, frame, control, info);
 }

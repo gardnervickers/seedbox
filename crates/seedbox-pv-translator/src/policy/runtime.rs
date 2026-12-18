@@ -106,14 +106,14 @@ const _: () = {
     assert!(core::mem::size_of::<Outcome>() == 16);
 };
 
-// The dispatcher borrows X16–X18. Pass their values as scalars across a
-// call boundary so LLVM cannot fold the transfer into a SIMD copy. Linux
-// still owns the interrupted task's vector registers at this point.
-#[inline(never)]
-fn write_borrowed(regs: &mut Registers, x16: u64, x17: u64, x18: u64) {
-    regs[16] = x16;
-    regs[17] = x17;
-    regs[18] = x18;
+// Copy the anchor and credit separately from the dispatch target. The
+// compiler barrier prevents merging adjacent slots into a SIMD transfer
+// while the application's vectors are live. No hardware fence is needed.
+fn copy_borrowed(dst: &mut Registers, src: &Registers) {
+    dst[16] = src[16];
+    dst[18] = src[18];
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    dst[17] = src[17];
 }
 
 impl Runtime {
@@ -131,9 +131,48 @@ impl Runtime {
             .snapshot(pages, self.period, self.credits, resumes)
     }
 
-    /// Final masked return. Only the reservation epoch is an input from
-    /// the control page. The task retains the trusted credit and mode.
+    /// Final IRQ-masked return. A completed syscall has no pending fetch
+    /// or reservation. If Linux did not restart it or revoke the mapping,
+    /// its fixed successor can use the normal linked entry with X17 live.
     pub fn resume(
+        &mut self,
+        pages: &mut impl Pinned,
+        frame: &mut Frame,
+        control: &mut Control,
+        info: Return,
+    ) {
+        let restart = self.task.restart;
+        if restart != 0 && restart != frame.pc && !info.revoked {
+            if let Some(debit) = self.cache.continuation(frame.pc) {
+                self.task.restart = 0;
+                self.task.switches = info.switches;
+                control.epoch = 0;
+                control.generation = info.generation;
+                control.regs[16] = frame.regs[16];
+                control.regs[18] = frame.regs[18];
+                self.enter(frame, debit);
+                return;
+            }
+        }
+        self.recover_and_resume(pages, frame, control, info);
+    }
+
+    #[inline(never)]
+    fn recover_and_resume(
+        &mut self,
+        pages: &mut impl Pinned,
+        frame: &mut Frame,
+        control: &mut Control,
+        info: Return,
+    ) {
+        if self.interrupted(frame) && self.recover(pages, frame, control).clear_epoch != 0 {
+            control.epoch = 0;
+        }
+        self.resume_logical(pages, frame, control, info);
+    }
+
+    // The input frame now belongs to the application.
+    pub(super) fn resume_logical(
         &mut self,
         pages: &mut impl Pinned,
         frame: &mut Frame,
@@ -161,21 +200,22 @@ impl Runtime {
             frame.regs[1] = base + u64::from(self.cache.destination() + super::CODE);
             frame.regs[2] = base + RUNTIME;
             frame.sp = base + RUNTIME;
+            frame.pc = base + u64::from(COMPILER);
         } else {
             control.pc = frame.pc;
             control.remaining = self.task.remaining;
-            write_borrowed(
-                &mut control.regs,
-                frame.regs[16],
-                frame.regs[17],
-                frame.regs[18],
-            );
-            frame.regs[16] = base;
+            copy_borrowed(&mut control.regs, &frame.regs);
             frame.regs[17] = frame.pc;
-            frame.regs[18] = self.credits.into();
-            self.mode = DISPATCH;
+            self.enter(frame, entry.offset);
         }
-        frame.pc = base + u64::from(entry.offset);
+    }
+
+    fn enter(&mut self, frame: &mut Frame, offset: u32) {
+        let base = self.cache.base;
+        frame.regs[16] = base;
+        frame.regs[18] = self.credits.into();
+        self.mode = DISPATCH;
+        frame.pc = base + u64::from(offset);
     }
 
     // Don't copy control data at ordinary syscall exits or after the
@@ -228,12 +268,7 @@ impl Runtime {
         }
         self.credits = credits;
         frame.pc = frame.regs[17];
-        write_borrowed(
-            &mut frame.regs,
-            control.regs[16],
-            control.regs[17],
-            control.regs[18],
-        );
+        copy_borrowed(&mut frame.regs, &control.regs);
         self.mode = LOGICAL;
         self.task.remaining = 0;
         self.task.restart = frame.pc.wrapping_sub(4);

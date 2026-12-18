@@ -102,7 +102,8 @@ extern void sb_init(struct sb_runtime *, u64, struct sb_config, u64, struct sb_g
 extern const struct sb_stats *sb_snapshot(struct sb_runtime *, const struct sb_guest *, u32);
 extern void sb_fault(struct sb_runtime *, u64);
 extern void sb_interrupt(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *);
-extern void sb_resume(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *);
+extern void sb_resume(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *,
+		      struct sb_observation);
 extern bool sb_syscall(struct sb_runtime *, const struct sb_guest *, struct user_pt_regs *);
 extern void sb_transfer(struct sb_runtime *, struct sb_guest *);
 extern void sb_probe_enter(struct sb_probe *, struct user_pt_regs *);
@@ -465,7 +466,7 @@ void sb_boundary_return(struct pt_regs *regs)
 
 	/* IRQs stay masked until the final redirect. */
 	if (d)
-		sb_resume(d->state, &d->io, &regs->user_regs);
+		sb_resume(d->state, &d->io, &regs->user_regs, sb_linux_observe());
 	else
 		sb_probe_enter(&owner.probe, &regs->user_regs);
 }
