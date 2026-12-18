@@ -27,7 +27,7 @@ fn at(b: &Block, layout: Layout, i: usize, credit: u32, status: u64) -> Recovery
 fn every_valid_layout_fits_the_reserved_slot_and_needs_only_the_aligned_span() {
     for emitted in 1..=EMITTED as u32 {
         for literals in 0..=16 {
-            for guard in [0, 4, 12, 36, 44, 66, 120, 255] {
+            for guard in [0, 3, 4, 12, 36, 44, 66, 120, 255] {
                 let b = Build {
                     count: 64,
                     allowance: 64,
@@ -258,11 +258,36 @@ fn store_success_is_never_reissued_and_failed_status_is_not_success() {
 }
 
 #[test]
+fn shared_guard_preserves_the_unpaid_pc_and_debits_once_before_comparing() {
+    let mut input = [0xd503_201f; WORDS];
+    input[WORDS - 1] = 0x1400_0000;
+    let (block, l) = compiled(&input, false);
+    assert_eq!(l.guard, 3);
+    for i in 0..3 {
+        let r = at(&block, l, usize::from(l.emitted) + i, 2, 0);
+        assert_eq!((r.pc, r.remaining), (PC, 0));
+        assert_eq!(r.restore & (3 << 14), if i == 0 { 0 } else { 3 << 14 });
+    }
+    let pair = (3 << 14) | (7 << 16);
+    for ip in (0x1dc..0x200).step_by(4) {
+        let r = dispatch(ip, PC, TO, 7);
+        assert_eq!((r.pc, r.restore), (PC, pair));
+        assert_eq!(r.remaining, if ip < 0x1f8 { 0 } else { 64 });
+    }
+    for ip in (0x28..0x3c).step_by(4) {
+        let r = dispatch(ip, TO, PC, 7);
+        assert_eq!((r.pc, r.remaining), (PC, 64));
+        assert_eq!(r.restore, (0x3f << 9) | (7 << 16));
+    }
+}
+
+#[test]
 fn dispatcher_covers_every_spill_and_the_fast_clock_successor() {
-    for ip in (0..=0x1d8).step_by(4) {
+    for ip in (0..=0x1fc).step_by(4) {
         let r = dispatch(ip, TO, PC, 7);
         if ip >= ENTER || ip == SYSCALL + 4 {
-            assert_eq!((r.pc, r.remaining), (TO, 0));
+            let left = if ip >= 0x1f8 { 64 } else { 0 };
+            assert_eq!((r.pc, r.remaining), (TO, left));
             assert_eq!(r.restore & (3 << 14) != 0, ip > ENTER);
         } else if ip == SYSCALL || ip == 0x154 {
             assert_eq!((r.pc, r.remaining), (TO - 4, 1));

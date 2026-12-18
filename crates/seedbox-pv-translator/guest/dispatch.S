@@ -23,6 +23,15 @@ _start:
     str w9, [x16, #SB_REMAINING]
     b lookup
 
+/* The linked path paid before reaching this range. Use the usual
+ * post-debit recovery rule until SB_REMAINING is published. */
+linked:
+    mov w9, #SB_WORDS
+    str w9, [x16, #SB_REMAINING]
+    mov x9, x14
+    ldr x11, [x9, #8]
+    b generation
+
 .org SB_RESUME
 resume:
     save
@@ -51,6 +60,7 @@ probe:
     cbnz w12, collision
     ldrb w10, [x9, #SB_FLAGS]
     tbnz w10, #1, hit
+generation:
     ldr x12, [x16, #SB_GENERATION]
     eor x11, x11, x12
     cbnz x11, miss
@@ -146,6 +156,24 @@ slow:
 fallback:
     ldp x14, x15, [x16, #112]
     b _start
+
+/* The short entry supplies the exact header in X14. On exhaustion
+ * restore the pair and take the ordinary payment path. Until the jump
+ * only the pair and credit change, so X17 still names the target. */
+.org 0x1dc
+verify:
+    sub w15, w18, #1
+    cbz w15, fallback
+    stp x9, x10, [x16, #72]
+    stp x11, x12, [x16, #88]
+    str x13, [x16, #104]
+    str x17, [x16, #SB_PC]
+    mov w18, w15
+.if (. - verify) != (0x1f8 - 0x1dc)
+.error "linked debit point"
+.endif
+    ldr x15, [x16, #120]
+    b linked
 
 .org SB_COMPILE
     bl compile

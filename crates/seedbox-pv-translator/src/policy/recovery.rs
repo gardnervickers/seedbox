@@ -60,12 +60,13 @@ pub fn recover(
 ) -> Recovery {
     let emitted = u32::from(b.emitted);
     if local >= emitted {
-        // Only the successful restore and branch follow the guard's debit.
+        // Shared checks debit in dispatch. Only an inline guard's
+        // successful restore and branch follow a local debit.
         let end = emitted + u32::from(b.guard);
         return Recovery::fast(
             pc,
             local != emitted,
-            matches!(end.wrapping_sub(local), 3 | 4),
+            b.guard != SHARED_GUARD && matches!(end.wrapping_sub(local), 3 | 4),
         );
     }
     let n = step.word & !LIVE_CREDIT;
@@ -145,7 +146,8 @@ pub fn dispatch(ip: u64, target: u64, saved_pc: u64, remaining: u32) -> Recovery
     const PAY_GATE: u64 = 0x140;
     const SPECIAL_GATE: u64 = 0x154;
     if ip >= ENTER || ip == SYSCALL + 4 {
-        return Recovery::fast(target, ip > ENTER, false);
+        const VERIFIED_PAID: u64 = 0x1f8;
+        return Recovery::fast(target, ip > ENTER, ip >= VERIFIED_PAID);
     }
     let mut r = Recovery::fast(target, false, false);
     if ip == SYSCALL || ip == SPECIAL_GATE {

@@ -1,8 +1,9 @@
 //! Optional fast entry for readable source blocks. A direct edge
-//! can branch here for the lifetime of this arena. Any stale mapping, byte
-//! mismatch or exhausted credit returns to ordinary dispatch before debit.
+//! can branch here for the lifetime of this arena. Long blocks can use
+//! the dispatcher's comparison loop without repeating its hash lookup.
 //! No instruction changes NZCV. Linux needs just the entry and commit offsets.
 use super::{slot, Emitter, ANCHOR, TARGET, WORDS};
+use crate::policy::{SHARED_GUARD, VERIFY};
 
 const CODE: i32 = 32;
 const GENERATION: u8 = 33;
@@ -16,10 +17,26 @@ impl Emitter<'_> {
         let b = &mut self.block;
         let size = 12 + 4 * b.count.div_ceil(2);
         let end = b.emitted + size;
-        if b.generation == 0 || b.allowance != WORDS as u32 || end > self.pool as u32 {
+        if b.generation == 0 || b.allowance != WORDS as u32 {
             return;
         }
         let start = b.emitted as i32;
+        if end > self.pool as u32 {
+            // Direct links save the pair. Table hits have already saved it.
+            // Pass the packed header in X14 for the ordinary exact check.
+            let i = b.emitted as usize;
+            let gate = self.runtime.wrapping_add(VERIFY);
+            let delta = gate.wrapping_sub(self.address + 4 * (i as u64 + 2)) as i64;
+            if i + usize::from(SHARED_GUARD) <= self.pool
+                && (-(1 << 27)..(1 << 27)).contains(&delta)
+            {
+                b.code[i] = SAVE_PAIR | (14 << 15);
+                b.code[i + 1] = 0x1000_000e | imm19(-CODE / 4 - start - 1); // adr x14, header
+                b.code[i + 2] = branch((delta >> 2) as i32);
+                b.guard = SHARED_GUARD;
+            }
+            return;
+        }
         let original = (end.next_multiple_of(2) + 2 * u32::from(b.literals)) as i32;
         let fail = end as i32 - 2;
         let fallback = self

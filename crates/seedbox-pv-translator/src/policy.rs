@@ -18,6 +18,8 @@ pub const WORDS: usize = 64;
 pub const EMITTED: usize = 96;
 pub const ENTER: u64 = 0x160;
 pub const SLOW: u64 = 0x1a0;
+pub const VERIFY: u64 = 0x1dc;
+pub(crate) const SHARED_GUARD: u8 = 3;
 pub const RESUME: u64 = 0x40;
 pub const SYSCALL: u64 = 0x148;
 
@@ -142,7 +144,7 @@ pub fn layout(b: Build) -> Option<Layout> {
         || b.leaf > 1
         || (b.leaf != 0 && (b.fixed == 0 || b.literals != 0 || b.emitted < b.count + 11))
         || (b.fixed != 0 && (!full || b.guard != 0 || b.emitted < 8))
-        || (b.guard != 0 && (!full || b.guard < 4))
+        || (b.guard != 0 && (!full || b.guard < SHARED_GUARD))
         || b.results[0] > 31
         || b.results[1] > 31
         || usize::from(b.literals) > LITERALS

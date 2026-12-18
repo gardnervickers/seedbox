@@ -230,11 +230,6 @@ fn guards_check_exact_words_whenever_they_fit_before_the_literal_pool() {
         let first = b.emitted as usize;
         let needed = 12 + 4 * n.div_ceil(2);
         let pool = b.code.len() - 2 * b.literals as usize;
-        if first + needed > pool {
-            assert_eq!(b.guard, 0);
-            continue;
-        }
-        assert_eq!(b.guard as usize, needed, "{n} words");
         let end = first + b.guard as usize;
         let fail = end - 2;
         let target = |site: usize| {
@@ -246,6 +241,16 @@ fn guards_check_exact_words_whenever_they_fit_before_the_literal_pool() {
             dest
         };
         let at = |i: usize| CACHE + i as u64 * 4;
+        if first + needed > pool {
+            assert_eq!(b.guard, 3, "{n} words");
+            assert_eq!(b.code[first], SAVE_PAIR);
+            assert_eq!(b.code[first + 1] & 0x9f00_001f, 0x1000_000e);
+            assert_eq!(target(first + 1), CACHE - 32);
+            assert_eq!(b.code[first + 2] >> 26, 5);
+            assert_eq!(target(first + 2), RUNTIME + 0x1dc);
+            continue;
+        }
+        assert_eq!(b.guard as usize, needed, "{n} words");
         // The first check references the generation in the packed header.
         assert_eq!(target(first + 2), CACHE - 24);
         let source = end.next_multiple_of(2) + 2 * b.literals as usize;
