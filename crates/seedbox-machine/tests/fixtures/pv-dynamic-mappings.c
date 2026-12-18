@@ -166,6 +166,42 @@ static void change_vdso(void)
     check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+/* Warm every supported length at the end of a page. Change one word
+ * at a time through the writable alias. The next page is inaccessible. */
+static void page_tails(uint32_t *rw, uint32_t *rx)
+{
+    for (int n = 1; n <= SB_WORDS; n++) {
+        uint32_t *p = rw + PAGE / 4 - n;
+        uint32_t *entry = rx + PAGE / 4 - n;
+        int (*volatile function)(int) = (void *)entry;
+
+        for (int i = 0; i < n - 1; i++)
+            p[i] = 0x11000400; /* add w0,w0,#1 */
+        p[n - 1] = 0xd65f03c0; /* ret */
+        __builtin___clear_cache((char *)p, (char *)(p + n));
+        check(function(1) == n);
+        check(function(1) == n);
+        for (int i = 0; i < n - 1; i++) {
+            p[i] = 0x11000800; /* add w0,w0,#2 */
+            __builtin___clear_cache((char *)&p[i], (char *)&p[i + 1]);
+            check(function(1) == n + 1);
+            p[i] = 0x11000400;
+            __builtin___clear_cache((char *)&p[i], (char *)&p[i + 1]);
+            check(function(1) == n);
+        }
+        /* A stale trailing word would return instead of trapping. */
+        p[n - 1] = 0xd4200000; /* brk #0 */
+        __builtin___clear_cache((char *)&p[n - 1], (char *)(p + n));
+        address = (uintptr_t)&entry[n - 1];
+        expected = SIGTRAP;
+        code = TRAP_BRKPT;
+        observed = 0;
+        check(function(1) == 111);
+        check(observed == 1);
+        expected = 0;
+    }
+}
+
 static void replace_program_text(void)
 {
     uint64_t before[SB_STATS_BYTES / 8], after[SB_STATS_BYTES / 8];
@@ -206,8 +242,10 @@ int main(void)
     int fd = memfd_create("code", MFD_CLOEXEC);
     check(fd >= 0 && !ftruncate(fd, PAGE));
     uint32_t *rw = mmap(NULL, PAGE, RW, MAP_SHARED, fd, 0);
-    void *rx = mmap(NULL, PAGE, RX, MAP_SHARED, fd, 0);
+    void *rx = mmap(NULL, 2 * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(rw != MAP_FAILED && rx != MAP_FAILED);
+    check(mmap(rx, PAGE, RX, MAP_SHARED | MAP_FIXED, fd, 0) == rx);
+    page_tails(rw, rx);
     for (unsigned i = 1; i <= 256; i++) {
         write_code(rw, i);
         check(call(rx) == (int)i);
@@ -229,7 +267,7 @@ int main(void)
     expect_fault(rx, SIGSEGV, SEGV_ACCERR, 32);
     check(!ftruncate(fd, 0));
     expect_fault(rx, SIGBUS, BUS_ADRERR, 111);
-    check(!munmap(rw, PAGE) && !munmap(rx, PAGE) && !close(fd));
+    check(!munmap(rw, PAGE) && !munmap(rx, 2 * PAGE) && !close(fd));
 
     uint32_t *p = mmap(NULL, 2 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(p != MAP_FAILED);
