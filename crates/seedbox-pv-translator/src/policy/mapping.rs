@@ -10,7 +10,7 @@ use crate::launch::{Launch, INDEX, RUNTIME};
 const PAGE_BYTES: u32 = PAGE as u32;
 const STACK: u32 = 2 * PAGE_BYTES;
 const MAX_BLOCKS: u32 = 65536;
-const CACHE_BYTES: u32 = 8 << 20;
+const CACHE_BYTES: u32 = 16 << 20;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]

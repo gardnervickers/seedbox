@@ -7,7 +7,7 @@ fn configuration_rejects_unrepresentable_or_overlapping_inputs() {
         configure(u32::MAX.into(), 40960, 1).unwrap().length,
         ARENA + 4096
     );
-    assert_eq!(configure(1, 516, 65536).unwrap().length, ARENA + (8 << 20));
+    assert_eq!(configure(1, 516, 65536).unwrap().length, ARENA + (16 << 20));
     for (period, image, slots) in [
         (0, 516, 1),
         (1 << 32, 516, 1),
@@ -29,9 +29,18 @@ fn only_the_control_page_and_guarded_stack_are_writable() {
             (5, 2),
             (8191, 2048),
             (8192, 2048),
-            (8193, 2048),
-            (65536, 2048),
-            (0, 2048),
+            (8193, 2049),
+            (16383, 4096),
+            (16384, 4096),
+            (16385, 4096),
+            (32767, 4096),
+            (32768, 4096),
+            (32769, 4096),
+            (65532, 4096),
+            (65533, 4096),
+            (65535, 4096),
+            (65536, 4096),
+            (0, 4096),
         ] {
             let config = configure(97, size, capacity).unwrap();
             assert_eq!(config.period, 97);
