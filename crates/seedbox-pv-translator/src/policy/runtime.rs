@@ -30,8 +30,8 @@ pub struct Return {
     pub revoked: bool,
 }
 
-/// Available with IRQs masked. Writable EL0 storage crosses this
-/// interface by copy. No allocation, publication or scheduling.
+/// Operations available with IRQs masked. Recovery takes a snapshot.
+/// No allocation, publication or scheduling.
 pub trait Stopped: Pinned {
     fn observe(&self) -> Return;
     fn control(&self) -> Control;

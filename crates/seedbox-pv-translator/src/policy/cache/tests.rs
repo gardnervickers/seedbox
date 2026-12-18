@@ -626,6 +626,45 @@ fn syscall_preserves_partial_credit_through_restart_and_redirection() {
 }
 
 #[test]
+fn syscall_return_rechecks_text_and_cannot_carry_a_reservation() {
+    for revoked in [false, true] {
+        for switches in [0, 3] {
+            for restart in [false, true] {
+                let (mut rt, mut h) = system(8);
+                compile(&mut rt, &mut h, PC, &[RET], text(1));
+                let mut regs = frame(PC);
+                h.resume(&mut rt, &mut regs, entry(1));
+                regs.pc = IMAGE + SYSCALL + 4;
+                regs.regs[17] = PC + 4;
+                regs.regs[18] = 3;
+                assert!(rt.syscall(&mut regs, &h.control));
+                rt.interrupt(&mut h, &mut regs);
+                if restart {
+                    regs.pc -= 4;
+                }
+                h.control.epoch = 11;
+                let info = Return {
+                    switches,
+                    generation: 2,
+                    epoch: 11,
+                    revoked,
+                };
+                let c = h.resume(&mut rt, &mut regs, info);
+                assert_eq!(
+                    (c.epoch, c.remaining, c.generation),
+                    (0, u32::from(restart), 2)
+                );
+                assert_eq!(regs.pc, IMAGE + if restart { RESUME } else { ENTER });
+                assert_eq!(regs.regs[18], 3);
+                assert_eq!(rt.task.switches, switches);
+                assert_eq!(rt.task.restart, 0);
+                assert_eq!(rt.cache.stats.resets, u64::from(revoked));
+            }
+        }
+    }
+}
+
+#[test]
 fn mapping_changes_and_forced_writes_revoke_only_the_affected_proofs() {
     for (area, overlaps) in [
         (0x1000..0x2000, false),

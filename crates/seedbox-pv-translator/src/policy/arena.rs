@@ -17,7 +17,7 @@ pub struct Control {
     pub pc: u64,
     pub generation: u64,
     pub remaining: u32,
-    // The entire prefix is copied back to EL0. Keep every byte initialized.
+    // Cover the alignment gap explicitly so snapshots have no padding.
     pub reserved: u32,
     pub resumes: u64,
     pub ctr: u64,

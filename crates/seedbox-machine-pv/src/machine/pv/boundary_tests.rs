@@ -139,7 +139,10 @@ fn dynamic(app: &str, period: u32, capacity: u32) -> Vec<u8> {
 #[ignore = "requires the ARM64 dynamic test kernel, guest programs and signed PV worker"]
 fn arm64_dynamic_cache() {
     let result = replay(dynamic("app", 1, 8), 4096);
-    assert_eq!(result.output, "DYNAMIC HOT\nDYNAMIC PRIVATE\nDYNAMIC PASS");
+    assert_eq!(
+        result.output,
+        "DYNAMIC HOT\nDYNAMIC PRIVATE\nDYNAMIC SIMD\nDYNAMIC PASS"
+    );
 }
 
 #[test]

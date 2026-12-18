@@ -4,7 +4,7 @@
 set -euo pipefail
 objdump -d --no-show-raw-insn "$1" |
   sed -E 's/^[[:space:]]*[0-9a-f]+://; s/[[:space:]][0-9a-f]+ <[^>]*>//g' > instructions
-if grep -Ei '(^|[[:space:],])(v|q|s|d|h|b)[0-9]+([.,[:space:]]|$)|cnt(v|p)ct|rndr' instructions; then
+if grep -Ei '(^|[[:space:],{])([vqsdhbzp][0-9]+|fpcr|fpsr)([.,/}[:space:]]|$)|cnt(v|p)ct|rndr' instructions; then
   echo "unexpected vector, time or entropy access in $1" >&2
   exit 1
 fi

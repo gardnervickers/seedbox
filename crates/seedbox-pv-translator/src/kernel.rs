@@ -39,7 +39,8 @@ const _: () = {
 // SAFETY: dynamic.c provides these exact signatures for a stopped task.
 // The descriptor and Runtime are disjoint. Linux never accesses Runtime
 // through the context. Page loans are tied to the descriptor borrow and
-// cannot alias a writable EL0 mapping. Control and Block cross by copy.
+// cannot alias a writable EL0 mapping. Block crosses by copy. The control
+// page is separate and is only borrowed during the masked return below.
 // The address-based flush has an additional call-site invariant.
 unsafe extern "C" {
     safe fn sb_linux_pinned(io: &LinuxGuest, at: Location) -> Option<&Page>;

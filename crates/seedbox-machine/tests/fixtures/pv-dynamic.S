@@ -144,6 +144,55 @@ jumped:
     ldr x10, [x9, #24]
     cbz x10, failed
     write private_ok
+    // Cross a cold translation, a syscall and a warm return with all
+    // 64 halves distinct. Integer loads check every bit of each register.
+    mov x28, #0
+    sub sp, sp, #1024
+    mov x11, #0x0101010101010101
+    mov x12, x11
+    mov x13, #0
+1:
+    str x12, [sp, x13]
+    add x12, x12, x11
+    add x13, x13, #8
+    cmp x13, #512
+    b.ne 1b
+    mov x9, #(1 << 22)
+    msr fpcr, x9
+    mov x9, #(1 << 27)
+    msr fpsr, x9
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    ldr q\n, [sp, #(\n * 16)]
+    .endr
+    add sp, sp, #512
+    mov x19, #2
+1:
+    mov x8, #172                  // getpid
+    svc #0
+    subs x19, x19, #1
+    b.ne 1b
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str q\n, [sp, #(\n * 16)]
+    .endr
+    mrs x9, fpcr
+    eor x9, x9, #(1 << 22)
+    cbnz x9, failed
+    mrs x9, fpsr
+    eor x9, x9, #(1 << 27)
+    cbnz x9, failed
+    mov x11, #0x0101010101010101
+    mov x12, x11
+    mov x13, #0
+1:
+    ldr x9, [sp, x13]
+    cmp x9, x12
+    b.ne failed
+    add x12, x12, x11
+    add x13, x13, #8
+    cmp x13, #512
+    b.ne 1b
+    add sp, sp, #512
+    write vectors
     mov x0, #0
     b exit
 child:
@@ -192,6 +241,8 @@ hot: .ascii "DYNAMIC HOT\n"
 .equ hot_len, .-hot
 private_ok: .ascii "DYNAMIC PRIVATE\n"
 .equ private_ok_len, .-private_ok
+vectors: .ascii "DYNAMIC SIMD\n"
+.equ vectors_len, .-vectors
 .data
 diagnostic: .ascii "DYNAMIC CHECK "
 digit: .ascii "?\n"
