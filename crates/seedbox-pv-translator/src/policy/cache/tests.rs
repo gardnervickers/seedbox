@@ -266,7 +266,12 @@ fn cache_addresses_exclude_control_and_never_cross_a_page_on_sync() {
 
 #[test]
 fn publication_links_both_directions_and_releases_only_after_sync() {
-    let (mut rt, mut h) = system(32);
+    check_links(false);
+    check_links(true);
+}
+
+fn check_links(far: bool) {
+    let (mut rt, mut h) = system(if far { 0 } else { 32 });
     let target = PC + 64;
     let (first, b) = compile(&mut rt, &mut h, PC, &[0x1400_0010], text(1));
     let patch = first + CODE + 4 * u32::from(b.links[0].site - 2);
@@ -277,6 +282,10 @@ fn publication_links_both_directions_and_releases_only_after_sync() {
             Event::Release(bucket(PC), first)
         ]
     );
+    if far {
+        // Exercise both ends of the actual default range without filling it.
+        rt.cache.cursor = h.length - PAGE_BYTES;
+    }
     let (second, back) = compile(&mut rt, &mut h, target, &[0x17ff_fff0], text(1));
     assert_eq!(
         &h.events[2..],
@@ -942,6 +951,43 @@ fn capacity_reset_erases_pending_links_and_restarts_publication_at_the_first_slo
     assert_eq!(rt.cache.stats.resets, 2);
     h.resume(&mut rt, &mut regs, info);
     assert_eq!(rt.cache.stats.resets, 2);
+}
+
+#[test]
+fn a_full_arena_can_refresh_a_version_until_a_new_publication_needs_space() {
+    let (mut rt, mut h) = system(0);
+    let mutable = |generation| Mapping {
+        shared: 1,
+        ..text(generation)
+    };
+    let (first, _) = compile(&mut rt, &mut h, PC, &[RET], mutable(1));
+    // Skip to the last page. Only the first and final pages need backing.
+    rt.cache.cursor = h.length - PAGE_BYTES;
+    for i in 1..=PAGE_BYTES / CODE {
+        if rt.cache.destination() == ARENA {
+            break;
+        }
+        let (off, _) = compile(&mut rt, &mut h, PC + 4 * u64::from(i), &[RET], mutable(1));
+        assert!(off >= h.length - PAGE_BYTES);
+    }
+    assert_eq!(rt.cache.cursor, h.length);
+    assert!(rt.cache.used < rt.cache.capacity);
+    assert_eq!(h.pages.keys().filter(|&&k| k >= INDEX_PAGES).count(), 2);
+
+    let (_, hit) = fetch(&mut rt, &mut h, PC, &[RET], mutable(2));
+    assert_eq!(hit, Fetch::Hit);
+    assert_eq!(rt.task.ready, first);
+    assert_eq!(rt.cache.stats.resets, 0);
+    assert_eq!(rt.cache.stats.refreshes, 1);
+    let mut regs = frame(PC);
+    h.resume(&mut rt, &mut regs, entry(2));
+    assert_eq!(regs.pc, BASE + u64::from(first + CODE));
+
+    let (new, _) = compile(&mut rt, &mut h, PC, &[0x9100_0400, RET], mutable(2));
+    assert_eq!(new, ARENA);
+    assert_eq!(rt.cache.stats.resets, 1);
+    assert_eq!(read32(&mut h, new + NEXT), Some(0));
+    assert_eq!(rt.cache.stats.charges, 0);
 }
 
 #[test]
