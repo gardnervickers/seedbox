@@ -54,28 +54,27 @@ probe:
     ldr x12, [x16, #SB_GENERATION]
     eor x11, x11, x12
     cbnz x11, miss
-    /* Compare exactly the source span, including the odd final word.
-     * The aligned pair count may be zero at the end of a page. */
+    /* Published blocks contain at least one word. Check an odd tail
+     * separately so the loop consumes whole pairs and never reads past
+     * the source page. */
     ldrb w11, [x9, #SB_COUNT]
     ldrh w12, [x9, #SB_SOURCE]
     add x12, x9, x12
     mov x10, x17
-    lsr w13, w11, #1
-    cbz w13, odd
+    tbz w11, #0, two
+    sub w11, w11, #1
+    ldr w13, [x10, x11, lsl #2]
+    ldr w14, [x12, x11, lsl #2]
+    eor w13, w13, w14
+    cbnz w13, miss
+    cbz w11, hit
 two:
     ldr x13, [x10], #8
     ldr x14, [x12], #8
     eor x13, x13, x14
     cbnz x13, miss
     sub w11, w11, #2
-    lsr w13, w11, #1
-    cbnz w13, two
-odd:
-    cbz w11, hit
-    ldr w13, [x10]
-    ldr w14, [x12]
-    eor w13, w13, w14
-    cbnz w13, miss
+    cbnz w11, two
 hit:
     add x17, x9, #SB_CODE
     ldp x13, x14, [x16, #104]
