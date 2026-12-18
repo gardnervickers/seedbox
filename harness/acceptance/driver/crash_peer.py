@@ -202,8 +202,9 @@ def peer():
 # -------------------------------------------------------------- witness side
 
 def witness():
-    lock = threading.Lock()
+    progress = threading.Condition()
     echoed = []
+    next_number = 0
     channel = connect("peer", HEARTBEAT)
     channel.settimeout(None)
 
@@ -214,21 +215,28 @@ def witness():
             while len(buffer) >= 8:
                 (n,) = struct.unpack("!Q", buffer[:8])
                 buffer = buffer[8:]
-                with lock:
+                with progress:
                     echoed.append((n, mono()))
+                    progress.notify_all()
 
     def send():
-        n = 0
+        nonlocal next_number
         while True:
+            with progress:
+                n = next_number
+                next_number += 1
             channel.sendall(struct.pack("!Q", n))
-            n += 1
             time.sleep(0.2)
 
     threading.Thread(target=receive, daemon=True).start()
     threading.Thread(target=send, daemon=True).start()
 
     def report():
-        with lock:
+        with progress:
+            # Include the next heartbeat, even if older echoes are still
+            # in flight. The oracle bounds this request on its control socket.
+            target = next_number
+            progress.wait_for(lambda: len(echoed) > target)
             numbers = [n for n, _ in echoed]
             gaps = [b - a for (_, a), (_, b) in zip(echoed, echoed[1:])]
             return {"echoed": len(numbers), "in_order": numbers == list(range(len(numbers))),
@@ -286,7 +294,9 @@ def oracle():
     rng = random.Random(os.urandom(16))
     partition_s = round(rng.uniform(1, 30), 1)
     peer_control = Control("peer")
+    witness_control = Control("witness")
     with World.connect() as world:
+        witness_control("report")  # Establish an echo before the cut.
         peer_control("open")
         crashed = world.crash("server")
         cut = world.partition(["peer"], ["witness"])
@@ -302,9 +312,7 @@ def oracle():
         world.reboot("server")
         connect("server", SERVICE).close()
         recovery = peer_control("after_reboot")
-        # Let the witness's retransmissions recover from the partition.
-        world.sleep(min(2 * partition_s, 40) + 2)
-        witness_report = Control("witness")("report")
+        witness_report = witness_control("report")
     errors = check(outcomes, recovery, witness_report, partition_s)
     for error in errors:
         print("PEER_ERROR", error, flush=True)
