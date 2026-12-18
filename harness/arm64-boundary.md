@@ -52,7 +52,7 @@ Each run keeps its application reports under the private Cargo target.
 ## Short benchmark runs
 
 From the dev shell, measure the decoder, compiler and kernel decisions directly on the host.
-The benchmark reuses a scratch block, warms up each case and reports the
+The benchmark warms up each case and reports the
 median and range of nine samples. Omit the names for all cases.
 
 ```sh
@@ -60,6 +60,7 @@ cargo bench --locked -p seedbox-pv-translator --bench arm64 -- --list
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- decode loop checked indirect return
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- pack branch recover
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- publish reuse restore syscall syscall-hit
+cargo bench --locked -p seedbox-pv-translator --bench arm64 -- cache-fit cache-cycle cache-phases cache-stream cache-versions
 ```
 
 `publish` packs and links a precompiled loop, including periodic arena
@@ -69,6 +70,16 @@ block and restores the frame, while `recover` measures one recovery rule.
 through the dispatcher. `syscall-hit` returns directly to an immutable
 successor at its debit, with the application's X17 still live.
 The host supplies resident pages and omits Linux calls and cache maintenance.
+
+The `cache-*` cases start each sample with an empty index. Each pass changes
+the mapping generation to force checked source lookups. Times include the
+Rust lookup, translation on a miss and publication. They exclude EL0 execution.
+Compare compilations with distinct input versions to see repeated work.
+`cache-fit` and `cache-cycle` revisit 8,192 and 24,576 sites. `cache-phases`
+revisits 15,360 and adds 5,120 new sites per pass. `cache-stream` visits
+each site once. `cache-versions` cycles through 13 versions at each of 512
+sites to exercise the bounded chain without filling the arena. Every sample
+must reproduce the warm-up counters exactly.
 
 For execution on Apple Silicon, `bench` refreshes a private release worker,
 ARM64 guest and fixtures under `$CARGO_TARGET_DIR/arm64-bench`. Only the

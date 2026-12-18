@@ -1,6 +1,8 @@
 //! Host-only translator measurements. No executable mappings or guest inputs.
 #![forbid(unsafe_code)]
 
+mod pressure;
+
 use seedbox_pv_translator::{
     aarch64::decode,
     block::{translate, Block},
@@ -279,10 +281,16 @@ fn main() -> Result<(), String> {
         for (name, _) in CASES {
             println!("{name}");
         }
+        for case in pressure::CASES {
+            println!("{}", case.name);
+        }
         return Ok(());
     }
     for name in &names {
-        if !OTHER.contains(&name.as_str()) && !CASES.iter().any(|(case, _)| case == name) {
+        if !OTHER.contains(&name.as_str())
+            && !CASES.iter().any(|(case, _)| case == name)
+            && !pressure::CASES.iter().any(|case| case.name == name)
+        {
             return Err(format!("unknown ARM64 microbenchmark {name}. Use --list"));
         }
     }
@@ -326,6 +334,9 @@ fn main() -> Result<(), String> {
         let words = b.emitted + u32::from(b.guard);
         let rows = size_of_val(&b.steps[..b.emitted as usize]);
         println!("{name:12} {median:8.2} ns/block [{min:.2}, {max:.2}]  {} source  {words} emitted  {rows} row bytes", b.count);
+    }
+    for case in pressure::CASES.iter().filter(|case| selected(case.name)) {
+        case.measure()?;
     }
     Ok(())
 }
