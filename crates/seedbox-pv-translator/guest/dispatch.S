@@ -69,12 +69,25 @@ probe:
     cbnz w13, miss
     cbz w11, hit
 two:
+    tbz w11, #1, four
     ldr x13, [x10], #8
     ldr x14, [x12], #8
     eor x13, x13, x14
     cbnz x13, miss
     sub w11, w11, #2
-    cbnz w11, two
+    cbz w11, hit
+four:
+    /* X17 is free here. A miss or interruption recovers the original
+     * target from SB_PC. Only whole groups remain on this source page. */
+    ldp x13, x14, [x10], #16
+    ldr x17, [x12, #8]
+    eor x14, x14, x17
+    ldr x17, [x12], #16
+    eor x13, x13, x17
+    orr x13, x13, x14
+    cbnz x13, miss
+    sub w11, w11, #4
+    cbnz w11, four
 hit:
     add x17, x9, #SB_CODE
     ldp x13, x14, [x16, #104]
