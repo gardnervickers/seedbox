@@ -11,7 +11,6 @@
 #define SB_ARENA        0x60000
 #define SB_BUCKETS      16384
 #define SB_CHAIN        12
-#define SB_BLOCK_BYTES  1064
 #define SB_CODE         32
 #define SB_WORDS        64
 
@@ -28,7 +27,6 @@
 #define SB_GENERATION   264
 #define SB_REMAINING    272
 #define SB_RESUMES      280
-#define SB_OUTPUT       1024
 
 #define SB_NEXT         16
 #define SB_SOURCE       22

@@ -16,7 +16,7 @@ use policy::{
     cache::{Invalidation, Location, Mapping, Pages, Pinned, Stats},
     mapping::{self, Config, Region},
     probe::{Gate, Map, Probe},
-    runtime::{Frame, Guest, Outcome, Return, Runtime, Stopped},
+    runtime::{Frame, Guest, Outcome, Return, Runtime, Stopped, OUTPUT},
     Block, WORDS,
 };
 
@@ -33,14 +33,13 @@ pub struct LinuxGuest {
 const _: () = {
     assert!(core::mem::size_of::<LinuxGuest>() == 24);
     assert!(core::mem::offset_of!(LinuxGuest, control) == 16);
-    assert!(core::mem::size_of::<Control>() <= 1024);
 };
 
 // SAFETY: dynamic.c provides these exact signatures for a stopped task.
 // The descriptor and Runtime are disjoint. Linux never accesses Runtime
 // through the context. Page loans are tied to the descriptor borrow and
-// cannot alias a writable EL0 mapping. Block crosses by copy. The control
-// page is separate and is only borrowed during the masked return below.
+// cannot alias a writable EL0 mapping. The separate control page is
+// borrowed only during the masked return below.
 // The address-based flush has an additional call-site invariant.
 unsafe extern "C" {
     safe fn sb_linux_pinned(io: &LinuxGuest, at: Location) -> Option<&Page>;
@@ -50,8 +49,6 @@ unsafe extern "C" {
     safe fn sb_linux_mapping(pc: u64) -> Mapping;
     safe fn sb_linux_read(pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
     safe fn sb_linux_observe() -> Return;
-    safe fn sb_linux_stage(io: &mut LinuxGuest, block: &Block);
-    safe fn sb_linux_compiled(io: &LinuxGuest) -> Block;
     safe fn sb_boundary_charge();
 }
 
@@ -109,6 +106,12 @@ impl Stopped for LinuxGuest {
     }
 }
 
+impl LinuxGuest {
+    fn scratch(&self) -> *mut Block {
+        self.control.wrapping_byte_add(OUTPUT).cast()
+    }
+}
+
 impl Guest for LinuxGuest {
     fn mapping(&self, pc: u64) -> Mapping {
         sb_linux_mapping(pc)
@@ -117,10 +120,14 @@ impl Guest for LinuxGuest {
         sb_linux_read(pc, source, count)
     }
     fn stage(&mut self, block: &Block) {
-        sb_linux_stage(self, block)
+        // SAFETY: OUTPUT is aligned and fits inside the pinned page.
+        // The stopped owner cannot run its compiler during this copy.
+        unsafe { self.scratch().copy_from_nonoverlapping(block, 1) };
     }
     fn compiled(&self) -> Block {
-        sb_linux_compiled(self)
+        // SAFETY: same pinned storage. All bit patterns are valid. Take
+        // a private snapshot before checking any untrusted field.
+        unsafe { self.scratch().read() }
     }
     fn charge(&mut self, _: &Frame) {
         sb_boundary_charge()

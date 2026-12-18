@@ -9,7 +9,13 @@ use super::{
 };
 
 const RUNTIME: u64 = crate::launch::RUNTIME as u64;
-const OUTPUT: u64 = 1024;
+/// Byte offset of the compiler scratch block within the pinned control page.
+pub const OUTPUT: usize = 1024;
+const _: () = {
+    assert!(core::mem::size_of::<Control>() <= OUTPUT);
+    assert!(OUTPUT.is_multiple_of(core::mem::align_of::<Block>()));
+    assert!(OUTPUT + core::mem::size_of::<Block>() <= PAGE);
+};
 
 /// Mirrors user_pt_regs, the application-only prefix of Linux pt_regs.
 #[repr(C)]
@@ -196,7 +202,7 @@ impl Runtime {
         if entry.offset == COMPILER {
             self.saved = *frame;
             self.mode = COMPILING;
-            frame.regs[0] = base + OUTPUT;
+            frame.regs[0] = base + OUTPUT as u64;
             frame.regs[1] = base + u64::from(self.cache.destination() + super::CODE);
             frame.regs[2] = base + RUNTIME;
             frame.sp = base + RUNTIME;

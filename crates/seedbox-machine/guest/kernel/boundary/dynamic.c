@@ -53,10 +53,6 @@ struct sb_stats {
 	u64 values[SB_STATS_BYTES / sizeof(u64)];
 };
 
-struct sb_scratch {
-	u64 words[SB_BLOCK_BYTES / sizeof(u64)];
-};
-
 struct sb_location {
 	u32 slot, file_page, within;
 };
@@ -75,8 +71,6 @@ void sb_linux_sync(const u8 *, size_t);
 struct sb_mapping sb_linux_mapping(u64);
 int sb_linux_read(u64, u32 *, u32);
 struct sb_observation sb_linux_observe(void);
-void sb_linux_stage(struct sb_guest *, const struct sb_scratch *);
-struct sb_scratch sb_linux_compiled(const struct sb_guest *);
 
 static_assert(PAGE_SIZE == 4096);
 static_assert(PROT_READ == 1 && PROT_WRITE == 2 && PROT_EXEC == 4);
@@ -91,8 +85,6 @@ static_assert(sizeof(struct sb_mapping) == 40);
 static_assert(sizeof(struct sb_invalidation) == 2);
 static_assert(sizeof(struct sb_observation) == 32);
 static_assert(sizeof(struct sb_outcome) == 16);
-static_assert(sizeof(struct sb_scratch) == SB_BLOCK_BYTES);
-static_assert(SB_OUTPUT + sizeof(struct sb_scratch) <= PAGE_SIZE);
 
 extern struct sb_config sb_configure(u64, u64, u64);
 extern struct sb_region sb_region(struct sb_config, u32);
@@ -383,21 +375,6 @@ struct sb_observation sb_linux_observe(void)
 		.epoch = seedbox_exclusive_epoch ? READ_ONCE(*seedbox_exclusive_epoch) : 0,
 		.revoked = READ_ONCE(current->mm->sb_text_changed),
 	};
-}
-
-static struct sb_scratch *scratch(const struct sb_guest *io)
-{
-	return io->control + SB_OUTPUT;
-}
-
-void sb_linux_stage(struct sb_guest *io, const struct sb_scratch *block)
-{
-	*scratch(io) = *block;
-}
-
-struct sb_scratch sb_linux_compiled(const struct sb_guest *io)
-{
-	return *scratch(io);
 }
 
 /* Called before return work, with IRQs enabled, on the first successful
