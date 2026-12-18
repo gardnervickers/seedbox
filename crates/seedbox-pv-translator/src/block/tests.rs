@@ -367,6 +367,33 @@ fn linked_conditions_can_bypass_only_their_own_spills() {
 }
 
 #[test]
+fn anchor_spills_follow_the_input_and_output_of_the_original_word() {
+    for (word, reads, writes) in [
+        (0xf940_0010, false, true), // LDR X16,[X0]
+        (0xa940_4002, false, true), // LDP X2,X16,[X0]
+        (0xd280_0010, false, true), // MOVZ X16,#0
+        (0xf900_0211, true, false), // STR X17,[X16]
+        (0xeb30_63ff, true, false), // CMP SP,X16
+        (0xd503_211f, true, false), // PACIA1716
+        (0xf940_0210, true, true),  // LDR X16,[X16]
+        (0xf280_0010, true, true),  // MOVK X16,#0
+        (0xf800_8612, true, true),  // STR X18,[X16],#8
+    ] {
+        let b = build(&[word]);
+        let at = b.code.iter().position(|&v| v == word).unwrap();
+        let tmp = (b.steps[at].restore & 31) - 1;
+        assert_eq!(b.code[at - 1] == slot(true, ANCHOR, tmp, ANCHOR), reads);
+        assert_eq!(b.code[at + 1] == slot(false, ANCHOR, tmp, ANCHOR), writes);
+        // Fault at the original word and stop immediately after its commit.
+        for (step, live, done) in [(b.steps[at], reads, 0), (b.steps[at + 1], writes, 1)] {
+            assert_eq!(step.word & !LIVE_CREDIT, done);
+            assert_eq!(step.restore & LIVE_X16 != 0, live, "{word:08x}");
+            assert_eq!(step.restore & 31, tmp + 1);
+        }
+    }
+}
+
+#[test]
 fn simultaneous_anchor_and_counter_spills_preserve_writeback() {
     let b = build(&[0xf800_8612, 0xd61f_0240]); // STR X18,[X16],#8; BR X18
     let store = b.code.iter().position(|w| *w == 0xf800_8612).unwrap();

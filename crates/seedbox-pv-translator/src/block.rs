@@ -238,39 +238,44 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn copy(&mut self, w: u32, regs: u32) {
-        if regs & (1 << CREDIT) == 0 {
-            return self.copy_with_anchor(w, regs);
+    fn copy(&mut self, w: u32, reads: u32, writes: u32) {
+        let regs = reads | writes;
+        if regs & (1 << CREDIT) != 0 {
+            self.emit(slot(false, CREDIT, ANCHOR, 31), 0);
+            self.emit(restore(CREDIT), 0);
+            self.live_credit = true;
         }
-        // Keep the original instruction, even for pair accesses and
-        // writeback involving both reserved registers.
-        self.emit(slot(false, CREDIT, ANCHOR, 31), 0);
-        self.emit(restore(CREDIT), 0);
-        self.live_credit = true;
-        self.copy_with_anchor(w, regs);
-        self.emit(save(CREDIT), 0);
-        self.emit(slot(true, CREDIT, ANCHOR, 31), 0);
-        self.live_credit = false;
-    }
 
-    fn copy_with_anchor(&mut self, w: u32, regs: u32) {
         if regs & (1 << ANCHOR) == 0 {
             self.emit(w, 0);
             self.block.count += 1;
-            return;
+        } else {
+            // Borrow a register unused by the original instruction. A pure
+            // output can fault before it replaces X16, so the old value in
+            // the control page remains authoritative until the word commits.
+            let tmp = (!regs & 0xffff).trailing_zeros() as u8;
+            let spill = tmp + 1;
+            self.emit(save(tmp), 0);
+            self.emit(mov(tmp, ANCHOR), spill);
+            if reads & (1 << ANCHOR) != 0 {
+                self.emit(slot(true, ANCHOR, tmp, ANCHOR), spill);
+                self.emit(w, spill | LIVE_X16);
+            } else {
+                self.emit(w, spill);
+            }
+            self.block.count += 1;
+            if writes & (1 << ANCHOR) != 0 {
+                self.emit(slot(false, ANCHOR, tmp, ANCHOR), spill | LIVE_X16);
+            }
+            self.emit(mov(ANCHOR, tmp), spill);
+            self.emit(restore(tmp), spill);
         }
-        // Temporarily move the anchor to a register unused by this instruction.
-        // Run the original word unchanged, including any address writeback.
-        let tmp = (!regs & 0xffff).trailing_zeros() as u8;
-        let spill = tmp + 1;
-        self.emit(save(tmp), 0);
-        self.emit(mov(tmp, ANCHOR), spill);
-        self.emit(slot(true, ANCHOR, tmp, ANCHOR), spill);
-        self.emit(w, spill | LIVE_X16);
-        self.block.count += 1;
-        self.emit(slot(false, ANCHOR, tmp, ANCHOR), spill | LIVE_X16);
-        self.emit(mov(ANCHOR, tmp), spill);
-        self.emit(restore(tmp), spill);
+
+        if self.live_credit {
+            self.emit(save(CREDIT), 0);
+            self.emit(slot(true, CREDIT, ANCHOR, 31), 0);
+            self.live_credit = false;
+        }
     }
 
     fn address(&mut self, rd: u8, dest: u64) {
@@ -485,19 +490,19 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
             return Err(Error::Unsupported);
         }
         match i.op {
-            Op::Copy | Op::Brk(_) => e.copy(w, i.reads | i.writes),
-            Op::Skip => e.copy(0xd503_201f, 0),
-            Op::Undefined => e.copy(0, 0),
-            Op::ThreadReadOnly => e.copy(mov((w & 31) as u8, 31), i.writes),
+            Op::Copy | Op::Brk(_) => e.copy(w, i.reads, i.writes),
+            Op::Skip => e.copy(0xd503_201f, 0, 0),
+            Op::Undefined => e.copy(0, 0, 0),
+            Op::ThreadReadOnly => e.copy(mov((w & 31) as u8, 31), 0, i.writes),
             Op::CacheType => e.cache_type((w & 31) as u8),
             Op::Publish => {
-                e.copy(w, i.reads);
+                e.copy(w, i.reads, 0);
                 // Even an interruption during spill restoration must enter
                 // the next instruction with a fresh mapping check and debit.
                 e.block.published = 1;
                 break;
             }
-            Op::ClearExclusive => e.copy(slot(false, 31, ANCHOR, exclusive::EPOCH), 0),
+            Op::ClearExclusive => e.copy(slot(false, 31, ANCHOR, exclusive::EPOCH), 0, 0),
             Op::LoadExclusive | Op::StoreExclusive => {
                 // One pair of recovery destinations per fragment. A split
                 // continues the same logical block and the same debit.
