@@ -1,11 +1,32 @@
 # ARM64 kernel boundary probe
 
 Run on Apple Silicon with Docker or Podman running and an ARM64 Linux builder.
-From the checkout root, use
+For example, from a private worktree with the Colima Docker profile running,
+start the full correctness pass with
 
 ```sh
-nix develop "$(bash tools/dev-flake.sh)" --command bash harness/check-arm64-boundary.sh
+export CARGO_TARGET_DIR="$PWD/target"
+export SEEDBOX_ASSET_BUILDER=docker DOCKER_CONTEXT=colima-seedbox
+nix develop "$(bash tools/dev-flake.sh)" --command cargo xtask arm64
 ```
+
+The command builds the test guest once, runs host and native checks, then
+shares a signed CLI and runtime across the application, determinism and
+long application suites. Cargo's test harness owns each suite. The runner
+uses one to six concurrent test slots based on CPU count and physical
+memory. Override the count with `SEEDBOX_ARM64_JOBS` (1 for serial). Each
+suite has its own log in the printed report directory. The runner waits
+for every suite to finish and fails if any suite failed.
+
+For just the host and native checks, use `cargo xtask arm64 native` or
+`bash harness/check-arm64-boundary.sh` in the dev shell. To follow a full
+pass with host timings and alternating guest comparisons, run
+`cargo xtask arm64 verify /path/to/reference/pv/aarch64`. The reference
+directory must contain the four original PV assets. Before timing, the
+runner checks exclusive updates at three progress budgets. The comparison
+uses one signed worker and one set of fixtures for both guests. It defaults to
+`indirect getppid-20 go-work`. Supply other case names after the directory
+to change the set. Inspect `paired/report.md` for the performance verdicts.
 
 Set `SEEDBOX_ASSET_BUILDER=docker` to select Docker when both clients are
 installed. For application suites the runner passes the selected Docker
@@ -96,8 +117,9 @@ The [runtime](../crates/seedbox-pv-translator/src/policy/runtime.rs) restores
 the application frame before requesting a charge, a source read or a
 publication. W18 holds the credit during execution. Rust saves it in
 private task state across interrupts, compiler calls and system calls.
-Linux copies writable control data and compiler output into private
-storage before Rust uses them.
+Recovery and compiler output use private snapshots. During the final
+return, IRQs are masked on the sole vCPU. The Rust adapter briefly borrows
+the pinned control page to update the dispatch fields in place.
 
 Linux supplies mapping attributes and reads the requested words. Rust
 chooses the fetch span, rechecks the mapping generation and task switch
@@ -172,7 +194,9 @@ allowance. A branch to the same address incurs a new debit.
 indirect calls, live flags, and X16 through X18. An indirect branch to a
 cold index page must preserve a live reservation through the first store
 attempt. `DYNAMIC PRIVATE` checks cache turnover and independent counters
-after a child shares the address space. The host restores a checkpoint
+after a child shares the address space. `DYNAMIC SIMD` checks both halves
+of all 32 vector registers, FPCR and FPSR across translation and system
+calls. The host restores a checkpoint
 during the loop and compares another fresh run at different stop intervals.
 
 The [charge fixture](../crates/seedbox-machine/tests/fixtures/pv-dynamic-charges.S)

@@ -5,6 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+mod arm64;
 mod assets;
 mod runtime;
 
@@ -269,11 +270,16 @@ fn build_cli(
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage = "usage: cargo xtask build [CARGO BUILD OPTIONS] | build-assets | clean-assets\nclean-assets removes old generations; stop all Cargo builds before running it";
+    let usage = "usage: cargo xtask build [CARGO BUILD OPTIONS] | build-assets | clean-assets
+       cargo xtask arm64 [native | all | verify REFERENCE [CASE...]]
+       cargo xtask arm64 applications|long_applications|determinism [TEST...]
+       cargo xtask arm64 bench|rerun CASE...
+clean-assets removes old generations. Stop all Cargo builds before running it.";
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;
     match args.split_first() {
+        Some((action, rest)) if action == "arm64" => arm64::check(&root, rest)?,
         Some((action, rest)) if action == "build-assets" && rest.is_empty() => {
             println!("{}", build(&root)?.display());
         }
