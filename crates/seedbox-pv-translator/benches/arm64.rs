@@ -31,7 +31,15 @@ const LOOP: &[u32] = &[
 ];
 
 const OTHER: &[&str] = &[
-    "decode", "pack", "branch", "recover", "publish", "reuse", "restore", "syscall",
+    "decode",
+    "pack",
+    "branch",
+    "recover",
+    "publish",
+    "reuse",
+    "restore",
+    "syscall",
+    "syscall-hit",
 ];
 
 // Keep the same input for the checked and write-denied text paths.
@@ -105,6 +113,24 @@ fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
     let mut rt = Runtime::default();
     let mut initial = Control::default();
     rt.init(base, config, 0, &mut initial);
+    let info = Return {
+        generation: b.generation,
+        ..Return::default()
+    };
+    let linked = name == "syscall-hit";
+    if linked {
+        // Reach the first lookup via a completed SVC so publication
+        // installs the same continuation as in the guest.
+        let mut frame = Frame {
+            pc: PC,
+            ..Frame::default()
+        };
+        rt.task.restart = PC - 4;
+        rt.resume(&mut pages, &mut frame, &mut initial, info);
+        if frame.pc != RUNTIME + ENTER || rt.recover(&pages, &mut frame, &initial).pc != PC {
+            return Err("bad syscall miss".into());
+        }
+    }
     rt.task.remaining = b.allowance;
     rt.task.available = b.count as u8;
     rt.task.readable = 1;
@@ -154,23 +180,21 @@ fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
                 black_box(restore());
             })
         }
-        "syscall" => {
+        "syscall" | "syscall-hit" => {
             // Only the Rust register and credit transitions at an ordinary
             // SVC. Linux handles a logical frame between the two calls.
             let mut frame = Frame {
                 pc: PC,
                 ..Frame::default()
             };
-            let info = Return {
-                generation: b.generation,
-                ..Return::default()
-            };
+            let next = if linked { PC } else { PC + 4 };
+            let debit = base + u64::from(rt.task.ready + CODE + 16);
             frame.regs[16..19].copy_from_slice(&[16, 17, 18]);
             let control = &mut initial;
             rt.resume(&mut pages, &mut frame, control, info);
             let mut round_trip = || {
                 frame.pc = RUNTIME + SYSCALL + 4;
-                frame.regs[17] = PC + 4;
+                frame.regs[17] = next;
                 rt.syscall(black_box(&mut frame), black_box(control))
                     .then_some(())?;
                 rt.resume(
@@ -181,7 +205,12 @@ fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
                 );
                 Some((frame.pc, frame.regs[17], frame.regs[18], control.remaining))
             };
-            if round_trip() != Some((RUNTIME + ENTER, PC + 4, 97, 0)) {
+            let valid = match round_trip() {
+                Some((pc, 17, 97, _)) if linked => pc == debit,
+                Some((pc, target, 97, 0)) => !linked && pc == RUNTIME + ENTER && target == next,
+                _ => false,
+            };
+            if !valid {
                 return Err("bad syscall return".into());
             }
             measure(1, || {

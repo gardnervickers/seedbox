@@ -59,13 +59,15 @@ median and range of nine samples. Omit the names for all cases.
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- --list
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- decode loop checked indirect return
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- pack branch recover
-cargo bench --locked -p seedbox-pv-translator --bench arm64 -- publish reuse restore syscall
+cargo bench --locked -p seedbox-pv-translator --bench arm64 -- publish reuse restore syscall syscall-hit
 ```
 
 `publish` packs and links a precompiled loop, including periodic arena
 resets. `reuse` refreshes a matching version. `restore` finds the packed
 block and restores the frame, while `recover` measures one recovery rule.
-`syscall` measures the register and credit transitions on an ordinary SVC.
+`syscall` measures register and credit transitions on an SVC that returns
+through the dispatcher. `syscall-hit` returns directly to an immutable
+successor at its debit, with the application's X17 still live.
 The host supplies resident pages and omits Linux calls and cache maintenance.
 
 For execution on Apple Silicon, `bench` refreshes a private release worker,
