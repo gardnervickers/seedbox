@@ -398,6 +398,29 @@ fn dispatch_gate(h: &mut Host, regs: &mut Frame, offset: u64, credit: u64) {
 }
 
 #[test]
+fn source_cursor_never_becomes_the_application_pc_or_x17() {
+    let pc = PC + 4096 - 64 * 4;
+    for ip in (0xb0..0x140).step_by(4).chain([0x144]) {
+        let (mut rt, mut h) = system(32);
+        let mut regs = frame(pc);
+        h.resume(&mut rt, &mut regs, entry(1));
+        dispatch_gate(&mut h, &mut regs, ip, 3);
+        h.control.remaining = 64;
+        // The final post-indexed load advances to the next page.
+        regs.regs[17] = PC + 4096;
+        if ip == 0x144 {
+            let result = rt.breakpoint(&mut h, &mut regs, 0x521);
+            assert_eq!((result.reason, result.pc), (Reason::Unmapped, pc));
+        } else {
+            rt.interrupt(&mut h, &mut regs);
+        }
+        assert_eq!(regs, frame(pc), "interrupted at {ip:#x}");
+        assert_eq!(rt.task.remaining, 64);
+        assert!(h.charges.is_empty());
+    }
+}
+
+#[test]
 fn payment_miss_and_compiler_round_trip_charge_the_application_once() {
     let (mut rt, mut h) = system(32);
     assert_eq!(h.control.ctr, !(1 << 29));

@@ -66,34 +66,32 @@ generation:
     cbnz x11, miss
     /* Published blocks contain at least one word. Check an odd tail
      * separately so the loop consumes whole pairs and never reads past
-     * the source page. */
+     * the source page. X17 can advance directly because a miss or
+     * interruption recovers the original target from SB_PC. */
     ldrb w11, [x9, #SB_COUNT]
     ldrh w12, [x9, #SB_SOURCE]
     add x12, x9, x12
-    mov x10, x17
     tbz w11, #0, two
     sub w11, w11, #1
-    ldr w13, [x10, x11, lsl #2]
+    ldr w13, [x17, x11, lsl #2]
     ldr w14, [x12, x11, lsl #2]
     eor w13, w13, w14
     cbnz w13, miss
     cbz w11, hit
 two:
     tbz w11, #1, four
-    ldr x13, [x10], #8
+    ldr x13, [x17], #8
     ldr x14, [x12], #8
     eor x13, x13, x14
     cbnz x13, miss
     sub w11, w11, #2
     cbz w11, hit
 four:
-    /* X17 is free here. A miss or interruption recovers the original
-     * target from SB_PC. Only whole groups remain on this source page. */
-    ldp x13, x14, [x10], #16
-    ldr x17, [x12, #8]
-    eor x14, x14, x17
-    ldr x17, [x12], #16
-    eor x13, x13, x17
+    ldp x13, x14, [x17], #16
+    ldr x10, [x12, #8]
+    eor x14, x14, x10
+    ldr x10, [x12], #16
+    eor x13, x13, x10
     orr x13, x13, x14
     cbnz x13, miss
     sub w11, w11, #4
