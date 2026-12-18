@@ -213,14 +213,19 @@ fn linked_and_guarded_entries_charge_exactly_once_at_each_recovery_point() {
             );
         }
     }
-    let (b, l) = compiled(&[0x1400_0000], false);
-    let start = l.emitted as usize;
-    let end = start + l.guard as usize;
-    for i in start..end {
-        let r = at(&b, l, i, 42, 0);
-        assert_eq!(r.pc, PC);
-        assert_eq!(r.restore & (3 << 14) != 0, i != start);
-        assert_eq!(r.remaining == 64, (end - 4..end - 2).contains(&i));
+    for n in [1, 17, 32] {
+        let mut words = [0xd503_201f; 32];
+        words[n - 1] = 0x1400_0000;
+        let (b, l) = compiled(&words[..n], false);
+        assert!(l.guard > 0);
+        let start = l.emitted as usize;
+        let end = start + l.guard as usize;
+        for i in start..end {
+            let r = at(&b, l, i, 42, 0);
+            assert_eq!(r.pc, PC);
+            assert_eq!(r.restore & (3 << 14) != 0, i != start);
+            assert_eq!(r.remaining == 64, (end - 4..end - 2).contains(&i));
+        }
     }
 }
 

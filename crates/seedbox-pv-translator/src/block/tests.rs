@@ -221,17 +221,20 @@ fn exclusive_commit_is_recoverable_before_and_after_status_save() {
 }
 
 #[test]
-fn short_guards_check_exact_words_then_branch_to_the_body_or_ordinary_debit() {
+fn guards_check_exact_words_whenever_they_fit_before_the_literal_pool() {
     for n in 1..=WORDS {
         let mut b = window(&[NOP; WORDS][..n]);
         b.pc += 4096 - (4 * n) as u64;
         b.source[n - 1] = 0x1400_0000;
         translate(&mut b, CACHE, RUNTIME).unwrap();
-        if n > 16 {
+        let first = b.emitted as usize;
+        let needed = 12 + 4 * n.div_ceil(2);
+        let pool = b.code.len() - 2 * b.literals as usize;
+        if first + needed > pool {
             assert_eq!(b.guard, 0);
             continue;
         }
-        let first = b.emitted as usize;
+        assert_eq!(b.guard as usize, needed, "{n} words");
         let end = first + b.guard as usize;
         let fail = end - 2;
         let target = |site: usize| {

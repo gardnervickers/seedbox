@@ -1,4 +1,4 @@
-//! Optional fast entry for short, readable source blocks. A direct edge
+//! Optional fast entry for readable source blocks. A direct edge
 //! can branch here for the lifetime of this arena. Any stale mapping, byte
 //! mismatch or exhausted credit returns to ordinary dispatch before debit.
 //! No instruction changes NZCV. Linux needs just the entry and commit offsets.
@@ -16,11 +16,7 @@ impl Emitter<'_> {
         let b = &mut self.block;
         let size = 12 + 4 * b.count.div_ceil(2);
         let end = b.emitted + size;
-        if b.generation == 0
-            || b.allowance != WORDS as u32
-            || b.count > 16
-            || end > self.pool as u32
-        {
+        if b.generation == 0 || b.allowance != WORDS as u32 || end > self.pool as u32 {
             return;
         }
         let start = b.emitted as i32;
