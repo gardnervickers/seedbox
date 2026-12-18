@@ -39,6 +39,18 @@ fn branches_addresses_and_traps_have_explicit_actions() {
 }
 
 #[test]
+fn dcps_is_undefined_outside_debug_state_for_every_immediate() {
+    for imm in 0..=u16::MAX {
+        for el in 1..=3 {
+            let word = 0xd4a0_0000 | (u32::from(imm) << 5) | el;
+            let i = at(word);
+            assert_eq!(i.op, Op::Undefined, "{word:#x}");
+            assert_eq!((i.reads, i.writes, i.memory), (0, 0, Memory::None));
+        }
+    }
+}
+
+#[test]
 fn distinguish_stack_zero_flags_and_writeback() {
     use Memory::*;
     for (word, reads, writes, flags, access) in [
@@ -87,6 +99,8 @@ fn reject_partial_unaligned_and_unknown_inputs() {
         0x5500_0010,
         0xd61f_0001,
         0xd400_0002, // reserved branch, malformed BR, HVC
+        0xd4a0_0000, // reserved neighbors of DCPS1..3
+        0xd4a0_0004,
         0xf840_8400,
         0xf800_0c00, // load/store writeback overlapping Rt
         0xb9c0_0000,

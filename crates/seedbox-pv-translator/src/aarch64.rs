@@ -182,8 +182,12 @@ pub(crate) fn classify(pc: u64, insn: &mut Instruction) -> Result<(), Error> {
                 Memory::Load(if size == 1 { 8 } else { 4 })
             };
         }
-    } else if w < 0x10000 || w & 0xffe0_001f == 0xd440_0000 || disabled(w) {
-        insn.op = Op::Undefined; // UDF, HLT or an unavailable extension
+    } else if w < 0x10000
+        || matches!(w & 0xffe0_001f, 0xd440_0000 | 0xd4a0_0001..=0xd4a0_0003)
+        || disabled(w)
+    {
+        // UDF, HLT, DCPS1..3 outside debug state, or an unavailable extension.
+        insn.op = Op::Undefined;
     } else {
         let known = match (w >> 25) & 15 {
             5 | 8 | 9 | 13 => integer::decode(insn),

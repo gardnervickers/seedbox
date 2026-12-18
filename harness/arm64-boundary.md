@@ -222,6 +222,7 @@ counter immediately before and after logical entry 98 in both runs.
 | Integer, FP, Advanced SIMD, crypto, address modes, acquire/release and LSE | Execute the original word. Expose application X16 and X18 for explicit and implicit operands. FP and SIMD never spill into the compiler. |
 | ADR, ADRP and literals | Form original addresses. Integer and vector loads still access application memory and can fault there. |
 | Branches, calls, returns, SVC | Dispatch using logical targets and link addresses. Linux sees the original syscall successor for restart. |
+| UDF, HLT and DCPS1–3 | Deliver SIGILL at the original instruction. This lets a JIT invalidate an entry with a debug-only instruction and handle the trap in application code. |
 | TLS, counters, flags, wait hints | Leave application TLS, NZCV and Linux counter emulation intact. Return zero for TPIDRRO_EL0. Elide waits so a thread can still reach progress. |
 | CTR_EL0, IC IVAU and DSB | Clear DIC in the guest-visible cache type. Execute maintenance and end the logical block at publication. |
 | Load/store exclusive and CLREX | Retain the address, values, size and epoch. Compare under a fresh native exclusive pair, retry physical monitor loss, and recover successful stores without repeating them. |

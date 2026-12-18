@@ -263,6 +263,14 @@ int main(void)
     p[0] = 0;
     __builtin___clear_cache((char *)p, (char *)(p + 1));
     expect_fault(p, SIGILL, ILL_ILLOPC, 111);
+    /* A JIT can replace a live entry with a debug-only instruction.
+     * Each trap must point to that entry, including after a cache hit. */
+    for (unsigned el = 1; el <= 3; el++) {
+        p[0] = 0xd4ade000u | el; /* DCPS1..3 #0x6f00 */
+        __builtin___clear_cache((char *)p, (char *)(p + 1));
+        expect_fault(p, SIGILL, ILL_ILLOPC, 111);
+        expect_fault(p, SIGILL, ILL_ILLOPC, 111);
+    }
     p[0] = 0xd420a400; /* Application BRK with the private pay immediate. */
     __builtin___clear_cache((char *)p, (char *)(p + 1));
     expect_fault(p, SIGTRAP, TRAP_BRKPT, 111);
