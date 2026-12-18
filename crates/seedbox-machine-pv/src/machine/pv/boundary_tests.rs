@@ -8,10 +8,18 @@ use seedbox_test_time::HangGuard;
 use std::time::Duration;
 
 fn boot(initrd: Vec<u8>) -> PVMachine {
-    let mut vm = PVMachine::from_boot_inputs(
+    boot_with_args(initrd, TEST_COMMAND_LINE.into())
+}
+
+fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
+    let mut vm = PVMachine::construct_with_memory(
         &guest::input("SEEDBOX_PV_WORKER"),
         fs::read(guest::input("SEEDBOX_BOUNDARY_KERNEL")).unwrap(),
         initrd,
+        args,
+        None,
+        None,
+        128 << 20,
     )
     .unwrap();
     vm.configure_policy(
@@ -196,6 +204,18 @@ fn arm64_dynamic_publication() {
             assert!(result.output.ends_with("DYNAMIC PASS"));
             if name == "mappings" {
                 assert!(result.output.starts_with("DYNAMIC MAPPINGS"));
+                // The ordinary test kernel defaults to tmpfs. Repeat on the
+                // ramfs root used by application images with the same input.
+                assert!(result.output.contains("DYNAMIC TMPFS"));
+                let vm = boot_with_args(
+                    dynamic(name, period, 0),
+                    format!("{TEST_COMMAND_LINE} rootfstype=ramfs"),
+                );
+                let (result, _) = run(vm, 0, SeededRng::new(17), false);
+                assert_eq!(
+                    result.output,
+                    "DYNAMIC MAPPINGS\nDYNAMIC RAMFS\nDYNAMIC PASS"
+                );
             }
         }
     }

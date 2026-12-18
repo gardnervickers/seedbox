@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <ucontext.h>
@@ -378,6 +380,10 @@ int main(void)
     expect_fault(p, SIGTRAP, TRAP_BRKPT, 111);
     check(!munmap(p, PAGE));
     expect_fault(p, SIGSEGV, SEGV_MAPERR, 111);
+    struct statfs fs;
+    check(!statfs("/library", &fs));
+    check(fs.f_type == RAMFS_MAGIC || fs.f_type == TMPFS_MAGIC);
     puts("DYNAMIC MAPPINGS");
+    puts(fs.f_type == RAMFS_MAGIC ? "DYNAMIC RAMFS" : "DYNAMIC TMPFS");
     return 0;
 }
