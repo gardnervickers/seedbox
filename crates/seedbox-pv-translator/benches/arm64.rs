@@ -6,6 +6,7 @@ mod pressure;
 use seedbox_pv_translator::{
     aarch64::decode,
     block::{translate, Block},
+    launch,
     policy::{
         arena::{Control, Page, PAGE},
         branch,
@@ -19,8 +20,9 @@ use seedbox_pv_translator::{
 use std::{hint::black_box, mem::size_of_val, time::Instant};
 
 const PC: u64 = 0x40_0000;
-const CACHE: u64 = 0x1006_0020;
-const RUNTIME: u64 = 0x1000_6000;
+const BASE: u64 = 0x1000_0000;
+const CACHE: u64 = BASE + (ARENA + CODE) as u64;
+const RUNTIME: u64 = BASE + launch::RUNTIME as u64;
 const SAMPLES: usize = 9;
 const WORDS_PER_SAMPLE: usize = 64 * 1024;
 const LOOP: &[u32] = &[
@@ -110,11 +112,10 @@ impl Pages for Memory {
 
 fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
     let config = configure(97, 4096, 2048).ok_or("invalid cache")?;
-    let base = CACHE - u64::from(ARENA + CODE);
     let mut pages = Memory(vec![[0; PAGE]; config.pages as usize]);
     let mut rt = Runtime::default();
     let mut initial = Control::default();
-    rt.init(base, config, 0, &mut initial);
+    rt.init(BASE, config, 0, &mut initial);
     let info = Return {
         generation: b.generation,
         ..Return::default()
@@ -167,7 +168,7 @@ fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
             })
         }
         "restore" => {
-            let pc = base + u64::from(rt.task.ready + CODE + 6 * 4);
+            let pc = BASE + u64::from(rt.task.ready + CODE + 6 * 4);
             let mut frame = Frame::default();
             let control = Control::default();
             let mut restore = || {
@@ -190,7 +191,7 @@ fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
                 ..Frame::default()
             };
             let next = if linked { PC } else { PC + 4 };
-            let debit = base + u64::from(rt.task.ready + CODE + 16);
+            let debit = BASE + u64::from(rt.task.ready + CODE + 16);
             frame.regs[16..19].copy_from_slice(&[16, 17, 18]);
             let control = &mut initial;
             rt.resume(&mut pages, &mut frame, control, info);

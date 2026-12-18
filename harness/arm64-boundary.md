@@ -60,7 +60,7 @@ cargo bench --locked -p seedbox-pv-translator --bench arm64 -- --list
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- decode loop checked indirect return
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- pack branch recover
 cargo bench --locked -p seedbox-pv-translator --bench arm64 -- publish reuse restore syscall syscall-hit
-cargo bench --locked -p seedbox-pv-translator --bench arm64 -- cache-fit cache-cycle cache-overflow cache-phases cache-stream cache-versions
+cargo bench --locked -p seedbox-pv-translator --bench arm64 -- cache-fit cache-cycle cache-mixed cache-overflow cache-phases cache-stream cache-versions
 ```
 
 `publish` packs and links a precompiled loop, including periodic arena
@@ -75,7 +75,9 @@ The `cache-*` cases start each sample with an empty index. Each pass changes
 the mapping generation to force checked source lookups. Times include the
 Rust lookup, translation on a miss and publication. They exclude EL0 execution.
 Compare compilations with distinct input versions to see repeated work.
-`cache-fit` and `cache-cycle` revisit 8,192 and 24,576 sites. `cache-overflow`
+`cache-fit` and `cache-cycle` revisit 8,192 and 24,576 sites.
+`cache-mixed` revisits 49,152 functions of 2 to 64 instructions so the arena
+turns over with both inline and shared source checks. `cache-overflow`
 cycles through 73,728 sites to exceed the entry limit even in a large arena.
 `cache-phases` revisits 15,360 and adds 5,120 new sites per pass. `cache-stream` visits
 each site once. `cache-versions` cycles through 13 versions at each of 512
@@ -159,13 +161,20 @@ for vector instructions and limits imports to the
 `cargo test --locked -p seedbox-pv-translator` in the dev shell to exercise
 the same path with in-memory pages and simulated Linux events.
 
-Short, readable blocks can start with a guard that compares the original
-bytes and mapping generation before consuming credit. Rust can link a
-direct branch when it publishes either end. It patches one instruction
-while the owning thread is in Linux and synchronizes the instruction cache.
+Readable blocks with a full allowance can check the mapping generation
+and original bytes inline before consuming credit. When the checks do
+not fit before the literals, a three-instruction entry can instead pass
+the block header to the dispatcher without a hash lookup. This path saves
+the target PC and consumes one credit before checking the source. A miss
+or interruption can then recover the original target even after X17 has
+advanced through the source bytes.
+
+Rust can link a direct branch when it publishes either end. It patches
+one instruction while the owning thread is in Linux and synchronizes
+the instruction cache.
 A small table remembers unresolved branches. Collisions leave a working
 dispatcher exit. Reset clears that table and the index together. A failed
-guard takes the ordinary dispatcher with the original target and credit.
+inline check takes the ordinary dispatcher with the original target and credit.
 
 A logical block ends at a taken transfer, a syscall, explicit code
 publication or the 64th original instruction. An untaken conditional

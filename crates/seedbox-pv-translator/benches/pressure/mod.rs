@@ -1,11 +1,11 @@
 //! Exercise the real slow path on checked code. A new mapping generation
 //! forces a source lookup on each pass, even for a resident block.
-use super::{Memory, CACHE, PC, RUNTIME, SAMPLES};
+use super::{Memory, BASE, PC, RUNTIME, SAMPLES};
 use seedbox_pv_translator::{
     block::{translate, Block},
     policy::{
         arena::PAGE,
-        cache::{Cache, Fetch, Mapping, Stats, ARENA},
+        cache::{Cache, Fetch, Mapping, Stats},
         mapping::configure,
         Task, CODE, WORDS,
     },
@@ -20,7 +20,10 @@ pub(super) struct Case {
     fresh: usize,
     passes: usize,
     versions: usize,
+    lengths: &'static [usize],
 }
+
+const SHORT: &[usize] = &[4, 8, 12, 26];
 
 pub(super) const CASES: &[Case] = &[
     Case {
@@ -29,6 +32,7 @@ pub(super) const CASES: &[Case] = &[
         fresh: 0,
         passes: 4,
         versions: 1,
+        lengths: SHORT,
     },
     Case {
         name: "cache-cycle",
@@ -36,6 +40,16 @@ pub(super) const CASES: &[Case] = &[
         fresh: 0,
         passes: 3,
         versions: 1,
+        lengths: SHORT,
+    },
+    // Cross the byte limit with both inline and shared source checks.
+    Case {
+        name: "cache-mixed",
+        repeated: 49152,
+        fresh: 0,
+        passes: 3,
+        versions: 1,
+        lengths: &[2, 6, 9, 16, 22, 29, 48, 64],
     },
     // More sites than the entry limit, even with space left in the arena.
     Case {
@@ -44,6 +58,7 @@ pub(super) const CASES: &[Case] = &[
         fresh: 0,
         passes: 2,
         versions: 1,
+        lengths: SHORT,
     },
     Case {
         name: "cache-phases",
@@ -51,6 +66,7 @@ pub(super) const CASES: &[Case] = &[
         fresh: 5120,
         passes: 8,
         versions: 1,
+        lengths: SHORT,
     },
     Case {
         name: "cache-stream",
@@ -58,6 +74,7 @@ pub(super) const CASES: &[Case] = &[
         fresh: 24576,
         passes: 2,
         versions: 1,
+        lengths: SHORT,
     },
     Case {
         name: "cache-versions",
@@ -65,12 +82,20 @@ pub(super) const CASES: &[Case] = &[
         fresh: 0,
         passes: 26,
         versions: 13,
+        lengths: SHORT,
     },
 ];
 
 impl Case {
     fn run(&self, cache: &mut Cache, pages: &mut Memory) -> Result<(), String> {
         let mut task = Task::default();
+        // A power-of-two stride keeps every function on one source page.
+        let stride = self
+            .lengths
+            .iter()
+            .max()
+            .ok_or("missing block lengths")?
+            .next_power_of_two();
         for pass in 0..self.passes {
             let mapping = Mapping {
                 generation: pass as u64 + 1,
@@ -81,15 +106,17 @@ impl Case {
             };
             let start = self.repeated + pass * self.fresh;
             for site in (0..self.repeated).chain(start..start + self.fresh) {
-                let pc = PC + 128 * site as u64;
+                let pc = PC + (4 * stride * site) as u64;
                 task.remaining = WORDS as u32;
                 let mut b = Block::default();
                 if cache.fetch(&mut task, &mut b, pc, mapping) != Fetch::Read {
                     return Err(format!("invalid fetch at {pc:#x}"));
                 }
-                // Short guarded and longer unguarded blocks share pages.
                 // Each ends in a return, with no dependence on its neighbour.
-                let count = [4, 8, 12, 26][site % 4];
+                let count = self.lengths[site % self.lengths.len()];
+                if !(2..=b.count as usize).contains(&count) {
+                    return Err(format!("invalid block length at {pc:#x}"));
+                }
                 b.source[..count].fill(0x9100_0400); // add x0, x0, #1
                 b.source[0] = 0x9100_0000 | (((pass % self.versions) as u32 + 1) << 10);
                 b.source[count - 1] = 0xd65f_03c0;
@@ -120,11 +147,10 @@ impl Case {
     pub fn measure(&self) -> Result<(), String> {
         let config = configure(97, 4096, 0).ok_or("invalid cache")?;
         let mut pages = Memory(vec![[0; PAGE]; config.pages as usize]);
-        let base = CACHE - u64::from(ARENA + CODE);
         let requests = ((self.repeated + self.fresh) * self.passes) as u64;
         let mut sample = || {
             let mut cache = Cache::default();
-            cache.init(base, config.length, config.capacity);
+            cache.init(BASE, config.length, config.capacity);
             cache.reset(&mut pages);
             cache.stats = Stats::default();
             let start = Instant::now();
