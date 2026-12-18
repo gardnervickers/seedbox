@@ -958,6 +958,42 @@ fn a_collision_in_the_small_index_uses_four_distinct_buckets() {
 }
 
 #[test]
+fn the_inline_indirect_probe_reaches_the_last_fast_slot_after_an_alias() {
+    let (mut rt, mut h) = system(4);
+    let (_, probe) = compile(&mut rt, &mut h, PC, &[0xd61f_0000], text(1)); // br x0
+    let code = &probe.code[..probe.emitted as usize];
+    let i = code
+        .iter()
+        .position(|&w| w == crate::policy::SAVE_PAIR)
+        .unwrap();
+    // Decode the probe's mask and shifted ADD independently of install().
+    let [mask, add, scale] = *code[i + 1..].first_chunk::<3>().unwrap();
+    assert_eq!(mask & 0xffc0_03ff, 0x9240_022e);
+    let bits = ((mask >> 10) & 63) + 1;
+    let mask = ((1u64 << bits) - 1).rotate_right((mask >> 16) & 63);
+    assert_eq!(add & 0xffc0_03ff, 0x9140_020f);
+    let start = ((add >> 10) & 0xfff) << 12;
+    assert_eq!(scale, 0x8b0e_09ee); // add x14,x15,x14,lsl #2
+    let a = PC + 0xfffc;
+    let b = a + 0x1_0000;
+    let (old, _) = compile(&mut rt, &mut h, a, &[RET], text(1));
+    let (new, target) = compile(&mut rt, &mut h, b, &[RET], text(1));
+    assert_eq!(read32(&mut h, bucket(a)), Some(old));
+    assert_eq!(read32(&mut h, bucket(b)), Some(new));
+    assert_eq!(a & mask, b & mask);
+    let slot = start + 4 * (b & mask) as u32;
+    assert_eq!(slot + 16, ARENA);
+    let entry = pack((&target).into(), &target.steps).unwrap().entry;
+    assert_ne!(entry, 0);
+    let pair = bytes(&mut h, slot).unwrap();
+    assert_eq!(&pair[..8], &b.to_le_bytes());
+    assert_eq!(
+        &pair[8..16],
+        &(BASE + u64::from(new) + 4 * u64::from(entry)).to_le_bytes()
+    );
+}
+
+#[test]
 fn capacity_reset_erases_pending_links_and_restarts_publication_at_the_first_slot() {
     let (mut rt, mut h) = system(1);
     compile(&mut rt, &mut h, PC, &[0x1400_0010], text(1));

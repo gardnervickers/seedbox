@@ -21,9 +21,11 @@ pub(super) struct Case {
     passes: usize,
     versions: usize,
     lengths: &'static [usize],
+    alignment: u64,
 }
 
 const SHORT: &[usize] = &[4, 8, 12, 26];
+const MIXED: &[usize] = &[2, 6, 9, 16, 22, 29, 48, 64];
 
 pub(super) const CASES: &[Case] = &[
     Case {
@@ -33,6 +35,7 @@ pub(super) const CASES: &[Case] = &[
         passes: 4,
         versions: 1,
         lengths: SHORT,
+        alignment: 128,
     },
     Case {
         name: "cache-cycle",
@@ -41,6 +44,7 @@ pub(super) const CASES: &[Case] = &[
         passes: 3,
         versions: 1,
         lengths: SHORT,
+        alignment: 128,
     },
     // Cross the byte limit with both inline and shared source checks.
     Case {
@@ -49,7 +53,19 @@ pub(super) const CASES: &[Case] = &[
         fresh: 0,
         passes: 3,
         versions: 1,
-        lengths: &[2, 6, 9, 16, 22, 29, 48, 64],
+        lengths: MIXED,
+        alignment: 256,
+    },
+    // Closely spaced entry points vary the low address bits too. These
+    // functions should stay resident while exposing index collisions.
+    Case {
+        name: "cache-packed",
+        repeated: 24576,
+        fresh: 0,
+        passes: 3,
+        versions: 1,
+        lengths: MIXED,
+        alignment: 4,
     },
     // More sites than the entry limit, even with space left in the arena.
     Case {
@@ -59,6 +75,7 @@ pub(super) const CASES: &[Case] = &[
         passes: 2,
         versions: 1,
         lengths: SHORT,
+        alignment: 128,
     },
     Case {
         name: "cache-phases",
@@ -67,6 +84,7 @@ pub(super) const CASES: &[Case] = &[
         passes: 8,
         versions: 1,
         lengths: SHORT,
+        alignment: 128,
     },
     Case {
         name: "cache-stream",
@@ -75,6 +93,7 @@ pub(super) const CASES: &[Case] = &[
         passes: 2,
         versions: 1,
         lengths: SHORT,
+        alignment: 128,
     },
     Case {
         name: "cache-versions",
@@ -83,19 +102,37 @@ pub(super) const CASES: &[Case] = &[
         passes: 26,
         versions: 13,
         lengths: SHORT,
+        alignment: 128,
     },
 ];
 
 impl Case {
-    fn run(&self, cache: &mut Cache, pages: &mut Memory) -> Result<(), String> {
+    // Lay out the program before timing. Never cross a source page, even
+    // if the next function starts immediately after the preceding return.
+    fn sites(&self) -> Result<Vec<(u64, usize)>, String> {
+        let mut pc = PC;
+        let n = self.repeated + self.fresh * self.passes;
+        let mut sites = Vec::with_capacity(n);
+        let mut lengths = self.lengths.iter().cycle();
+        for _ in 0..n {
+            let &count = lengths.next().ok_or("missing block lengths")?;
+            let bytes = 4 * count as u64;
+            if pc % PAGE as u64 + bytes > PAGE as u64 {
+                pc = pc.next_multiple_of(PAGE as u64);
+            }
+            sites.push((pc, count));
+            pc = (pc + bytes).next_multiple_of(self.alignment);
+        }
+        Ok(sites)
+    }
+
+    fn run(
+        &self,
+        cache: &mut Cache,
+        pages: &mut Memory,
+        sites: &[(u64, usize)],
+    ) -> Result<(), String> {
         let mut task = Task::default();
-        // A power-of-two stride keeps every function on one source page.
-        let stride = self
-            .lengths
-            .iter()
-            .max()
-            .ok_or("missing block lengths")?
-            .next_power_of_two();
         for pass in 0..self.passes {
             let mapping = Mapping {
                 generation: pass as u64 + 1,
@@ -106,14 +143,13 @@ impl Case {
             };
             let start = self.repeated + pass * self.fresh;
             for site in (0..self.repeated).chain(start..start + self.fresh) {
-                let pc = PC + (4 * stride * site) as u64;
+                let (pc, count) = sites[site];
                 task.remaining = WORDS as u32;
                 let mut b = Block::default();
                 if cache.fetch(&mut task, &mut b, pc, mapping) != Fetch::Read {
                     return Err(format!("invalid fetch at {pc:#x}"));
                 }
                 // Each ends in a return, with no dependence on its neighbour.
-                let count = self.lengths[site % self.lengths.len()];
                 if !(2..=b.count as usize).contains(&count) {
                     return Err(format!("invalid block length at {pc:#x}"));
                 }
@@ -148,13 +184,14 @@ impl Case {
         let config = configure(97, 4096, 0).ok_or("invalid cache")?;
         let mut pages = Memory(vec![[0; PAGE]; config.pages as usize]);
         let requests = ((self.repeated + self.fresh) * self.passes) as u64;
+        let sites = self.sites()?;
         let mut sample = || {
             let mut cache = Cache::default();
             cache.init(BASE, config.length, config.capacity);
             cache.reset(&mut pages);
             cache.stats = Stats::default();
             let start = Instant::now();
-            self.run(&mut cache, &mut pages)?;
+            self.run(&mut cache, &mut pages, &sites)?;
             let ns = start.elapsed().as_secs_f64() * 1e9 / requests as f64;
             Ok::<_, String>((ns, cache.stats))
         };
