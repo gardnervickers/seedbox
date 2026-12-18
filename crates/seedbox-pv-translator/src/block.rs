@@ -394,9 +394,11 @@ impl Emitter<'_> {
     fn indirect(&mut self, recovery: u8, train: bool) -> Result<(), Error> {
         if train {
             self.emit(0xd420_0000 | (RETURN_TRAP << 5), recovery | TRANSFER);
-        } else {
-            self.emit(SAVE_PAIR, recovery);
+            // The first trap is patched to SAVE_PAIR. A different return
+            // address can then reuse the dispatcher's lookup after its save.
+            return self.gate(ENTER + 4, INDIRECT_PROBE);
         }
+        self.emit(SAVE_PAIR, recovery);
         for insn in [
             0x927e_362e, // and x14,x17,#0xfffc
             0x9140_820f, // add x15,x16,#SB_TARGETS

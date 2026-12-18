@@ -1080,6 +1080,12 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
         regs.regs[30] = target;
         assert_eq!(rt.trap(&mut h, &regs, RETURN_TRAP), Some(Trap::Linked));
         assert_eq!(read32(&mut h, trap), Some(SAVE_PAIR));
+        let branch = read32(&mut h, trap + 4).unwrap();
+        let from = BASE + u64::from(trap + 4);
+        assert_eq!(
+            decode(from, &branch.to_le_bytes()).unwrap().op,
+            Op::Relative(Relative::Jump, IMAGE + ENTER + 4)
+        );
         assert!(rt.interrupted(&mut regs));
         let restored = rt.recover(&h, &mut regs, &control);
         assert_eq!(
@@ -1089,6 +1095,18 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
         assert_eq!(regs.regs[17], control.regs[17]);
         assert_eq!(regs.regs[30], target);
         let dest = dest.unwrap_or_else(|| publish_target(&mut rt, &mut h));
+        // Either side of the branch owns the same spill and the next debit.
+        for ip in [from, IMAGE + ENTER + 4] {
+            let mut regs = frame(ip);
+            regs.regs[14..16].fill(0);
+            regs.regs[17] = target + 4;
+            regs.regs[18] = 7;
+            regs.regs[30] = target + 4;
+            let r = rt.recover(&h, &mut regs, &control);
+            assert_eq!((r.pc, r.remaining, r.credits), (target + 4, 0, 7));
+            assert_eq!(regs.regs[14..19], control.regs[14..19]);
+            assert_eq!(regs.regs[30], target + 4);
+        }
         if !fixed {
             assert_eq!(read32(&mut h, first), Some(RETURN_PROBE[0]));
             continue;
