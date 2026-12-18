@@ -42,12 +42,34 @@ image in a private copy. Linux sources, configuration, kernel hooks,
 shared headers and build tools are inputs to the cached tree. The kernel
 and vDSO audits still run on each newly linked image.
 
-To exercise a retained application, pass `applications clock_reboot` or
-`long_applications redis_aof etcd_lease` to the same command. Use
-`determinism` to check fresh runs, replay, stops and branching. Omit the
-names to run the selected suite. This builds a release test CLI with
-`seedbox-machine-pv/arm64-translator` and a private PV-only runtime package.
+For a focused run, use `cargo xtask arm64 applications clock_reboot` or
+`cargo xtask arm64 long_applications redis_aof etcd_lease`. Use
+`cargo xtask arm64 determinism` to check fresh runs, replay, stops and
+branching. Omit the test names to run the selected suite. The runner builds
+a release CLI with `seedbox-machine-pv/arm64-translator` and prepares a
+private PV-only runtime package.
 Each run keeps its application reports under the private Cargo target.
+
+## Reading the results
+
+`verify` runs the application suites on the opt-in guest. It uses the
+reference guest for paired benchmarks. Check the suite logs for replay
+`MATCH` and fresh-run comparisons of the outcome, execution witness, full
+state and fault history. Compare full state within a build. Guest RAM
+includes the kernel image, and different implementations can also reach
+different simulated times.
+
+For a separate application comparison, alternate the guests with the same
+signed worker, images, seed, fault plan and resources. Check that each guest
+repeats its own timeline and simulated finish. Compare host execution times
+only when the fault actions and workload evidence agree across guests. For
+example, both guests can pass a time-limited test after different numbers
+of iterations. Report boot time separately.
+
+`host.log` measures Rust routines directly. In `paired/report.md`, A/B
+compares the two guests and A/A measures variation with the reference on
+both sides. Positive changes mean the candidate took longer. A small median
+can still be inconclusive if the reference varies too much.
 
 ## Short benchmark runs
 
@@ -119,9 +141,24 @@ regions, leaving the guard page and unused compiler pages inaccessible.
 Child tasks share the executable compiler image. A failed exec keeps the
 existing cache. A committed exec replaces it.
 
-The [dispatcher](../crates/seedbox-pv-translator/guest/dispatch.S) debits
-one credit per logical entry. Ordinary hits check the original PC, remaining
-instruction allowance, mapping generation and source bytes in user mode.
+### Dispatch and recovery
+
+The [dispatcher](../crates/seedbox-pv-translator/guest/dispatch.S) runs
+with the application's registers and condition flags live. X16 points to
+the control page, X17 carries the target and W18 holds the credit. Rust
+[recovers interrupted execution](../crates/seedbox-pv-translator/src/policy/recovery.rs)
+using the exact instruction offset. Assembler assertions pin the
+offsets immediately after each debit so recovery can tell whether the
+entry has already consumed credit. Scalar `memcpy` and `memset` let the
+freestanding compiler use scratch memory without touching live vector
+registers. The [instruction audit](../crates/seedbox-pv-translator/guest/check-instructions.sh)
+checks the compiled image for vector instructions.
+
+The dispatcher debits one credit per logical entry. Ordinary hits check
+the original PC, remaining instruction allowance, mapping generation and
+source bytes in user mode. The dispatcher compares up to four words at
+a time, handling short tails separately to stay within the source page.
+
 A miss fetches at most 64 executable words up to the page boundary, then
 calls the [compiler](../crates/seedbox-pv-translator/src/block.rs) on the
 private stack. The compiler writes a single scratch block in the control
@@ -165,9 +202,12 @@ for vector instructions and limits imports to the
 `cargo test --locked -p seedbox-pv-translator` in the dev shell to exercise
 the same path with in-memory pages and simulated Linux events.
 
+### Linking and progress
+
 Readable blocks with a full allowance can check the mapping generation
-and original bytes inline before consuming credit. When the checks do
-not fit before the literals, a three-instruction entry can instead pass
+and original bytes inline before consuming credit. A failed check returns
+to the dispatcher with the original target and credit. When the checks
+do not fit before the literals, a three-instruction entry can instead pass
 the block header to the dispatcher without a hash lookup. This path saves
 the target PC and consumes one credit before checking the source. A miss
 or interruption can then recover the original target even after X17 has
@@ -175,10 +215,16 @@ advanced through the source bytes.
 
 Rust can link a direct branch when it publishes either end. It patches
 one instruction while the owning thread is in Linux and synchronizes
-the instruction cache.
-A small table remembers unresolved branches. Collisions leave a working
-dispatcher exit. Reset clears that table and the index together. A failed
-inline check takes the ordinary dispatcher with the original target and credit.
+the instruction cache. Each task keeps up to four unresolved branches per
+bucket in a 512-bucket table (32 KiB). Publishing a target can link
+several callers at once. If a bucket is full, Rust replaces the entry
+with the lowest source offset. The displaced branch still reaches the
+dispatcher. A cache reset clears both the table and the index.
+
+After a progress payment, Rust can refresh a displaced indirect target
+from the pinned index and code pages. It checks the full target PC and
+keeps the destination's entry guard. A miss leaves the dispatcher path
+intact. Refreshing the slot never triggers a payment or a source fetch.
 
 A logical block ends at a taken transfer, a syscall, explicit code
 publication or the 64th original instruction. An untaken conditional
@@ -187,6 +233,14 @@ even though its slow path lives after the body. A fragment has room for
 fourteen such exits. Running out of space or reaching a page boundary resumes
 with the exact unused allowance. Mutable and immutable mappings follow
 the same accounting rule.
+
+When an `ADR` or `ADRP` writes X16 or X18 and the next instruction loads
+through that register, the [compiler](../crates/seedbox-pv-translator/src/block.rs)
+can hold the address in the load destination. This requires a 64-bit
+unsigned-offset `LDR` with a writable destination other than X16 or X18.
+The compiler saves the logical address before the load. If the load
+faults, recovery keeps that address, restores the old destination and
+resumes at the load. Each original instruction counts once.
 
 For immutable text a linked call can use a second entry to a short leaf
 that ends in `RET X30`. Every preceding instruction must be directly
@@ -201,6 +255,8 @@ save. When the first destination is immutable and within reach, a guard
 compares X30 with its full logical PC and branches to its X17 restore.
 All other callers keep the normal lookup. Both instructions and the
 destination belong to the same per-task arena and expire together.
+
+### Changes to executable mappings
 
 Linux invalidates execute checks when it changes the protection of an
 executable VMA or removes it, including replacement and partial failure.
