@@ -33,7 +33,7 @@ pub struct Return {
     pub switches: u64,
     pub generation: u64,
     pub epoch: u64,
-    pub revoked: bool,
+    pub text_generation: u64,
 }
 
 /// Operations available with IRQs masked. Recovery takes a snapshot.
@@ -97,6 +97,9 @@ pub struct Runtime {
     credits: u32,
     period: u32,
     mode: u32,
+    // File writes can invalidate fixed links across address spaces.
+    // Sample both kinds of revocation on the last return to userspace.
+    text_generation: u64,
     pub cache: Cache,
     saved: Frame,
 }
@@ -148,7 +151,7 @@ impl Runtime {
         info: Return,
     ) {
         let restart = self.task.restart;
-        if restart != 0 && restart != frame.pc && !info.revoked {
+        if restart != 0 && restart != frame.pc && info.text_generation == self.text_generation {
             if let Some(debit) = self.cache.continuation(frame.pc) {
                 self.task.restart = 0;
                 self.task.switches = info.switches;
@@ -191,8 +194,9 @@ impl Runtime {
             info.epoch,
             info.switches,
             info.generation,
-            info.revoked,
+            self.text_generation != info.text_generation,
         );
+        self.text_generation = info.text_generation;
         if entry.reset != 0 {
             self.cache.reset(pages);
         }

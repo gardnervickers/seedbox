@@ -540,11 +540,20 @@ impl Cache {
             && pc
                 .checked_add(4 * u64::from(n))
                 .is_some_and(|end| end <= m.end_code);
+        // The boot mark is permanent until the first writer. A
+        // previously writable private page can be discarded without a
+        // mapping change, so keep checking it even after write protection.
+        let library = m.boot_file != 0
+            && m.exec_file == 0
+            && m.writer == 0
+            && m.writable_alias == 0
+            && m.private_copy == 0
+            && m.hsm == 0;
         let stable = readable
             && m.writable == 0
             && m.shared == 0
             && m.revoked == 0
-            && (m.vdso != 0 || initial_text);
+            && (m.vdso != 0 || initial_text || library);
         if !readable {
             self.stats.execute_only += 1;
         }
@@ -620,17 +629,22 @@ pub struct Mapping {
     pub exec_file: u8,
     pub denied_writes: u8,
     pub hsm: u8,
+    pub boot_file: u8,
+    pub writer: u8,
+    pub writable_alias: u8,
+    pub private_copy: u8,
 }
 
 /// Executable mappings are checked by generation and source bytes.
-/// Initial program text and the vDSO can also have direct links that
-/// bypass those checks. Any change to either revokes that proof for the
-/// lifetime of the address space.
+/// Changes to the initial program text or vDSO disable fixed links in
+/// this address space. Changes to other executable boot mappings discard
+/// existing links. A fresh lookup can prove a surviving mapping again.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Invalidation {
     pub revoke_text: bool,
     pub advance_generation: bool,
+    pub revoke_library: bool,
 }
 
 impl Mapping {
@@ -638,6 +652,7 @@ impl Mapping {
         Invalidation {
             revoke_text: self.vdso != 0
                 || (area.start < self.end_code && area.end > self.start_code),
+            revoke_library: self.executable != 0 && self.boot_file != 0,
             // Forced writes leave the mapping intact. Mutable code still
             // has to match the source bytes.
             advance_generation: mapping_change && self.executable != 0,
@@ -660,7 +675,7 @@ pub enum Fetch {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<Invalidation>() == 2);
+    assert!(core::mem::size_of::<Invalidation>() == 3);
     assert!(core::mem::size_of::<Mapping>() == 40);
     assert!(core::mem::align_of::<Cache>() <= 8);
 };

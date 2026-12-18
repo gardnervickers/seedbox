@@ -49,12 +49,34 @@ edit("kernel/exit.c", "\texit_mm_release(current, mm);",
      "\tsb_dynamic_release();\n\texit_mm_release(current, mm);")
 edit("fs/exec.c", "\texec_mm_release(tsk, old_mm);",
      "\tsb_dynamic_release();\n\texec_mm_release(tsk, old_mm);")
+# Only ordinary ramfs files from the boot archive have no earlier userspace
+# write capability. Clear the mark on the first grant of write access, even
+# through a hard link or a read-only open with O_TRUNC. Never deny a writer.
+edit("include/linux/fs.h", "\t/* 32-bit hole */\n\tstruct rw_semaphore\ti_rwsem;",
+     "\tbool\t\t\tsb_boot_file;\n\tstruct rw_semaphore\ti_rwsem;")
+edit("fs/inode.c", "\tinode->i_state = 0;",
+     "\tinode->i_state = 0;\n\tinode->sb_boot_file = false;")
+edit("init/initramfs.c", "#include <linux/file.h>",
+     "#include <linux/file.h>\n#include <linux/ramfs.h>")
+edit("init/initramfs.c", "\t\tfput(wfile);",
+     "\t\tif (wfile->f_op == &ramfs_file_operations)\n"
+     "\t\t\tfile_inode(wfile)->sb_boot_file = true;\n\t\tfput(wfile);")
+edit("include/linux/fs.h", "static inline int get_write_access(struct inode *inode)",
+     "void sb_file_write(struct inode *inode);\n"
+     "static inline int get_write_access(struct inode *inode)")
+edit("include/linux/fs.h", "\treturn atomic_inc_unless_negative(&inode->i_writecount) ? 0 : -ETXTBSY;",
+     "\tif (!atomic_inc_unless_negative(&inode->i_writecount))\n\t\treturn -ETXTBSY;\n"
+     "\tif (unlikely(READ_ONCE(inode->sb_boot_file)))\n\t\tsb_file_write(inode);\n"
+     "\treturn 0;")
+
 edit("include/linux/mm_types.h", "\t\tstruct rw_semaphore mmap_lock;",
-     "\t\tunsigned long sb_generation;\n\t\tbool sb_text_changed;\n"
+     "\t\tunsigned long sb_generation;\n\t\tatomic64_t sb_text_generation;\n"
+     "\t\tbool sb_text_changed;\n"
      "\t\tstruct rw_semaphore mmap_lock;")
 lock = "include/linux/mmap_lock.h"
 edit(lock, "\tmm_lock_seqcount_init(mm);",
-     "\tmm->sb_generation = 1;\n\tmm_lock_seqcount_init(mm);")
+     "\tmm->sb_generation = 1;\n\tatomic64_set(&mm->sb_text_generation, 0);\n"
+     "\tmm_lock_seqcount_init(mm);")
 # Notify Rust before a VMA changes, even if a later VMA fails. Detach
 # covers munmap, MAP_FIXED and mremap. Forced writes keep the mapping.
 edit("arch/arm64/kernel/vdso.c", "static int __init vdso_init(void)",

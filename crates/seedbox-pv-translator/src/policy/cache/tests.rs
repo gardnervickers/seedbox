@@ -760,7 +760,7 @@ fn masked_return_matches_separate_interrupt_and_resume() {
                     switches: 7,
                     generation: 4,
                     epoch: 9,
-                    revoked,
+                    text_generation: u64::from(revoked),
                 };
                 h.control.epoch = 9;
                 let c = if combined {
@@ -800,7 +800,7 @@ fn syscall_return_rechecks_text_and_cannot_carry_a_reservation() {
                     switches,
                     generation: 2,
                     epoch: 11,
-                    revoked,
+                    text_generation: u64::from(revoked),
                 };
                 let c = h.resume(&mut rt, &mut regs, info);
                 assert_eq!(
@@ -911,6 +911,115 @@ fn fetch_checks_execution_before_reading_and_never_crosses_a_page() {
     assert_eq!(rt.cache.stats.execute_only, 1);
 }
 
+fn library() -> Mapping {
+    Mapping {
+        boot_file: 1,
+        exec_file: 0,
+        denied_writes: 0,
+        start_code: 0,
+        end_code: 0,
+        ..text(1)
+    }
+}
+
+#[test]
+fn boot_text_requires_a_clean_private_mapping_and_no_writer() {
+    let (mut rt, _) = system(8);
+    let mut b = Block::default();
+    let m = library();
+    for (map, allowance, fixed) in [
+        (m, 64, 1),
+        (m, 63, 0),
+        (Mapping { boot_file: 0, ..m }, 64, 0),
+        (Mapping { exec_file: 1, ..m }, 64, 0),
+        (Mapping { writer: 1, ..m }, 64, 0),
+        (
+            Mapping {
+                writable_alias: 1,
+                ..m
+            },
+            64,
+            0,
+        ),
+        (
+            Mapping {
+                private_copy: 1,
+                ..m
+            },
+            64,
+            0,
+        ),
+        (Mapping { revoked: 1, ..m }, 64, 0),
+        (Mapping { hsm: 1, ..m }, 64, 0),
+        (Mapping { readable: 0, ..m }, 64, 0),
+        (Mapping { writable: 1, ..m }, 64, 0),
+        (Mapping { shared: 1, ..m }, 64, 0),
+    ] {
+        rt.task.remaining = allowance;
+        assert_eq!(rt.cache.fetch(&mut rt.task, &mut b, PC, map), Fetch::Read);
+        assert_eq!(b.fixed, fixed, "{map:?}");
+    }
+    for change in [false, true] {
+        let affected = m.invalidate(PC..PC + 4096, change);
+        assert!(affected.revoke_library);
+        assert!(!affected.revoke_text);
+        assert_eq!(affected.advance_generation, change);
+        for other in [
+            Mapping { boot_file: 0, ..m },
+            Mapping { executable: 0, ..m },
+        ] {
+            assert!(!other.invalidate(PC..PC + 4096, change).revoke_library);
+        }
+    }
+}
+
+#[test]
+fn a_write_after_fetch_discards_the_pending_compile_without_another_debit() {
+    let (mut rt, mut h) = system(8);
+    let (_, action) = fetch(&mut rt, &mut h, PC, &[RET], library());
+    assert_eq!(action, Fetch::Compile);
+    let mut regs = frame(PC);
+    let now = Return {
+        text_generation: 1,
+        ..entry(1)
+    };
+    let c = h.resume(&mut rt, &mut regs, now);
+    assert_eq!(regs.pc, IMAGE + RESUME);
+    assert_eq!((c.pc, c.remaining), (PC, WORDS as u32));
+    assert_eq!((rt.task.fixed, rt.task.compile), (0, 0));
+    assert_eq!(rt.cache.stats.resets, 0);
+    assert!(h.charges.is_empty());
+}
+
+#[test]
+fn a_file_write_retires_each_threads_links_once_even_without_a_vma_change() {
+    for ready in [false, true] {
+        let (mut rt, mut h) = system(8);
+        let (off, b) = compile(&mut rt, &mut h, PC, &[RET], library());
+        assert_eq!(b.fixed, 1);
+        if ready {
+            let (_, f) = fetch(&mut rt, &mut h, PC, &[RET], library());
+            assert_eq!(f, Fetch::Hit);
+            assert_eq!(rt.task.ready, off);
+        }
+        let mut regs = frame(PC);
+        let now = Return {
+            text_generation: 3,
+            ..entry(1)
+        };
+        let c = h.resume(&mut rt, &mut regs, now);
+        assert_eq!(regs.pc, IMAGE + RESUME);
+        assert_eq!(c.remaining, WORDS as u32);
+        assert_eq!(rt.cache.stats.resets, 1);
+        assert_eq!(read32(&mut h, bucket(PC)), Some(0));
+        assert_eq!((rt.task.has_fixed, rt.task.ready), (0, 0));
+        let mut regs = frame(PC);
+        h.resume(&mut rt, &mut regs, now);
+        assert_eq!(rt.cache.stats.resets, 1);
+        assert!(h.charges.is_empty());
+    }
+}
+
 #[test]
 fn a_stale_compile_cannot_publish_or_report_a_spurious_unsupported_instruction() {
     for (generation, switches) in [(8, 0), (7, 1)] {
@@ -1015,7 +1124,7 @@ fn capacity_reset_erases_pending_links_and_restarts_publication_at_the_first_slo
     );
     assert_eq!(rt.cache.stats.resets, 1);
     let mut info = entry(2);
-    info.revoked = true;
+    info.text_generation = 1;
     let mut regs = frame(PC);
     h.resume(&mut rt, &mut regs, info);
     assert_eq!(read32(&mut h, bucket(PC + 64)), Some(0));
@@ -1355,7 +1464,7 @@ fn only_an_immutable_syscall_successor_can_link_to_a_fresh_debit() {
         }
         let logical = regs;
         let info = Return {
-            revoked: revoke,
+            text_generation: u64::from(revoke),
             ..entry(2)
         };
         let mut c = h.control;
