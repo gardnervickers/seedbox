@@ -126,7 +126,7 @@ publish:
 .org SB_FAST
 fast:
     stp x14, x15, [x16, #112]
-    and x14, x17, #((SB_BUCKETS - 1) << 2)
+    and x14, x17, #((SB_FAST_SLOTS - 1) << 2)
     add x15, x16, #SB_TARGETS
     add x14, x15, x14, lsl #2
     ldp x15, x14, [x14]

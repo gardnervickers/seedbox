@@ -403,10 +403,11 @@ impl Emitter<'_> {
             // address can then reuse the dispatcher's lookup after its save.
             return self.gate(ENTER + 4, INDIRECT_PROBE);
         }
+        const ADD_TARGETS: u32 = 0x9140_020f | ((crate::policy::cache::TARGETS >> 12) << 10);
         self.emit(SAVE_PAIR, recovery);
         for insn in [
             0x927e_362e, // and x14,x17,#0xfffc
-            0x9140_820f, // add x15,x16,#SB_TARGETS
+            ADD_TARGETS, // add x15,x16,#SB_TARGETS
             0x8b0e_09ee, // add x14,x15,x14,lsl #2
             0xa940_39cf, // ldp x15,x14,[x14]
             0xca11_01ef, // eor x15,x15,x17

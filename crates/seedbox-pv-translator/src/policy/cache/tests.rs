@@ -946,6 +946,18 @@ fn a_stale_compile_cannot_publish_or_report_a_spurious_unsupported_instruction()
 }
 
 #[test]
+fn a_collision_in_the_small_index_uses_four_distinct_buckets() {
+    for i in 0..4 {
+        // The shifted high bits cancel the low bits, so these addresses
+        // have the same hash in the low sixteen bits.
+        let pc = PC + i * 0x1_0004;
+        assert_eq!(bucket(pc), bucket(PC) + (i as u32) * 0x1_0000);
+        assert!((INDEX..TARGETS).contains(&bucket(pc)));
+    }
+    assert_eq!(bucket(PC), bucket(PC + 0x4_0010));
+}
+
+#[test]
 fn capacity_reset_erases_pending_links_and_restarts_publication_at_the_first_slot() {
     let (mut rt, mut h) = system(1);
     compile(&mut rt, &mut h, PC, &[0x1400_0010], text(1));
@@ -962,7 +974,7 @@ fn capacity_reset_erases_pending_links_and_restarts_publication_at_the_first_slo
     );
     assert_eq!(read32(&mut h, bucket(PC)), Some(0));
     assert_eq!(
-        read32(&mut h, TARGETS + 16 * ((PC as u32 >> 2) & (BUCKETS - 1))),
+        read32(&mut h, TARGETS + 16 * ((PC as u32 >> 2) & (FAST_SLOTS - 1))),
         Some(0)
     );
     assert_eq!(rt.cache.stats.resets, 1);

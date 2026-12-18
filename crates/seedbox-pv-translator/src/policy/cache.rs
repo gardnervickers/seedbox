@@ -7,16 +7,19 @@ use super::{
 };
 
 pub use crate::launch::INDEX;
-const TARGETS: u32 = 0x20000;
-pub const ARENA: u32 = 0x60000;
-const BUCKETS: u32 = 16384;
+// Keep chains short as the arena fills. The direct target array
+// only stores fast entries and costs four times as much per site.
+const BUCKETS: u32 = 65536;
+const FAST_SLOTS: u32 = 16384;
+pub(crate) const TARGETS: u32 = INDEX + 4 * BUCKETS;
+pub const ARENA: u32 = TARGETS + 16 * FAST_SLOTS;
 const CHAIN: usize = 12;
 const NEXT: u32 = 16;
 const HEADER: usize = CODE as usize;
 const PENDING: usize = 256;
 const _: () = {
-    assert!(INDEX + 4 * BUCKETS == TARGETS);
-    assert!(TARGETS + 16 * BUCKETS == ARENA);
+    assert!(BUCKETS.is_power_of_two() && FAST_SLOTS.is_power_of_two());
+    assert!(TARGETS.is_multiple_of(4096) && TARGETS >> 12 < 4096);
 };
 
 /// A cache page has two numbers. The shmem file starts at the control
@@ -344,7 +347,7 @@ impl Cache {
 
     fn install(&mut self, pages: &mut impl Pages, pc: u64, off: u32, layout: Layout) -> Option<()> {
         if layout.entry != 0 {
-            let target = TARGETS + 16 * ((pc as u32 >> 2) & (BUCKETS - 1));
+            let target = TARGETS + 16 * ((pc as u32 >> 2) & (FAST_SLOTS - 1));
             let entry = self.base + u64::from(off) + 4 * u64::from(layout.entry);
             write64(pages, target, pc)?;
             write64(pages, target + 8, entry)?;

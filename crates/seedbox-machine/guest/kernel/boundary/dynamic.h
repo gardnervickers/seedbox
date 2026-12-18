@@ -7,9 +7,9 @@
 
 /* Shared offsets used by the dispatcher and the Linux page provider. */
 #define SB_INDEX        0x10000
-#define SB_TARGETS      0x20000
-#define SB_ARENA        0x60000
-#define SB_BUCKETS      16384
+#define SB_TARGETS      0x50000
+#define SB_BUCKETS      65536
+#define SB_FAST_SLOTS   16384
 #define SB_CHAIN        12
 #define SB_CODE         32
 #define SB_WORDS        64
