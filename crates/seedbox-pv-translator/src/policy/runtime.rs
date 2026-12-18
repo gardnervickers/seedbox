@@ -344,6 +344,7 @@ impl Runtime {
             Trap::Pay => {
                 guest.charge(frame);
                 self.paid();
+                let _ = self.cache.refresh_target(guest, frame.pc);
             }
             Trap::Linked => {}
         }

@@ -1070,6 +1070,83 @@ fn a_collision_in_the_small_index_uses_four_distinct_buckets() {
 }
 
 #[test]
+fn payment_recovers_a_displaced_target_without_changing_the_charge() {
+    let (mut rt, mut h) = system(8);
+    let (first, _) = compile(&mut rt, &mut h, PC, &[RET], text(1));
+    let alias = PC + 0x1_0000;
+    let (second, _) = compile(&mut rt, &mut h, alias, &[RET], text(1));
+    let collision = PC + 0x4_0010;
+    let (head, _) = compile(&mut rt, &mut h, collision, &[RET], text(1));
+    assert_eq!(read32(&mut h, TARGETS), Some(alias as u32));
+    assert_eq!(read32(&mut h, bucket(PC)), Some(head));
+    let before = h.pages.len();
+    h.unavailable = true;
+    h.events.clear();
+    for (i, (pc, target, offset)) in [
+        (PC, PC, first),
+        (PC + 0x20_0000, PC, first),
+        (alias, alias, second),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut regs = frame(pc);
+        h.resume(&mut rt, &mut regs, entry(1));
+        dispatch_gate(&mut h, &mut regs, 0x140, 1);
+        assert_eq!(rt.breakpoint(&mut h, &mut regs, 0x520), Outcome::default());
+        assert_eq!(regs, frame(pc));
+        assert_eq!(rt.task.remaining, 64);
+        assert_eq!(h.charges.len(), i + 1);
+        assert_eq!(h.charges[i], frame(pc));
+        let pair = bytes(&mut h, TARGETS).unwrap();
+        assert_eq!(&pair[..8], &target.to_le_bytes());
+        assert_eq!(
+            &pair[8..16],
+            &(BASE + u64::from(offset + CODE + 8)).to_le_bytes()
+        );
+        let c = h.resume(&mut rt, &mut regs, entry(1));
+        assert_eq!((regs.pc, c.remaining), (IMAGE + RESUME, 64));
+        rt.interrupt(&mut h, &mut regs);
+    }
+    assert_eq!(read32(&mut h, bucket(PC)), Some(head));
+    assert_eq!(read32(&mut h, bucket(alias)), Some(second));
+    assert_eq!(h.pages.len(), before);
+    assert!(h.events.is_empty());
+}
+
+#[test]
+fn refresh_only_reuses_resident_targets_and_preserves_their_guard() {
+    let (mut rt, mut h) = system(8);
+    let m = Mapping {
+        writable: 1,
+        ..text(1)
+    };
+    let (off, b) = compile(&mut rt, &mut h, PC, &[RET], m);
+    assert_ne!(b.guard, 0);
+    let saved = *resident(&h, TARGETS).unwrap().first_chunk::<16>().unwrap();
+    let alias = PC + 0x1_0000;
+    compile(&mut rt, &mut h, alias, &[RET], text(1));
+    assert_ne!(resident(&h, TARGETS).unwrap()[..16], saved);
+
+    let at = Location::new(off, h.length).unwrap();
+    let page = h.pages.remove(&at.slot).unwrap();
+    assert_eq!(rt.cache.refresh_target(&mut h, PC), None);
+    assert!(!h.pages.contains_key(&at.slot));
+    assert_eq!(read32(&mut h, TARGETS), Some(alias as u32));
+    h.pages.insert(at.slot, page);
+    rt.cache.refresh_target(&mut h, PC).unwrap();
+    assert_eq!(resident(&h, TARGETS).unwrap()[..16], saved);
+
+    rt.cache.reset(&mut h);
+    rt.cache.refresh_target(&mut h, PC).unwrap();
+    assert_eq!(resident(&h, TARGETS).unwrap()[..16], [0; 16]);
+    let slot = Location::new(TARGETS, h.length).unwrap();
+    h.pages.remove(&slot.slot);
+    assert_eq!(rt.cache.refresh_target(&mut h, PC), None);
+    assert!(!h.pages.contains_key(&slot.slot));
+}
+
+#[test]
 fn the_inline_indirect_probe_reaches_the_last_fast_slot_after_an_alias() {
     let (mut rt, mut h) = system(4);
     let (_, probe) = compile(&mut rt, &mut h, PC, &[0xd61f_0000], text(1)); // br x0
@@ -1232,6 +1309,63 @@ fn colliding_pcs_keep_distinct_versions_and_a_bounded_search() {
 }
 
 #[test]
+fn late_forward_edges_link_only_their_matching_logical_targets() {
+    let (mut rt, mut h) = system(64);
+    let mut sites = Vec::new();
+    for i in 0..16 {
+        // Four distinct buckets, each with four colliding targets.
+        let from = PC + i * PENDING as u64;
+        let (off, b) = compile(&mut rt, &mut h, from, &[0x1400_4000], text(1));
+        let site = off + CODE + 4 * (u32::from(b.links[0].site) - 2);
+        sites.push((from + 65536, site, read32(&mut h, site).unwrap()));
+    }
+    let (lost, cold, original) = sites.remove(0);
+    let younger = lost + (PENDING * CALLERS * 4) as u64;
+    let (new_off, newer) = compile(&mut rt, &mut h, younger - 4, &[0x1400_0001], text(1));
+    let new_site = new_off + CODE + 4 * (u32::from(newer.links[0].site) - 2);
+    compile(&mut rt, &mut h, lost, &[RET], text(1));
+    assert_eq!(read32(&mut h, cold), Some(original));
+    sites.push((younger, new_site, read32(&mut h, new_site).unwrap()));
+    for (pc, site, before) in sites.into_iter().rev() {
+        assert_eq!(read32(&mut h, site), Some(before));
+        let (dest, _) = compile(&mut rt, &mut h, pc, &[RET], text(1));
+        let jump = read32(&mut h, site).unwrap();
+        assert_eq!(
+            decode(u64::from(site), &jump.to_le_bytes()).unwrap().op,
+            Op::Relative(Relative::Jump, u64::from(dest + CODE + 16))
+        );
+    }
+    assert_eq!(read32(&mut h, cold), Some(original));
+}
+
+#[test]
+fn publication_links_multiple_callers_to_one_target() {
+    let (mut rt, mut h) = system(8);
+    let mut sites = Vec::new();
+    for i in 1..=4 {
+        let (off, b) = compile(
+            &mut rt,
+            &mut h,
+            PC - i * 4,
+            &[0x1400_0000 | i as u32],
+            text(1),
+        );
+        let site = off + CODE + 4 * (u32::from(b.links[0].site) - 2);
+        sites.push((site, read32(&mut h, site).unwrap()));
+    }
+    let (dest, _) = compile(&mut rt, &mut h, PC, &[RET], text(1));
+    for (site, before) in sites {
+        let jump = read32(&mut h, site).unwrap();
+        assert_ne!(jump, before);
+        assert_eq!(
+            decode(u64::from(site), &jump.to_le_bytes()).unwrap().op,
+            Op::Relative(Relative::Jump, u64::from(dest + CODE + 16))
+        );
+    }
+    assert!(rt.cache.pending(PC).iter().all(|p| p.source == 0));
+}
+
+#[test]
 fn invalid_output_cannot_reset_the_arena_or_publish_a_deferred_patch() {
     let (mut rt, mut h) = system(1);
     let (first, _) = compile(&mut rt, &mut h, PC, &[0x1400_0010], text(7));
@@ -1264,7 +1398,7 @@ fn invalid_output_cannot_reset_the_arena_or_publish_a_deferred_patch() {
         assert!(h.events.is_empty(), "change {i}");
         assert_eq!(rt.cache.stats.resets, 0);
         assert_eq!(read32(&mut h, bucket(PC)), Some(first));
-        assert_eq!(rt.cache.pending(to).pc, to);
+        assert_eq!(rt.cache.pending(to)[0].pc, to);
     }
 }
 

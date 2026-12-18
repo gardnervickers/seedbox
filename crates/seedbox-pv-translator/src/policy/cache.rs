@@ -16,7 +16,9 @@ pub const ARENA: u32 = TARGETS + 16 * FAST_SLOTS;
 const CHAIN: usize = 12;
 const NEXT: u32 = 16;
 const HEADER: usize = CODE as usize;
-const PENDING: usize = 256;
+const PENDING: usize = 512;
+// Several branches can converge on the same unpublished target.
+const CALLERS: usize = 4;
 const _: () = {
     assert!(BUCKETS.is_power_of_two() && FAST_SLOTS.is_power_of_two());
     assert!(TARGETS.is_multiple_of(4096) && TARGETS >> 12 < 4096);
@@ -77,6 +79,11 @@ fn bytes(pages: &mut impl Pages, off: u32) -> Option<&mut [u8]> {
     pages.page(at)?.get_mut(at.within as usize..)
 }
 
+fn resident(pages: &impl Pinned, off: u32) -> Option<&[u8]> {
+    let at = Location::new(off, pages.length())?;
+    pages.pinned(at)?.get(at.within as usize..)
+}
+
 fn sync(pages: &mut impl Pages, off: u32, len: u32) -> Option<()> {
     let at = Location::new(off, pages.length())?;
     if off < ARENA || (off | len) & 3 != 0 || len == 0 || len > PAGE_BYTES - at.within {
@@ -103,6 +110,15 @@ fn bucket(pc: u64) -> u32 {
     INDEX + (((pc ^ (pc >> 14)) as u32) & ((BUCKETS - 1) << 2))
 }
 
+fn fast_slot(pc: u64) -> u32 {
+    TARGETS + 16 * ((pc as u32 >> 2) & (FAST_SLOTS - 1))
+}
+
+enum Lookup {
+    Miss,
+    Hit(u32, Layout),
+}
+
 #[derive(Clone, Copy)]
 struct Header {
     pc: u64,
@@ -111,8 +127,8 @@ struct Header {
 }
 
 impl Header {
-    fn read(pages: &mut impl Pages, off: u32) -> Option<Self> {
-        let b = bytes(pages, off)?;
+    fn read(pages: &impl Pinned, off: u32) -> Option<Self> {
+        let b = resident(pages, off)?;
         Some(Self {
             pc: u64::from_le_bytes(*b.first_chunk()?),
             next: u32::from_le_bytes(*b.get(16..)?.first_chunk()?),
@@ -277,7 +293,7 @@ pub struct Cache {
     continuation: u32,
     successor: u64,
     pub stats: Stats,
-    pending: [Pending; PENDING],
+    pending: [[Pending; CALLERS]; PENDING],
 }
 
 impl Default for Cache {
@@ -292,7 +308,7 @@ impl Default for Cache {
             continuation: 0,
             successor: 0,
             stats: Stats::default(),
-            pending: [Pending::default(); PENDING],
+            pending: [[Pending::default(); CALLERS]; PENDING],
         }
     }
 }
@@ -327,11 +343,11 @@ impl Cache {
         self.cursor = ARENA;
         self.row_bytes = 0;
         self.continuation = 0;
-        self.pending.fill(Pending::default());
+        self.pending.as_flattened_mut().fill(Pending::default());
         self.stats.resets += 1;
     }
 
-    fn pending(&mut self, pc: u64) -> &mut Pending {
+    fn pending(&mut self, pc: u64) -> &mut [Pending; CALLERS] {
         &mut self.pending[(pc as usize >> 2) % PENDING]
     }
 
@@ -345,13 +361,39 @@ impl Cache {
         (self.continuation != 0).then_some(self.continuation)
     }
 
-    fn install(&mut self, pages: &mut impl Pages, pc: u64, off: u32, layout: Layout) -> Option<()> {
+    fn write_target(
+        &self,
+        pages: &mut impl Pages,
+        pc: u64,
+        off: u32,
+        layout: Layout,
+    ) -> Option<()> {
         if layout.entry != 0 {
-            let target = TARGETS + 16 * ((pc as u32 >> 2) & (FAST_SLOTS - 1));
+            let pair = bytes(pages, fast_slot(pc))?.first_chunk_mut::<16>()?;
             let entry = self.base + u64::from(off) + 4 * u64::from(layout.entry);
-            write64(pages, target, pc)?;
-            write64(pages, target + 8, entry)?;
+            pair[..8].copy_from_slice(&pc.to_le_bytes());
+            pair[8..].copy_from_slice(&entry.to_le_bytes());
         }
+        Some(())
+    }
+
+    // A progress stop samples an actual destination. Refresh its fast
+    // slot even if cold code displaced it after the original publication.
+    // Only existing entries qualify, so both pages are already pinned.
+    pub(super) fn refresh_target(&self, pages: &mut impl Pages, pc: u64) -> Option<()> {
+        let tag = resident(pages, fast_slot(pc))?.first_chunk::<8>()?;
+        if *tag == pc.to_le_bytes() {
+            return Some(());
+        }
+        let head = u32::from_le_bytes(*resident(pages, bucket(pc))?.first_chunk()?);
+        if let Lookup::Hit(off, layout) = Self::find(pages, pc, head)? {
+            self.write_target(pages, pc, off, layout)?;
+        }
+        Some(())
+    }
+
+    fn install(&mut self, pages: &mut impl Pages, pc: u64, off: u32, layout: Layout) -> Option<()> {
+        self.write_target(pages, pc, off, layout)?;
         pages.release(Location::new(bucket(pc), pages.length())?, off)?;
         if pc == self.successor && layout.entry != 0 && layout.flags & super::FIXED != 0 {
             // Skip the two restores. Linux still has live X14, X15, X17.
@@ -390,26 +432,36 @@ impl Cache {
         self.connect(pages, pc, probe, Exit::default(), dest)
     }
 
-    fn connect(
-        &mut self,
-        pages: &mut impl Pages,
-        pc: u64,
-        source: u32,
-        exit: Exit,
-        mut dest: u32,
-    ) -> Option<()> {
+    // Distinguish a missing target from an unreadable published header.
+    fn find(pages: &impl Pinned, pc: u64, mut dest: u32) -> Option<Lookup> {
         for _ in 0..CHAIN {
             if dest == 0 {
                 break;
             }
             let target = Header::read(pages, dest)?;
             if target.pc == pc && target.layout.entry != 0 {
-                return Pending { pc, source, exit }.patch(pages, target.layout, dest, false);
+                return Some(Lookup::Hit(dest, target.layout));
             }
             dest = target.next;
         }
-        // Collisions can only leave the older caller taking its slow exit.
-        *self.pending(pc) = Pending { pc, source, exit };
+        Some(Lookup::Miss)
+    }
+
+    fn connect(
+        &mut self,
+        pages: &mut impl Pages,
+        pc: u64,
+        source: u32,
+        exit: Exit,
+        dest: u32,
+    ) -> Option<()> {
+        if let Lookup::Hit(off, layout) = Self::find(pages, pc, dest)? {
+            return Pending { pc, source, exit }.patch(pages, layout, off, false);
+        }
+        // Blocks append in address order. Take an empty slot (source
+        // zero) or replace the earliest caller, retaining its slow exit.
+        let slot = self.pending(pc).iter_mut().min_by_key(|p| p.source)?;
+        *slot = Pending { pc, source, exit };
         Some(())
     }
 
@@ -444,10 +496,13 @@ impl Cache {
         }
         let next = read32(pages, bucket(pc))?;
         encode(bytes(pages, off)?, b, l, next)?;
-        let incoming = *self.pending(pc);
-        if l.entry != 0 && incoming.source != 0 && incoming.pc == pc {
-            incoming.patch(pages, l, off, true)?;
-            self.pending(pc).source = 0;
+        if l.entry != 0 {
+            for incoming in self.pending(pc) {
+                if incoming.source != 0 && incoming.pc == pc {
+                    incoming.patch(pages, l, off, true)?;
+                    incoming.source = 0;
+                }
+            }
         }
         for &exit in links {
             self.link(pages, b, off, exit)?;
