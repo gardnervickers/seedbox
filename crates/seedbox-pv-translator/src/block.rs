@@ -278,16 +278,32 @@ impl Emitter<'_> {
         }
     }
 
-    fn address(&mut self, rd: u8, dest: u64) {
+    fn address(&mut self, rd: u8, dest: u64, limit: u32) {
         if !matches!(rd, ANCHOR | CREDIT) {
             self.constant(rd, dest, 0);
             self.block.count += 1;
         } else {
-            self.emit(save(TARGET), 0);
-            self.constant(TARGET, dest, TARGET + 1);
-            self.emit(slot(false, TARGET, ANCHOR, rd), TARGET + 1);
+            // An unsigned-offset LDR can consume the address in its
+            // own destination. Until the load succeeds the saved register
+            // is still authoritative, even after the ADR has committed.
+            let load = self.block.source[..limit as usize]
+                .get(self.block.count as usize + 1)
+                .copied()
+                .filter(|w| {
+                    w & 0xffc0_03e0 == 0xf940_0000 | (u32::from(rd) << 5)
+                        && !matches!((w & 31) as u8, ANCHOR | CREDIT | 31)
+                });
+            let tmp = load.map_or(TARGET, |w| (w & 31) as u8);
+            self.emit(save(tmp), 0);
+            self.constant(tmp, dest, tmp + 1);
+            self.emit(slot(false, tmp, ANCHOR, rd), tmp + 1);
             self.block.count += 1;
-            self.emit(restore(TARGET), TARGET + 1);
+            if let Some(w) = load {
+                self.emit((w & !0x3e0) | (u32::from(tmp) << 5), tmp + 1);
+                self.block.count += 1;
+            } else {
+                self.emit(restore(tmp), tmp + 1);
+            }
         }
     }
 
@@ -512,7 +528,9 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
                 }
                 break;
             }
-            Op::Relative(Relative::Adr | Relative::Adrp, dest) => e.address((w & 31) as u8, dest),
+            Op::Relative(Relative::Adr | Relative::Adrp, dest) => {
+                e.address((w & 31) as u8, dest, limit)
+            }
             Op::Relative(Relative::Literal, dest) => e.literal(w, dest),
             Op::Relative(
                 kind @ (Relative::Condition | Relative::Compare | Relative::TestBit),

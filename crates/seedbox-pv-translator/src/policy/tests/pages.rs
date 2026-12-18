@@ -118,6 +118,42 @@ fn an_interrupted_load_can_only_expose_x16_after_it_commits() {
 }
 
 #[test]
+fn a_fault_after_address_materialization_restores_the_load_destination() {
+    for fixed in [false, true] {
+        for base in [16, 18] {
+            for dst in (0..31).filter(|x| !matches!(x, 16 | 18)) {
+                let adr = 0x1000_0000 | base;
+                let load = 0xf940_0000 | base << 5 | dst;
+                let (b, layout) = compiled(&[adr, load, 0xd503_201f], fixed);
+                let mut page = [0; PAGE];
+                put(&mut page, 0, &b, layout);
+                let rebased = 0xf940_0000 | dst << 5 | dst;
+                let site = b.code.iter().position(|&w| w == rebased).unwrap();
+                let (mut control, regs) = inputs();
+                control.regs[base as usize] = PC;
+                for committed in [false, true] {
+                    let mut physical = regs;
+                    let mut expected = regs;
+                    for i in [16, 18] {
+                        expected[i] = control.regs[i];
+                    }
+                    if !committed {
+                        physical[dst as usize] = PC;
+                        expected[dst as usize] = control.regs[dst as usize];
+                    }
+                    let off = CODE + 4 * (site as u32 + u32::from(committed));
+                    let r = restore(Some(&page), off, &control, &mut physical);
+                    assert_eq!(physical, expected);
+                    assert_eq!(r.pc, PC + 4 + 4 * u64::from(committed));
+                    assert_eq!(r.remaining, 63 - u8::from(committed));
+                    assert_eq!(r.credits, regs[18] as u32);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn invalid_offsets_and_truncated_pages_do_not_change_registers() {
     let mut page = [0; PAGE];
     let (b, l) = compiled(&[0x1400_0000], true);

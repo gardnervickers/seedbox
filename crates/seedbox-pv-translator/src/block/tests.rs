@@ -402,6 +402,51 @@ fn anchor_spills_follow_the_input_and_output_of_the_original_word() {
 }
 
 #[test]
+fn reserved_address_and_load_keep_separate_fault_points() {
+    for base in [ANCHOR, CREDIT] {
+        for dst in [0, 15, TARGET, 30] {
+            let adr = 0x9000_0000 | u32::from(base);
+            let ldr = slot(true, dst, base, 91);
+            let b = build(&[adr, ldr, NOP]);
+            assert_eq!(b.code[1], save(dst));
+            assert_eq!(b.code[3], slot(false, dst, ANCHOR, base));
+            assert_eq!(b.code[4], slot(true, dst, dst, 91));
+            assert_eq!(b.code[5], NOP);
+            for (step, (word, restore)) in b.steps[1..=5].iter().zip([
+                (0, 0),
+                (0, dst + 1),
+                (0, dst + 1),
+                (1, dst + 1),
+                (2, 0),
+            ]) {
+                assert_eq!(*step, Step { word, restore });
+            }
+        }
+    }
+}
+
+#[test]
+fn lookahead_stops_at_the_fetched_window_and_rejects_reserved_outputs() {
+    let adr = 0x9000_0010;
+    let mut b = window(&[adr]);
+    b.source[1] = slot(true, TARGET, ANCHOR, 0);
+    translate(&mut b, CACHE, RUNTIME).unwrap();
+    assert_eq!(b.count, 1);
+    assert_eq!(b.code[4], restore(TARGET));
+    for op in [
+        slot(false, TARGET, ANCHOR, 0),
+        slot(true, TARGET, 8, 0),
+        slot(true, ANCHOR, ANCHOR, 0),
+        slot(true, CREDIT, ANCHOR, 0),
+        slot(true, 31, ANCHOR, 0),
+    ] {
+        let b = build(&[adr, op]);
+        assert_eq!(b.code[4], restore(TARGET));
+        assert!(b.code[5..b.emitted as usize].contains(&op));
+    }
+}
+
+#[test]
 fn simultaneous_anchor_and_counter_spills_preserve_writeback() {
     let b = build(&[0xf800_8612, 0xd61f_0240]); // STR X18,[X16],#8; BR X18
     let store = b.code.iter().position(|w| *w == 0xf800_8612).unwrap();
