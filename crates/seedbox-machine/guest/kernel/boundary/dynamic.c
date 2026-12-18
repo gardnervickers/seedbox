@@ -408,6 +408,10 @@ void sb_dynamic_prepare(void)
 	unsigned int n = owner.config.pages;
 	int err;
 
+	/* Pending work runs immediately after setup. Let Linux finish a
+	 * dying child, including a kill while waiting for mmap_lock. */
+	if (fatal_signal_pending(current))
+		return;
 	d = kvzalloc(size_add(struct_size(d, pages, n), sb_runtime_size()), GFP_KERNEL_ACCOUNT);
 	if (!d)
 		failed(0, "task allocation", ENOMEM);
@@ -415,6 +419,8 @@ void sb_dynamic_prepare(void)
 	err = setup(d);
 	if (err) {
 		destroy(d);
+		if (err == -EINTR && fatal_signal_pending(current))
+			return;
 		failed(0, "task mapping", -err);
 	}
 	/* The opaque state follows the naturally aligned page pointer array. */
@@ -469,12 +475,17 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 		return false;
 	case SB_HANDLED:
 		return true;
-	case SB_UNALIGNED:
 	case SB_TRUNCATED:
-		force_sig_fault(SIGBUS, r.reason == SB_UNALIGNED ? BUS_ADRALN : BUS_ADRERR, addr);
+		/* Match the fault address saved by a hardware instruction abort. */
+		current->thread.fault_address = r.pc;
+		force_sig_fault(SIGBUS, BUS_ADRERR, addr);
+		return true;
+	case SB_UNALIGNED:
+		force_sig_fault(SIGBUS, BUS_ADRALN, addr);
 		return true;
 	case SB_UNMAPPED:
 	case SB_DENIED:
+		current->thread.fault_address = r.pc;
 		force_sig_fault(SIGSEGV, r.reason == SB_UNMAPPED ? SEGV_MAPERR : SEGV_ACCERR, addr);
 		return true;
 	case SB_UNSUPPORTED:

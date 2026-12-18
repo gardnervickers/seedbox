@@ -84,6 +84,31 @@ fn borrowed_registers_and_exclusive_results_have_the_right_precedence() {
 }
 
 #[test]
+fn mops_rewind_starts_with_the_logical_instruction_and_live_operands() {
+    // Linux subtracts 4 or 8 from the recovered PC. The physical instructions
+    // are further apart because both the anchor and the credit must spill.
+    for sequence in [
+        [0x19c4_0650, 0x19c4_4650, 0x19c4_8650], // SET [X16]!, X18!, X4
+        [0x1d11_0650, 0x1d51_0650, 0x1d91_0650], // CPY [X16]!, [X17]!, X18!
+    ] {
+        let (b, l) = compiled(&sequence, false);
+        let mut page = [0; PAGE];
+        put(&mut page, 0, &b, l);
+        let (control, regs) = inputs();
+        for (stage, word) in sequence.into_iter().enumerate().skip(1) {
+            let site = b.code.iter().position(|&w| w == word).unwrap();
+            let mut physical = regs;
+            physical[0] = u64::from(BASE); // temporary anchor
+            let r = restore(Some(&page), CODE + 4 * site as u32, &control, &mut physical);
+            assert_eq!(r.pc - stage as u64 * 4, PC);
+            assert_eq!(r.credits, 71);
+            assert_eq!(physical[0], control.regs[0]);
+            assert_eq!(physical[16..19], regs[16..19]);
+        }
+    }
+}
+
+#[test]
 fn an_interrupted_load_can_only_expose_x16_after_it_commits() {
     for fixed in [false, true] {
         for (load, pair) in [(0xf940_0010, false), (0xa940_4810, true)] {

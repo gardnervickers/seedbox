@@ -251,20 +251,22 @@ fn guards_check_exact_words_whenever_they_fit_before_the_literal_pool() {
             continue;
         }
         assert_eq!(b.guard as usize, needed, "{n} words");
-        // The first check references the generation in the packed header.
-        assert_eq!(target(first + 2), CACHE - 24);
+        assert_eq!(b.code[first + 1], 0x5100_0652); // sub w18,w18,#1
+        assert_eq!(target(first + 2), at(first + 4));
+        assert_eq!(b.code[first + 3], 0xd420_a480); // brk #0x524
+        assert_eq!(target(first + 5), CACHE - 24);
+        assert_eq!(target(first + 7), at(fail));
         let source = end.next_multiple_of(2) + 2 * b.literals as usize;
         for pair in 0..n.div_ceil(2) {
-            let load = first + 5 + pair * 4;
+            let load = first + 8 + pair * 4;
             let bytes = if pair * 2 + 1 == n { 4 } else { 8 };
             let instruction = decode(at(load), &b.code[load].to_le_bytes()).unwrap();
             assert_eq!(instruction.word >> 30, if bytes == 4 { 2 } else { 3 });
             assert_eq!(target(load + 1), at(source + pair * 2));
             assert_eq!(target(load + 3), at(fail));
         }
-        assert_eq!(target(end - 6), at(fail));
         assert_eq!(target(end - 3), CACHE);
-        assert_eq!(target(end - 1), RUNTIME);
+        assert_eq!(target(end - 1), RUNTIME + 0x184);
     }
 }
 

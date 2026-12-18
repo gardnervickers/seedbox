@@ -146,6 +146,8 @@ fn dynamic(app: &str, period: u32, capacity: u32) -> Vec<u8> {
         for file in ["library", "truncated", "private", "shared"] {
             files.push((file, 0o644, code.as_flattened()));
         }
+    } else if app == "transitions" {
+        files.push(("execute-only", 0o111, program.as_slice()));
     }
     guest::initrd_program(&fs::read(dir.join("supervisor")).unwrap(), &files)
 }
@@ -187,6 +189,17 @@ fn arm64_dynamic_exclusives() {
             let (result, _) = run(vm, 0, SeededRng::new(17), false);
             assert_eq!(result.output, "DYNAMIC PASS");
         }
+    }
+}
+
+#[test]
+#[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
+fn arm64_dynamic_transitions() {
+    for period in [0, 1, 97] {
+        eprintln!("transitions period={period}");
+        let vm = boot(dynamic("transitions", period, 0));
+        let (result, _) = run(vm, 0, SeededRng::new(17), false);
+        assert_eq!(result.output, "DYNAMIC TRANSITIONS\nDYNAMIC PASS");
     }
 }
 

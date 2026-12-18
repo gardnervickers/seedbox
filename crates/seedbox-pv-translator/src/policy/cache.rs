@@ -209,9 +209,10 @@ pub struct Stats {
     pub collisions: u64,
     pub execute_only: u64,
     pub abandoned: u64,
+    pub debits: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<Stats>() == 112);
+const _: () = assert!(core::mem::size_of::<Stats>() == 120);
 
 impl Exit {
     // Check even deferred patches before changing any published state.
@@ -657,11 +658,16 @@ impl Cache {
     pub fn snapshot(&mut self, pages: u32, period: u32, credits: u32, resumes: u64) -> &Stats {
         let s = &mut self.stats;
         s.pages = u64::from(pages);
+        // Include partial periods so two paths can be compared even
+        // when they start with different numbers of available credits.
+        s.debits = s
+            .charges
+            .wrapping_mul(u64::from(period))
+            .wrapping_add(u64::from(period.wrapping_sub(credits)));
         // Each paid entry resumes a lookup. All other entries decrement
         // W18 directly, without writing a statistics counter on hot edges.
         s.hits = resumes
-            .wrapping_add(s.charges.wrapping_mul(u64::from(period.wrapping_sub(1))))
-            .wrapping_add(u64::from(period.wrapping_sub(credits)))
+            .wrapping_add(s.debits.wrapping_sub(s.charges))
             .wrapping_sub(s.misses);
         s
     }

@@ -152,12 +152,17 @@ offsets immediately after each debit so recovery can tell whether the
 entry has already consumed credit. Scalar `memcpy` and `memset` let the
 freestanding compiler use scratch memory without touching live vector
 registers. The [instruction audit](../crates/seedbox-pv-translator/guest/check-instructions.sh)
-checks the compiled image for vector instructions.
+checks the compiler and policy for vector instructions. Both also use the
+[kernel audit](../crates/seedbox-machine/guest/kernel/arm64/audit.py) for
+hardware counters, entropy sources and timed waits.
 
 The dispatcher debits one credit per logical entry. Ordinary hits check
 the original PC, remaining instruction allowance, mapping generation and
 source bytes in user mode. The dispatcher compares up to four words at
-a time, handling short tails separately to stay within the source page.
+a time. It reads the entry address first, peeling a leading word for odd
+lengths. A truncated mapping therefore reports the original PC in SIGBUS
+even if the block was cached. An inline comparison that misses retries
+the lookup with its credit already spent.
 
 A miss fetches at most 64 executable words up to the page boundary, then
 calls the [compiler](../crates/seedbox-pv-translator/src/block.rs) on the
@@ -205,13 +210,13 @@ the same path with in-memory pages and simulated Linux events.
 ### Linking and progress
 
 Readable blocks with a full allowance can check the mapping generation
-and original bytes inline before consuming credit. A failed check returns
-to the dispatcher with the original target and credit. When the checks
-do not fit before the literals, a three-instruction entry can instead pass
-the block header to the dispatcher without a hash lookup. This path saves
-the target PC and consumes one credit before checking the source. A miss
-or interruption can then recover the original target even after X17 has
-advanced through the source bytes.
+and original bytes inline. When the checks do not fit before the literals,
+a three-instruction entry passes the header to the dispatcher without a
+hash lookup. Both paths consume one credit before reading the first
+instruction at the target PC. If the file was truncated, Linux reports
+that address in SIGBUS. A failed comparison retries lookup with the
+debit already paid. The dispatcher saves the original target so a miss
+or interruption can recover it even after X17 advances.
 
 Rust can link a direct branch when it publishes either end. It patches
 one instruction while the owning thread is in Linux and synchronizes
@@ -288,7 +293,17 @@ truncation and the charge count across a write grant. It also replaces code
 with identical bytes without execute permission and tests a signal handler
 that repairs permissions. A misaligned indirect target must report its
 original address in both the saved PC and the SIGBUS record, even after
-a hit on the aligned address.
+a hit on the aligned address. For truncated three- and 35-word blocks the
+fixture compares cold and warm fault addresses, cache misses and credits
+spent, including the partially consumed period.
+
+The [transition fixture](../crates/seedbox-machine/src/pv/guest_arm64_transitions.c)
+checks system-register reads into X16 and X18, successful and failed exec
+after vfork, and a non-root launch of an execute-only file. It also checks
+the original PC on a floating-point trap. For MOPS copy and set operations,
+the fixture enters the middle or final instruction with the wrong operand
+format and checks that Linux restarts at the original prologue. The guest
+reports a skip for each unavailable CPU feature.
 
 X16 points at the control page and W18 counts remaining credits. Instructions
 using application X16 temporarily borrow an unused register. Application

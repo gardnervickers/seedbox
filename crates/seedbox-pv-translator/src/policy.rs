@@ -17,6 +17,7 @@ pub use task::{Entry, Task, COMPILER};
 pub const WORDS: usize = 64;
 pub const EMITTED: usize = 96;
 pub const ENTER: u64 = 0x160;
+pub(crate) const RETRY: u64 = 0x184;
 pub const SLOW: u64 = 0x1a0;
 pub const VERIFY: u64 = 0x1dc;
 pub(crate) const SHARED_GUARD: u8 = 3;

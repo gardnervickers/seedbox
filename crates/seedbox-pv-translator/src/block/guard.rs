@@ -3,7 +3,7 @@
 //! the dispatcher's comparison loop without repeating its hash lookup.
 //! No instruction changes NZCV. Linux needs just the entry and commit offsets.
 use super::{slot, Emitter, ANCHOR, TARGET, WORDS};
-use crate::policy::{SHARED_GUARD, VERIFY};
+use crate::policy::{RETRY, SHARED_GUARD, VERIFY};
 
 const CODE: i32 = 32;
 const GENERATION: u8 = 33;
@@ -41,6 +41,7 @@ impl Emitter<'_> {
         let fail = end as i32 - 2;
         let fallback = self
             .runtime
+            .wrapping_add(RETRY)
             .wrapping_sub(self.address + 4 * u64::from(end - 1)) as i64;
         if !(-(1 << 27)..(1 << 27)).contains(&fallback) {
             return;
@@ -52,6 +53,12 @@ impl Emitter<'_> {
         };
         // Hashed entries have saved X14/X15 already.
         put(SAVE_PAIR | (14 << 15));
+        // Debit before any source load can fault. A mismatch retries the
+        // lookup with this credit, including when the generation changed.
+        put(0x5100_0652); // sub w18,w18,#1
+        put(0x3500_0052); // cbnz w18, check
+        put(0xd420_0000 | (0x524 << 5)); // same payment trap as fixed text
+
         // Check the mapping generation, then the exact source in pairs and
         // a final single word if necessary. LDR literal uses the packed copy.
         for pair in 0..=b.count.div_ceil(2) {
@@ -63,7 +70,7 @@ impl Emitter<'_> {
             } else {
                 original + offset as i32
             };
-            let pc = start + 1 + pair as i32 * 4;
+            let pc = start + 4 + pair as i32 * 4;
             if first {
                 put(slot(true, A, ANCHOR, GENERATION));
             } else if single {
@@ -76,9 +83,6 @@ impl Emitter<'_> {
             put(0xca0f_01ce); // eor x14,x14,x15
             put(0xb500_000e | imm19(fail - pc - 3)); // cbnz x14, fail
         }
-        put(0x5100_064e); // sub w14,w18,#1
-        put(0x3400_008e); // cbz w14, fail
-        put(0x2a0e_03f2); // mov w18,w14 (commit)
         put(LOAD_PAIR | 14 << 15);
         put(branch(1 - fail)); // body starts at word zero
         put(LOAD_PAIR | 14 << 15);

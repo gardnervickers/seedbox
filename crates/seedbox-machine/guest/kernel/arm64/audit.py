@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 
-FORBIDDEN = re.compile(r"\bmrs\b.*\b(?:cnt[vp]ct(?:ss)?_el0|cntfrq_el0|rndr(?:rs)?|s3_3_c14_c0_[1256]|s3_3_c2_c4_[01])\b|\b(?:wfit|wfet)\b", re.I)
+FORBIDDEN = re.compile(r"\bmrs\b.*\b(?:cnt[vp]ct(?:ss)?_el0|cntfrq_el0|rndr(?:rs)?|s3_3_c14_c0_[01256]|s3_3_c2_c4_[01])\b|\b(?:wfit|wfet)\b", re.I)
 
 def violations(text):
     return [line for line in text.splitlines() if FORBIDDEN.search(line)]

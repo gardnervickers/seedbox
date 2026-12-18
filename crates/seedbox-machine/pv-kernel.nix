@@ -18,7 +18,7 @@ let
   inputs =
     if boundary then assert platform.isAarch64 && !debug;
       pkgs.runCommand "seedbox-arm64-boundary-inputs" {
-        nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc ];
+        nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc pkgs.python3 ];
         policy = pkgs.lib.fileset.toSource {
           root = ../seedbox-pv-translator/src;
           fileset = pkgs.lib.fileset.unions [
@@ -56,7 +56,8 @@ let
           echo "unexpected Rust policy dependency" >&2
           exit 1
         fi
-        bash ${../seedbox-pv-translator/guest/check-instructions.sh} "$out/policy.o"
+        bash ${../seedbox-pv-translator/guest/check-instructions.sh} "$out/policy.o" \
+          ${./guest/kernel/arm64/audit.py}
       ''
     else if platform.isAarch64 then ./guest/kernel/arm64
     else if platform.isx86_64 then ./guest/kernel/x86_64

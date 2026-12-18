@@ -911,6 +911,34 @@ fn fetch_checks_execution_before_reading_and_never_crosses_a_page() {
     assert_eq!(rt.cache.stats.execute_only, 1);
 }
 
+#[test]
+fn identical_bytes_reuse_the_guard_but_only_readable_mappings_validate_in_user_mode() {
+    let (mut rt, mut h) = system(8);
+    let shared = Mapping {
+        shared: 1,
+        ..text(1)
+    };
+    let (off, block) = compile(&mut rt, &mut h, PC, &[RET], shared);
+    assert_ne!(block.guard, 0);
+    for (generation, readable, expected) in [(2, 0, 0u64), (3, 1, 3)] {
+        let mapping = Mapping {
+            generation,
+            readable,
+            ..shared
+        };
+        let (_, result) = fetch(&mut rt, &mut h, PC, &[RET], mapping);
+        assert_eq!((result, rt.task.ready), (Fetch::Hit, off));
+        let header = resident(&h, off).unwrap();
+        assert_eq!(&header[8..16], &expected.to_le_bytes());
+        let mut regs = frame(PC);
+        h.resume(&mut rt, &mut regs, entry(generation));
+        assert_eq!(regs.pc, BASE + u64::from(off + CODE));
+    }
+    assert_eq!(rt.cache.stats.compilations, 1);
+    assert_eq!(rt.cache.stats.refreshes, 2);
+    assert_eq!(rt.cache.stats.execute_only, 1);
+}
+
 fn library() -> Mapping {
     Mapping {
         boot_file: 1,

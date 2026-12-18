@@ -72,7 +72,7 @@
               (translatorSource + "/src/policy/tests")
             ]);
           arm64Compiler = pkgs.runCommand "seedbox-arm64-compiler" {
-            nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc ];
+            nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc pkgs.python3 ];
             translator = pkgs.lib.fileset.toSource {
               root = translatorSource;
               fileset = pkgs.lib.fileset.unions [
@@ -82,7 +82,7 @@
             };
           } ''
             bash "$translator/guest/build.sh" "$translator" \
-              ${boundaryHeaders} "$out"
+              ${boundaryHeaders} "$out" ${./crates/seedbox-machine/guest/kernel/arm64/audit.py}
           '';
           machineTcg = rec {
             qemu = import ./nix/tcg.nix { inherit pkgs; };
@@ -209,6 +209,9 @@
               cc -O2 -Wall -Wextra -Werror -static -L${pkgs.glibc.static}/lib \
                 -I${boundaryHeaders} \
                 ${./crates/seedbox-machine/tests/fixtures/pv-dynamic-mappings.c} -o "$out/mappings"
+              cc -O2 -Wall -Wextra -Werror -static -L${pkgs.glibc.static}/lib \
+                -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/src/pv/guest_arm64_transitions.c} -o "$out/transitions"
               cc -O2 -static -pthread -L${pkgs.glibc.static}/lib \
                 "$exclusives/jit-pages.c" -o "$out/jit-pages"
               # Drop local symbols, including the assembler's temporary filename.

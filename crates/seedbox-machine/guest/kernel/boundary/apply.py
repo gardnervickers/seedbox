@@ -137,6 +137,8 @@ edit(entry, "\tflags = read_thread_flags();\n\tif (unlikely(flags & _TIF_WORK_MA
      f"\t\tsb_boundary_recover({frame});\n\t\tdo_notify_resume(regs, flags);\n"
      f"\t}}\n\tsb_boundary_return({frame});")
 # Preserve the original PC in the synchronous fault record as well as ucontext.
+edit(entry, "\tdo_fpsimd_exc(esr, regs);",
+     f"\tsb_boundary_recover({frame});\n\tdo_fpsimd_exc(esr, regs);")
 edit("arch/arm64/kernel/traps.c", "out_err:\n\tforce_signal_inject(SIGILL, ILL_ILLOPC, regs->pc, 0);",
      f"out_err:\n\tsb_boundary_recover({frame});\n"
      "\tforce_signal_inject(SIGILL, ILL_ILLOPC, regs->pc, 0);")

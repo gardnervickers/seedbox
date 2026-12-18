@@ -30,7 +30,7 @@
     exit(1); \
 } } while (0)
 
-enum { RESETS = 3, CHARGES = 4 };
+enum { MISSES = 1, RESETS = 3, CHARGES = 4, DEBITS = 14 };
 static uint32_t period;
 static volatile sig_atomic_t expected, code, observed, repair;
 static uintptr_t volatile address;
@@ -71,6 +71,9 @@ static void fault(int signal, siginfo_t *info, void *context)
     if (signal != expected || info->si_code != code ||
         (uintptr_t)info->si_addr != address || uc->uc_mcontext.pc != address)
         _exit(80);
+    if ((signal == SIGSEGV || (signal == SIGBUS && code == BUS_ADRERR)) &&
+        uc->uc_mcontext.fault_address != address)
+        _exit(83);
     observed++;
     if (repair) {
         if (mprotect((void *)address, PAGE, RX)) _exit(81);
@@ -254,6 +257,47 @@ static uint64_t charged_calls(uint32_t *p)
     return after - before;
 }
 
+/* Count the partial period as well as whole charges. Use the same call
+ * sites for both paths and prime them before measuring cache misses. */
+__attribute__((noinline))
+static uint64_t truncated_call(uint32_t *entry, uint64_t *misses)
+{
+    uint64_t start = counter(MISSES);
+    uint64_t before = counter(DEBITS);
+    expect_fault(entry, SIGBUS, BUS_ADRERR, 111);
+    uint64_t after = counter(DEBITS);
+    *misses = counter(MISSES) - start;
+    if (period)
+        check(after > before);
+    return after - before;
+}
+
+static void truncate_odd_blocks(int fd, uint32_t *rw, uint32_t *rx)
+{
+    /* Separate entries for the inline and shared source checks. Keep the
+     * same mapping and PC for the cold and warm measurements of each. */
+    for (int n = 3; n <= 35; n += 32) {
+        uint32_t *p = rw + n;
+        uint32_t *entry = rx + n;
+        check(!ftruncate(fd, 0));
+        uint64_t misses;
+        truncated_call(entry, &misses);
+        uint64_t cold = truncated_call(entry, &misses);
+        if (period)
+            check(misses == 1);
+        check(!ftruncate(fd, PAGE));
+        for (int i = 0; i < n - 2; i++)
+            p[i] = 0xd503201f; /* nop */
+        write_code(p + n - 2, 37);
+        __builtin___clear_cache((char *)p, (char *)(p + n));
+        check(call(entry) == 37 && call(entry) == 37);
+        check(!ftruncate(fd, 0));
+        check(truncated_call(entry, &misses) == cold);
+        check(misses == 0);
+        check(!ftruncate(fd, PAGE));
+    }
+}
+
 static void change_library_text(int ramfs)
 {
     uint32_t word = 0x52800000u | (52 << 5);
@@ -365,6 +409,8 @@ int main(void)
     void *rx = mmap(NULL, 2 * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(rw != MAP_FAILED && rx != MAP_FAILED);
     check(mmap(rx, PAGE, RX, MAP_SHARED | MAP_FIXED, fd, 0) == rx);
+    if (period == 0 || period == 1 || period == 97)
+        truncate_odd_blocks(fd, rw, rx);
     page_tails(rw, rx);
     for (unsigned i = 1; i <= 256; i++) {
         write_code(rw, i);
@@ -376,6 +422,11 @@ int main(void)
         expect_fault((char *)rx + byte, SIGBUS, BUS_ADRALN, 111);
     expect_fault((char *)rx + PAGE - 1, SIGBUS, BUS_ADRALN, 111);
     check(call(rx) == 256);
+    /* Keep exactly the same bytes across both permission changes. */
+    check(!mprotect(rx, PAGE, PROT_EXEC));
+    check(call(rx) == 256 && call(rx) == 256);
+    check(!mprotect(rx, PAGE, RX));
+    check(call(rx) == 256 && call(rx) == 256);
     check(!mprotect(rx, PAGE, PROT_EXEC));
     for (unsigned i = 1; i <= 32; i++) {
         write_code(rw, i);

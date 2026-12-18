@@ -224,7 +224,10 @@ fn linked_and_guarded_entries_charge_exactly_once_at_each_recovery_point() {
             let r = at(&b, l, i, 42, 0);
             assert_eq!(r.pc, PC);
             assert_eq!(r.restore & (3 << 14) != 0, i != start);
-            assert_eq!(r.remaining == 64, (end - 4..end - 2).contains(&i));
+            assert_eq!(r.remaining == 64, i >= start + 2);
+        }
+        for i in [start + 2, start + 3] {
+            assert_eq!(at(&b, l, i, 0, 0).remaining, 0);
         }
     }
 }
@@ -258,6 +261,18 @@ fn store_success_is_never_reissued_and_failed_status_is_not_success() {
 }
 
 #[test]
+fn truncated_mapping_fixture_exercises_both_guard_shapes() {
+    for n in [3, 35] {
+        let mut words = [0xd503_201f; 35];
+        words[n - 2] = 0x5280_04a0; // mov w0,#37
+        words[n - 1] = 0xd65f_03c0; // ret
+        let (_, l) = compiled(&words[..n], false);
+        assert_ne!(l.guard, 0);
+        assert_eq!(l.guard == SHARED_GUARD, n == 35);
+    }
+}
+
+#[test]
 fn shared_guard_preserves_the_unpaid_pc_and_debits_once_before_comparing() {
     let mut input = [0xd503_201f; WORDS];
     input[WORDS - 1] = 0x1400_0000;
@@ -285,7 +300,9 @@ fn shared_guard_preserves_the_unpaid_pc_and_debits_once_before_comparing() {
 fn dispatcher_covers_every_spill_and_the_fast_clock_successor() {
     for ip in (0..=0x1fc).step_by(4) {
         let r = dispatch(ip, TO, PC, 7);
-        if ip >= ENTER || ip == SYSCALL + 4 {
+        if (0x184..0x1a0).contains(&ip) {
+            assert_eq!((r.pc, r.remaining, r.restore), (TO, 64, 7 << 16));
+        } else if ip >= ENTER || ip == SYSCALL + 4 {
             let left = if ip >= 0x1f8 { 64 } else { 0 };
             assert_eq!((r.pc, r.remaining), (TO, left));
             assert_eq!(r.restore & (3 << 14) != 0, ip > ENTER);

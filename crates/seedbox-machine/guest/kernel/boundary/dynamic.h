@@ -34,7 +34,7 @@
 #define SB_ALLOWANCE    25
 #define SB_FLAGS        29
 #define SB_GUARD_ENTRY  31
-#define SB_STATS_BYTES  112
+#define SB_STATS_BYTES  120
 #define SB_PAY          0x520
 #define SB_MISS         0x521
 #define SB_PUBLISH      0x522

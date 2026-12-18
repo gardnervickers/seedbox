@@ -19,6 +19,7 @@ _start:
 .if (. - _start) != SB_PAID
 .error "debit point"
 .endif
+paid:
     mov w9, #SB_WORDS
     str w9, [x16, #SB_REMAINING]
     b lookup
@@ -64,17 +65,17 @@ generation:
     ldr x12, [x16, #SB_GENERATION]
     eor x11, x11, x12
     cbnz x11, miss
-    /* Published blocks contain at least one word. Check an odd tail
-     * separately so the loop consumes whole pairs and never reads past
-     * the source page. X17 can advance directly because a miss or
-     * interruption recovers the original target from SB_PC. */
+    /* Read the entry address first, even for odd lengths. A truncated
+     * mapping faults on this load and Linux reports its address. Peel
+     * one leading word so the loop stays within the source page. SB_PC
+     * retains the target as X17 advances. */
     ldrb w11, [x9, #SB_COUNT]
     ldrh w12, [x9, #SB_SOURCE]
     add x12, x9, x12
     tbz w11, #0, two
     sub w11, w11, #1
-    ldr w13, [x17, x11, lsl #2]
-    ldr w14, [x12, x11, lsl #2]
+    ldr w13, [x17], #4
+    ldr w14, [x12], #4
     eor w13, w13, w14
     cbnz w13, miss
     cbz w11, hit
@@ -134,6 +135,14 @@ fast:
     cbnz x15, slow
     cbz x14, slow
     br x14
+
+/* An inline mismatch has restored the pair and consumed a credit.
+ * All application scratch registers stay live until the jump. */
+.org 0x184
+retry:
+    save
+    b paid
+
 .org SB_SLOW
 slow:
     /* A different hash lets the normal chain resolve a collision in
