@@ -93,25 +93,24 @@ extern size_t sb_runtime_size(void);
 extern void sb_init(struct sb_runtime *, u64, struct sb_config, u64, struct sb_guest *);
 extern const struct sb_stats *sb_snapshot(struct sb_runtime *, const struct sb_guest *, u32);
 extern void sb_fault(struct sb_runtime *, u64);
-extern void sb_interrupt(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *);
-extern void sb_resume(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *);
-extern bool sb_syscall(struct sb_runtime *, const struct sb_guest *, struct user_pt_regs *);
 extern void sb_transfer(struct sb_runtime *, struct sb_guest *);
-extern void sb_probe_enter(struct sb_probe *, struct user_pt_regs *);
-extern void sb_probe_recover(struct sb_probe *, struct user_pt_regs *);
-extern bool sb_probe_syscall(struct sb_probe *, struct user_pt_regs *);
 extern struct sb_outcome sb_break(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *, u32);
 
 struct sb_dynamic {
+	struct sb_runtime *state;
+	struct sb_guest io;
 	unsigned long base;
 	struct file *store;
 	struct page *control_page;
-	struct sb_runtime *state;
-	struct sb_guest io;
 	unsigned int pinned;
 	int page_error;
 	struct page *pages[];
 };
+
+/* Rust's Dynamic contains only the initialized prefix. */
+static_assert(offsetof(struct sb_dynamic, state) == 0);
+static_assert(offsetof(struct sb_dynamic, io) == 8);
+static_assert(offsetof(struct sb_dynamic, base) == 32);
 
 #define owner (current->thread.boundary)
 extern u64 *seedbox_exclusive_epoch;
@@ -426,37 +425,11 @@ void sb_dynamic_fault(unsigned long address)
 		sb_fault(owner.dynamic->state, address);
 }
 
-void sb_boundary_recover(struct pt_regs *regs)
+void sb_bad_syscall(unsigned long pc)
 {
-	struct sb_dynamic *d = owner.dynamic;
-
-	if (d)
-		sb_interrupt(d->state, &d->io, &regs->user_regs);
-	else
-		sb_probe_recover(&owner.probe, &regs->user_regs);
-}
-
-void sb_boundary_return(struct pt_regs *regs)
-{
-	struct sb_dynamic *d = owner.dynamic;
-
-	/* IRQs stay masked until the final redirect. */
-	if (d)
-		sb_resume(d->state, &d->io, &regs->user_regs);
-	else
-		sb_probe_enter(&owner.probe, &regs->user_regs);
-}
-
-void sb_boundary_syscall(struct pt_regs *regs)
-{
-	struct sb_dynamic *d = owner.dynamic;
-
-	if (d) {
-		if (!sb_syscall(d->state, &d->io, &regs->user_regs))
-			failed(regs->pc, "invalid syscall gate", 0);
-	} else if (!sb_probe_syscall(&owner.probe, &regs->user_regs)) {
-		do_exit(125 << 8);
-	}
+	if (owner.dynamic)
+		failed(pc, "invalid syscall gate", 0);
+	do_exit(125 << 8);
 }
 
 bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)

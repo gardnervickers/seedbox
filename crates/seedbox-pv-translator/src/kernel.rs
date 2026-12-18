@@ -3,7 +3,7 @@
 //! The ordinary library tests the same policy without these symbols.
 //!
 //! SAFETY: each exported name has exactly one definition in the guest.
-//! The declarations and layout checks are in dynamic.c and boundary.c.
+//! The declarations and layout checks are in boundary.h, dynamic.c and boundary.c.
 //! Linux lends the stopped task's kernel-private state, not a user pointer.
 //! Compiler output and control reads use private copies. Only the final
 //! IRQ-masked return takes a short exclusive loan of the control page.
@@ -187,25 +187,63 @@ pub extern "C" fn sb_fault(state: &mut Runtime, address: u64) {
     state.memory_fault(address);
 }
 
+/// Prefix of sb_dynamic. Linux passes a null pointer until the stopped
+/// task owns both initialized fields, clears it before teardown and
+/// never shares the state with a child. Callbacks through guest.context
+/// access only the disjoint Linux fields after this prefix.
+#[repr(C)]
+pub struct Dynamic<'a> {
+    state: &'a mut Runtime,
+    guest: LinuxGuest,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Dynamic, guest) == 8);
+    assert!(core::mem::size_of::<Dynamic>() == 32);
+};
+
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_interrupt(state: &mut Runtime, guest: &mut LinuxGuest, frame: &mut Frame) {
-    state.interrupt(guest, frame)
+pub extern "C" fn sb_boundary_recover(
+    dynamic: Option<&mut Dynamic>,
+    probe: &mut Probe,
+    frame: &mut Frame,
+) {
+    match dynamic {
+        Some(d) => d.state.interrupt(&mut d.guest, frame),
+        None => probe.recover(frame),
+    }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_resume(state: &mut Runtime, guest: &mut LinuxGuest, frame: &mut Frame) {
-    let info = guest.observe();
+pub extern "C" fn sb_boundary_return(
+    dynamic: Option<&mut Dynamic>,
+    probe: &mut Probe,
+    frame: &mut Frame,
+) {
+    let Some(d) = dynamic else {
+        probe.recover(frame);
+        probe.enter(frame);
+        return;
+    };
+    let info = d.guest.observe();
     // SAFETY: IRQs are masked on the sole guest CPU through final return.
     // No EL0 task can access this pinned, initialized page during the loan.
     // Recovery and index clearing touch only disjoint cache pages and
     // cannot schedule.
-    let control = unsafe { &mut *guest.control };
-    state.resume(guest, frame, control, info);
+    let control = unsafe { &mut *d.guest.control };
+    d.state.resume(&mut d.guest, frame, control, info);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_syscall(state: &mut Runtime, guest: &LinuxGuest, frame: &mut Frame) -> bool {
-    state.syscall(frame, &guest.control())
+pub extern "C" fn sb_boundary_syscall(
+    dynamic: Option<&mut Dynamic>,
+    probe: &mut Probe,
+    frame: &mut Frame,
+) -> bool {
+    match dynamic {
+        Some(d) => d.state.syscall(frame, &d.guest.control()),
+        None => probe.syscall(frame),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -244,22 +282,6 @@ pub extern "C" fn sb_probe_span(entry: u64) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_probe_start(p: &mut Probe, base: u64) {
     p.start(base);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn sb_probe_enter(p: &mut Probe, frame: &mut Frame) {
-    p.recover(frame);
-    p.enter(frame);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn sb_probe_recover(p: &mut Probe, frame: &mut Frame) {
-    p.recover(frame);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn sb_probe_syscall(p: &mut Probe, frame: &mut Frame) -> bool {
-    p.syscall(frame)
 }
 
 #[unsafe(no_mangle)]

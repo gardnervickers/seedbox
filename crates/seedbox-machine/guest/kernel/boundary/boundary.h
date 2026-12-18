@@ -25,6 +25,7 @@
 #ifdef __KERNEL__
 #ifndef __ASSEMBLY__
 struct pt_regs;
+struct user_pt_regs;
 struct sb_row {
 	u16 start, end, pc;
 	u8 kind, reg;
@@ -56,9 +57,10 @@ struct sb_boundary {
 long sb_boundary_arm(unsigned long rows, unsigned long count, unsigned long reserved);
 void sb_boundary_fork(struct task_struct *child);
 int sb_boundary_exec(unsigned long entry);
-void sb_boundary_recover(struct pt_regs *regs);
-void sb_boundary_return(struct pt_regs *regs);
-void sb_boundary_syscall(struct pt_regs *regs);
+void sb_boundary_recover(struct sb_dynamic *, struct sb_probe *, struct user_pt_regs *);
+void sb_boundary_return(struct sb_dynamic *, struct sb_probe *, struct user_pt_regs *);
+bool sb_boundary_syscall(struct sb_dynamic *, struct sb_probe *, struct user_pt_regs *);
+__cold __noreturn void sb_bad_syscall(unsigned long pc);
 bool sb_boundary_break(struct pt_regs *regs, unsigned long esr);
 void sb_boundary_charge(void);
 #endif

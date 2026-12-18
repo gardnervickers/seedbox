@@ -90,29 +90,31 @@ edit(signal, "\t\thandle_signal(&ksig, regs);",
 # application frame before pending work. Otherwise the masked final
 # return can do recovery and dispatch together.
 entry = "arch/arm64/kernel/entry-common.c"
+frame = "current->thread.boundary.dynamic, &current->thread.boundary.probe, &regs->user_regs"
 # Only EL0 instruction and data aborts have a relevant fault address.
 edit(entry, "\tdo_mem_abort(far, esr, regs);\n\texit_to_user_mode(regs);",
      "\tdo_mem_abort(far, esr, regs);\n\tsb_dynamic_fault(far);\n"
      "\texit_to_user_mode(regs);", count=2)
-edit(entry, "\tdo_el0_svc(regs);", "\tsb_boundary_syscall(regs);\n\tdo_el0_svc(regs);")
+edit(entry, "\tdo_el0_svc(regs);", f"\tif (unlikely(!sb_boundary_syscall({frame})))\n"
+     "\t\tsb_bad_syscall(regs->pc);\n\tdo_el0_svc(regs);")
 edit(entry, "\tdo_el0_brk64(esr, regs);",
      "\tif (!sb_boundary_break(regs, esr)) {\n"
-     "\t\tsb_boundary_recover(regs);\n\t\tdo_el0_brk64(esr, regs);\n\t}")
+     f"\t\tsb_boundary_recover({frame});\n\t\tdo_el0_brk64(esr, regs);\n\t}}")
 edit(entry, "\tflags = read_thread_flags();\n\tif (unlikely(flags & _TIF_WORK_MASK))\n"
      "\t\tdo_notify_resume(regs, flags);",
      "\tif (unlikely(current->thread.boundary.active && !current->thread.boundary.dynamic)) {\n"
      "\t\tlocal_irq_enable();\n\t\tsb_dynamic_prepare();\n\t\tlocal_irq_disable();\n\t}\n"
      "\tflags = read_thread_flags();\n"
      "\tif (unlikely(flags & _TIF_WORK_MASK)) {\n"
-     "\t\tsb_boundary_recover(regs);\n\t\tdo_notify_resume(regs, flags);\n"
-     "\t}\n\tsb_boundary_return(regs);")
+     f"\t\tsb_boundary_recover({frame});\n\t\tdo_notify_resume(regs, flags);\n"
+     f"\t}}\n\tsb_boundary_return({frame});")
 # Preserve the original PC in the synchronous fault record as well as ucontext.
 edit("arch/arm64/kernel/traps.c", "out_err:\n\tforce_signal_inject(SIGILL, ILL_ILLOPC, regs->pc, 0);",
-     "out_err:\n\tsb_boundary_recover(regs);\n"
+     f"out_err:\n\tsb_boundary_recover({frame});\n"
      "\tforce_signal_inject(SIGILL, ILL_ILLOPC, regs->pc, 0);")
 # Linux rewinds to the copy/set prologue using application instruction sizes.
 edit("arch/arm64/kernel/traps.c", "\tarm64_mops_reset_regs(&regs->user_regs, esr);",
-     "\tsb_boundary_recover(regs);\n\tarm64_mops_reset_regs(&regs->user_regs, esr);")
+     f"\tsb_boundary_recover({frame});\n\tarm64_mops_reset_regs(&regs->user_regs, esr);")
 # A successful fast clock read returns directly to the instruction after
 # SVC with the same GPRs and a new exclusive epoch. The dynamic gate has
 # an explicit successor there. The static proof still needs full entry.
