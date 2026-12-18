@@ -2,13 +2,16 @@
  * either returns to the caller or retries the same instruction after repair. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -220,6 +223,63 @@ static void replace_program_text(void)
     }
 }
 
+static uint32_t *warm_file(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    check(fd >= 0);
+    uint32_t *p = mmap(NULL, PAGE, RX, MAP_PRIVATE, fd, 0);
+    check(p != MAP_FAILED && !close(fd));
+    check(call(p) == 37);
+    check(call(p) == 37);
+    return p;
+}
+
+static void change_library_text(void)
+{
+    uint32_t word = 0x52800000u | (52 << 5);
+    uint32_t *p = warm_file("/library");
+    check(!link("/library", "/other"));
+    pid_t child = fork();
+    check(child >= 0);
+    if (!child) {
+        /* The parent neither changes its VMA nor opens a writer. */
+        int fd = open("/other", O_WRONLY);
+        check(fd >= 0 && pwrite(fd, &word, 4, 0) == 4 && !close(fd));
+        _exit(0);
+    }
+    int status;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    __builtin___clear_cache((char *)p, (char *)(p + 1));
+    check(call(p) == 52);
+
+    p = warm_file("/truncated");
+    int fd = open("/truncated", O_RDONLY | O_TRUNC);
+    check(fd >= 0 && !close(fd));
+    expect_fault(p, SIGBUS, BUS_ADRERR, 111);
+
+    /* A writable alias survives close. The private mapping still reads
+     * file pages until the first copy on write. */
+    fd = open("/shared", O_RDWR);
+    check(fd >= 0);
+    uint32_t *alias = mmap(NULL, PAGE, RW, MAP_SHARED, fd, 0);
+    check(alias != MAP_FAILED && !close(fd));
+    p = warm_file("/shared");
+    write_code(alias, 66);
+    check(call(p) == 66);
+
+    check(!mkdir("/proc", 0555) && !mount("proc", "/proc", "proc", 0, NULL));
+    fd = open("/proc/self/mem", O_WRONLY);
+    check(fd >= 0);
+    p = warm_file("/private");
+    check(pwrite(fd, &word, 4, (off_t)(uintptr_t)p) == 4 && !close(fd));
+    __builtin___clear_cache((char *)p, (char *)(p + 1));
+    check(call(p) == 52);
+    check(!madvise(p, PAGE, MADV_DONTNEED));
+    check(call(p) == 37);
+    check(!mprotect(p, PAGE, PROT_READ));
+    expect_fault(p, SIGSEGV, SEGV_ACCERR, 111);
+}
+
 int main(void)
 {
     struct sigaction sa = {.sa_sigaction = fault, .sa_flags = SA_SIGINFO};
@@ -237,6 +297,7 @@ int main(void)
     check(observed == 1);
     clock_gates();
     change_vdso();
+    change_library_text();
     replace_program_text();
     check(linked_loop() == 300);
     int fd = memfd_create("code", MFD_CLOEXEC);

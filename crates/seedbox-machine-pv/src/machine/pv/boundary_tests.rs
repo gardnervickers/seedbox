@@ -126,13 +126,20 @@ fn arm64_kernel_boundary() {
 fn dynamic(app: &str, period: u32, capacity: u32) -> Vec<u8> {
     let dir = guest::input("SEEDBOX_DYNAMIC_ASSETS");
     let settings = [period.to_le_bytes(), capacity.to_le_bytes()].concat();
-    guest::initrd_program(
-        &fs::read(dir.join("supervisor")).unwrap(),
-        &[
-            ("app", 0o755, &fs::read(dir.join(app)).unwrap()),
-            ("settings", 0o644, &settings),
-        ],
-    )
+    let program = fs::read(dir.join(app)).unwrap();
+    let mut files = vec![
+        ("app", 0o755, program.as_slice()),
+        ("settings", 0o644, settings.as_slice()),
+    ];
+    // Independent ramfs inodes with no open writers at startup. Each
+    // contains the same two instructions, MOV W0,#37 and RET.
+    let code = [0x5280_04a0_u32, 0xd65f_03c0].map(u32::to_le_bytes);
+    if app == "mappings" {
+        for file in ["library", "truncated", "private", "shared"] {
+            files.push((file, 0o644, code.as_flattened()));
+        }
+    }
+    guest::initrd_program(&fs::read(dir.join("supervisor")).unwrap(), &files)
 }
 
 #[test]
