@@ -186,12 +186,8 @@ pub extern "C" fn sb_interrupt(state: &mut Runtime, guest: &mut LinuxGuest, fram
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_resume(
-    state: &mut Runtime,
-    guest: &mut LinuxGuest,
-    frame: &mut Frame,
-    info: Return,
-) {
+pub extern "C" fn sb_resume(state: &mut Runtime, guest: &mut LinuxGuest, frame: &mut Frame) {
+    let info = guest.observe();
     // SAFETY: IRQs are masked on the sole guest CPU through final return.
     // No EL0 task can access this pinned, initialized page during the loan.
     // Recovery and index clearing touch only disjoint cache pages and
