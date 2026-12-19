@@ -7,6 +7,8 @@ pub const SAVED: u8 = 128;
 pub const LOADED: u8 = 129;
 pub const CHECK_STORE: u8 = 130;
 pub const STORED: u8 = 131;
+pub const SAVED_LOAD: u8 = 138;
+pub const LOADED_SINGLE: u8 = 139;
 
 const X16: u32 = 1 << ANCHOR;
 const X17: u32 = 1 << TARGET;
@@ -21,6 +23,7 @@ pub enum Results {
     Store = 1,
     Load = 2,
     ZeroStatus = 3,
+    LoadSingle = 4,
 }
 
 #[repr(C)]
@@ -52,7 +55,7 @@ impl Recovery {
 pub fn valid_step(step: Step, count: u8, literals: u8) -> bool {
     let n = step.word & !LIVE_CREDIT;
     (n <= count)
-        & (step.restore <= LEAF_RETURN)
+        & (step.restore <= LOADED_SINGLE)
         & ((step.word < LIVE_CREDIT) | (step.restore < TRANSFER))
         & ((step.restore != CHECK_STORE) | (n < count))
         & ((step.restore != DIRECT_CALL) | (literals != 0))
@@ -115,6 +118,12 @@ pub fn recover(
             };
             if step.restore == BEFORE_RESTORE {
                 r.restore |= X17;
+            }
+        }
+        SAVED_LOAD | LOADED_SINGLE => {
+            r.restore |= 0x0f;
+            if step.restore == LOADED_SINGLE {
+                r.results = Results::LoadSingle;
             }
         }
         SAVED | LOADED | CHECK_STORE | STORED => {

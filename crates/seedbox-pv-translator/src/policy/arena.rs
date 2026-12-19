@@ -155,17 +155,29 @@ pub fn restore(page: Option<&Page>, off: u32, c: &Control, regs: &mut Registers)
         }
         mask &= mask - 1;
     }
-    if r.results != Results::None {
-        if let Some(x) = regs.get_mut(usize::from(results[0])) {
-            *x = if r.results == Results::ZeroStatus {
-                0
-            } else {
-                c.value[0]
-            };
-        }
-        if r.results == Results::Load {
+    match r.results {
+        Results::None => {}
+        Results::Load => {
+            if let Some(x) = regs.get_mut(usize::from(results[0])) {
+                *x = c.value[0];
+            }
             if let Some(y) = regs.get_mut(usize::from(results[1])) {
                 *y = c.value[1];
+            }
+        }
+        Results::LoadSingle => {
+            if let Some(x) = regs.get_mut(usize::from(results[0])) {
+                *x = c.value[0];
+            }
+        }
+        Results::Store => {
+            if let Some(x) = regs.get_mut(usize::from(results[1])) {
+                *x = c.value[0];
+            }
+        }
+        Results::ZeroStatus => {
+            if let Some(x) = regs.get_mut(usize::from(results[1])) {
+                *x = 0;
             }
         }
     }

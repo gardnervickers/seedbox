@@ -158,7 +158,7 @@ impl Runtime {
     ) {
         let restart = self.task.restart;
         if restart != 0 && restart != frame.pc && info.text_generation == self.text_generation {
-            if let Some(debit) = self.cache.continuation(frame.pc) {
+            if let Some(debit) = self.cache.continuation(pages, frame.pc) {
                 self.task.restart = 0;
                 self.task.switches = info.switches;
                 control.epoch = 0;

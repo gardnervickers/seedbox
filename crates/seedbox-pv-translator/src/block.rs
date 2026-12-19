@@ -323,14 +323,136 @@ impl Emitter<'_> {
         }
     }
 
+    // Coalesce consecutive Op::Copy instructions touching X16 (such as Go's
+    // stack-check prologue `ldr x16, [x28, #16]; [sub ...]; cmp ..., x16`)
+    // under one anchor swap and borrowed temporary.
+    fn copy_x16_run(&mut self, limit: u32) -> bool {
+        const MAX_RUN: usize = 5;
+        let start = self.block.count as usize;
+        let end = (limit as usize).min(start + MAX_RUN);
+        let mut len = 0usize;
+        let mut last_x16 = 0usize;
+        let mut all_regs = 0u32;
+        let mut regs_at_last = 0u32;
+        let mut reads_mask = 0u8;
+        let mut writes_mask = 0u8;
+        for idx in start..end {
+            let Some(&w) = self.block.source.get(idx) else {
+                break;
+            };
+            let pc = self.block.pc + 4 * idx as u64;
+            let mut i = Instruction::new(w);
+            if classify(pc, &mut i).is_err() || !matches!(i.op, Op::Copy) {
+                break;
+            }
+            let regs = i.reads | i.writes;
+            if regs & (1 << CREDIT) != 0 {
+                break;
+            }
+            let combined = all_regs | regs;
+            if (!combined & 0xffff) == 0 {
+                break;
+            }
+            all_regs = combined;
+            if i.reads & (1 << ANCHOR) != 0 {
+                reads_mask |= 1 << len;
+            }
+            if i.writes & (1 << ANCHOR) != 0 {
+                writes_mask |= 1 << len;
+            }
+            len += 1;
+            if regs & (1 << ANCHOR) != 0 {
+                last_x16 = len;
+                regs_at_last = all_regs;
+            }
+        }
+        if last_x16 <= 1 || !self.fits(last_x16 + 17) {
+            return false;
+        }
+        let tmp = (!regs_at_last & 0xffff).trailing_zeros() as u8;
+        let spill = tmp + 1;
+        self.emit(save(tmp), 0);
+        self.emit(mov(tmp, ANCHOR), spill);
+        let mut live_x16 = false;
+        let mut dirty_x16 = false;
+        for step in 0..last_x16 {
+            let Some(&w) = self.block.source.get(start + step) else {
+                break;
+            };
+            if reads_mask & (1 << step) != 0 && !live_x16 {
+                self.emit(slot(true, ANCHOR, tmp, ANCHOR), spill);
+                live_x16 = true;
+            }
+            self.emit(w, spill | if live_x16 { LIVE_X16 } else { 0 });
+            self.block.count += 1;
+            if writes_mask & (1 << step) != 0 {
+                live_x16 = true;
+                dirty_x16 = true;
+            }
+        }
+        if dirty_x16 {
+            self.emit(slot(false, ANCHOR, tmp, ANCHOR), spill | LIVE_X16);
+        }
+        self.emit(mov(ANCHOR, tmp), spill);
+        self.emit(restore(tmp), spill);
+        true
+    }
+
+    // Coalesce consecutive Op::Copy instructions touching X18 under one
+    // credit save/restore pair.
+    fn copy_x18_run(&mut self, limit: u32) -> bool {
+        const MAX_RUN: usize = 5;
+        let start = self.block.count as usize;
+        let end = (limit as usize).min(start + MAX_RUN);
+        let mut len = 0usize;
+        let mut last_x18 = 0usize;
+        for idx in start..end {
+            let Some(&w) = self.block.source.get(idx) else {
+                break;
+            };
+            let pc = self.block.pc + 4 * idx as u64;
+            let mut i = Instruction::new(w);
+            if classify(pc, &mut i).is_err() || !matches!(i.op, Op::Copy) {
+                break;
+            }
+            let regs = i.reads | i.writes;
+            if regs & (1 << ANCHOR) != 0 {
+                break;
+            }
+            len += 1;
+            if regs & (1 << CREDIT) != 0 {
+                last_x18 = len;
+            }
+        }
+        if last_x18 <= 1 || !self.fits(last_x18 + 15) {
+            return false;
+        }
+        self.emit(slot(false, CREDIT, ANCHOR, 31), 0);
+        self.emit(restore(CREDIT), 0);
+        self.live_credit = true;
+        for step in 0..last_x18 {
+            let Some(&w) = self.block.source.get(start + step) else {
+                break;
+            };
+            self.emit(w, 0);
+            self.block.count += 1;
+        }
+        self.emit(save(CREDIT), 0);
+        self.emit(slot(true, CREDIT, ANCHOR, 31), 0);
+        self.live_credit = false;
+        true
+    }
+
     fn address(&mut self, rd: u8, dest: u64, limit: u32) {
         if !matches!(rd, ANCHOR | CREDIT) {
             self.constant(rd, dest, 0);
             self.block.count += 1;
         } else {
-            // An unsigned-offset LDR can consume the address in its
-            // own destination. Until the load succeeds the saved register
-            // is still authoritative, even after the ADR has committed.
+            // An unsigned-offset LDR/LDRW/LDRB can consume the address in its
+            // own destination (including reloading into the same reserved reg).
+            // Until the load succeeds the saved register is still authoritative,
+            // even after the ADR/ADRP has committed.
+            let base = u32::from(rd) << 5;
             let load = self
                 .block
                 .source
@@ -338,17 +460,75 @@ impl Emitter<'_> {
                 .and_then(|s| s.get(self.block.count as usize + 1))
                 .copied()
                 .filter(|w| {
-                    w & 0xffc0_03e0 == 0xf940_0000 | (u32::from(rd) << 5)
-                        && !matches!((w & 31) as u8, ANCHOR | CREDIT | 31)
+                    let op = w & 0xffc0_03e0;
+                    let rt = (w & 31) as u8;
+                    (op == (0xf940_0000 | base)
+                        || op == (0xb940_0000 | base)
+                        || op == (0x3940_0000 | base))
+                        && rt != 31
+                        && (!matches!(rt, ANCHOR | CREDIT) || rt == rd)
                 });
-            let tmp = load.map_or(TARGET, |w| (w & 31) as u8);
+            let same_reserved = load.is_some_and(|w| (w & 31) as u8 == rd);
+            let tmp = match load {
+                Some(w) if !same_reserved => (w & 31) as u8,
+                _ => TARGET,
+            };
             self.emit(save(tmp), 0);
             self.constant(tmp, dest, tmp + 1);
             self.emit(slot(false, tmp, ANCHOR, rd), tmp + 1);
             self.block.count += 1;
             if let Some(w) = load {
-                self.emit((w & !0x3e0) | (u32::from(tmp) << 5), tmp + 1);
-                self.block.count += 1;
+                if same_reserved {
+                    self.emit(
+                        (w & !0x3ff) | (u32::from(tmp) << 5) | u32::from(tmp),
+                        tmp + 1,
+                    );
+                    self.emit(slot(false, tmp, ANCHOR, rd), tmp + 1);
+                    self.block.count += 1;
+                    // Fold an immediately following CBZ/CBNZ/TBZ/TBNZ on the
+                    // same reserved register while TARGET still holds its value.
+                    if self.block.count < limit
+                        && usize::from(self.block.link_count) < SIDE_EXITS
+                        && self.fits(12)
+                        && self.pool >= EMITTED + 4
+                    {
+                        if let Some(&bw) = self.block.source.get(self.block.count as usize) {
+                            let bpc = self.block.pc + 4 * u64::from(self.block.count);
+                            let mut bi = Instruction::new(bw);
+                            if classify(bpc, &mut bi).is_ok() && (bw & 31) as u8 == rd {
+                                if let Op::Relative(
+                                    kind @ (Relative::Compare | Relative::TestBit),
+                                    bdest,
+                                ) = bi.op
+                                {
+                                    let mask = if kind == Relative::TestBit {
+                                        0x7ffe0
+                                    } else {
+                                        0xffffe0
+                                    };
+                                    let literal = self.literal_slot(bdest);
+                                    if let Some(slot) =
+                                        self.block.links.get_mut(usize::from(self.block.link_count))
+                                    {
+                                        *slot = Exit {
+                                            condition: self.block.emitted as u8,
+                                            site: 0,
+                                            literal,
+                                            kind: Link::Saved as u8,
+                                        };
+                                        self.block.link_count += 1;
+                                    }
+                                    self.emit((bw & !(mask | 31)) | u32::from(tmp), tmp + 1);
+                                    self.block.count += 1;
+                                }
+                            }
+                        }
+                    }
+                    self.emit(restore(tmp), tmp + 1);
+                } else {
+                    self.emit((w & !0x3e0) | (u32::from(tmp) << 5), tmp + 1);
+                    self.block.count += 1;
+                }
             } else {
                 self.emit(restore(tmp), tmp + 1);
             }
@@ -394,7 +574,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn edge(&mut self, op: Op, next: u64) -> Result<(), Error> {
+    fn edge(&mut self, op: Op, next: u64, leaf: bool) -> Result<(), Error> {
         let spill = TARGET + 1;
         match op {
             Op::Relative(Relative::Call, dest) => {
@@ -446,7 +626,7 @@ impl Emitter<'_> {
                 } else {
                     spill
                 };
-                self.indirect(recovery, train)
+                self.indirect(recovery, train, leaf)
             }
             Op::Svc(_) => {
                 self.emit(save(TARGET), 0);
@@ -460,17 +640,21 @@ impl Emitter<'_> {
     // Keep the branch predictor's history local to this application site.
     // This is the same lookup as SB_FAST in dispatch.S. The cold branch
     // restores the pair there before the full lookup and permission check.
-    fn indirect(&mut self, recovery: u8, train: bool) -> Result<(), Error> {
+    fn indirect(&mut self, recovery: u8, train: bool, leaf: bool) -> Result<(), Error> {
+        const ADD_TARGETS: u32 = 0x9140_020f | ((crate::policy::cache::TARGETS >> 12) << 10);
         if train {
             self.emit(0xd420_0000 | (RETURN_TRAP << 5), recovery | TRANSFER);
-            // The first trap is patched to SAVE_PAIR. A different return
-            // address can then reuse the dispatcher's lookup after its save.
-            return self.gate(ENTER + 4, INDIRECT_PROBE);
+            // The first trap is patched to SAVE_PAIR. Non-leaf polymorphic
+            // returns use a site-local fast lookup when it fits so they keep
+            // their own BTB slot without shrinking leaf() eligibility.
+            if leaf || !self.fits(10) {
+                return self.gate(ENTER + 4, INDIRECT_PROBE);
+            }
+        } else {
+            self.emit(SAVE_PAIR, recovery);
         }
-        const ADD_TARGETS: u32 = 0x9140_020f | ((crate::policy::cache::TARGETS >> 12) << 10);
-        self.emit(SAVE_PAIR, recovery);
         for insn in [
-            0x927e_362e, // and x14,x17,#0xfffc
+            0x927e_3e2e, // and x14,x17,#0x3fffc
             ADD_TARGETS, // add x15,x16,#SB_TARGETS
             0x8b0e_09ee, // add x14,x15,x14,lsl #2
             0xa940_39cf, // ldp x15,x14,[x14]
@@ -539,6 +723,8 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
     };
     e.entry();
     let mut leaf = e.block.fixed != 0;
+    let mut has_load_excl = false;
+    let mut has_store_excl = false;
     while e.block.count < limit {
         // Reserve for simultaneous X16/X18 spills and the longest split,
         // or an inline indirect lookup and the fixed entry payment trap.
@@ -558,7 +744,21 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
             return Err(Error::Unsupported);
         }
         match i.op {
-            Op::Copy | Op::Brk(_) => e.copy(w, i.reads, i.writes),
+            Op::Copy => {
+                let regs = i.reads | i.writes;
+                if regs & (1 << ANCHOR) != 0 && regs & (1 << CREDIT) == 0 {
+                    if !e.copy_x16_run(limit) {
+                        e.copy(w, i.reads, i.writes);
+                    }
+                } else if regs & (1 << CREDIT) != 0 && regs & (1 << ANCHOR) == 0 {
+                    if !e.copy_x18_run(limit) {
+                        e.copy(w, i.reads, i.writes);
+                    }
+                } else {
+                    e.copy(w, i.reads, i.writes);
+                }
+            }
+            Op::Brk(_) => e.copy(w, i.reads, i.writes),
             Op::Skip => e.copy(0xd503_201f, 0, 0),
             Op::Undefined => e.copy(0, 0, 0),
             Op::ThreadReadOnly => e.copy(mov((w & 31) as u8, 31), 0, i.writes),
@@ -571,13 +771,28 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
                 break;
             }
             Op::ClearExclusive => e.copy(slot(false, 31, ANCHOR, exclusive::EPOCH), 0, 0),
-            Op::LoadExclusive | Op::StoreExclusive => {
-                // One pair of recovery destinations per fragment. A split
-                // continues the same logical block and the same debit.
-                if e.fits(exclusive::MAX_WORDS + 6) {
-                    e.exclusive(w, matches!(i.op, Op::LoadExclusive));
+            Op::LoadExclusive => {
+                // An unpaired load uses results[0], allowing a following
+                // store-exclusive (results[1]) and branch in the same block.
+                let paired = w & (1 << 21) != 0;
+                if has_load_excl
+                    || (paired && has_store_excl)
+                    || !e.fits(exclusive::LOAD_MAX_WORDS + 7)
+                {
+                    break;
                 }
-                break;
+                e.exclusive(w, true);
+                has_load_excl = true;
+                if paired {
+                    has_store_excl = true;
+                }
+            }
+            Op::StoreExclusive => {
+                if has_store_excl || !e.fits(exclusive::STORE_MAX_WORDS + 7) {
+                    break;
+                }
+                e.exclusive(w, false);
+                has_store_excl = true;
             }
             Op::Relative(Relative::Adr | Relative::Adrp, dest) => {
                 e.address((w & 31) as u8, dest, limit)
@@ -593,7 +808,7 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
                 e.conditional(kind, w, dest);
             }
             op => {
-                e.edge(op, pc + 4)?;
+                e.edge(op, pc + 4, leaf)?;
                 e.block.count += 1;
                 return e.finish(leaf && matches!(op, Op::Indirect(Indirect::Return, 30)));
             }

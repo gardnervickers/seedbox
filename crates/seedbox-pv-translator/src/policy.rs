@@ -195,7 +195,7 @@ pub fn pack(b: Build, rows: &[Step; EMITTED]) -> Option<Layout> {
     for &step in rows.get(..usize::from(valid.emitted))? {
         let n = step.word & !LIVE_CREDIT;
         ok &= (n <= count)
-            & (step.restore <= LEAF_RETURN)
+            & (step.restore <= LOADED_SINGLE)
             & ((step.word < LIVE_CREDIT) | (step.restore < TRANSFER))
             & ((step.restore != CHECK_STORE) | (n < count))
             & ((step.restore != DIRECT_CALL) | has_literals);

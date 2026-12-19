@@ -1101,7 +1101,7 @@ fn a_collision_in_the_small_index_uses_four_distinct_buckets() {
 fn payment_recovers_a_displaced_target_without_changing_the_charge() {
     let (mut rt, mut h) = system(8);
     let (first, _) = compile(&mut rt, &mut h, PC, &[RET], text(1));
-    let alias = PC + 0x1_0000;
+    let alias = PC + u64::from(FAST_SLOTS) * 4;
     let (second, _) = compile(&mut rt, &mut h, alias, &[RET], text(1));
     let collision = PC + 0x4_0010;
     let (head, _) = compile(&mut rt, &mut h, collision, &[RET], text(1));
@@ -1152,7 +1152,7 @@ fn refresh_only_reuses_resident_targets_and_preserves_their_guard() {
     let (off, b) = compile(&mut rt, &mut h, PC, &[RET], m);
     assert_ne!(b.guard, 0);
     let saved = *resident(&h, TARGETS).unwrap().first_chunk::<16>().unwrap();
-    let alias = PC + 0x1_0000;
+    let alias = PC + u64::from(FAST_SLOTS) * 4;
     compile(&mut rt, &mut h, alias, &[RET], text(1));
     assert_ne!(resident(&h, TARGETS).unwrap()[..16], saved);
 
@@ -1191,8 +1191,8 @@ fn the_inline_indirect_probe_reaches_the_last_fast_slot_after_an_alias() {
     assert_eq!(add & 0xffc0_03ff, 0x9140_020f);
     let start = ((add >> 10) & 0xfff) << 12;
     assert_eq!(scale, 0x8b0e_09ee); // add x14,x15,x14,lsl #2
-    let a = PC + 0xfffc;
-    let b = a + 0x1_0000;
+    let a = PC + 0x3fffc;
+    let b = a + 0x4_0000;
     let (old, _) = compile(&mut rt, &mut h, a, &[RET], text(1));
     let (new, target) = compile(&mut rt, &mut h, b, &[RET], text(1));
     assert_eq!(read32(&mut h, bucket(a)), Some(old));
@@ -1587,7 +1587,7 @@ fn missing_storage_fails_before_publication() {
 #[test]
 fn a_link_through_linux_pays_the_last_credit_before_executing_the_successor() {
     let (mut rt, mut h) = system(8);
-    assert!(rt.cache.continuation(PC).is_none());
+    assert!(rt.cache.continuation(&h, PC).is_none());
     let (off, b) = compile(&mut rt, &mut h, PC, &[RET], text(1));
     let mut regs = frame(PC - 4);
     h.resume(&mut rt, &mut regs, entry(1));
@@ -1621,7 +1621,7 @@ fn only_an_immutable_syscall_successor_can_link_to_a_fresh_debit() {
         (true, false, false, true),
     ] {
         let (mut rt, mut h) = system(8);
-        assert_eq!(rt.cache.continuation(PC), None);
+        assert_eq!(rt.cache.continuation(&h, PC), None);
         let mut m = text(1);
         m.writable = u8::from(!fixed);
         let (off, b) = compile(&mut rt, &mut h, PC, &[RET], m);
@@ -1651,10 +1651,22 @@ fn only_an_immutable_syscall_successor_can_link_to_a_fresh_debit() {
             assert_eq!(regs, logical);
             assert_eq!(rt.task.remaining, 0);
             rt.cache.reset(&mut h);
-            assert_eq!(rt.cache.continuation(PC), None);
+            assert_eq!(rt.cache.continuation(&h, PC), None);
         } else {
             assert_eq!(regs.pc, IMAGE + if restart { RESUME } else { ENTER });
             assert_eq!(regs.regs[17], logical.pc);
         }
     }
+}
+
+#[test]
+fn alternating_syscall_sites_keep_direct_continuations() {
+    let (mut rt, mut h) = system(8);
+    let (off_a, _) = compile(&mut rt, &mut h, PC, &[RET], text(1));
+    let (off_b, _) = compile(&mut rt, &mut h, PC + 16, &[RET], text(1));
+    assert_eq!(rt.cache.continuation(&h, PC), Some(off_a + CODE + 16));
+    assert_eq!(rt.cache.continuation(&h, PC + 16), Some(off_b + CODE + 16));
+    // Subsequent lookups hit the direct-mapped cache without clearing each other.
+    assert_eq!(rt.cache.continuation(&h, PC), Some(off_a + CODE + 16));
+    assert_eq!(rt.cache.continuation(&h, PC + 16), Some(off_b + CODE + 16));
 }

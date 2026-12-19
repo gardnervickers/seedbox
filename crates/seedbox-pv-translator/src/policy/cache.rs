@@ -10,7 +10,7 @@ pub use crate::launch::INDEX;
 // Keep chains short as the arena fills. The direct target array
 // only stores fast entries and costs four times as much per site.
 const BUCKETS: u32 = 65536;
-const FAST_SLOTS: u32 = 16384;
+const FAST_SLOTS: u32 = 65536;
 pub(crate) const TARGETS: u32 = INDEX + 4 * BUCKETS;
 pub const ARENA: u32 = TARGETS + 16 * FAST_SLOTS;
 const CHAIN: usize = 12;
@@ -19,6 +19,8 @@ const HEADER: usize = CODE as usize;
 const PENDING: usize = 256;
 // Several branches can converge on the same unpublished target.
 const CALLERS: usize = 4;
+// Direct-mapped cache of fixed syscall return continuations.
+const CONTINUATIONS: usize = 16;
 const _: () = {
     assert!(BUCKETS.is_power_of_two() && FAST_SLOTS.is_power_of_two());
     assert!(TARGETS.is_multiple_of(4096) && TARGETS >> 12 < 4096);
@@ -282,6 +284,14 @@ impl Pending {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Continuation {
+    pc: u64,
+    debit: u32,
+    _pad: u32,
+}
+
 // The kernel allocates this zero-initialized opaque state. Only integers
 // and arrays of integers live here. No kernel or user references persist.
 #[repr(C)]
@@ -292,9 +302,8 @@ pub struct Cache {
     used: u32,
     cursor: u32,
     row_bytes: u32,
-    continuation: u32,
-    successor: u64,
     pub stats: Stats,
+    continuations: [Continuation; CONTINUATIONS],
     pending: [[Pending; CALLERS]; PENDING],
 }
 
@@ -307,9 +316,8 @@ impl Default for Cache {
             used: 0,
             cursor: 0,
             row_bytes: 0,
-            continuation: 0,
-            successor: 0,
             stats: Stats::default(),
+            continuations: [Continuation::default(); CONTINUATIONS],
             pending: [[Pending::default(); CALLERS]; PENDING],
         }
     }
@@ -344,7 +352,7 @@ impl Cache {
         self.used = 0;
         self.cursor = ARENA;
         self.row_bytes = 0;
-        self.continuation = 0;
+        self.continuations.fill(Continuation::default());
         self.pending.as_flattened_mut().fill(Pending::default());
         self.stats.resets += 1;
     }
@@ -353,14 +361,30 @@ impl Cache {
         &mut self.pending[(pc as usize >> 2) % PENDING]
     }
 
-    // Remember one edge through Linux. It may only target immutable text
-    // for a full allowance, and the destination still performs its debit.
-    pub(super) fn continuation(&mut self, pc: u64) -> Option<u32> {
-        if self.successor != pc {
-            self.successor = pc;
-            self.continuation = 0;
+    // Remember fixed syscall return edges through Linux. They may only target
+    // immutable text for a full allowance, and the destination still debits.
+    pub(super) fn continuation(&mut self, pages: &impl Pinned, pc: u64) -> Option<u32> {
+        let idx = (pc as usize >> 2) & (CONTINUATIONS - 1);
+        let entry = self.continuations[idx];
+        if entry.pc == pc && entry.debit != 0 {
+            return Some(entry.debit);
         }
-        (self.continuation != 0).then_some(self.continuation)
+        if let Some(head_bytes) = resident(pages, bucket(pc)).and_then(|b| b.first_chunk::<4>()) {
+            let head = u32::from_le_bytes(*head_bytes);
+            if let Some(Lookup::Hit(off, layout)) = Self::find(pages, pc, head) {
+                if layout.entry != 0 && layout.flags & super::FIXED != 0 {
+                    let debit = off + 4 * (u32::from(layout.entry) + 2);
+                    self.continuations[idx] = Continuation { pc, debit, _pad: 0 };
+                    return Some(debit);
+                }
+            }
+        }
+        self.continuations[idx] = Continuation {
+            pc,
+            debit: 0,
+            _pad: 0,
+        };
+        None
     }
 
     fn write_target(
@@ -397,9 +421,11 @@ impl Cache {
     fn install(&mut self, pages: &mut impl Pages, pc: u64, off: u32, layout: Layout) -> Option<()> {
         self.write_target(pages, pc, off, layout)?;
         pages.release(Location::new(bucket(pc), pages.length())?, off)?;
-        if pc == self.successor && layout.entry != 0 && layout.flags & super::FIXED != 0 {
+        let idx = (pc as usize >> 2) & (CONTINUATIONS - 1);
+        if self.continuations[idx].pc == pc && layout.entry != 0 && layout.flags & super::FIXED != 0
+        {
             // Skip the two restores. Linux still has live X14, X15, X17.
-            self.continuation = off + 4 * (u32::from(layout.entry) + 2);
+            self.continuations[idx].debit = off + 4 * (u32::from(layout.entry) + 2);
         }
         Some(())
     }

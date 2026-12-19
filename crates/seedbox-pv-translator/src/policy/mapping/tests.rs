@@ -54,8 +54,8 @@ fn only_the_control_page_and_guarded_stack_are_writable() {
                 (0, 0x1000, READ | WRITE, 0),
                 (0x2000, 0x6000, READ | WRITE, 0),
                 (0x6000, 0x6000 + config.image_span, READ | EXEC, 1),
-                (0x10000, 0x90000, READ, 0),
-                (0x90000, config.length, READ | EXEC, 0),
+                (0x10000, ARENA, READ, 0),
+                (ARENA, config.length, READ | EXEC, 0),
             ];
             let mut end = 0;
             for (i, (start, limit, protection, image)) in expected.into_iter().enumerate() {

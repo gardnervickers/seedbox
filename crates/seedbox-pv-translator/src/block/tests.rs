@@ -205,8 +205,28 @@ fn exclusive_commit_is_recoverable_before_and_after_status_save() {
         restore: 129
     }));
     let store = build(&[0xc824_4410, NOP]);
-    assert_eq!(store.results, [4, 31]);
+    assert_eq!(store.results, [31, 4]);
+    assert_eq!(store.count, 2);
     assert_eq!(last_gate(&store), RESUME);
+    // An unpaired LDAXR + ADD + STLXR + CBNZ loop fuses into one fixed block.
+    let mut fused = window(&[
+        0xc85f_fc01, // ldaxr x1, [x0]
+        0x9100_0422, // add x2, x1, #1
+        0xc803_fc02, // stlxr w3, x2, [x0]
+        0x35ff_ffa3, // cbnz w3, -12
+    ]);
+    fused.fixed = 1;
+    translate(&mut fused, CACHE, RUNTIME).unwrap();
+    assert_eq!(fused.count, 4);
+    assert_eq!(fused.results, [1, 3]);
+    assert!(fused.steps[..fused.emitted as usize].contains(&Step {
+        word: 1,
+        restore: crate::policy::LOADED_SINGLE
+    }));
+    assert!(fused.steps[..fused.emitted as usize].contains(&Step {
+        word: 3,
+        restore: crate::policy::STORED
+    }));
     let code = &store.code[..store.emitted as usize];
     let physical = code.iter().position(|&w| w == 0xc826_0801).unwrap();
     let steps = &store.steps[physical..physical + 6];
@@ -451,7 +471,6 @@ fn lookahead_stops_at_the_fetched_window_and_rejects_reserved_outputs() {
     for op in [
         slot(false, TARGET, ANCHOR, 0),
         slot(true, TARGET, 8, 0),
-        slot(true, ANCHOR, ANCHOR, 0),
         slot(true, CREDIT, ANCHOR, 0),
         slot(true, 31, ANCHOR, 0),
     ] {
@@ -459,6 +478,102 @@ fn lookahead_stops_at_the_fetched_window_and_rejects_reserved_outputs() {
         assert_eq!(b.code[4], restore(TARGET));
         assert!(b.code[5..b.emitted as usize].contains(&op));
     }
+    // Reloading into the same reserved register (e.g. outlined atomics) folds safely.
+    let folded = build(&[adr, 0x3940_0210]); // adrp x16, ...; ldrb w16, [x16, #0]
+    assert_eq!(folded.count, 2);
+    assert_eq!(folded.code[4], 0x3940_0231); // ldrb w17, [x17, #0]
+    assert_eq!(folded.code[5], slot(false, TARGET, ANCHOR, ANCHOR));
+    assert_eq!(folded.code[6], restore(TARGET));
+
+    // A following CBZ/CBNZ/TBZ/TBNZ on the same reserved register folds before restore(TARGET).
+    let folded_cbz = build(&[adr, 0x3940_0210, 0x3400_0090, NOP]); // ...; cbz w16, +16; nop
+    assert_eq!(folded_cbz.count, 4);
+    assert_eq!(folded_cbz.code[4], 0x3940_0231); // ldrb w17, [x17, #0]
+    assert_eq!(folded_cbz.code[5], slot(false, TARGET, ANCHOR, ANCHOR));
+    assert_eq!(folded_cbz.code[6] & 0xff00_001f, 0x3400_0011); // cbz w17, side_exit
+    assert_eq!(folded_cbz.code[7], restore(TARGET));
+    assert_eq!(folded_cbz.code[8], NOP);
+}
+
+#[test]
+fn consecutive_x16_and_x18_instructions_coalesce_spills() {
+    // Go function prologue: ldr x16, [x28, #16]; sub x17, sp, #0x1a0; cmp x17, x16
+    let ldr_x16 = 0xf940_0b90;
+    let sub_x17 = 0xd106_83f1;
+    let cmp_x16 = 0xeb10_023f;
+    let b = build(&[ldr_x16, sub_x17, cmp_x16]);
+    assert_eq!(b.count, 3);
+    // Entry(1) + save(x0), mov(x0,x16), ldr, sub, cmp, store(x16), mov(x16,x0), restore(x0) = 9
+    // plus split(5) = 14 emitted words (vs 19 uncoalesced).
+    assert_eq!(b.code[1], save(0));
+    assert_eq!(b.code[2], mov(0, ANCHOR));
+    assert_eq!(b.code[3], ldr_x16);
+    assert_eq!(b.code[4], sub_x17);
+    assert_eq!(b.code[5], cmp_x16);
+    assert_eq!(b.code[6], slot(false, ANCHOR, 0, ANCHOR));
+    assert_eq!(b.code[7], mov(ANCHOR, 0));
+    assert_eq!(b.code[8], restore(0));
+    assert_eq!(
+        b.steps[3],
+        Step {
+            word: 0,
+            restore: 1
+        }
+    );
+    assert_eq!(
+        b.steps[4],
+        Step {
+            word: 1,
+            restore: 1 | LIVE_X16
+        }
+    );
+    assert_eq!(
+        b.steps[5],
+        Step {
+            word: 2,
+            restore: 1 | LIVE_X16
+        }
+    );
+    assert_eq!(
+        b.steps[6],
+        Step {
+            word: 3,
+            restore: 1 | LIVE_X16
+        }
+    );
+    assert_eq!(
+        b.steps[7],
+        Step {
+            word: 3,
+            restore: 1
+        }
+    );
+
+    // Consecutive X18 instructions share one credit save/restore pair.
+    let add_x18_a = 0x9100_0652; // add x18, x18, #1
+    let add_x18_b = 0x9100_0a52; // add x18, x18, #2
+    let b18 = build(&[add_x18_a, add_x18_b]);
+    assert_eq!(b18.count, 2);
+    assert_eq!(b18.code[1], slot(false, CREDIT, ANCHOR, 31));
+    assert_eq!(b18.code[2], restore(CREDIT));
+    assert_eq!(b18.code[3], add_x18_a);
+    assert_eq!(b18.code[4], add_x18_b);
+    assert_eq!(b18.code[5], save(CREDIT));
+    assert_eq!(b18.code[6], slot(true, CREDIT, ANCHOR, 31));
+    assert_eq!(
+        b18.steps[3],
+        Step {
+            word: LIVE_CREDIT,
+            restore: 0
+        }
+    );
+    assert_eq!(
+        b18.steps[4],
+        Step {
+            word: 1 | LIVE_CREDIT,
+            restore: 0
+        }
+    );
 }
 
 #[test]
