@@ -24,3 +24,4 @@ if grep -Ev '^R_AARCH64_(CALL26|JUMP26|ADR_PREL_PG_HI21|ADD_ABS_LO12_NC|LDST(8|1
 fi
 objcopy -O binary runtime.elf "$out/runtime"
 bash "$translator/guest/check-instructions.sh" runtime.elf "$4"
+python3 "$translator/guest/audit-dispatch.py" runtime.elf "$headers/dynamic.h"

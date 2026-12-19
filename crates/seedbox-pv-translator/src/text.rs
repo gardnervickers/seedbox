@@ -25,6 +25,21 @@ pub struct Mapping {
     pub fetched: u8,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<Mapping>() == 40);
+    assert!(core::mem::offset_of!(Mapping, generation) == 0);
+    assert!(core::mem::offset_of!(Mapping, start_code) == 8);
+    assert!(core::mem::offset_of!(Mapping, end_code) == 16);
+    assert!(core::mem::offset_of!(Mapping, present) == 24);
+    assert!(core::mem::offset_of!(Mapping, vdso) == 31);
+    assert!(core::mem::offset_of!(Mapping, boot_file) == 35);
+    assert!(core::mem::offset_of!(Mapping, fetched) == 39);
+    assert!(core::mem::size_of::<Invalidation>() == 3);
+    assert!(core::mem::offset_of!(Invalidation, revoke_text) == 0);
+    assert!(core::mem::offset_of!(Invalidation, advance_generation) == 1);
+    assert!(core::mem::offset_of!(Invalidation, revoke_library) == 2);
+};
+
 /// Executable mappings are checked by generation and source bytes.
 /// Changes to the initial program text or vDSO disable fixed links in
 /// this address space. Changes to other executable boot mappings discard

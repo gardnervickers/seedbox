@@ -57,6 +57,11 @@
             inherit pkgs;
             boundary = true;
           };
+          boundaryKernelDebug = import ./crates/seedbox-machine/pv-kernel.nix {
+            inherit pkgs;
+            boundary = true;
+            debugSanitizers = true;
+          };
           boundaryHeaders = pkgs.lib.fileset.toSource {
             root = ./crates/seedbox-machine/guest/kernel/boundary;
             fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "h")
@@ -228,6 +233,21 @@
           in pkgs.runCommand "seedbox-arm64-translator-assets" {} ''
             mkdir "$out"
             cp ${boundaryKernel}/kernel "$out/kernel"
+            cp ${armGuest}/bin/init "$out/init"
+            cp ${self.packages.${system}.machineGuestFormatter}/bin/mke2fs "$out/mke2fs"
+            printf %s '${machinePv.commandLine}' > "$out/command-line"
+            cp ${arm64Compiler}/runtime arm64-compiler
+            tar --format=ustar --mtime=@0 --owner=0 --group=0 --mode=0444 \
+              -cf "$out/progress.tar" arm64-compiler
+          '';
+          machinePvTranslatorDebug = let
+            armGuest = (import ./crates/seedbox-machine/guest.nix {
+              inherit pkgs;
+              pvTranslator = true;
+            }).aarch64;
+          in pkgs.runCommand "seedbox-arm64-translator-assets-debug" {} ''
+            mkdir "$out"
+            cp ${boundaryKernelDebug}/kernel "$out/kernel"
             cp ${armGuest}/bin/init "$out/init"
             cp ${self.packages.${system}.machineGuestFormatter}/bin/mke2fs "$out/mke2fs"
             printf %s '${machinePv.commandLine}' > "$out/command-line"

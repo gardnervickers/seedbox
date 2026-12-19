@@ -6,7 +6,7 @@
 # and config with -g and then checks, before it is accepted, that its loaded
 # image is the shipped Image byte for byte; see guest/kernel/debug/identity.py.
 # The shipped derivation is unchanged by this option.
-{ pkgs, debug ? false, boundary ? false }:
+{ pkgs, debug ? false, boundary ? false, debugSanitizers ? false }:
 let
   source = builtins.fromJSON (builtins.readFile ./guest/kernel/source.json);
   archive = pkgs.fetchurl {
@@ -118,8 +118,9 @@ let
       ./guest/kernel/boundary/dynamic.h
     ];
   };
-  objects = pkgs.runCommand "seedbox-arm64-boundary-objects" boundaryAttributes ''
-    bash ${./guest/kernel/boundary/build.sh} objects ${archive} ${./guest/kernel/arm64} ${hooks}
+  objects = pkgs.runCommand (if debugSanitizers then "seedbox-arm64-boundary-objects-debug" else "seedbox-arm64-boundary-objects") boundaryAttributes ''
+    bash ${./guest/kernel/boundary/build.sh} objects ${archive} ${./guest/kernel/arm64} ${hooks} \
+      ${pkgs.lib.optionalString debugSanitizers "${./guest/kernel/boundary/debug-config.fragment}"}
   '';
   amd64Inputs = pkgs.lib.fileset.toSource {
     root = ./guest/kernel/boundary;
@@ -155,7 +156,7 @@ let
       bash ${./guest/kernel/boundary/build-amd64.sh} ${archive} ${./guest/kernel/x86_64} \
         ${amd64Inputs} ${amd64Policy}
     ''
-  else if boundary then pkgs.runCommand "seedbox-arm64-boundary-kernel" boundaryAttributes ''
+  else if boundary then pkgs.runCommand (if debugSanitizers then "seedbox-arm64-boundary-kernel-debug" else "seedbox-arm64-boundary-kernel") boundaryAttributes ''
     bash ${./guest/kernel/boundary/build.sh} image ${objects} ${inputs} ${./guest/kernel/arm64}
   '' else pkgs.runCommand "seedbox-machine-pv-kernel-${source.version}" attributes ''
     bash ${inputs}/build.sh ${archive} ${inputs} "$out"

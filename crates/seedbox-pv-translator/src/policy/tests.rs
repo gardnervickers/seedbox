@@ -555,4 +555,83 @@ fn misaligned_arena_and_dispatch_offsets_fail_closed() {
     }
 }
 
+#[test]
+fn c_headers_match_rust_abi_constants() {
+    extern crate std;
+    use std::borrow::ToOwned;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::string::String;
+
+    let parse = |rel: &str| -> BTreeMap<String, u64> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let mut map = BTreeMap::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix("#define ") else {
+                continue;
+            };
+            let mut parts = rest.split_whitespace();
+            let (Some(name), Some(val)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if let Ok(n) = val
+                .strip_prefix("0x")
+                .map_or_else(|| val.parse::<u64>(), |hex| u64::from_str_radix(hex, 16))
+            {
+                map.insert(name.to_owned(), n);
+            }
+        }
+        map
+    };
+
+    let dyn_h = parse("../seedbox-machine/guest/kernel/boundary/dynamic.h");
+    for (name, expected) in [
+        ("SB_INDEX", u64::from(cache::INDEX)),
+        ("SB_TARGETS", u64::from(cache::TARGETS)),
+        ("SB_BUCKETS", 65536),
+        (
+            "SB_FAST_SLOTS",
+            u64::from((cache::ARENA - cache::TARGETS) / 16),
+        ),
+        ("SB_CODE", u64::from(CODE)),
+        ("SB_WORDS", WORDS as u64),
+        ("SB_PAID", PAID),
+        ("SB_RESUME", RESUME),
+        ("SB_PAY_GATE", PAY_GATE),
+        ("SB_FAST", ENTER),
+        ("SB_RETRY", RETRY),
+        ("SB_SLOW", SLOW),
+        ("SB_VERIFY", VERIFY),
+        ("SB_VERIFIED_PAID", VERIFIED_PAID),
+        ("SB_COMPILE", u64::from(COMPILER - crate::launch::RUNTIME)),
+        ("SB_PC", core::mem::offset_of!(arena::Control, pc) as u64),
+        (
+            "SB_GENERATION",
+            core::mem::offset_of!(arena::Control, generation) as u64,
+        ),
+        (
+            "SB_REMAINING",
+            core::mem::offset_of!(arena::Control, remaining) as u64,
+        ),
+        (
+            "SB_RESUMES",
+            core::mem::offset_of!(arena::Control, resumes) as u64,
+        ),
+        (
+            "SB_STATS_BYTES",
+            core::mem::size_of::<cache::Stats>() as u64,
+        ),
+    ] {
+        assert_eq!(dyn_h.get(name).copied(), Some(expected), "dynamic.h {name}");
+    }
+
+    let amd64_h = parse("../seedbox-machine/guest/kernel/boundary/amd64.h");
+    assert_eq!(
+        amd64_h.get("SB_AMD64_STATS_BYTES").copied(),
+        Some(core::mem::size_of::<crate::amd64::runtime::Stats>() as u64)
+    );
+}
+
 mod pages;

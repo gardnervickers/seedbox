@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -57,6 +58,54 @@ extern int tiny_call(const int *);
 extern uint32_t tiny_load[], tiny_next[];
 static const int value = 144;
 
+static volatile uint8_t flag_byte;
+static const uint64_t x16_val1 = 0x5555;
+static const uint64_t x16_val2 = 0x2222;
+
+__asm__(".pushsection .text.hardening,\"ax\"\n"
+        ".global x16_run_fault, x16_fault_first, x16_fault_mid\n"
+        ".global x18_run_add, adrp_ldrb_cbz_x16, fused_llsc_inc\n"
+        ".balign 4\n"
+        "x16_run_fault:\n"
+        "mov x16, #0x1234\n"
+        "x16_fault_first: ldr x16, [x0]\n"
+        "x16_fault_mid: ldr x1, [x1]\n"
+        "add x0, x16, x1\n"
+        "ret\n"
+        ".balign 4\n"
+        "x18_run_add:\n"
+        "mov x9, x18\n"
+        "mov x18, x0\n"
+        "add x18, x18, #3\n"
+        "add x0, x0, #1\n"
+        "add x18, x18, #5\n"
+        "add x0, x0, x18\n"
+        "mov x18, x9\n"
+        "ret\n"
+        ".balign 4\n"
+        "adrp_ldrb_cbz_x16:\n"
+        "adrp x16, flag_byte\n"
+        "ldrb w16, [x16, :lo12:flag_byte]\n"
+        "cbz w16, 1f\n"
+        "add w0, w16, #10\n"
+        "ret\n"
+        "1: mov w0, #99\n"
+        "ret\n"
+        ".balign 4\n"
+        "fused_llsc_inc:\n"
+        "1: ldaxr x1, [x0]\n"
+        "add x2, x1, #1\n"
+        "stlxr w3, x2, [x0]\n"
+        "cbnz w3, 1b\n"
+        "mov x0, x2\n"
+        "ret\n"
+        ".popsection\n");
+extern uint64_t x16_run_fault(const uint64_t *, const uint64_t *);
+extern uint32_t x16_fault_first[], x16_fault_mid[];
+extern uint64_t x18_run_add(uint64_t);
+extern uint32_t adrp_ldrb_cbz_x16(void);
+extern uint64_t fused_llsc_inc(uint64_t *);
+
 static void fault(int signal, siginfo_t *info, void *context)
 {
     ucontext_t *uc = context;
@@ -66,6 +115,20 @@ static void fault(int signal, siginfo_t *info, void *context)
             _exit(82);
         observed++;
         uc->uc_mcontext.regs[0] = (uintptr_t)&value;
+        return;
+    }
+    if (uc->uc_mcontext.pc == (uintptr_t)x16_fault_first) {
+        if (signal != SIGSEGV || uc->uc_mcontext.regs[16] != 0x1234)
+            _exit(84);
+        observed++;
+        uc->uc_mcontext.regs[0] = (uintptr_t)&x16_val1;
+        return;
+    }
+    if (uc->uc_mcontext.pc == (uintptr_t)x16_fault_mid) {
+        if (signal != SIGSEGV || uc->uc_mcontext.regs[16] != 0x5555)
+            _exit(85);
+        observed++;
+        uc->uc_mcontext.regs[1] = (uintptr_t)&x16_val2;
         return;
     }
     if (signal != expected || info->si_code != code ||
@@ -377,6 +440,74 @@ static void change_library_text(int ramfs)
     expect_fault(p, SIGSEGV, SEGV_ACCERR, 111);
 }
 
+static void exercise_hardening(void)
+{
+    /* Coalesced X16 run: normal path, fault before commit, fault after commit. */
+    check(x16_run_fault(&x16_val1, &x16_val2) == 0x7777);
+    observed = 0;
+    check(x16_run_fault(NULL, &x16_val2) == 0x7777);
+    check(observed == 1);
+    observed = 0;
+    check(x16_run_fault(&x16_val1, NULL) == 0x7777);
+    check(observed == 1);
+    observed = 0;
+    check(x16_run_fault(NULL, NULL) == 0x7777);
+    check(observed == 2);
+
+    /* Coalesced X18 run, folded ADRP+LDRB+CBZ, and fused LDAXR+STLXR loop. */
+    uint64_t counter = 0;
+    for (uint64_t i = 0; i < 64; i++) {
+        check(x18_run_add(i) == 2 * i + 9);
+        flag_byte = (uint8_t)(i & 1 ? 7 : 0);
+        check(adrp_ldrb_cbz_x16() == (i & 1 ? 17u : 99u));
+        check(fused_llsc_inc(&counter) == i + 1);
+    }
+    check(counter == 64);
+
+    /* Alternating multi-syscall continuations. */
+    long pid = syscall(SYS_getpid);
+    long ppid = syscall(SYS_getppid);
+    long uid = syscall(SYS_getuid);
+    for (int i = 0; i < 64; i++) {
+        check(syscall(SYS_getpid) == pid);
+        check(syscall(SYS_getppid) == ppid);
+        check(syscall(SYS_getuid) == uid);
+    }
+
+    /* Invalid prctl checks. */
+    uint64_t stats[SB_STATS_BYTES / 8];
+    if (prctl(SB_STATS, stats, sizeof(stats), 0, 0) == 0) {
+        check(prctl(SB_STATS, stats, 8, 0, 0) == -1 && errno == EINVAL);
+        check(prctl(SB_STATS, (void *)1, sizeof(stats), 0, 0) == -1 && errno == EFAULT);
+        check(prctl(SB_ARM_DYNAMIC, 1, (uintptr_t)stats, PAGE, 0) == -1 &&
+              (errno == EBUSY || errno == EINVAL));
+    }
+}
+
+static void check_sealed_vmas(void)
+{
+    uint64_t stats[SB_STATS_BYTES / 8];
+    if (prctl(SB_STATS, stats, sizeof(stats), 0, 0) != 0)
+        return;
+    FILE *maps = fopen("/proc/self/maps", "r");
+    check(maps != NULL);
+    char line[512];
+    int sealed_seen = 0;
+    while (fgets(line, sizeof(line), maps)) {
+        if (!strstr(line, "pv-cache") && !strstr(line, "pv-translator"))
+            continue;
+        unsigned long start = 0, end = 0;
+        if (sscanf(line, "%lx-%lx", &start, &end) == 2 && end > start) {
+            check(munmap((void *)start, PAGE) == -1);
+            check(mprotect((void *)start, PAGE, RW | PROT_EXEC) == -1);
+            check(mremap((void *)start, PAGE, PAGE * 2, 0) == MAP_FAILED);
+            sealed_seen++;
+        }
+    }
+    check(!fclose(maps));
+    check(sealed_seen > 0);
+}
+
 int main(void)
 {
     struct sigaction sa = {.sa_sigaction = fault, .sa_flags = SA_SIGINFO};
@@ -386,6 +517,7 @@ int main(void)
     check(!sigaction(SIGILL, &sa, NULL));
     check(!sigaction(SIGTRAP, &sa, NULL));
 
+    exercise_hardening();
     check(linked_loop() == 300);
     for (int i = 0; i < 64; i++)
         check(tiny_call(&value) == value);
@@ -401,6 +533,7 @@ int main(void)
     check(fs.f_type == RAMFS_MAGIC || fs.f_type == TMPFS_MAGIC);
     change_vdso();
     change_library_text(fs.f_type == RAMFS_MAGIC);
+    check_sealed_vmas();
     replace_program_text();
     check(linked_loop() == 300);
     int fd = memfd_create("code", MFD_CLOEXEC);

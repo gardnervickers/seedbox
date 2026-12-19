@@ -19,12 +19,14 @@ measure() {
 }
 suite=${1:-}
 case "$suite" in
-  ''|native)
+  ''|native|debug)
     if (( $# > 1 )); then
-      echo "native takes no test filters" >&2
+      echo "$suite takes no test filters" >&2
       exit 1
     fi
-    suite=''
+    if [[ $suite != debug ]]; then
+      suite=''
+    fi
     ;;
   all|verify)
     shift
@@ -62,7 +64,7 @@ case "$suite" in
     ;;
   rerun) shift; measure "$@"; exit ;;
   applications|long_applications|determinism) shift ;;
-  *) echo "usage: $0 [native | all | verify reference-dir [case...] | applications|long_applications|determinism [test names...] | bench|rerun case...]" >&2; exit 1 ;;
+  *) echo "usage: $0 [native | debug | all | verify reference-dir [case...] | applications|long_applications|determinism [test names...] | bench|rerun case...]" >&2; exit 1 ;;
 esac
 if [[ $(uname -sm) != "Darwin arm64" ]]; then
   echo "the boundary runner requires an Apple Silicon HVF host" >&2
@@ -101,7 +103,11 @@ COPYFILE_DISABLE=1 tar -cf - flake.nix flake.lock nix/filesystem-tools.nix bench
       export NIX_CONFIG="experimental-features = nix-command flakes
 sandbox = false"
       build_guest() { nix build --max-jobs 1 --no-link --print-out-paths -L "path:/source#$1"; }
-      translator=$(build_guest machinePvTranslator)
+      if [ "$SUITE" = debug ]; then
+        translator=$(build_guest machinePvTranslatorDebug)
+      else
+        translator=$(build_guest machinePvTranslator)
+      fi
       if [ "$SUITE" = bench ] || [ "$SUITE" = verify ]; then
         fixtures=$(build_guest benchFixtures)
         mkdir -p /result/fixtures /result/assets
@@ -119,6 +125,9 @@ sandbox = false"
       mkdir -p /result/pv/aarch64 /result/sdk/aarch64
       cd /result
       cp "$probe"/* .
+      if [ "$SUITE" = debug ]; then
+        cp "$translator/kernel" ./kernel
+      fi
       cp "$fixtures/bin/cpu-loop" .
       cp "$translator"/* pv/aarch64/
       printf %s aarch64-darwin >host-system
@@ -167,15 +176,26 @@ cp "$CARGO_TARGET_DIR/debug/seedbox-pv-worker" "$SEEDBOX_PV_WORKER"
 export SEEDBOX_BOUNDARY_KERNEL="$run/kernel" SEEDBOX_BOUNDARY_INIT="$run/init"
 export SEEDBOX_BOUNDARY_TEMPLATE="$run/template"
 export SEEDBOX_DYNAMIC_ASSETS="$run"
+if [[ $suite == debug ]]; then
+  export SEEDBOX_BOUNDARY_DEBUG=1
+fi
 cargo test --locked -p seedbox-machine-pv --features pv-translator --lib -- \
   --ignored machine::pv::boundary_tests:: --test-threads 1 --nocapture 2>&1 | tee "$run/results"
 # A filter matching zero tests also exits successfully.
 grep -q '^BOUNDARY PASS' "$run/results"
 grep -q '^DYNAMIC PASS' "$run/results"
+if [[ $suite == debug ]] && grep -Ei '(BUG:|KASAN:|UBSAN:|WARNING: CPU:|possible .*lock|sleeping function called from invalid context)' "$run/results"; then
+  echo "kernel sanitizer/lockdep diagnostic detected in debug run" >&2
+  exit 1
+fi
 
 export SEEDBOX_PV_ASSETS="$run/pv/aarch64" SEEDBOX_PV_PROGRESS_FIXTURE="$run/cpu-loop"
 cargo test --locked -p seedbox-machine-pv --features pv-translator --test pv_progress -- \
-  --ignored --test-threads 1 --nocapture
+  --ignored --test-threads 1 --nocapture 2>&1 | tee "$run/progress-results"
+if [[ $suite == debug ]] && grep -Ei '(BUG:|KASAN:|UBSAN:|WARNING: CPU:|possible .*lock|sleeping function called from invalid context)' "$run/progress-results"; then
+  echo "kernel sanitizer/lockdep diagnostic detected in pv_progress debug run" >&2
+  exit 1
+fi
 
 application_suite() {
   local name=$1 jobs=$2
@@ -214,7 +234,7 @@ all_applications() {
   return "$failed"
 }
 
-if [[ -n "$suite" ]]; then
+if [[ -n "$suite" && "$suite" != debug ]]; then
   # A focused rerun and the full pass use the same signed CLI build.
   feature=application-tests,long-application-tests
   # The Docker CLI resolves contexts, but the application tests use the

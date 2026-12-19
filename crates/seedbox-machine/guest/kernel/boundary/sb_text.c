@@ -7,7 +7,17 @@
 #include "sb_text.h"
 
 static_assert(sizeof(struct sb_mapping) == 40);
+static_assert(offsetof(struct sb_mapping, generation) == 0);
+static_assert(offsetof(struct sb_mapping, start_code) == 8);
+static_assert(offsetof(struct sb_mapping, end_code) == 16);
+static_assert(offsetof(struct sb_mapping, present) == 24);
+static_assert(offsetof(struct sb_mapping, vdso) == 31);
+static_assert(offsetof(struct sb_mapping, boot_file) == 35);
+static_assert(offsetof(struct sb_mapping, fetched) == 39);
 static_assert(sizeof(struct sb_invalidation) == 3);
+static_assert(offsetof(struct sb_invalidation, revoke_text) == 0);
+static_assert(offsetof(struct sb_invalidation, advance_generation) == 1);
+static_assert(offsetof(struct sb_invalidation, revoke_library) == 2);
 extern struct sb_invalidation sb_invalidate(struct sb_mapping, u64, u64, bool);
 
 /* Only this opt-in, single-CPU kernel grants the boot-file proof. A new

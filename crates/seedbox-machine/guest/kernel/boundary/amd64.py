@@ -114,7 +114,11 @@ void sb_boundary_charge(void)
 }
 """
 kernel = "arch/x86/kernel/"
-files[kernel + "Makefile"] += "\nobj-y += amd64.o sb_text.o sb_amd64.o\n"
+files[kernel + "Makefile"] += (
+    "\nCFLAGS_amd64.o += -Wall -Wextra -Werror -Wshadow\n"
+    "CFLAGS_sb_text.o += -Wall -Wextra -Werror -Wshadow\n"
+    "obj-y += amd64.o sb_text.o sb_amd64.o\n"
+)
 for name in ("amd64.c", "sb_text.c", "sb_text.h", "sb_amd64.o_shipped"):
     shutil.copyfile(here / name, root / kernel / name)
 for path, content in files.items():

@@ -64,7 +64,11 @@ static_assert(sizeof(struct pt_regs) == 168);
 static_assert(offsetof(struct pt_regs, ax) == 80 && offsetof(struct pt_regs, ip) == 128);
 static_assert(offsetof(struct pt_regs, flags) == 144 && offsetof(struct pt_regs, sp) == 152);
 static_assert(sizeof(struct sb_stamp) == 24);
+static_assert(offsetof(struct sb_stamp, text) == 8);
+static_assert(offsetof(struct sb_stamp, generation) == 16);
 static_assert(sizeof(struct sb_outcome) == 16);
+static_assert(offsetof(struct sb_outcome, reason) == 8);
+static_assert(offsetof(struct sb_outcome, bytes) == 12);
 static_assert(sizeof(struct sb_cache) % 8 == 0);
 
 extern size_t sb_state_size(void);

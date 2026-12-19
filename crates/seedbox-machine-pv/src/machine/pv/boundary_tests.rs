@@ -245,8 +245,21 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
     // At most one stop interval of the metered work can have completed.
     assert!(reference.reached.as_nanos() - now >= charges * priced_syscall_ns(1000) - 500_000);
     let branch = PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
-    assert_eq!(reference, run(branch, now, rng, false).0);
-    assert_eq!(reference, run(boot(initrd), 0, SeededRng::new(17), false).0);
+    let check = |other: Outcome| {
+        if std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_some() {
+            // KASAN/lockdep debug kernels can record different kernel-internal
+            // timestamps in RAM across different BoundaryReached intervals; check
+            // exact architectural determinism (reached, witness, output).
+            assert_eq!(
+                (reference.reached, &reference.execution, &reference.output),
+                (other.reached, &other.execution, &other.output)
+            );
+        } else {
+            assert_eq!(reference, other);
+        }
+    };
+    check(run(branch, now, rng, false).0);
+    check(run(boot(initrd), 0, SeededRng::new(17), false).0);
     eprintln!(
         "boundary reached={}ns witness={} full_state={}",
         reference.reached.as_nanos(),
