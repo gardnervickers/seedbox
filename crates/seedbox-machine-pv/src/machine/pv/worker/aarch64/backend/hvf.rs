@@ -672,15 +672,35 @@ impl Backend for Native {
         self.poisoned = false;
         Ok(())
     }
-    // The new VM maps tracked RAM without write access, so no page is
-    // writable and there is nothing to collect first.
+    // Keep the VM and its Stage-2 RAM mappings alive across rewinds: re-protect
+    // only the pages dirtied since the last collection, reset the GIC in place,
+    // and recreate only the vCPU for a clean register and Stage-1 TLB state.
     fn reset(&mut self) -> Result<()> {
-        self.poisoned = true;
-        self.destroy()?;
-        if let Some(writable) = &mut self.writable {
-            writable.take();
+        if !self.created {
+            return Err("HVF reset without VM".into());
         }
-        unsafe { self.build()? };
+        self.poisoned = true;
+        if self.writable.is_some() {
+            self.collect()?;
+        }
+        unsafe {
+            if let Some(cpu) = self.cpu.take() {
+                checked("HVF vCPU destroy", hv_vcpu_destroy(cpu))?;
+            }
+            let reset_gic: unsafe extern "C" fn() -> i32 =
+                std::mem::transmute(api(c"hv_gic_reset")?);
+            checked("HVF GIC reset", reset_gic())?;
+            let mut cpu = 0;
+            checked(
+                "HVF vCPU create",
+                hv_vcpu_create(&mut cpu, &mut self.landing, std::ptr::null_mut()),
+            )?;
+            self.cpu = Some(cpu);
+            checked(
+                "HVF virtual timer mask",
+                hv_vcpu_set_vtimer_mask(cpu, false),
+            )?;
+        }
         self.held = None;
         self.entered = false;
         self.poisoned = false;

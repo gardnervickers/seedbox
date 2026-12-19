@@ -19,7 +19,7 @@ impl Store {
     pub fn state_digest(&self, torn: bool) -> Result<String, Error> {
         let mut volatile = Sha256::new();
         let mut count = 0u64;
-        for (&sector, bytes) in &self.unflushed {
+        for (sector, bytes) in self.unflushed.iter() {
             volatile.update(sector.to_le_bytes());
             volatile.update(&bytes[..]);
             count += 1;
@@ -32,7 +32,7 @@ impl Store {
         // durable zero overwrite still replaces its base sector.
         let mut next = 0;
         let mut durable = self.durable.iter().peekable();
-        while let Some(&(&first, _)) = durable.peek() {
+        while let Some(&(first, _)) = durable.peek() {
             let chunk = first / CHUNK;
             self.base_chunks(&mut all, next, chunk);
             let start = chunk * CHUNK;
@@ -44,17 +44,17 @@ impl Store {
             if matches!(self.base, Base::Zero)
                 && self
                     .durable
-                    .range(start..end)
+                    .range(start, end)
                     .all(|(_, bytes)| super::shared_zero(bytes))
             {
-                while durable.next_if(|&(&index, _)| index < end).is_some() {}
+                while durable.next_if(|&(index, _)| index < end).is_some() {}
                 self.base_chunks(&mut all, chunk, chunk + 1);
                 next = chunk + 1;
                 continue;
             }
             let mut digest = Sha256::new();
             let mut at = start;
-            while let Some((&index, bytes)) = durable.next_if(|&(&index, _)| index < end) {
+            while let Some((index, bytes)) = durable.next_if(|&(index, _)| index < end) {
                 self.digest_base(&mut digest, at, index);
                 digest.update(&bytes[..]);
                 at = index + 1;

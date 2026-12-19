@@ -20,8 +20,7 @@
 // boot inputs, exports, PV captures) while each owner keeps the immutable
 // base; a private versioned encoding with exact validation is the narrowest.
 
-use super::{Sector, Store, SECTOR};
-use std::collections::BTreeMap;
+use super::{Overlay, Sector, Store, SECTOR};
 
 const MAGIC: &[u8; 8] = b"SBXSTOR2";
 const ENTRY: usize = 8 + SECTOR;
@@ -82,15 +81,15 @@ impl Store {
         out.write_all(MAGIC)?;
         out.write_all(&self.capacity.to_le_bytes())?;
         for layer in [&self.durable, &self.unflushed] {
-            let zeros = layer.values().filter(|data| zero(data)).count();
+            let zeros = layer.iter().filter(|(_, data)| zero(data)).count();
             out.write_all(&(layer.len() as u64).to_le_bytes())?;
             out.write_all(&(zeros as u64).to_le_bytes())?;
-            for (sector, data) in layer {
+            for (sector, data) in layer.iter() {
                 if zero(data) {
                     out.write_all(&sector.to_le_bytes())?;
                 }
             }
-            for (sector, data) in layer {
+            for (sector, data) in layer.iter() {
                 if !zero(data) {
                     out.write_all(&sector.to_le_bytes())?;
                     out.write_all(&data[..])?;
@@ -158,7 +157,7 @@ impl Store {
         walk(bytes, self.capacity, |layer, sector, data| {
             layers[layer].push((sector, super::shared(data)));
         })?;
-        let [durable, unflushed] = layers.map(BTreeMap::from_iter);
+        let [durable, unflushed] = layers.map(Overlay::from_sorted);
         (self.durable, self.unflushed) = (durable, unflushed);
         Ok(())
     }

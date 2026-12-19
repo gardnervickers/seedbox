@@ -275,7 +275,10 @@ pub enum Restored {
     Deferred,
 }
 /// Whether this backend records guest writes, which retained snapshots need.
-const RETAINS: bool = cfg!(all(target_arch = "aarch64", target_os = "macos"));
+const RETAINS: bool = cfg!(any(
+    all(target_arch = "aarch64", target_os = "macos"),
+    all(target_arch = "x86_64", target_os = "linux")
+));
 /// The machine's disk: its immutable base and, between boots, its store.
 // Exactly one owner at a time (the worker during a boot, this machine between
 // boots) keeps boot-end loss a single client decision.
