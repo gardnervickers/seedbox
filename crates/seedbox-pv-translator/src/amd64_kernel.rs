@@ -27,7 +27,7 @@ unsafe extern "C" {
     safe fn sb_pinned(io: &Linux, id: u16) -> Option<&Slot>;
     safe fn sb_allocate(io: &mut Linux, id: u16) -> Option<&mut Slot>;
     safe fn sb_observe() -> Stamp;
-    safe fn sb_linux_mapping(pc: u64) -> Mapping;
+    safe fn sb_linux_mapping_range(pc: u64, start: &mut u64, end: &mut u64) -> Mapping;
     fn sb_read_code(pc: u64, out: *mut u8, n: usize) -> bool;
     safe fn sb_boundary_charge();
     safe fn seedbox_read() -> u64;
@@ -44,7 +44,12 @@ impl Guest for Linux {
         sb_observe()
     }
     fn mapping(&self, pc: u64) -> Mapping {
-        sb_linux_mapping(pc)
+        self.mapping_range(pc).0
+    }
+    fn mapping_range(&self, pc: u64) -> (Mapping, u64, u64) {
+        let (mut start, mut end) = (0, 0);
+        let m = sb_linux_mapping_range(pc, &mut start, &mut end);
+        (m, start, end)
     }
     fn read(&mut self, pc: u64, out: &mut [u8]) -> bool {
         // SAFETY: Linux copies at most the supplied slice length and does

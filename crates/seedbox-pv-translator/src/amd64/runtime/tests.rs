@@ -104,6 +104,7 @@ impl Task {
                 remaining: 0,
                 restart_left: 0,
                 extra: 0,
+                vma: VmaCache::default(),
                 buckets: [0; BUCKETS],
             },
         };

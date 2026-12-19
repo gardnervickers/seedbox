@@ -93,11 +93,6 @@ out:
 	return m;
 }
 
-struct sb_mapping sb_linux_mapping(u64 pc)
-{
-	return sb_linux_mapping_range(pc, NULL, NULL);
-}
-
 u64 sb_text_generation(void)
 {
 	return atomic64_read(&current->mm->sb_text_generation) +

@@ -58,7 +58,6 @@ const void *sb_linux_pinned(const struct sb_guest *, struct sb_location);
 void *sb_linux_page(struct sb_guest *, struct sb_location, bool);
 void sb_linux_clear_index(struct sb_guest *, u32);
 void sb_linux_sync(const u8 *, size_t);
-struct sb_mapping sb_dynamic_mapping(struct sb_guest *, u64);
 int sb_linux_read(u64, u32 *, u32);
 struct sb_observation sb_linux_observe(void);
 
@@ -83,11 +82,6 @@ extern void sb_fault(struct sb_runtime *, u64);
 extern void sb_transfer(struct sb_runtime *, struct sb_guest *);
 extern struct sb_outcome sb_break(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *, u32);
 
-struct sb_vma_cache {
-	u64 start, end, text_gen;
-	struct sb_mapping mapping;
-};
-
 struct sb_dynamic {
 	struct sb_runtime *state;
 	struct sb_guest io;
@@ -96,8 +90,6 @@ struct sb_dynamic {
 	struct page *control_page;
 	unsigned int pinned;
 	int page_error;
-	unsigned int vma_next;
-	struct sb_vma_cache vma[4];
 	struct page *pages[];
 };
 
@@ -322,48 +314,6 @@ void sb_linux_clear_index(struct sb_guest *io, u32 count)
 void sb_linux_sync(const u8 *start, size_t len)
 {
 	sync_icache_aliases((unsigned long)start, (unsigned long)start + len);
-}
-
-static bool sb_mapping_cacheable(struct sb_mapping m)
-{
-	if (!m.present || !m.executable || !m.readable || m.writable ||
-	    m.shared || m.special || m.revoked)
-		return false;
-	if (m.vdso)
-		return true;
-	if (m.exec_file && m.denied_writes && !m.hsm)
-		return true;
-	return m.boot_file && !m.exec_file && !m.writer &&
-	       !m.writable_alias && !m.private_copy && !m.hsm;
-}
-
-struct sb_mapping sb_dynamic_mapping(struct sb_guest *io, u64 pc)
-{
-	struct sb_dynamic *d = io->context;
-	u64 gen = READ_ONCE(current->mm->sb_generation);
-	u64 text_gen = sb_text_generation();
-	unsigned int i;
-	u64 start = 0, end = 0;
-	struct sb_mapping m;
-
-	for (i = 0; i < ARRAY_SIZE(d->vma); i++) {
-		struct sb_vma_cache *c = &d->vma[i];
-
-		if (pc >= c->start && pc < c->end &&
-		    c->mapping.generation == gen && c->text_gen == text_gen)
-			return c->mapping;
-	}
-	m = sb_linux_mapping_range(pc, &start, &end);
-	if (sb_mapping_cacheable(m) && start < end &&
-	    sb_text_generation() == text_gen) {
-		struct sb_vma_cache *c = &d->vma[d->vma_next++ & (ARRAY_SIZE(d->vma) - 1)];
-
-		c->start = start;
-		c->end = end;
-		c->text_gen = text_gen;
-		c->mapping = m;
-	}
-	return m;
 }
 
 int sb_linux_read(u64 pc, u32 *source, u32 count)

@@ -49,7 +49,7 @@ unsafe extern "C" {
     safe fn sb_linux_page(io: &mut LinuxGuest, at: Location, allocate: bool) -> Option<&mut Page>;
     safe fn sb_linux_clear_index(io: &mut LinuxGuest, count: u32);
     fn sb_linux_sync(start: *const u8, len: usize);
-    safe fn sb_dynamic_mapping(io: &mut LinuxGuest, pc: u64) -> Mapping;
+    safe fn sb_linux_mapping_range(pc: u64, start: &mut u64, end: &mut u64) -> Mapping;
     safe fn sb_linux_read(pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
     safe fn sb_linux_observe() -> Return;
     safe fn sb_boundary_charge();
@@ -117,7 +117,12 @@ impl LinuxGuest {
 
 impl Guest for LinuxGuest {
     fn mapping(&mut self, pc: u64) -> Mapping {
-        sb_dynamic_mapping(self, pc)
+        self.mapping_range(pc).0
+    }
+    fn mapping_range(&mut self, pc: u64) -> (Mapping, u64, u64) {
+        let (mut start, mut end) = (0, 0);
+        let m = sb_linux_mapping_range(pc, &mut start, &mut end);
+        (m, start, end)
     }
     fn read(&mut self, pc: u64, source: &mut [u32; WORDS], count: u32) -> i32 {
         sb_linux_read(pc, source, count)

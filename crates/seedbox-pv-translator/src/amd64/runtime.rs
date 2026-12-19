@@ -5,7 +5,7 @@
 use super::decode::{decode, Error};
 use super::emit::{self, Row, Slot};
 use super::{Control, INSTRUCTIONS};
-use crate::text::Mapping;
+use crate::text::{Mapping, VmaCache};
 
 pub const PAGE: usize = 4096;
 pub const SLOTS: u16 = 8192;
@@ -29,6 +29,9 @@ pub trait Guest {
     fn writable(&mut self, id: u16) -> Option<&mut Slot>;
     fn observe(&self) -> Stamp;
     fn mapping(&self, pc: u64) -> Mapping;
+    fn mapping_range(&self, pc: u64) -> (Mapping, u64, u64) {
+        (self.mapping(pc), 0, 0)
+    }
     fn read(&mut self, pc: u64, out: &mut [u8]) -> bool;
     fn charge(&mut self);
     fn clock(&self) -> u64;
@@ -159,6 +162,7 @@ pub struct State {
     remaining: u8,
     restart_left: u8,
     extra: u8,
+    vma: VmaCache,
     buckets: [u16; BUCKETS],
 }
 
@@ -236,8 +240,20 @@ impl State {
         false
     }
 
-    fn read(&self, guest: &mut impl Guest, pc: u64, bytes: &mut [u8]) -> Result<bool, Outcome> {
-        let mapping = guest.mapping(pc);
+    fn mapping(&mut self, guest: &impl Guest, pc: u64) -> Mapping {
+        let before = guest.observe();
+        if let Some(m) = self.vma.lookup(pc, before.generation, before.text) {
+            return m;
+        }
+        let (m, start, end) = guest.mapping_range(pc);
+        if guest.observe().text == before.text {
+            self.vma.insert(start, end, before.text, m);
+        }
+        m
+    }
+
+    fn read(&mut self, guest: &mut impl Guest, pc: u64, bytes: &mut [u8]) -> Result<bool, Outcome> {
+        let mapping = self.mapping(guest, pc);
         if mapping.present == 0 {
             return Err(Outcome::new(Reason::Unmapped, pc));
         }
@@ -264,7 +280,7 @@ impl State {
     }
 
     fn fetch(
-        &self,
+        &mut self,
         guest: &mut impl Guest,
         pc: u64,
         buf: &mut [u8; emit::SOURCE],

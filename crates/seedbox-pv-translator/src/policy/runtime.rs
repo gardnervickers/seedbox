@@ -8,6 +8,8 @@ use super::{
     Block, Task, COMPILER, SYSCALL, WORDS,
 };
 
+use crate::text::VmaCache;
+
 const RUNTIME: u64 = crate::launch::RUNTIME as u64;
 /// Byte offset of the compiler scratch block within the pinned control page.
 pub const OUTPUT: usize = 1024;
@@ -47,6 +49,9 @@ pub trait Stopped: Pinned {
 /// Private traps may allocate, read executable memory and charge time.
 pub trait Guest: Stopped + Pages {
     fn mapping(&mut self, pc: u64) -> Mapping;
+    fn mapping_range(&mut self, pc: u64) -> (Mapping, u64, u64) {
+        (self.mapping(pc), 0, 0)
+    }
     fn read(&mut self, pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
     fn stage(&mut self, block: &Block);
     fn compiled(&self) -> Block;
@@ -105,6 +110,7 @@ pub struct Runtime {
     // File writes can invalidate fixed links across address spaces.
     // Sample both kinds of revocation on the last return to userspace.
     text_generation: u64,
+    vma: VmaCache,
     pub cache: Cache,
     saved: Frame,
     scratch: Block,
@@ -354,10 +360,26 @@ impl Runtime {
         Outcome::default()
     }
 
+    fn mapping(&mut self, guest: &mut impl Guest, pc: u64) -> Mapping {
+        let before = guest.observe();
+        if let Some(m) = self
+            .vma
+            .lookup(pc, before.generation, before.text_generation)
+        {
+            return m;
+        }
+        let (m, start, end) = guest.mapping_range(pc);
+        if guest.observe().text_generation == before.text_generation {
+            self.vma.insert(start, end, before.text_generation, m);
+        }
+        m
+    }
+
     fn miss(&mut self, guest: &mut impl Guest, pc: u64) -> Outcome {
+        let mapping = self.mapping(guest, pc);
         let mut fetch = self
             .cache
-            .fetch(&mut self.task, &mut self.scratch, pc, guest.mapping(pc));
+            .fetch(&mut self.task, &mut self.scratch, pc, mapping);
         if fetch == Fetch::Read {
             let copied = guest.read(pc, &mut self.scratch.source, self.scratch.count);
             let now = guest.observe();
