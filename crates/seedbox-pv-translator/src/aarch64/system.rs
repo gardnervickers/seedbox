@@ -32,10 +32,13 @@ pub(super) fn decode(i: &mut Instruction) -> bool {
         }
         _ if w & 0xffff_f01f == 0xd503_201f => {} // HINT including BTI
         _ if w & 0xffff_f0ff == 0xd503_305f => i.op = Op::ClearExclusive,
-        _ if w & 0xffff_f0ff == 0xd503_309f || w & 0xffff_f3ff == 0xd503_323f => {
-            i.op = Op::Publish; // DSB including nXS
+        _ if w & 0xffff_f0ff == 0xd503_309f
+            || w & 0xffff_f3ff == 0xd503_323f
+            || w & 0xffff_f0ff == 0xd503_30df =>
+        {
+            i.op = Op::Publish; // DSB (including nXS) and ISB
         }
-        _ if w & 0xffff_f0ff == 0xd503_30bf || w == 0xd503_3fdf || w == 0xd503_30ff => {}
+        _ if w & 0xffff_f0ff == 0xd503_30bf || w == 0xd503_30ff => {}
         _ => {
             match w & !31 {
                 0xd53b_0020 => {

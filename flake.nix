@@ -68,6 +68,7 @@
               (translatorSource + "/src"))
             (pkgs.lib.fileset.unions [
               (translatorSource + "/src/kernel.rs")
+              (translatorSource + "/src/amd64_kernel.rs")
               (translatorSource + "/src/init.rs")
               (translatorSource + "/src/policy/tests")
             ]);

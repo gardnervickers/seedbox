@@ -92,6 +92,8 @@ impl Emitter<'_> {
         let address = self.mismatch(3, 0);
         let shape = self.mismatch(4, 7);
         self.emit(slot(true, 5, ANCHOR, EPOCH), SAVED);
+        let cleared = self.block.emitted as usize;
+        self.emit(0xb400_0005, SAVED); // cbz x5, fail
         self.emit(0xd53b_d066, SAVED); // mrs x6, tpidrro_el0
         let stale = self.mismatch(6, 5);
         self.emit(pair(true, 3, 4, VALUE), SAVED);
@@ -107,11 +109,13 @@ impl Emitter<'_> {
         let delta = retry.wrapping_sub(self.block.emitted) & 0x7ffff;
         self.emit(0x3500_0006 | delta << 5, CHECK_STORE); // cbnz w6, retry
         self.emit(0x1400_0002, CHECK_STORE); // b complete
-        for index in [address, shape, stale, low, changed]
+        for index in [address, shape, cleared, stale, low, changed]
             .into_iter()
             .chain(high)
         {
-            self.block.code[index] |= (self.block.emitted - index as u32) << 5;
+            if let Some(word) = self.block.code.get_mut(index) {
+                *word |= (self.block.emitted - index as u32) << 5;
+            }
         }
         self.emit(0x5280_0026, SAVED); // fail: mov w6, #1
 

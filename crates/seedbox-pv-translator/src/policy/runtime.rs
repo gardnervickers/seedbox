@@ -40,16 +40,21 @@ pub struct Return {
 /// No allocation, publication or scheduling.
 pub trait Stopped: Pinned {
     fn observe(&self) -> Return;
-    fn control(&self) -> Control;
+    fn control(&self) -> &Control;
     fn clear_epoch(&mut self);
 }
 
 /// Private traps may allocate, read executable memory and charge time.
 pub trait Guest: Stopped + Pages {
-    fn mapping(&self, pc: u64) -> Mapping;
+    fn mapping(&mut self, pc: u64) -> Mapping;
     fn read(&mut self, pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
     fn stage(&mut self, block: &Block);
     fn compiled(&self) -> Block;
+    /// Optional in-kernel compilation fast path. Returning `Some(error)`
+    /// avoids the EL0 compiler round-trip while publishing the exact same block.
+    fn compile(&mut self, _block: &mut Block, _address: u64, _runtime: u64) -> Option<u32> {
+        None
+    }
     fn charge(&mut self, frame: &Frame);
 }
 
@@ -102,6 +107,7 @@ pub struct Runtime {
     text_generation: u64,
     pub cache: Cache,
     saved: Frame,
+    scratch: Block,
 }
 
 const LOGICAL: u32 = 0;
@@ -300,11 +306,8 @@ impl Runtime {
     }
 
     pub fn interrupt(&mut self, guest: &mut impl Stopped, frame: &mut Frame) {
-        if self.interrupted(frame) {
-            let saved = guest.control();
-            if self.recover(guest, frame, &saved).clear_epoch != 0 {
-                guest.clear_epoch();
-            }
+        if self.interrupted(frame) && self.recover(guest, frame, guest.control()).clear_epoch != 0 {
+            guest.clear_epoch();
         }
     }
 
@@ -352,17 +355,16 @@ impl Runtime {
     }
 
     fn miss(&mut self, guest: &mut impl Guest, pc: u64) -> Outcome {
-        let mut block = Block::default();
         let mut fetch = self
             .cache
-            .fetch(&mut self.task, &mut block, pc, guest.mapping(pc));
+            .fetch(&mut self.task, &mut self.scratch, pc, guest.mapping(pc));
         if fetch == Fetch::Read {
-            let copied = guest.read(pc, &mut block.source, block.count);
+            let copied = guest.read(pc, &mut self.scratch.source, self.scratch.count);
             let now = guest.observe();
             fetch = self.cache.fetched(
                 guest,
                 &mut self.task,
-                &block,
+                &self.scratch,
                 copied,
                 now.generation,
                 now.switches,
@@ -370,7 +372,25 @@ impl Runtime {
         }
         let reason = match fetch {
             Fetch::Compile => {
-                guest.stage(&block);
+                if let Some(error) = guest.compile(
+                    &mut self.scratch,
+                    self.cache.base + u64::from(self.cache.destination() + super::CODE),
+                    self.cache.base + RUNTIME,
+                ) {
+                    self.task.compile = 0;
+                    let now = guest.observe();
+                    return Self::publish_block(
+                        &mut self.cache,
+                        &mut self.task,
+                        guest,
+                        pc,
+                        error,
+                        &self.scratch,
+                        now.generation,
+                        now.switches,
+                    );
+                }
+                guest.stage(&self.scratch);
                 return Outcome::default();
             }
             Fetch::Hit | Fetch::Retry => return Outcome::default(),
@@ -396,15 +416,20 @@ impl Runtime {
         let off = frame.pc.wrapping_sub(self.cache.base);
         let ip = off.wrapping_sub(RUNTIME);
         let trap = match (self.mode, ip, immediate) {
-            (COMPILING, 0x150, 0x522) => Trap::Publish,
-            (DISPATCH, 0x144, 0x521) => Trap::Miss,
-            (DISPATCH, 0x140, 0x520) => Trap::Pay,
+            (COMPILING, super::PUBLISH_GATE, 0x522) => Trap::Publish,
+            (DISPATCH, super::MISS_GATE, 0x521) => Trap::Miss,
+            (DISPATCH, super::PAY_GATE, 0x520) => Trap::Pay,
             (DISPATCH, _, 0x524) if frame.regs[18] == 0 && self.cache.contains(off) => Trap::Pay,
-            (DISPATCH, _, super::RETURN_TRAP)
+            (DISPATCH, _, super::RETURN_TRAP | super::RETURN_TRAP2)
                 if self.cache.contains(off)
                     && self
                         .cache
-                        .learn(pages, off as u32, frame.regs[17])
+                        .learn(
+                            pages,
+                            off as u32,
+                            frame.regs[17],
+                            immediate == super::RETURN_TRAP2,
+                        )
                         .is_some() =>
             {
                 Trap::Linked
@@ -421,6 +446,35 @@ impl Runtime {
         self.credits = self.period;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn publish_block(
+        cache: &mut Cache,
+        task: &mut Task,
+        pages: &mut impl Pages,
+        pc: u64,
+        error: u32,
+        b: &Block,
+        generation: u64,
+        switches: u64,
+    ) -> Outcome {
+        if task.switches != switches || task.fetched_generation != generation {
+            cache.stats.abandoned += 1;
+        } else if error != 0 {
+            return Outcome {
+                pc: pc.wrapping_add(4 * u64::from(b.count.min(WORDS as u32))),
+                word: b.error,
+                reason: Reason::Unsupported,
+            };
+        } else if cache.publish(pages, task, pc, b).is_none() {
+            return Outcome {
+                pc,
+                word: b.count,
+                reason: Reason::InvalidBlock,
+            };
+        }
+        Outcome::default()
+    }
+
     pub(super) fn publish(
         &mut self,
         pages: &mut impl Pages,
@@ -430,21 +484,15 @@ impl Runtime {
         generation: u64,
         switches: u64,
     ) -> Outcome {
-        if self.task.switches != switches || self.task.fetched_generation != generation {
-            self.cache.stats.abandoned += 1;
-        } else if error != 0 {
-            return Outcome {
-                pc: pc.wrapping_add(4 * u64::from(b.count.min(WORDS as u32))),
-                word: b.error,
-                reason: Reason::Unsupported,
-            };
-        } else if self.cache.publish(pages, &mut self.task, pc, b).is_none() {
-            return Outcome {
-                pc,
-                word: b.count,
-                reason: Reason::InvalidBlock,
-            };
-        }
-        Outcome::default()
+        Self::publish_block(
+            &mut self.cache,
+            &mut self.task,
+            pages,
+            pc,
+            error,
+            b,
+            generation,
+            switches,
+        )
     }
 }

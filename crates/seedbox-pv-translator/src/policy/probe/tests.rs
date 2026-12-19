@@ -149,7 +149,7 @@ fn an_interrupt_restores_the_spill_once_and_preserves_the_application_frame() {
 #[test]
 fn a_probe_gate_requires_both_the_private_instruction_and_a_valid_successor() {
     for (gate, imm, action) in [(PROGRESS, 0x510, Gate::Payment), (FETCH, 0x511, Gate::Read)] {
-        for next in [BASE, BASE - 4, BASE + 12, BASE + 17, BASE + 20] {
+        for next in [BASE, BASE - 4, BASE + 12, BASE + 16, BASE + 17, BASE + 20] {
             let (mut p, mut frame) = fixture();
             frame.regs[17] = next;
             let mut expected = frame;
@@ -171,6 +171,19 @@ fn a_probe_gate_requires_both_the_private_instruction_and_a_valid_successor() {
                 assert_eq!(p.breakpoint(&mut frame, imm), Gate::Application);
             }
         }
+    }
+    // Recovery at a gate rejects invalid X17 and misaligned PCs.
+    for (pc, next) in [
+        (BASE + DISPATCH + 8, 0),
+        (BASE + PROGRESS, BASE + 16),
+        (BASE + PAGE as u64 + 1, BASE + 20),
+    ] {
+        let (mut p, mut frame) = fixture();
+        p.enter(&mut frame);
+        frame.pc = pc;
+        frame.regs[17] = next;
+        p.recover(&mut frame);
+        assert_eq!(frame.pc, 0);
     }
 }
 

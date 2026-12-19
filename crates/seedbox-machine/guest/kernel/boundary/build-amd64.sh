@@ -33,7 +33,7 @@ if grep -Fvx -f "$boundary/amd64.imports" imports; then
   exit 1
 fi
 "$TARGET_OBJDUMP" -d --no-show-raw-insn inputs/sb_amd64.o_shipped > instructions
-if grep -Ei '%([xyz]mm|mm|st|k[0-7])|[[:space:]](vzero(all|upper)|f(n?init|ld|st)|rdtsc[p]?|rdpid|rdpmc|rdrand|rdseed)\b' instructions; then
+if grep -Ei '%([xyz]mm|mm|st|k[0-7])|[[:space:]](vzero(all|upper)|f(n?init|ld[a-z0-9]*|n?st[a-z0-9]*|wait|nclex|x(save|rstor)[a-z0-9]*)|[a-z]*x(save|rstor)[a-z0-9]*|ldmxcsr|stmxcsr|emms|rdtsc[p]?|rdpid|rdpmc|rdrand|rdseed)\b' instructions; then
   echo "unexpected SIMD, x87, hardware clock or entropy in AMD64 kernel adapter" >&2
   exit 1
 fi

@@ -31,6 +31,7 @@ static const char *failure_path = "init";
 static struct sbx_oracle oracle;
 static struct sbx_properties properties;
 static struct sbx_guest_environment environment;
+static struct sbx_service service;
 static sigset_t application_mask;
 static void changed(int signal) { (void)signal; }
 static int write_all(void *sink, const void *opaque, size_t length) {
@@ -67,10 +68,15 @@ static int report_kernel_evidence(pid_t application) {
 #ifdef SBX_PV_TRANSLATOR
         /* A failed translation terminates the task before it can report the
          * fault. Forward the kernel's diagnostic to the test application log. */
-        const char *message = memchr(record, ';', (size_t)count);
-        if (message && record + count - ++message >= 14 && !memcmp(message, "pv-translator:", 14)) {
-            struct sbx_service log = { .write = write_all, .sink = &management };
-            if (sbx_service_log(&log, 1, (const unsigned char *)message, record + count - message))
+        const char *at = record, *end = record + count;
+        uint64_t priority;
+        const char *message = oom_report_number(&at, end, &priority) && priority <= 7 &&
+                              at < end && *at == ',' ? memchr(at, ';', (size_t)(end - at)) : NULL;
+        if (message && end - ++message >= 14 && !memcmp(message, "pv-translator:", 14)) {
+            const char *nl = memchr(message, '\n', (size_t)(end - message));
+            size_t len = nl ? (size_t)(nl - message) + 1 : (size_t)(end - message);
+            if (len > 2048) len = 2048;
+            if (sbx_service_log(&service, 1, (const unsigned char *)message, len))
                 return -1;
         }
 #endif
@@ -331,7 +337,6 @@ int main(void) {
     free(working);
     /* Only configured scalar limits/socket state is needed by later Starts. */
     sbx_env_release(&environment);
-    struct sbx_service service;
     sbx_service_init(&service, launch, &application, write_all, &management);
     /* Generic factories keep their all-machine channel. Configured service
      * guests explicitly choose the listener; host authorization is separate. */

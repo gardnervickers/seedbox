@@ -20,7 +20,10 @@
 #define SB_LOOKUP       0x60
 #define SB_PAY_GATE     0x140
 #define SB_FAST         0x160
+#define SB_RETRY        0x184
 #define SB_SLOW         0x1a0
+#define SB_VERIFY       0x1dc
+#define SB_VERIFIED_PAID 0x1f8
 #define SB_COMPILE      0x200
 
 #define SB_PC           256
@@ -38,7 +41,6 @@
 #define SB_PAY          0x520
 #define SB_MISS         0x521
 #define SB_PUBLISH      0x522
-#define SB_SPECIAL      0x523
 
 #ifdef __KERNEL__
 #ifndef __ASSEMBLY__

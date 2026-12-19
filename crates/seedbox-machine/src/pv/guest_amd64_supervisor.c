@@ -1,5 +1,6 @@
 /* Unmarked PID 1. Only the child enters the translator on a successful exec. */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,7 +13,14 @@
 int main(void)
 {
     uint32_t settings[2];
+    uint64_t stats[SB_AMD64_STATS_BYTES / 8];
     int status = -1;
+    if (prctl(SB_AMD64_STATS, stats, sizeof(stats), 0UL, 0UL) != -1 || errno != EINVAL) {
+        puts("DYNAMIC FAIL status=pid1");
+        fflush(stdout);
+        reboot(RB_POWER_OFF);
+        return 1;
+    }
     pid_t pid = fork();
     if (!pid) {
         int fd = open("/settings", O_RDONLY | O_CLOEXEC);

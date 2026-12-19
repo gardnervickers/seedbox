@@ -120,7 +120,6 @@ miss:
     b fast
 publish:
     brk #SB_PUBLISH
-    brk #SB_SPECIAL
 
 /* Indirect branches and forward edges check the full PC before entering
  * the same guard as a direct link. Only a full allowance gets a guard. */
@@ -138,7 +137,7 @@ fast:
 
 /* An inline mismatch has restored the pair and consumed a credit.
  * All application scratch registers stay live until the jump. */
-.org 0x184
+.org SB_RETRY
 retry:
     save
     b paid
@@ -167,7 +166,7 @@ fallback:
 /* The short entry supplies the exact header in X14. On exhaustion
  * restore the pair and take the ordinary payment path. Until the jump
  * only the pair and credit change, so X17 still names the target. */
-.org 0x1dc
+.org SB_VERIFY
 verify:
     sub w15, w18, #1
     cbz w15, fallback
@@ -176,7 +175,7 @@ verify:
     str x13, [x16, #104]
     str x17, [x16, #SB_PC]
     mov w18, w15
-.if (. - verify) != (0x1f8 - 0x1dc)
+.if (. - verify) != (SB_VERIFIED_PAID - SB_VERIFY)
 .error "linked debit point"
 .endif
     ldr x15, [x16, #120]

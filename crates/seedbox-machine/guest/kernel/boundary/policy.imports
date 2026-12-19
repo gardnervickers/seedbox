@@ -1,8 +1,8 @@
 memcpy
 memset
 sb_boundary_charge
+sb_dynamic_mapping
 sb_linux_clear_index
-sb_linux_mapping
 sb_linux_observe
 sb_linux_page
 sb_linux_pinned

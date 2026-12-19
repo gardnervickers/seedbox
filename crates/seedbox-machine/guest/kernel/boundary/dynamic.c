@@ -58,6 +58,7 @@ const void *sb_linux_pinned(const struct sb_guest *, struct sb_location);
 void *sb_linux_page(struct sb_guest *, struct sb_location, bool);
 void sb_linux_clear_index(struct sb_guest *, u32);
 void sb_linux_sync(const u8 *, size_t);
+struct sb_mapping sb_dynamic_mapping(struct sb_guest *, u64);
 int sb_linux_read(u64, u32 *, u32);
 struct sb_observation sb_linux_observe(void);
 
@@ -82,6 +83,11 @@ extern void sb_fault(struct sb_runtime *, u64);
 extern void sb_transfer(struct sb_runtime *, struct sb_guest *);
 extern struct sb_outcome sb_break(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *, u32);
 
+struct sb_vma_cache {
+	u64 start, end, text_gen;
+	struct sb_mapping mapping;
+};
+
 struct sb_dynamic {
 	struct sb_runtime *state;
 	struct sb_guest io;
@@ -90,6 +96,8 @@ struct sb_dynamic {
 	struct page *control_page;
 	unsigned int pinned;
 	int page_error;
+	unsigned int vma_next;
+	struct sb_vma_cache vma[4];
 	struct page *pages[];
 };
 
@@ -185,10 +193,11 @@ void sb_dynamic_release(void)
 
 static int setup(struct sb_dynamic *d)
 {
+	struct mm_struct *mm = current->mm;
 	struct file *file;
 	struct page *page;
 	struct vm_area_struct *vma;
-	unsigned long base, pos;
+	unsigned long base, populate = 0, image_off = 0;
 	unsigned int i;
 	int err = 0;
 
@@ -205,9 +214,14 @@ static int setup(struct sb_dynamic *d)
 
 	/* Reserve before placing the pieces. Guard and unused runtime tail
 	 * stay inaccessible. There is never a writable executable mapping. */
-	base = vm_mmap(file, 0, d->io.length, PROT_NONE, MAP_SHARED, 0);
-	if (IS_ERR_VALUE(base))
-		return (long)base;
+	if (mmap_write_lock_killable(mm))
+		return -EINTR;
+	base = do_mmap(file, 0, d->io.length, PROT_NONE, MAP_SHARED, 0, 0,
+		       &populate, NULL);
+	if (IS_ERR_VALUE(base)) {
+		err = (long)base;
+		goto unlock;
+	}
 	d->base = base;
 	for (i = 0; ; i++) {
 		struct sb_region r = sb_region(owner.config, i);
@@ -215,23 +229,44 @@ static int setup(struct sb_dynamic *d)
 
 		if (!r.length)
 			break;
-		addr = vm_mmap(r.image ? owner.runtime : file, base + r.offset,
-			       r.length, r.protection, MAP_FIXED | MAP_SHARED,
-			       r.image ? 0 : r.offset);
-		if (IS_ERR_VALUE(addr))
-			return (long)addr;
-	}
-
-	mmap_write_lock(current->mm);
-	for (pos = base; pos < base + d->io.length; pos = vma->vm_end) {
-		vma = vma_lookup(current->mm, pos);
-		if (!vma || (vma->vm_file != file && vma->vm_file != owner.runtime)) {
-			err = -EINVAL;
-			break;
+		if (r.image)
+			image_off = r.offset;
+		addr = do_mmap(r.image ? owner.runtime : file, base + r.offset,
+			       r.length, r.protection, MAP_FIXED | MAP_SHARED, 0,
+			       r.image ? 0 : (r.offset >> PAGE_SHIFT),
+			       &populate, NULL);
+		if (IS_ERR_VALUE(addr)) {
+			err = (long)addr;
+			goto unlock;
 		}
-		vm_flags_set(vma, VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_SEALED);
 	}
-	mmap_write_unlock(current->mm);
+	{
+		VMA_ITERATOR(vmi, mm, base);
+		unsigned long pos = base;
+
+		for_each_vma_range(vmi, vma, base + d->io.length) {
+			if (vma->vm_start != pos ||
+			    (vma->vm_file != file && vma->vm_file != owner.runtime)) {
+				err = -EINVAL;
+				break;
+			}
+			if (!(vma->vm_flags & VM_EXEC))
+				vm_flags_clear(vma, VM_MAYEXEC);
+			if (!(vma->vm_flags & VM_WRITE))
+				vm_flags_clear(vma, VM_MAYWRITE);
+			vm_flags_set(vma, VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_SEALED);
+			pos = vma->vm_end;
+		}
+		if (!err && pos != base + d->io.length)
+			err = -EINVAL;
+	}
+unlock:
+	mmap_write_unlock(mm);
+	if (!err) {
+		__mm_populate(base, PAGE_SIZE, 0);
+		if (image_off)
+			__mm_populate(base + image_off, PAGE_SIZE, 0);
+	}
 	return err;
 }
 
@@ -289,11 +324,57 @@ void sb_linux_sync(const u8 *start, size_t len)
 	sync_icache_aliases((unsigned long)start, (unsigned long)start + len);
 }
 
+static bool sb_mapping_cacheable(struct sb_mapping m)
+{
+	if (!m.present || !m.executable || !m.readable || m.writable ||
+	    m.shared || m.special || m.revoked)
+		return false;
+	if (m.vdso)
+		return true;
+	if (m.exec_file && m.denied_writes && !m.hsm)
+		return true;
+	return m.boot_file && !m.exec_file && !m.writer &&
+	       !m.writable_alias && !m.private_copy && !m.hsm;
+}
+
+struct sb_mapping sb_dynamic_mapping(struct sb_guest *io, u64 pc)
+{
+	struct sb_dynamic *d = io->context;
+	u64 gen = READ_ONCE(current->mm->sb_generation);
+	u64 text_gen = sb_text_generation();
+	unsigned int i;
+	u64 start = 0, end = 0;
+	struct sb_mapping m;
+
+	for (i = 0; i < ARRAY_SIZE(d->vma); i++) {
+		struct sb_vma_cache *c = &d->vma[i];
+
+		if (pc >= c->start && pc < c->end &&
+		    c->mapping.generation == gen && c->text_gen == text_gen)
+			return c->mapping;
+	}
+	m = sb_linux_mapping_range(pc, &start, &end);
+	if (sb_mapping_cacheable(m) && start < end &&
+	    sb_text_generation() == text_gen) {
+		struct sb_vma_cache *c = &d->vma[d->vma_next++ & (ARRAY_SIZE(d->vma) - 1)];
+
+		c->start = start;
+		c->end = end;
+		c->text_gen = text_gen;
+		c->mapping = m;
+	}
+	return m;
+}
+
 int sb_linux_read(u64 pc, u32 *source, u32 count)
 {
+	size_t bytes = count * sizeof(*source);
+
 	if (count > SB_WORDS)
 		return -EINVAL;
-	return access_process_vm(current, pc, source, count * sizeof(*source), FOLL_FORCE);
+	if (!copy_from_user(source, (const void __user *)pc, bytes))
+		return bytes;
+	return access_process_vm(current, pc, source, bytes, FOLL_FORCE);
 }
 
 struct sb_observation sb_linux_observe(void)

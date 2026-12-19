@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Recovery from one pinned, immutable arena page. All offsets are byte
 //! offsets within that page. No load can follow a pointer in the image.
-use super::{dispatch, recover, Layout, Recovery, Step, CODE, CREDIT, TARGET};
+use super::{dispatch, recover, Layout, Recovery, Results, Step, CODE, CREDIT, TARGET};
+use crate::launch::{COMPILER, RUNTIME};
 
 pub const PAGE: usize = 4096;
 pub const SLOT: usize = 1024;
@@ -69,6 +70,9 @@ impl Layout {
 }
 
 fn lookup(page: &Page, mut off: usize, regs: &Registers) -> Option<(Recovery, [u8; 2])> {
+    if off & 3 != 0 {
+        return None;
+    }
     let mut tail = page.as_slice();
     loop {
         // Linux starts a new page whenever a full scratch slot won't fit.
@@ -126,10 +130,15 @@ pub fn restore(page: Option<&Page>, off: u32, c: &Control, regs: &mut Registers)
             };
             found
         }
-        None => (
-            dispatch(u64::from(off), regs[TARGET as usize], c.pc, c.remaining),
-            [31; 2],
-        ),
+        None => {
+            if off & 3 != 0 || off >= COMPILER - RUNTIME {
+                return Restored::default();
+            }
+            (
+                dispatch(u64::from(off), regs[TARGET as usize], c.pc, c.remaining),
+                [31; 2],
+            )
+        }
     };
 
     // Read the physical credit before restoring the application's X18.
@@ -146,11 +155,15 @@ pub fn restore(page: Option<&Page>, off: u32, c: &Control, regs: &mut Registers)
         }
         mask &= mask - 1;
     }
-    if r.results != 0 {
+    if r.results != Results::None {
         if let Some(x) = regs.get_mut(usize::from(results[0])) {
-            *x = if r.results == 3 { 0 } else { c.value[0] };
+            *x = if r.results == Results::ZeroStatus {
+                0
+            } else {
+                c.value[0]
+            };
         }
-        if r.results == 2 {
+        if r.results == Results::Load {
             if let Some(y) = regs.get_mut(usize::from(results[1])) {
                 *y = c.value[1];
             }

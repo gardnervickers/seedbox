@@ -16,6 +16,7 @@ fn invalid_arm64_runs_stop_before_asset_preparation() {
         ("7", &["all"], "SEEDBOX_ARM64_JOBS"),
         ("2", &["all", "extra"], "all takes no test filters"),
         ("1", &["native", "extra"], "native takes no test filters"),
+        ("1", &["bench"], "bench requires at least one case name"),
         ("1", &["verify"], "requires a reference"),
         (
             "1",

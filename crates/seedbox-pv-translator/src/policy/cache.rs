@@ -16,7 +16,7 @@ pub const ARENA: u32 = TARGETS + 16 * FAST_SLOTS;
 const CHAIN: usize = 12;
 const NEXT: u32 = 16;
 const HEADER: usize = CODE as usize;
-const PENDING: usize = 512;
+const PENDING: usize = 256;
 // Several branches can converge on the same unpublished target.
 const CALLERS: usize = 4;
 const _: () = {
@@ -272,8 +272,9 @@ impl Pending {
             return Some(());
         }
         let p = branch(self.source, self.exit, dest, target)?;
-        let word = read32(pages, p.offset)?;
-        write32(pages, p.offset, (word & p.keep) | p.bits)?;
+        let slot = bytes(pages, p.offset)?.first_chunk_mut::<4>()?;
+        let word = u32::from_le_bytes(*slot);
+        *slot = ((word & p.keep) | p.bits).to_le_bytes();
         if published {
             sync(pages, p.offset, 4)?;
         }
@@ -415,19 +416,40 @@ impl Cache {
         self.connect(pages, pc, source, exit, dest)
     }
 
-    // The first return has already captured X30 in X17. Restore the
-    // normal indirect lookup permanently, even if the hint cannot link.
-    pub(super) fn learn(&mut self, pages: &mut impl Pages, off: u32, pc: u64) -> Option<()> {
-        if off as usize % PAGE < CODE as usize + 16 {
-            return None;
-        }
-        let probe = off - 16;
-        for (i, word) in super::RETURN_PROBE.into_iter().enumerate() {
-            if read32(pages, probe + 4 * i as u32)? != word {
+    // The first two distinct returns capture X30 in X17 and populate up to
+    // two inline target probes. The second trap restores SAVE_PAIR permanently.
+    pub(super) fn learn(
+        &mut self,
+        pages: &mut impl Pages,
+        off: u32,
+        pc: u64,
+        second: bool,
+    ) -> Option<()> {
+        let probe = if second {
+            if off as usize % PAGE < CODE as usize + 16 {
                 return None;
             }
-        }
-        write32(pages, off, super::SAVE_PAIR)?;
+            let p = off - 16;
+            for (i, &word) in super::RETURN_PROBE[3..].iter().enumerate() {
+                if read32(pages, p + 4 * i as u32)? != word {
+                    return None;
+                }
+            }
+            write32(pages, off, super::SAVE_PAIR)?;
+            p
+        } else {
+            if off as usize % PAGE < CODE as usize + 28 {
+                return None;
+            }
+            let p = off - 28;
+            for (i, word) in super::RETURN_PROBE.into_iter().enumerate() {
+                if read32(pages, p + 4 * i as u32)? != word {
+                    return None;
+                }
+            }
+            write32(pages, off, 0xd420_0000 | (super::RETURN_TRAP2 << 5))?;
+            p
+        };
         sync(pages, off, 4)?;
         let dest = read32(pages, bucket(pc))?;
         self.connect(pages, pc, probe, Exit::default(), dest)
@@ -617,18 +639,24 @@ impl Cache {
         switches: u64,
     ) -> Fetch {
         if task.fetched_generation != generation || switches != task.switches {
+            task.fixed = 0;
             return Fetch::Retry;
         }
         if copied != 4 * i32::from(task.available) {
+            task.fixed = 0;
             return Fetch::Truncated;
         }
         match self.reuse(pages, b) {
-            None => Fetch::Invalid,
+            None => {
+                task.fixed = 0;
+                Fetch::Invalid
+            }
             Some(0) => {
                 task.compile = 1;
                 Fetch::Compile
             }
             Some(off) => {
+                task.fixed = 0;
                 task.ready = off;
                 Fetch::Hit
             }

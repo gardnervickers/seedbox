@@ -72,24 +72,39 @@ fn restore(r: u8) -> u32 {
 impl Emitter<'_> {
     fn emit(&mut self, word: u32, restore: u8) {
         let i = self.block.emitted as usize;
-        self.block.code[i] = word;
-        self.block.steps[i] = Step {
-            word: self.block.count as u8 | if self.live_credit { LIVE_CREDIT } else { 0 },
-            restore,
-        };
-        self.block.emitted += 1;
+        if let (Some(code), Some(step)) = (self.block.code.get_mut(i), self.block.steps.get_mut(i))
+        {
+            *code = word;
+            *step = Step {
+                word: self.block.count as u8 | if self.live_credit { LIVE_CREDIT } else { 0 },
+                restore,
+            };
+            self.block.emitted += 1;
+        }
     }
 
     fn literal_slot(&mut self, addr: u64) -> u8 {
         self.block.literals += 1;
-        self.pool -= 2;
-        self.block.code[self.pool] = addr as u32;
-        self.block.code[self.pool + 1] = (addr >> 32) as u32;
+        self.pool = self.pool.saturating_sub(2);
+        if let Some([lo, hi]) = self
+            .block
+            .code
+            .get_mut(self.pool..)
+            .and_then(<[u32]>::first_chunk_mut::<2>)
+        {
+            *lo = addr as u32;
+            *hi = (addr >> 32) as u32;
+        }
         self.block.literals
     }
 
     fn load_slot(&mut self, reg: u8, literal: u8, spill: u8) {
-        self.literal_uses[literal as usize - 1] = self.block.emitted as u8;
+        if let Some(slot) = literal
+            .checked_sub(1)
+            .and_then(|i| self.literal_uses.get_mut(usize::from(i)))
+        {
+            *slot = self.block.emitted as u8;
+        }
         let displacement = 128 - 2 * u32::from(literal) - self.block.emitted;
         self.emit(0x5800_0000 | displacement << 5 | u32::from(reg), spill);
     }
@@ -112,9 +127,13 @@ impl Emitter<'_> {
             self.leaf();
         }
         let start = (self.block.emitted + u32::from(self.block.guard)).next_multiple_of(2);
-        let gap = (self.pool as u32) - start;
-        for &site in &self.literal_uses[..self.block.literals as usize] {
-            self.block.code[site as usize] -= gap << 5;
+        let gap = (self.pool as u32).saturating_sub(start);
+        if let Some(uses) = self.literal_uses.get(..usize::from(self.block.literals)) {
+            for &site in uses {
+                if let Some(word) = self.block.code.get_mut(usize::from(site)) {
+                    *word = word.wrapping_sub(gap << 5);
+                }
+            }
         }
         Ok(())
     }
@@ -125,9 +144,20 @@ impl Emitter<'_> {
     }
 
     fn payment_trap(&mut self, site: u32) {
-        self.block.code[site as usize] |= (self.block.emitted - site) << 5;
+        if let Some(word) = self.block.code.get_mut(site as usize) {
+            *word |= (self.block.emitted - site) << 5;
+        }
         self.emit(0xd420_0000 | (0x524 << 5), CHECK_DEBIT);
-        self.block.steps[self.block.emitted as usize - 1] = self.block.steps[site as usize];
+        if let Some(&step) = self.block.steps.get(site as usize) {
+            if let Some(dst) = self
+                .block
+                .emitted
+                .checked_sub(1)
+                .and_then(|i| self.block.steps.get_mut(i as usize))
+            {
+                *dst = step;
+            }
+        }
     }
 
     // Entered only by a patched BL. No instruction before RET can see or
@@ -139,7 +169,9 @@ impl Emitter<'_> {
         self.block.count = 0;
         self.debit();
         for i in 0..count {
-            self.emit(self.block.source[i as usize], 0);
+            if let Some(&w) = self.block.source.get(i as usize) {
+                self.emit(w, 0);
+            }
             self.block.count += 1;
         }
         self.payment_trap(cbz);
@@ -160,13 +192,15 @@ impl Emitter<'_> {
     }
 
     fn link(&mut self, kind: Link, literal: u8) {
-        self.block.links[usize::from(self.block.link_count)] = Exit {
-            site: self.block.emitted as u8,
-            literal,
-            kind: kind as u8,
-            condition: 0,
-        };
-        self.block.link_count += 1;
+        if let Some(slot) = self.block.links.get_mut(usize::from(self.block.link_count)) {
+            *slot = Exit {
+                site: self.block.emitted as u8,
+                literal,
+                kind: kind as u8,
+                condition: 0,
+            };
+            self.block.link_count += 1;
+        }
     }
 
     // A taken branch has a three-word exit. The untaken arm stays in
@@ -189,13 +223,16 @@ impl Emitter<'_> {
         } else {
             Link::Cond19
         };
-        self.block.links[usize::from(self.block.link_count)] = Exit {
-            condition: self.block.emitted as u8,
-            site: 0,
-            literal: self.literal_slot(dest),
-            kind: link as u8,
-        };
-        self.block.link_count += 1;
+        let literal = self.literal_slot(dest);
+        if let Some(slot) = self.block.links.get_mut(usize::from(self.block.link_count)) {
+            *slot = Exit {
+                condition: self.block.emitted as u8,
+                site: 0,
+                literal,
+                kind: link as u8,
+            };
+            self.block.link_count += 1;
+        }
         if borrowed {
             self.emit((w & !(mask | 31)) | u32::from(TARGET), TARGET + 1);
         } else {
@@ -210,18 +247,26 @@ impl Emitter<'_> {
     fn side_exits(&mut self) -> Result<(), Error> {
         let count = self.block.count;
         for slot in 0..usize::from(self.block.link_count) {
-            let exit = self.block.links[slot];
+            let Some(&exit) = self.block.links.get(slot) else {
+                break;
+            };
             if exit.site != 0 {
                 break;
             }
             let i = exit.condition as usize;
-            self.block.code[i] |= (self.block.emitted - i as u32) << 5;
-            self.block.count = u32::from(self.block.steps[i].word);
+            if let Some(word) = self.block.code.get_mut(i) {
+                *word |= (self.block.emitted - i as u32) << 5;
+            }
+            if let Some(step) = self.block.steps.get(i) {
+                self.block.count = u32::from(step.word);
+            }
             if exit.kind != Link::Saved as u8 {
                 self.emit(save(TARGET), 0);
             }
             self.load_slot(TARGET, exit.literal, TARGET + 1);
-            self.block.links[slot].site = self.block.emitted as u8;
+            if let Some(entry) = self.block.links.get_mut(slot) {
+                entry.site = self.block.emitted as u8;
+            }
             self.gate(ENTER, TARGET + 1)?;
         }
         self.block.count = count;
@@ -286,8 +331,11 @@ impl Emitter<'_> {
             // An unsigned-offset LDR can consume the address in its
             // own destination. Until the load succeeds the saved register
             // is still authoritative, even after the ADR has committed.
-            let load = self.block.source[..limit as usize]
-                .get(self.block.count as usize + 1)
+            let load = self
+                .block
+                .source
+                .get(..limit as usize)
+                .and_then(|s| s.get(self.block.count as usize + 1))
                 .copied()
                 .filter(|w| {
                     w & 0xffc0_03e0 == 0xf940_0000 | (u32::from(rd) << 5)
@@ -463,6 +511,7 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
     let limit = block.count;
     if !(1..=WORDS as u32).contains(&block.allowance)
         || !(1..=block.allowance).contains(&limit)
+        || block.fixed > 1
         || (block.fixed != 0 && (block.generation == 0 || block.allowance != WORDS as u32))
         || (block.pc | address | runtime) & 3 != 0
         || (block.pc & 4095) + u64::from(limit) * 4 > 4096
@@ -497,7 +546,9 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
             break;
         }
         let pc = e.block.pc + u64::from(e.block.count) * 4;
-        let w = e.block.source[e.block.count as usize];
+        let Some(&w) = e.block.source.get(e.block.count as usize) else {
+            break;
+        };
         let mut i = Instruction::new(w);
         if classify(pc, &mut i).is_err() {
             if e.block.count > 0 {

@@ -179,14 +179,20 @@ fn packed_literals_follow_code_with_at_most_one_alignment_word() {
 
 #[test]
 fn publication_ends_a_logical_block_even_with_credit_to_spare() {
-    for instruction in [0xd50b_7530, 0xd503_3f9f] {
-        // IC IVAU, X16 and DSB SY
+    for instruction in [0xd50b_7530, 0xd503_3f9f, 0xd503_3fdf, 0xd503_30df] {
+        // IC IVAU X16, DSB SY, ISB SY and ISB #0
         let b = build(&[instruction, NOP]);
         assert_eq!((b.count, b.published, last_gate(&b)), (1, 1, ENTER));
         let original = b.code.iter().position(|&w| w == instruction).unwrap();
         assert_eq!(b.steps[original].word, 0);
         assert_eq!(b.steps[original + 1].word, 1);
     }
+    let mut bad = window(&[NOP]);
+    bad.fixed = 2;
+    assert_eq!(
+        translate(&mut bad, CACHE, RUNTIME),
+        Err(Error::InvalidWindow)
+    );
 }
 
 #[test]
@@ -218,6 +224,13 @@ fn exclusive_commit_is_recoverable_before_and_after_status_save() {
     assert_eq!(branch & 0xff00_001f, 0x3500_0006);
     let delta = ((branch << 8) as i32) >> 13;
     assert_eq!(code[(physical as i32 + 1 + delta) as usize], 0xc87f_1c06);
+    // Reject a zero epoch even if TPIDRRO_EL0 is zero.
+    let cbz = code
+        .iter()
+        .position(|&w| w & 0xff00_001f == 0xb400_0005)
+        .unwrap();
+    let fail = cbz + ((code[cbz] >> 5) & 0x7ffff) as usize;
+    assert_eq!(code[fail], 0x5280_0026);
 }
 
 #[test]

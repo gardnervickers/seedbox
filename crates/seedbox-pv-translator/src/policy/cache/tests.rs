@@ -44,8 +44,8 @@ struct Host {
 }
 
 impl Stopped for Host {
-    fn control(&self) -> Control {
-        self.control
+    fn control(&self) -> &Control {
+        &self.control
     }
     fn clear_epoch(&mut self) {
         self.control.epoch = 0;
@@ -56,7 +56,7 @@ impl Stopped for Host {
 }
 
 impl Guest for Host {
-    fn mapping(&self, _: u64) -> Mapping {
+    fn mapping(&mut self, _: u64) -> Mapping {
         self.mapping
     }
     fn read(&mut self, pc: u64, dst: &mut [u32; WORDS], count: u32) -> i32 {
@@ -1432,26 +1432,20 @@ fn invalid_output_cannot_reset_the_arena_or_publish_a_deferred_patch() {
 
 #[test]
 fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
-    use crate::policy::{RETURN_PROBE, RETURN_TRAP, SAVE_PAIR};
+    use crate::policy::{RETURN_PROBE, RETURN_TRAP, RETURN_TRAP2, SAVE_PAIR};
     for (early, fixed) in [(true, true), (false, true), (true, false), (false, false)] {
         let (mut rt, mut h) = system(16);
         let target = PC + 64;
-        let publish_target = |rt: &mut Runtime, h: &mut Host| {
+        let target2 = PC + 128;
+        let publish_target = |rt: &mut Runtime, h: &mut Host, addr: u64, credit: u32| {
             let m = Mapping {
                 shared: u8::from(!fixed),
                 ..text(2)
             };
-            compile_with_credit(
-                rt,
-                h,
-                target,
-                &[0xd400_0001],
-                m,
-                if early { PERIOD } else { 17 },
-            )
-            .0
+            compile_with_credit(rt, h, addr, &[0xd400_0001], m, credit).0
         };
-        let dest = early.then(|| publish_target(&mut rt, &mut h));
+        let dest = early.then(|| publish_target(&mut rt, &mut h, target, PERIOD));
+        let dest2 = early.then(|| publish_target(&mut rt, &mut h, target2, PERIOD));
         let (at, b) = compile(&mut rt, &mut h, PC, &[0x9100_0400, RET], text(2));
         let i = b
             .code
@@ -1459,7 +1453,8 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
             .position(|a| a == RETURN_PROBE)
             .unwrap();
         let first = at + CODE + i as u32 * 4;
-        let trap = first + 16;
+        let second = first + 12;
+        let trap = first + 28;
         assert_eq!(read32(&mut h, trap), Some(0xd420_0000 | (RETURN_TRAP << 5)));
         let control = Control {
             regs: frame(PC).regs,
@@ -1470,6 +1465,16 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
         regs.regs[18] = 17;
         regs.regs[30] = target;
         assert_eq!(rt.trap(&mut h, &regs, RETURN_TRAP), Some(Trap::Linked));
+        assert_eq!(
+            read32(&mut h, trap),
+            Some(0xd420_0000 | (RETURN_TRAP2 << 5))
+        );
+        // Second distinct caller populates the second slot and restores SAVE_PAIR.
+        let mut regs2 = frame(BASE + u64::from(trap));
+        regs2.regs[17] = target2;
+        regs2.regs[18] = 17;
+        regs2.regs[30] = target2;
+        assert_eq!(rt.trap(&mut h, &regs2, RETURN_TRAP2), Some(Trap::Linked));
         assert_eq!(read32(&mut h, trap), Some(SAVE_PAIR));
         let branch = read32(&mut h, trap + 4).unwrap();
         let from = BASE + u64::from(trap + 4);
@@ -1485,7 +1490,8 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
         );
         assert_eq!(regs.regs[17], control.regs[17]);
         assert_eq!(regs.regs[30], target);
-        let dest = dest.unwrap_or_else(|| publish_target(&mut rt, &mut h));
+        let dest = dest.unwrap_or_else(|| publish_target(&mut rt, &mut h, target, 17));
+        let dest2 = dest2.unwrap_or_else(|| publish_target(&mut rt, &mut h, target2, 17));
         // Either side of the branch owns the same spill and the next debit.
         for ip in [from, IMAGE + ENTER + 4] {
             let mut regs = frame(ip);
@@ -1500,11 +1506,14 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
         }
         if !fixed {
             assert_eq!(read32(&mut h, first), Some(RETURN_PROBE[0]));
+            assert_eq!(read32(&mut h, second), Some(RETURN_PROBE[3]));
             continue;
         }
         for (site, op, addr) in [
             (first, Relative::Literal, dest),
             (first + 8, Relative::Compare, dest + CODE + 12),
+            (second, Relative::Literal, dest2),
+            (second + 8, Relative::Compare, dest2 + CODE + 12),
         ] {
             let w = read32(&mut h, site).unwrap();
             assert_eq!(

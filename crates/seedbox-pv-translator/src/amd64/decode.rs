@@ -278,23 +278,26 @@ pub fn decode(input: &[u8]) -> Result<Instruction<'_>, Error> {
         (1, 0x31) => Op::Timestamp { auxiliary: false },
         (1, 0x01) if m == 0xf9 => Op::Timestamp { auxiliary: true },
         (1, 0xc7) if m >= 0xf0 => {
-            if group == 7 && rep == 0xf3 {
+            if group == 7 && rep == 0xf3 && !short {
                 // RDPID reads the virtual CPU's TSC_AUX, as does RDTSCP.
                 Op::ProcessorId {
                     register: (m & 7) | ((rex & 1) << 3),
                 }
-            } else {
+            } else if rep == 0 {
                 Op::Random {
                     register: (m & 7) | ((rex & 1) << 3),
                     width: operand,
                 }
+            } else {
+                Op::Invalid
             }
         }
         // With CR4.PCE clear, ordinary RDPMC raises #GP in user mode.
         // No host performance counter is accessible to the PV guest.
         (1, 0x33) => Op::Copy,
-        // MONITOR(X)/MWAIT(X) complete without waiting on the host clock.
-        (1, 0x01) if matches!(m, 0xc8 | 0xc9 | 0xfa | 0xfb) => Op::MonitorHint,
+        // User-mode MONITORX/MWAITX complete without waiting on the host clock.
+        // Privileged MONITOR/MWAIT stay Op::Copy so they raise #GP in user mode.
+        (1, 0x01) if matches!(m, 0xfa | 0xfb) => Op::MonitorHint,
         // UD2, RDPRU and the WAITPKG instructions are unavailable.
         (1, 0x0b) => Op::Invalid,
         (1, 0x01) if m == 0xfd => Op::Invalid,

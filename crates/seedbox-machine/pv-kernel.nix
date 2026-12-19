@@ -15,6 +15,20 @@ let
   };
   prefix = pkgs.stdenv.cc.targetPrefix;
   platform = pkgs.stdenv.hostPlatform;
+  arm64Core = pkgs.runCommand "seedbox-arm64-softfloat-core" {
+    nativeBuildInputs = [ pkgs.rustc ];
+    RUST_SRC_PATH = pkgs.rustPlatform.rustLibSrc;
+  } ''
+    mkdir "$out"
+    target=(--target aarch64-unknown-none-softfloat --crate-type rlib -O -C panic=abort -C target-feature=-strict-align)
+    RUSTC_BOOTSTRAP=core rustc "''${target[@]}" --edition=2024 --crate-name core \
+      "$RUST_SRC_PATH/core/src/lib.rs" -o "$out/libcore.rlib"
+    RUSTC_BOOTSTRAP=compiler_builtins rustc "''${target[@]}" --edition=2024 \
+      --crate-name compiler_builtins --extern core="$out/libcore.rlib" \
+      --cfg 'feature="compiler-builtins"' \
+      "$RUST_SRC_PATH/compiler-builtins/compiler-builtins/src/lib.rs" \
+      -o "$out/libcompiler_builtins.rlib"
+  '';
   inputs =
     if boundary then assert platform.isAarch64 && !debug;
       pkgs.runCommand "seedbox-arm64-boundary-inputs" {
@@ -23,6 +37,14 @@ let
           root = ../seedbox-pv-translator/src;
           fileset = pkgs.lib.fileset.unions [
             ../seedbox-pv-translator/src/kernel.rs
+            ../seedbox-pv-translator/src/aarch64.rs
+            ../seedbox-pv-translator/src/aarch64/integer.rs
+            ../seedbox-pv-translator/src/aarch64/memory.rs
+            ../seedbox-pv-translator/src/aarch64/system.rs
+            ../seedbox-pv-translator/src/aarch64/vector.rs
+            ../seedbox-pv-translator/src/block.rs
+            ../seedbox-pv-translator/src/block/exclusive.rs
+            ../seedbox-pv-translator/src/block/guard.rs
             ../seedbox-pv-translator/src/text.rs
             ../seedbox-pv-translator/src/launch.rs
             ../seedbox-pv-translator/src/policy/mapping.rs
@@ -42,11 +64,14 @@ let
         cp ${./guest/kernel/boundary/dynamic.c} "$out/dynamic.c"
         cp ${./guest/kernel/boundary/sb_text.c} "$out/sb_text.c"
         cp ${./guest/kernel/boundary/sb_text.h} "$out/sb_text.h"
-        # Compile the freestanding policy and Linux adapter. The kernel keeps
-        # its existing toolchain and config, including CONFIG_RUST=n.
-        rustc --edition=2021 --crate-name sb_policy --crate-type lib --emit=obj \
-          -O -C panic=abort -C no-redzone=yes -C no-vectorize-loops -C no-vectorize-slp \
-          -C relocation-model=static -C force-frame-pointers=yes -C force-unwind-tables=no \
+        # Compile the freestanding policy and Linux adapter with the soft-float
+        # bare-metal target so LLVM never emits FP/SIMD instructions in EL1.
+        rustc --target aarch64-unknown-none-softfloat --edition=2021 \
+          --crate-name sb_policy --crate-type lib --emit=obj \
+          --extern core=${arm64Core}/libcore.rlib \
+          --extern compiler_builtins=${arm64Core}/libcompiler_builtins.rlib \
+          -O -C panic=abort -C target-feature=-strict-align -C relocation-model=static \
+          -C force-frame-pointers=yes -C force-unwind-tables=no \
           "$policy/kernel.rs" -o policy.o
         # Kbuild expects one .text section and no userspace unwind tables.
         echo 'SECTIONS { .text : { *(.text .text.*) } /DISCARD/ : { *(.eh_frame) } }' > policy.lds
@@ -54,8 +79,7 @@ let
         # Only the explicit Linux interface and scalar memory routines
         # may be unresolved before the final kernel link.
         nm -u "$out/policy.o" | awk '{print $NF}' > imports
-        grep -Fx -f ${./guest/kernel/boundary/policy.imports} imports > permitted
-        if ! diff -u imports permitted; then
+        if grep -Fvx -f ${./guest/kernel/boundary/policy.imports} imports; then
           echo "unexpected Rust policy dependency" >&2
           exit 1
         fi

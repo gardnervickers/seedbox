@@ -8,6 +8,8 @@
 //! Compiler output and control reads use private copies. Only the final
 //! IRQ-masked return takes a short exclusive loan of the control page.
 #![no_std]
+pub mod aarch64;
+pub mod block;
 pub mod launch;
 pub mod policy;
 pub mod text;
@@ -47,7 +49,7 @@ unsafe extern "C" {
     safe fn sb_linux_page(io: &mut LinuxGuest, at: Location, allocate: bool) -> Option<&mut Page>;
     safe fn sb_linux_clear_index(io: &mut LinuxGuest, count: u32);
     fn sb_linux_sync(start: *const u8, len: usize);
-    safe fn sb_linux_mapping(pc: u64) -> Mapping;
+    safe fn sb_dynamic_mapping(io: &mut LinuxGuest, pc: u64) -> Mapping;
     safe fn sb_linux_read(pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
     safe fn sb_linux_observe() -> Return;
     safe fn sb_boundary_charge();
@@ -91,11 +93,11 @@ impl Pages for LinuxGuest {
 }
 
 impl Stopped for LinuxGuest {
-    fn control(&self) -> Control {
+    fn control(&self) -> &Control {
         // SAFETY: setup pins a page-aligned, initialized page until teardown.
-        // The owner is stopped on the sole vCPU. All bit patterns are valid
-        // and no reference to the EL0-writable bytes escapes this copy.
-        unsafe { self.control.read() }
+        // The owner is stopped in EL1 on the sole guest vCPU for the entire
+        // call, and no callback mutates the control page while borrowed.
+        unsafe { &*self.control }
     }
     fn clear_epoch(&mut self) {
         // SAFETY: the same pinned mapping is writable. Change only the
@@ -114,21 +116,40 @@ impl LinuxGuest {
 }
 
 impl Guest for LinuxGuest {
-    fn mapping(&self, pc: u64) -> Mapping {
-        sb_linux_mapping(pc)
+    fn mapping(&mut self, pc: u64) -> Mapping {
+        sb_dynamic_mapping(self, pc)
     }
     fn read(&mut self, pc: u64, source: &mut [u32; WORDS], count: u32) -> i32 {
         sb_linux_read(pc, source, count)
     }
     fn stage(&mut self, block: &Block) {
-        // SAFETY: OUTPUT is aligned and fits inside the pinned page.
-        // The stopped owner cannot run its compiler during this copy.
-        unsafe { self.scratch().copy_from_nonoverlapping(block, 1) };
+        let dst = self.scratch();
+        let count = (block.count as usize).min(WORDS);
+        // SAFETY: OUTPUT is aligned and fits inside the pinned control page.
+        // The stopped owner cannot run its compiler during this write, and
+        // translate() reads only these input fields and source[..count].
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).pc).write(block.pc);
+            core::ptr::addr_of_mut!((*dst).generation).write(block.generation);
+            core::ptr::addr_of_mut!((*dst).count).write(block.count);
+            core::ptr::addr_of_mut!((*dst).allowance).write(block.allowance);
+            core::ptr::addr_of_mut!((*dst).emitted).write(0);
+            core::ptr::addr_of_mut!((*dst).error).write(0);
+            core::ptr::addr_of_mut!((*dst).fixed).write(block.fixed);
+            core::ptr::copy_nonoverlapping(
+                block.source.as_ptr(),
+                core::ptr::addr_of_mut!((*dst).source).cast::<u32>(),
+                count,
+            );
+        }
     }
     fn compiled(&self) -> Block {
         // SAFETY: same pinned storage. All bit patterns are valid. Take
         // a private snapshot before checking any untrusted field.
         unsafe { self.scratch().read() }
+    }
+    fn compile(&mut self, block: &mut Block, address: u64, runtime: u64) -> Option<u32> {
+        Some(u32::from(block::translate(block, address, runtime).is_err()))
     }
     fn charge(&mut self, _: &Frame) {
         sb_boundary_charge()
@@ -168,10 +189,10 @@ pub extern "C" fn sb_init(
     ctr: u64,
     guest: &mut LinuxGuest,
 ) {
-    let mut control = guest.control();
-    state.init(base, config, ctr, &mut control);
-    // SAFETY: setup has pinned the fresh control page before first use.
-    unsafe { guest.control.write(control) };
+    // SAFETY: setup has pinned the fresh control page before first use and
+    // the owner is stopped with exclusive access to the control page.
+    let control = unsafe { &mut *guest.control };
+    state.init(base, config, ctr, control);
 }
 
 #[unsafe(no_mangle)]
@@ -242,7 +263,7 @@ pub extern "C" fn sb_boundary_syscall(
     frame: &mut Frame,
 ) -> bool {
     match dynamic {
-        Some(d) => d.state.syscall(frame, &d.guest.control()),
+        Some(d) => d.state.syscall(frame, d.guest.control()),
         None => probe.syscall(frame),
     }
 }

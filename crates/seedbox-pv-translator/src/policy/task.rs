@@ -46,6 +46,8 @@ impl Task {
         self.restart = 0;
         self.compile = 0;
         self.ready = 0;
+        self.private_return = 0;
+        self.fixed = 0;
     }
 
     pub fn resume(

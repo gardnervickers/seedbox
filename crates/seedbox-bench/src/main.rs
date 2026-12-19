@@ -246,12 +246,14 @@ impl Lock {
             return Ok(Lock(None));
         }
         let path = PathBuf::from(path);
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         let mut waited = false;
         while let Err(e) = std::fs::create_dir(&path) {
-            if e.kind() != std::io::ErrorKind::AlreadyExists || path.is_file() {
+            if e.kind() != std::io::ErrorKind::AlreadyExists
+                || path.symlink_metadata().is_ok_and(|m| !m.is_dir())
+            {
                 return Err(format!("{}: {e}", path.display()));
             }
             if !waited {
@@ -604,5 +606,31 @@ fn guard(name: &str, v: &Variant, inputs: &Inputs) -> Result<ExitCode, String> {
     {
         let _ = (v, inputs);
         Err("g1 needs a native PV host".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_handles_single_component_and_non_directory_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(Lock::take(file.to_str().unwrap(), Tier::P).is_err());
+
+        #[cfg(unix)]
+        {
+            let broken = dir.path().join("dangling");
+            std::os::unix::fs::symlink(dir.path().join("missing"), &broken).unwrap();
+            assert!(Lock::take(broken.to_str().unwrap(), Tier::P).is_err());
+        }
+
+        let rel = dir.path().join("ok.lock");
+        let lock = Lock::take(rel.to_str().unwrap(), Tier::P).unwrap();
+        assert!(rel.is_dir());
+        drop(lock);
+        assert!(!rel.exists());
     }
 }

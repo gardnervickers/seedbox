@@ -282,10 +282,13 @@ fn amd64_restores_mid_loop_with_independent_entropy_streams() {
 #[ignore = "requires the AMD64 translator kernel, fixtures and KVM worker"]
 fn amd64_charges_logical_blocks_across_page_splits_and_evictions() {
     for period in [1, 97, u32::MAX] {
-        for capacity in [1, 0] {
+        for (capacity, expected) in [(1, "COLD"), (0, "WARM")] {
             let vm = boot(dynamic("charges", period, capacity));
             let (result, _) = run(vm, 0, SeededRng::new(17), false);
-            assert_eq!(result.output, "DYNAMIC CHARGES 202\nDYNAMIC PASS");
+            assert_eq!(
+                result.output,
+                format!("DYNAMIC CHARGES 202 {expected}\nDYNAMIC PASS")
+            );
         }
     }
 }

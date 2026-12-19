@@ -245,17 +245,20 @@ fn store_success_is_never_reissued_and_failed_status_is_not_success() {
                     failed.results,
                     failed.clear_epoch
                 ),
-                (PC, 64, 0, 0)
+                (PC, 64, Results::None, 0)
             );
             let done = at(&b, l, i, 3, 0);
             assert_eq!(
                 (done.pc, done.remaining, done.results, done.clear_epoch),
-                (PC + 4, 63, 3, 1)
+                (PC + 4, 63, Results::ZeroStatus, 1)
             );
             assert_eq!(done.restore, ANCHOR_MASK | 255);
         } else if step.restore == STORED {
             let r = at(&b, l, i, 3, 1);
-            assert_eq!((r.pc, r.results, r.clear_epoch), (PC + 4, 1, 1));
+            assert_eq!(
+                (r.pc, r.results, r.clear_epoch),
+                (PC + 4, Results::Store, 1)
+            );
         }
     }
 }
@@ -306,7 +309,7 @@ fn dispatcher_covers_every_spill_and_the_fast_clock_successor() {
             let left = if ip >= 0x1f8 { 64 } else { 0 };
             assert_eq!((r.pc, r.remaining), (TO, left));
             assert_eq!(r.restore & (3 << 14) != 0, ip > ENTER);
-        } else if ip == SYSCALL || ip == 0x154 {
+        } else if ip == SYSCALL {
             assert_eq!((r.pc, r.remaining), (TO - 4, 1));
         } else {
             let saved = (16..64).contains(&ip) || ip >= 80;
@@ -523,12 +526,32 @@ fn syscall_restart_and_explicit_same_pc_transfers_have_distinct_credit() {
         assert_eq!(task.restart, 0);
         task.restart = PC;
         task.ready = 0x60_100;
+        task.private_return = 1;
+        task.fixed = 1;
         task.transfer();
+        assert_eq!((task.private_return, task.fixed), (0, 0));
+        let transferred = task.resume(PC, 5, 5, 0, 0, false);
         assert_eq!(
-            task.resume(PC, 0, 0, 0, 0, false).offset,
-            0x6000 + ENTER as u32
+            (transferred.offset, transferred.epoch),
+            (0x6000 + ENTER as u32, 0)
         );
         assert_eq!(task.remaining, 0);
+    }
+}
+
+#[test]
+fn misaligned_arena_and_dispatch_offsets_fail_closed() {
+    let mut regs = [0u64; 31];
+    let control = arena::Control {
+        pc: PC,
+        remaining: 7,
+        ..arena::Control::default()
+    };
+    for bad in [1, 2, 3, PAY_GATE as u32 + 1, SYSCALL as u32 + 2, 0x200] {
+        assert_eq!(
+            arena::restore(None, bad, &control, &mut regs),
+            arena::Restored::default()
+        );
     }
 }
 

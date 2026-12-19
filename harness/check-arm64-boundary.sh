@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
 # From the Seedbox dev shell on Apple Silicon, with Docker or Podman running.
 set -euo pipefail
+orig_pwd=$PWD
+abspath() {
+  python3 -c 'import os, sys; print(os.path.normpath(os.path.join(sys.argv[1], sys.argv[2])))' "$orig_pwd" "$1"
+}
 cd "$(dirname "$0")/.."
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$PWD/target"}
+if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+  CARGO_TARGET_DIR=$(abspath "$CARGO_TARGET_DIR")
+else
+  CARGO_TARGET_DIR="$PWD/target"
+fi
+export CARGO_TARGET_DIR
 bench_dir="$CARGO_TARGET_DIR/arm64-bench"
 measure() {
   "$bench_dir/seedbox-bench" micro --a "$bench_dir/variant.json" \
@@ -25,11 +34,15 @@ case "$suite" in
       exit 1
     fi
     if [[ $suite == verify ]]; then
-      if [[ $# == 0 || ! -f $1/kernel || ! -f $1/init || ! -f $1/progress.tar || ! -f $1/command-line ]]; then
+      if [[ $# == 0 ]]; then
         echo "verify requires a reference ARM64 PV asset directory" >&2
         exit 1
       fi
-      reference=$1
+      reference=$(abspath "$1")
+      if [[ ! -f $reference/kernel || ! -f $reference/init || ! -f $reference/progress.tar || ! -f $reference/command-line ]]; then
+        echo "verify requires a reference ARM64 PV asset directory" >&2
+        exit 1
+      fi
       if [[ $reference -ef $bench_dir/assets ]]; then
         echo "the reference must be separate from the candidate bench assets" >&2
         exit 1
@@ -40,7 +53,13 @@ case "$suite" in
       exit 1
     fi
     ;;
-  bench) shift ;;
+  bench)
+    shift
+    if (( $# == 0 )); then
+      echo "bench requires at least one case name" >&2
+      exit 1
+    fi
+    ;;
   rerun) shift; measure "$@"; exit ;;
   applications|long_applications|determinism) shift ;;
   *) echo "usage: $0 [native | all | verify reference-dir [case...] | applications|long_applications|determinism [test names...] | bench|rerun case...]" >&2; exit 1 ;;
@@ -87,7 +106,9 @@ sandbox = false"
         fixtures=$(build_guest benchFixtures)
         mkdir -p /result/fixtures /result/assets
         cp "$fixtures"/* /result/fixtures/
-        for f in kernel init command-line progress.tar; do cp "$translator/$f" /result/assets/; done
+        for f in kernel init command-line progress.tar mke2fs; do
+          if [ -f "$translator/$f" ]; then cp "$translator/$f" /result/assets/; fi
+        done
       fi
       if [ "$SUITE" = bench ]; then
         tar -C /result -cf - .
@@ -113,7 +134,11 @@ prepare_bench() {
   cp "$CARGO_TARGET_DIR/release/seedbox-pv-worker" "$run/worker"
   /usr/bin/codesign --force --sign - --entitlements crates/seedbox-machine/hvf.entitlements.plist "$run/worker"
   mkdir -p "$bench_dir"
+  rm -rf "$bench_dir"/{worker,seedbox-bench,assets,fixtures}
   cp -Rf "$run"/{worker,assets,fixtures} "$CARGO_TARGET_DIR/release/seedbox-bench" "$bench_dir/"
+  if [[ $suite == verify && ! -f $reference/mke2fs ]]; then
+    rm -f "$bench_dir/assets/mke2fs"
+  fi
   python3 - "$bench_dir" "${reference:-}" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1]).resolve()
@@ -142,7 +167,7 @@ cp "$CARGO_TARGET_DIR/debug/seedbox-pv-worker" "$SEEDBOX_PV_WORKER"
 export SEEDBOX_BOUNDARY_KERNEL="$run/kernel" SEEDBOX_BOUNDARY_INIT="$run/init"
 export SEEDBOX_BOUNDARY_TEMPLATE="$run/template"
 export SEEDBOX_DYNAMIC_ASSETS="$run"
-cargo test --locked -p seedbox-machine-pv --lib -- \
+cargo test --locked -p seedbox-machine-pv --features pv-translator --lib -- \
   --ignored machine::pv::boundary_tests:: --test-threads 1 --nocapture 2>&1 | tee "$run/results"
 # A filter matching zero tests also exits successfully.
 grep -q '^BOUNDARY PASS' "$run/results"

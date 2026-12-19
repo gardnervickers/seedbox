@@ -114,89 +114,120 @@ impl Instruction {
 
 // The guest already has an aligned, fetched word. Classify in place so
 // returning the metadata never requires copying a large Result at EL0.
+// Partition first by A64's top-level op0 group so ordinary instructions avoid
+// branch checks and the cold disabled-extension table.
 pub(crate) fn classify(pc: u64, insn: &mut Instruction) -> Result<(), Error> {
     let w = insn.word;
     let rd = w & 31;
     let rn = (w >> 5) & 31;
     let wide = w >> 31 != 0;
-    // B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ. Bit 4 distinguishes B.cond from BC.cond.
-    if w & 0x7c00_0000 == 0x1400_0000 {
-        let kind = if wide {
-            insn.writes = 1 << 30;
-            Relative::Call
-        } else {
-            Relative::Jump
-        };
-        insn.op = Op::Relative(kind, target(pc, w, 26, 2)?);
-    } else if w & 0xff00_0000 == 0x5400_0000 {
-        insn.reads_nzcv = w & 14 != 14;
-        insn.op = Op::Relative(Relative::Condition, target(pc, w >> 5, 19, 2)?);
-    } else if w & 0x7e00_0000 == 0x3400_0000 {
-        insn.reads = gpr(rd);
-        insn.op = Op::Relative(Relative::Compare, target(pc, w >> 5, 19, 2)?);
-    } else if w & 0x7e00_0000 == 0x3600_0000 {
-        insn.reads = gpr(rd);
-        insn.op = Op::Relative(Relative::TestBit, target(pc, w >> 5, 14, 2)?);
-    } else if w & 0xffff_fc1f == 0xd61f_0000
-        || w & 0xffff_fc1f == 0xd63f_0000
-        || w & 0xffff_fc1f == 0xd65f_0000
-    {
-        let kind = match (w >> 21) & 3 {
-            0 => Indirect::Jump,
-            1 => {
-                insn.writes = 1 << 30;
-                Indirect::Call
-            }
-            _ => Indirect::Return,
-        };
-        insn.reads = gpr(rn);
-        insn.op = Op::Indirect(kind, rn as u8);
-    } else if w & 0xffe0_001f == 0xd400_0001 {
-        insn.op = Op::Svc((w >> 5) as u16);
-        insn.reads = 0x13f; // Linux X0..X5 and X8
-        insn.writes = 1;
-    } else if w & 0xffe0_001f == 0xd420_0000 {
-        insn.op = Op::Brk((w >> 5) as u16);
-    } else if w & 0x1f00_0000 == 0x1000_0000 {
-        let imm = ((w >> 5) & 0x7ffff) << 2 | ((w >> 29) & 3);
-        insn.op = if wide {
-            Op::Relative(Relative::Adrp, target(pc & !4095, imm, 21, 12)?)
-        } else {
-            Op::Relative(Relative::Adr, target(pc, imm, 21, 0)?)
-        };
-        insn.writes = gpr(rd);
-    } else if w & 0x3b00_0000 == 0x1800_0000 {
-        let size = w >> 30;
-        let vector = w & 0x0400_0000 != 0;
-        if size == 3 {
-            if vector {
-                return Err(Error::Unsupported(w));
-            }
-            insn.op = Op::Skip; // literal PRFM
-        } else {
-            insn.op = Op::Relative(Relative::Literal, target(pc, w >> 5, 19, 2)?);
-            insn.memory = if vector {
-                Memory::Load(4 << size)
-            } else {
+    let known = match (w >> 25) & 15 {
+        8 | 9 => {
+            if w & 0x1f00_0000 == 0x1000_0000 {
+                let imm = ((w >> 5) & 0x7ffff) << 2 | ((w >> 29) & 3);
+                insn.op = if wide {
+                    Op::Relative(Relative::Adrp, target(pc & !4095, imm, 21, 12)?)
+                } else {
+                    Op::Relative(Relative::Adr, target(pc, imm, 21, 0)?)
+                };
                 insn.writes = gpr(rd);
-                Memory::Load(if size == 1 { 8 } else { 4 })
-            };
+                true
+            } else {
+                integer::decode(insn)
+            }
         }
-    } else if w < 0x10000
-        || matches!(w & 0xffe0_001f, 0xd440_0000 | 0xd4a0_0001..=0xd4a0_0003)
-        || disabled(w)
-    {
-        // UDF, HLT, DCPS1..3 outside debug state, or an unavailable extension.
-        insn.op = Op::Undefined;
-    } else {
-        let known = match (w >> 25) & 15 {
-            5 | 8 | 9 | 13 => integer::decode(insn),
-            4 | 6 | 12 | 14 => memory::decode(insn),
-            7 | 15 => vector::decode(insn),
-            10 | 11 => system::decode(insn),
-            _ => false,
-        };
-        if !known {
+        5 | 13 => integer::decode(insn),
+        4 | 6 | 12 | 14 => {
+            if memory::decode(insn) {
+                true
+            } else if w & 0x3b00_0000 == 0x1800_0000 {
+                let size = w >> 30;
+                let vector = w & 0x0400_0000 != 0;
+                if size == 3 {
+                    if vector {
+                        return Err(Error::Unsupported(w));
+                    }
+                    insn.op = Op::Skip; // literal PRFM
+                } else {
+                    insn.op = Op::Relative(Relative::Literal, target(pc, w >> 5, 19, 2)?);
+                    insn.memory = if vector {
+                        Memory::Load(4 << size)
+                    } else {
+                        insn.writes = gpr(rd);
+                        Memory::Load(if size == 1 { 8 } else { 4 })
+                    };
+                }
+                true
+            } else {
+                false
+            }
+        }
+        7 | 15 => vector::decode(insn),
+        10 | 11 => {
+            // B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ. Bit 4 distinguishes B.cond from BC.cond.
+            if w & 0x7c00_0000 == 0x1400_0000 {
+                let kind = if wide {
+                    insn.writes = 1 << 30;
+                    Relative::Call
+                } else {
+                    Relative::Jump
+                };
+                insn.op = Op::Relative(kind, target(pc, w, 26, 2)?);
+                true
+            } else if w & 0xff00_0000 == 0x5400_0000 {
+                insn.reads_nzcv = w & 14 != 14;
+                let kind = if insn.reads_nzcv {
+                    Relative::Condition
+                } else {
+                    Relative::Jump
+                };
+                insn.op = Op::Relative(kind, target(pc, w >> 5, 19, 2)?);
+                true
+            } else if w & 0x7e00_0000 == 0x3400_0000 {
+                insn.reads = gpr(rd);
+                insn.op = Op::Relative(Relative::Compare, target(pc, w >> 5, 19, 2)?);
+                true
+            } else if w & 0x7e00_0000 == 0x3600_0000 {
+                insn.reads = gpr(rd);
+                insn.op = Op::Relative(Relative::TestBit, target(pc, w >> 5, 14, 2)?);
+                true
+            } else if w & 0xffff_fc1f == 0xd61f_0000
+                || w & 0xffff_fc1f == 0xd63f_0000
+                || w & 0xffff_fc1f == 0xd65f_0000
+            {
+                let kind = match (w >> 21) & 3 {
+                    0 => Indirect::Jump,
+                    1 => {
+                        insn.writes = 1 << 30;
+                        Indirect::Call
+                    }
+                    _ => Indirect::Return,
+                };
+                insn.reads = gpr(rn);
+                insn.op = Op::Indirect(kind, rn as u8);
+                true
+            } else if w & 0xffe0_001f == 0xd400_0001 {
+                insn.op = Op::Svc((w >> 5) as u16);
+                insn.reads = 0x13f; // Linux X0..X5 and X8
+                insn.writes = 1;
+                true
+            } else if w & 0xffe0_001f == 0xd420_0000 {
+                insn.op = Op::Brk((w >> 5) as u16);
+                true
+            } else {
+                system::decode(insn)
+            }
+        }
+        _ => false,
+    };
+    if !known {
+        if w < 0x10000
+            || matches!(w & 0xffe0_001f, 0xd440_0000 | 0xd4a0_0001..=0xd4a0_0003)
+            || disabled(w)
+        {
+            // UDF, HLT, DCPS1..3 outside debug state, or an unavailable extension.
+            insn.op = Op::Undefined;
+        } else {
             return Err(Error::Unsupported(w));
         }
     }
@@ -219,8 +250,9 @@ fn disabled(w: u32) -> bool {
         || w & 0xdfe0_fc00 == 0x9ac0_0000 // SUBP/SUBPS
         || matches!(w & 0xffe0_fc00, 0x9ac0_1000 | 0x9ac0_1400) // IRG, GMI
         || w & 0xffff_ec00 == 0xd91f_0c00 // GCSSTR, GCSSTTR
+        || w & 0xffff_f0ff == 0xd503_409f // MSR TCO, #imm
         || matches!(w & !0x20_001f, 0xd51b_42e0 | 0xd51b_2520) // TCO, GCSPR
-        || matches!(w & !31, 0xd50b_7460 | 0xd50b_7480 | 0xd50b_7740 | 0xd52b_7760 | 0xd52b_7720)
+        || matches!(w & !31, 0xd50b_7460 | 0xd50b_7480 | 0xd50b_7700 | 0xd50b_7740 | 0xd52b_7760 | 0xd52b_7720)
         // Non-hint authentication, authenticated data loads and transfers.
         || w & 0xffff_0000 == 0xdac1_0000
         || w & 0xffe0_fc00 == 0x9ac0_3000

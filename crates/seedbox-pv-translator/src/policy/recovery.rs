@@ -13,15 +13,24 @@ const X17: u32 = 1 << TARGET;
 const X18: u32 = 1 << CREDIT;
 const PAIR: u32 = (1 << 14) | (1 << 15);
 
+#[repr(u8)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Results {
+    #[default]
+    None = 0,
+    Store = 1,
+    Load = 2,
+    ZeroStatus = 3,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Recovery {
     pub pc: u64,
     pub restore: u32,
     pub remaining: u8,
-    /// Restore one or two completed exclusive results. A third value
-    /// represents the zero status still live after a successful store.
-    pub results: u8,
+    /// Restore one or two completed exclusive results, or a zero store status.
+    pub results: Results,
     pub clear_epoch: u8,
     pub literal_pc: u8,
 }
@@ -39,13 +48,14 @@ impl Recovery {
     }
 }
 
+#[inline]
 pub fn valid_step(step: Step, count: u8, literals: u8) -> bool {
     let n = step.word & !LIVE_CREDIT;
-    n <= count
-        && step.restore <= LEAF_RETURN
-        && (step.word & LIVE_CREDIT == 0 || step.restore < TRANSFER)
-        && (step.restore != CHECK_STORE || n < count)
-        && (step.restore != DIRECT_CALL || literals != 0)
+    (n <= count)
+        & (step.restore <= LEAF_RETURN)
+        & ((step.word < LIVE_CREDIT) | (step.restore < TRANSFER))
+        & ((step.restore != CHECK_STORE) | (n < count))
+        & ((step.restore != DIRECT_CALL) | (literals != 0))
 }
 
 /// The kernel has already located the unique block on the pinned page.
@@ -110,17 +120,17 @@ pub fn recover(
         SAVED | LOADED | CHECK_STORE | STORED => {
             r.restore |= 0xff;
             if step.restore == LOADED {
-                r.results = 2;
+                r.results = Results::Load;
             } else if step.restore == CHECK_STORE && status == 0 {
                 // The physical STXR has committed, but its status is not
                 // yet in the control page. Reissuing the store is forbidden.
                 r.clear_epoch = 1;
-                r.results = 3;
+                r.results = Results::ZeroStatus;
                 r.pc = r.pc.wrapping_add(4);
                 r.remaining = r.remaining.saturating_sub(1);
             } else if step.restore == STORED {
                 r.clear_epoch = 1;
-                r.results = 1;
+                r.results = Results::Store;
             }
         }
         spill => {
@@ -141,18 +151,14 @@ pub fn recover(
 
 /// Dispatcher offsets are relative to the start of the runtime image.
 pub fn dispatch(ip: u64, target: u64, saved_pc: u64, remaining: u32) -> Recovery {
-    const PAID: u64 = 0x1c;
-    const PAY_GATE: u64 = 0x140;
-    const SPECIAL_GATE: u64 = 0x154;
     if (RETRY..SLOW).contains(&ip) {
         return Recovery::fast(target, false, true);
     }
     if ip >= ENTER || ip == SYSCALL + 4 {
-        const VERIFIED_PAID: u64 = 0x1f8;
         return Recovery::fast(target, ip > ENTER, ip >= VERIFIED_PAID);
     }
     let mut r = Recovery::fast(target, false, false);
-    if ip == SYSCALL || ip == SPECIAL_GATE {
+    if ip == SYSCALL {
         r.pc = target.wrapping_sub(4);
         r.remaining = 1;
         return r;

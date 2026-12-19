@@ -148,10 +148,11 @@ void sb_amd64_release(void)
 
 static int setup(struct sb_cache *d)
 {
+	struct mm_struct *mm = current->mm;
 	struct file *file;
 	struct page *page;
 	struct vm_area_struct *vma;
-	unsigned long base, addr;
+	unsigned long base, addr, populate = 0;
 	int err = 0;
 
 	file = shmem_file_setup("pv-amd64", SB_LENGTH, VM_NORESERVE);
@@ -167,28 +168,45 @@ static int setup(struct sb_cache *d)
 
 	/* Only the first page is writable in userspace. Code and its recovery
 	 * rows are written through the kernel alias while this task is stopped. */
-	base = vm_mmap(file, 0, SB_LENGTH, PROT_NONE, MAP_SHARED, 0);
-	if (IS_ERR_VALUE(base))
-		return (long)base;
-	d->base = base;
-	addr = vm_mmap(file, base, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, 0);
-	if (IS_ERR_VALUE(addr))
-		return (long)addr;
-	addr = vm_mmap(file, base + PAGE_SIZE, SB_LENGTH - PAGE_SIZE, PROT_READ | PROT_EXEC,
-		       MAP_SHARED | MAP_FIXED, PAGE_SIZE);
-	if (IS_ERR_VALUE(addr))
-		return (long)addr;
-	mmap_write_lock(current->mm);
-	for (addr = base; addr < base + SB_LENGTH; addr = vma->vm_end) {
-		vma = vma_lookup(current->mm, addr);
-		if (!vma || vma->vm_file != file) {
-			err = -EINVAL;
-			break;
-		}
-		vm_flags_clear(vma, addr == base ? VM_MAYEXEC : VM_MAYWRITE);
-		vm_flags_set(vma, VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_SEALED);
+	if (mmap_write_lock_killable(mm))
+		return -EINTR;
+	base = do_mmap(file, 0, SB_LENGTH, PROT_NONE, MAP_SHARED, 0, 0, &populate, NULL);
+	if (IS_ERR_VALUE(base)) {
+		err = (long)base;
+		goto unlock;
 	}
-	mmap_write_unlock(current->mm);
+	d->base = base;
+	addr = do_mmap(file, base, PAGE_SIZE, PROT_READ | PROT_WRITE,
+		       MAP_SHARED | MAP_FIXED, 0, 0, &populate, NULL);
+	if (IS_ERR_VALUE(addr)) {
+		err = (long)addr;
+		goto unlock;
+	}
+	addr = do_mmap(file, base + PAGE_SIZE, SB_LENGTH - PAGE_SIZE,
+		       PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, 0, 1,
+		       &populate, NULL);
+	if (IS_ERR_VALUE(addr)) {
+		err = (long)addr;
+		goto unlock;
+	}
+	{
+		VMA_ITERATOR(vmi, mm, base);
+		unsigned long pos = base;
+
+		for_each_vma_range(vmi, vma, base + SB_LENGTH) {
+			if (vma->vm_start != pos || vma->vm_file != file) {
+				err = -EINVAL;
+				break;
+			}
+			vm_flags_clear(vma, pos == base ? VM_MAYEXEC : VM_MAYWRITE);
+			vm_flags_set(vma, VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_SEALED);
+			pos = vma->vm_end;
+		}
+		if (!err && pos != base + SB_LENGTH)
+			err = -EINVAL;
+	}
+unlock:
+	mmap_write_unlock(mm);
 	return err;
 }
 
@@ -252,8 +270,11 @@ struct sb_stamp sb_observe(void)
 
 bool sb_read_code(u64 pc, u8 *out, size_t n)
 {
-	return n <= PAGE_SIZE - offset_in_page(pc) &&
-	       access_process_vm(current, pc, out, n, FOLL_FORCE) == n;
+	if (n > PAGE_SIZE - offset_in_page(pc))
+		return false;
+	if (!copy_from_user(out, (const void __user *)pc, n))
+		return true;
+	return access_process_vm(current, pc, out, n, FOLL_FORCE) == n;
 }
 
 void sb_amd64_transfer(void)

@@ -51,7 +51,7 @@ void sb_vma_change(const struct vm_area_struct *vma, bool mapping_change)
 
 /* Only Linux interprets VMAs and file ownership. The policy checks the
  * supplied facts before any force-read, including execute-only pages. */
-struct sb_mapping sb_linux_mapping(u64 pc)
+struct sb_mapping sb_linux_mapping_range(u64 pc, u64 *start, u64 *end)
 {
 	struct mm_struct *mm = current->mm;
 	struct sb_mapping m = {};
@@ -62,6 +62,10 @@ struct sb_mapping sb_linux_mapping(u64 pc)
 	vma = vma_lookup(mm, pc);
 	if (!vma)
 		goto out;
+	if (start)
+		*start = vma->vm_start;
+	if (end)
+		*end = vma->vm_end;
 	m = text_info(vma);
 	m.present = 1;
 	m.generation = mm->sb_generation;
@@ -87,6 +91,11 @@ struct sb_mapping sb_linux_mapping(u64 pc)
 out:
 	mmap_read_unlock(mm);
 	return m;
+}
+
+struct sb_mapping sb_linux_mapping(u64 pc)
+{
+	return sb_linux_mapping_range(pc, NULL, NULL);
 }
 
 u64 sb_text_generation(void)
