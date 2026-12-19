@@ -45,9 +45,9 @@ edit(process, "\tp->thread.sp = (unsigned long) fork_frame;",
      "\tif (args->fn)\n\t\tp->thread.sb = (struct sb_task){};\n"
      "\tp->thread.sp = (unsigned long) fork_frame;")
 edit("kernel/exit.c", "\texit_mm_release(current, mm);",
-     "\tsb_amd64_release();\n\texit_mm_release(current, mm);")
+     "\tsb_amd64_release(mm);\n\texit_mm_release(current, mm);")
 edit("fs/exec.c", "\texec_mm_release(tsk, old_mm);",
-     "\tsb_amd64_release();\n\texec_mm_release(tsk, old_mm);")
+     "\tsb_amd64_release(old_mm);\n\texec_mm_release(tsk, old_mm);")
 edit("kernel/rseq.c", "\tinstruction_pointer_set(regs, (unsigned long)rseq_cs.abort_ip);",
      "\tsb_amd64_transfer();\n\tinstruction_pointer_set(regs, (unsigned long)rseq_cs.abort_ip);")
 edit("arch/x86/kernel/signal.c", "\t\thandle_signal(&ksig, regs);",

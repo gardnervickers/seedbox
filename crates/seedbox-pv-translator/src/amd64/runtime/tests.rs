@@ -9,6 +9,7 @@ struct Linux {
     immutable: bool,
     stamp: Stamp,
     switch_on_read: bool,
+    switch_on_alloc: bool,
     reads: usize,
     charges: usize,
     clock_reads: core::cell::Cell<u64>,
@@ -23,6 +24,10 @@ impl Guest for Linux {
         self.slots.get(usize::from(id))
     }
     fn writable(&mut self, id: u16) -> Option<&mut Slot> {
+        if self.switch_on_alloc {
+            self.stamp.switches += 1;
+            self.switch_on_alloc = false;
+        }
         self.slots.get_mut(usize::from(id))
     }
     fn observe(&self) -> Stamp {
@@ -65,6 +70,43 @@ struct Task {
     frame: Frame,
 }
 
+fn zero_shared() -> Shared {
+    Shared {
+        compilations: 0,
+        hits: 0,
+        links: 0,
+        resets: 0,
+        base: 0,
+        text: 0,
+        capacity: 0,
+        used: 0,
+        vma: VmaCache::default(),
+        buckets: [0; BUCKETS],
+    }
+}
+
+fn zero_thread() -> ThreadState {
+    ThreadState {
+        snapshot: Stats::default(),
+        charges: 0,
+        draws: 0,
+        pieces: 0,
+        seed: 0,
+        restart: 0,
+        original_count: 0,
+        tail: 0,
+        piece: 0,
+        pending_reset: 0,
+        period: 0,
+        credits: 0,
+        pending: 0,
+        at: 0,
+        remaining: 0,
+        restart_left: 0,
+        extra: 0,
+    }
+}
+
 impl Task {
     fn new(bytes: &[u8], period: u32) -> Self {
         let mut task = Self {
@@ -74,6 +116,7 @@ impl Task {
                 stamp: Stamp::default(),
                 immutable: true,
                 switch_on_read: false,
+                switch_on_alloc: false,
                 reads: 0,
                 charges: 0,
                 clock_reads: core::cell::Cell::new(0),
@@ -88,24 +131,8 @@ impl Task {
             },
             ctl: Control::default(),
             state: State {
-                stats: Stats::default(),
-                base: 0,
-                text: 0,
-                seed: 0,
-                restart: 0,
-                original_count: 0,
-                tail: 0,
-                piece: 0,
-                period: 0,
-                capacity: 0,
-                used: 0,
-                pending: 0,
-                at: 0,
-                remaining: 0,
-                restart_left: 0,
-                extra: 0,
-                vma: VmaCache::default(),
-                buckets: [0; BUCKETS],
+                thread: zero_thread(),
+                shared: zero_shared(),
             },
         };
         task.linux.text[..bytes.len()].copy_from_slice(bytes);
@@ -134,7 +161,7 @@ impl Task {
             Entry::Syscall => 2,
         };
         self.frame.ip =
-            self.state.address(slot as u16) + emit::ENTRY as u64 + u64::from(offset) + after;
+            self.state.shared.address(slot as u16) + emit::ENTRY as u64 + u64::from(offset) + after;
         self.state
             .recover(&self.linux, &self.ctl, &mut self.frame, entry)
             .unwrap()
@@ -153,14 +180,14 @@ fn debit_once_through_eviction_splits_and_fetch_retries() {
     for capacity in [1, 4] {
         for period in [1, 2, 5] {
             let mut t = Task::new(&[0x90; 128], period);
-            t.state.capacity = capacity;
+            t.state.shared.capacity = capacity;
             t.linux.switch_on_read = true;
             while t.frame.ip < PC + 128 {
                 let id = t.enter();
                 t.stop(id, emit::FIRST, Entry::Break);
             }
             assert_eq!(t.frame.ip, PC + 128);
-            assert_eq!(t.state.stats(&t.ctl).debits, 2);
+            assert_eq!(t.state.stats().debits, 2);
             assert_eq!(t.linux.charges, 2 / period as usize);
         }
     }
@@ -200,7 +227,7 @@ fn mutable_alias_and_permission_changes_always_revalidate() {
     t.linux.text[1] = 0;
     let next = t.enter();
     assert_ne!(first, next);
-    assert_eq!(t.state.stats.links, 0);
+    assert_eq!(t.state.shared.links, 0);
     t.stop(next, emit::FIRST, Entry::Break);
     assert_eq!(t.frame.ip, PC + 2);
     t.frame.ip = PC;
@@ -236,7 +263,7 @@ fn links_enter_before_debit_and_invalidating_text_retires_incoming_edges() {
     assert_eq!(id, t.enter());
     let slot = &t.linux.slots[id];
     assert_eq!(slot.code[slot.body as usize], 0xe9);
-    assert_eq!(t.state.stats.links, 1);
+    assert_eq!(t.state.shared.links, 1);
     assert_eq!(t.linux.reads, 1);
     t.recover(id, 0, Entry::Interrupt);
     t.linux.stamp.text += 1;
@@ -244,7 +271,7 @@ fn links_enter_before_debit_and_invalidating_text_retires_incoming_edges() {
     let next = t.enter();
     t.stop(next, emit::FIRST, Entry::Break);
     assert_eq!(t.frame.ip, PC + 2);
-    assert_eq!(t.state.stats.resets, 1);
+    assert_eq!(t.state.shared.resets, 1);
 }
 
 #[test]
@@ -264,7 +291,7 @@ fn meter_uses_stored_credit_as_the_commit_point() {
         t.ctl.credits = stored;
         t.recover(id, at, Entry::Interrupt);
         assert_eq!(t.frame.cx, 123);
-        assert_eq!(t.state.remaining, left);
+        assert_eq!(t.state.thread.remaining, left);
         t.enter();
         assert_eq!(t.linux.charges, usize::from(at != 27));
     }
@@ -293,7 +320,7 @@ fn partial_rep_restores_full_counter_and_only_charges_new_pieces() {
     }
     assert_eq!(t.frame.ip, PC + 2);
     assert_eq!(t.frame.flags, 1 << 10);
-    assert_eq!(t.state.remaining, 63);
+    assert_eq!(t.state.thread.remaining, 63);
     assert_eq!(t.linux.charges, 3);
 }
 
@@ -335,7 +362,7 @@ fn interrupted_clock_reads_advance_time_once_without_splitting_a_logical_block()
     // RDTSC, RDTSCP, SYSCALL. Keep only one slot so resuming at a new
     // instruction also exercises cache turnover between clock reads.
     let mut t = Task::new(&[0x0f, 0x31, 0x0f, 0x01, 0xf9, 0x0f, 0x05], 1);
-    t.state.capacity = 1;
+    t.state.shared.capacity = 1;
     t.frame.cx = 77;
     for (reads, how, offset) in [(0, emit::RDTSC, 2), (1, emit::RDTSCP, 5)] {
         let before = t.frame;
@@ -355,7 +382,7 @@ fn interrupted_clock_reads_advance_time_once_without_splitting_a_logical_block()
     let id = t.enter();
     t.stop(id, emit::SYSCALL, Entry::Syscall);
     assert_eq!(t.linux.charges, 1);
-    assert_eq!(t.state.stats(&t.ctl).debits, 1);
+    assert_eq!(t.state.stats().debits, 1);
 }
 
 #[test]
@@ -371,13 +398,13 @@ fn entropy_commits_only_at_the_trap_and_preserves_other_flags() {
         let id = t.enter();
         t.stop(id, emit::RANDOM, Entry::Interrupt);
         assert_eq!(t.frame.ax, u64::MAX);
-        assert_eq!(t.state.stats.draws, 0);
+        assert_eq!(t.state.thread.draws, 0);
         t.enter();
         t.stop(id, emit::RANDOM, Entry::Break);
         assert_eq!(t.frame.flags, 0x403);
         let high = if mask == 0xffff { !mask } else { 0 };
         assert_eq!(t.frame.ax, high | (0xbdd7_3226_2feb_6e95 & mask));
-        assert_eq!(t.state.stats.draws, 1);
+        assert_eq!(t.state.thread.draws, 1);
         assert_eq!(t.linux.charges, 1);
     }
 }
@@ -395,9 +422,198 @@ fn serializing_fallthrough_refetches_mutable_text_without_a_new_debit() {
         t.stop(first, emit::FIRST, Entry::Break);
         assert_eq!(t.frame.ip, PC + end as u64);
         let next = t.enter();
-        assert_eq!(t.state.remaining, 63);
+        assert_eq!(t.state.thread.remaining, 63);
         assert_eq!(t.linux.slots[next].source[..3], [0xb0, 83, 0xc3]);
         assert_eq!(t.linux.charges, 1);
-        assert_eq!(t.state.stats.links, 0);
+        assert_eq!(t.state.shared.links, 0);
     }
+}
+
+struct Process {
+    linux: Linux,
+    shared: Shared,
+    ctl: Control,
+}
+
+impl Process {
+    fn new(bytes: &[u8], capacity: u16) -> Self {
+        let mut p = Self {
+            linux: Linux {
+                text: [0xcc; 2 * PAGE],
+                slots: [const { Slot::EMPTY }; 4],
+                stamp: Stamp::default(),
+                immutable: true,
+                switch_on_read: false,
+                switch_on_alloc: false,
+                reads: 0,
+                charges: 0,
+                clock_reads: core::cell::Cell::new(0),
+                pages: 2,
+                executable: true,
+                readable: true,
+                truncated: false,
+            },
+            shared: zero_shared(),
+            ctl: Control::default(),
+        };
+        p.linux.text[..bytes.len()].copy_from_slice(bytes);
+        p.shared.init(BASE, capacity);
+        p
+    }
+
+    fn enter(&mut self, thread: &mut ThreadState, frame: &mut Frame) -> usize {
+        for _ in 0..5 {
+            let out = thread.dispatch(&mut self.shared, &mut self.linux, &mut self.ctl, frame);
+            if out.reason != Reason::Retry {
+                assert_eq!(out.reason, Reason::Ready);
+                return ((frame.ip - BASE - PAGE as u64) as usize) / emit::SIZE;
+            }
+        }
+        panic!("failed to reach an application operation")
+    }
+
+    fn stop(
+        &self,
+        thread: &mut ThreadState,
+        frame: &mut Frame,
+        id: usize,
+        how: u8,
+        entry: Entry,
+    ) -> bool {
+        let slot = &self.linux.slots[id];
+        let offset = (0..slot.length)
+            .find(|&n| slot.row(n).unwrap().how == how)
+            .unwrap();
+        let after = match entry {
+            Entry::Interrupt => 0,
+            Entry::Break => 1,
+            Entry::Syscall => 2,
+        };
+        frame.ip = self.shared.address(id as u16) + emit::ENTRY as u64 + u64::from(offset) + after;
+        thread
+            .recover(&self.shared, &self.linux, &self.ctl, frame, entry)
+            .unwrap()
+    }
+}
+
+#[test]
+fn sibling_threads_share_cache_and_isolate_credits_and_entropy() {
+    // PC+0: 48 0f c7 f0 (rdrand rax); eb fa (jmp PC+0)
+    let mut proc = Process::new(&[0x48, 0x0f, 0xc7, 0xf0, 0xeb, 0xfa], 4);
+    let mut t1 = zero_thread();
+    let mut t2 = zero_thread();
+    t1.init(5, 111);
+    t2.init(5, 222);
+    let mut f1 = Frame {
+        ip: PC,
+        ..Frame::default()
+    };
+    let mut f2 = Frame {
+        ip: PC,
+        ..Frame::default()
+    };
+
+    // Thread 1 compiles slot 0 and uses 1 credit (credits: 5 -> 4).
+    let id1 = proc.enter(&mut t1, &mut f1);
+    assert_eq!(proc.ctl.credits, 4);
+    assert_eq!(proc.linux.reads, 1);
+    // Simulate translated inline link spending 2 more credits on thread 1 before trapping.
+    proc.ctl.credits = 2;
+    proc.stop(&mut t1, &mut f1, id1, emit::RANDOM, Entry::Break);
+    let draw1 = f1.ax;
+
+    // Thread 2 enters the same PC: gets an immediate shared cache hit and its own credits (5 -> 4).
+    let id2 = proc.enter(&mut t2, &mut f2);
+    assert_eq!(id1, id2);
+    assert_eq!(proc.shared.compilations, 1);
+    assert_eq!(proc.shared.hits, 1);
+    assert_eq!(proc.linux.reads, 1);
+    assert_eq!(proc.ctl.credits, 4);
+    proc.stop(&mut t2, &mut f2, id2, emit::RANDOM, Entry::Break);
+    assert_ne!(f2.ax, draw1);
+
+    // Thread 1 resumes with its saved credits (2) restored into shared Control.
+    proc.enter(&mut t1, &mut f1);
+    assert_eq!(proc.ctl.credits, 2);
+    assert_eq!(t1.stats(&proc.shared).debits, 3);
+    assert_eq!(t2.stats(&proc.shared).debits, 1);
+    assert_eq!(t1.stats(&proc.shared).draws, 1);
+    assert_eq!(t2.stats(&proc.shared).draws, 1);
+}
+
+#[test]
+fn sibling_reset_prevents_stale_pending_link() {
+    // PC+0: jmp PC+0 (eb fe); PC+2: jmp PC+2 (eb fe)
+    let mut proc = Process::new(&[0xeb, 0xfe, 0xeb, 0xfe], 1);
+    let mut t1 = zero_thread();
+    let mut t2 = zero_thread();
+    t1.init(5, 1);
+    t2.init(5, 2);
+    let mut f1 = Frame {
+        ip: PC,
+        ..Frame::default()
+    };
+    let mut f2 = Frame {
+        ip: PC + 2,
+        ..Frame::default()
+    };
+
+    // Thread 1 compiles slot 0 (PC+0) and traps on FIRST, leaving pending=1 at reset 0.
+    let id1 = proc.enter(&mut t1, &mut f1);
+    assert_eq!(id1, 0);
+    proc.stop(&mut t1, &mut f1, id1, emit::FIRST, Entry::Break);
+
+    // Thread 2 overflows the 1-slot cache (resets=1), recycling slot 0 for PC+2.
+    let id2 = proc.enter(&mut t2, &mut f2);
+    assert_eq!(id2, 0);
+    assert_eq!(proc.shared.resets, 1);
+
+    // Thread 1 resumes at PC+0: must not patch recycled slot 0 with a stale link.
+    let id1_again = proc.enter(&mut t1, &mut f1);
+    assert_eq!(id1_again, 0);
+    assert_eq!(proc.shared.resets, 2);
+    assert_eq!(proc.shared.links, 0);
+}
+
+#[test]
+fn sleeping_alloc_or_read_retries_without_wiping_sibling_cache() {
+    let mut proc = Process::new(&[0xeb, 0xfe, 0xeb, 0xfe, 0xeb, 0xfe], 4);
+    let mut t1 = zero_thread();
+    let mut t2 = zero_thread();
+    t1.init(5, 1);
+    t2.init(5, 2);
+    let mut f1 = Frame {
+        ip: PC,
+        ..Frame::default()
+    };
+    let mut f2 = Frame {
+        ip: PC + 2,
+        ..Frame::default()
+    };
+
+    // Thread 1 populates slot 0.
+    let id1 = proc.enter(&mut t1, &mut f1);
+    assert_eq!(id1, 0);
+    assert_eq!(proc.shared.compilations, 1);
+
+    // Thread 2 sleeps on source read: must retry without resetting slot 0.
+    proc.linux.switch_on_read = true;
+    let out = t2.dispatch(&mut proc.shared, &mut proc.linux, &mut proc.ctl, &mut f2);
+    assert_eq!(out.reason, Reason::Retry);
+    assert_eq!(proc.shared.resets, 0);
+    assert_eq!(proc.shared.compilations, 1);
+
+    // Thread 2 sleeps on slot allocation: must retry without resetting slot 0 or double-debiting.
+    proc.linux.switch_on_alloc = true;
+    let out = t2.dispatch(&mut proc.shared, &mut proc.linux, &mut proc.ctl, &mut f2);
+    assert_eq!(out.reason, Reason::Retry);
+    assert_eq!(proc.shared.resets, 0);
+    assert_eq!(proc.shared.compilations, 1);
+
+    // Next retry succeeds, placing thread 2 in slot 1 while preserving slot 0.
+    let id2 = proc.enter(&mut t2, &mut f2);
+    assert_eq!(id2, 1);
+    assert_eq!(proc.shared.resets, 0);
+    assert_eq!(proc.shared.compilations, 2);
+    assert_eq!(t2.stats(&proc.shared).debits, 1);
 }

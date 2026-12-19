@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Linux lends the stopped task, its architectural frame and resident pages
  * to the Rust translator. This guest has a single CPU and no kernel preemption.
- * A task never shares its writable cache state with a child. */
+ * Sibling threads sharing an mm_struct reuse one translation cache; each
+ * thread retains private credits, entropy and recovery state. */
 #include <linux/entry-common.h>
 #include <linux/file.h>
 #include <linux/mm.h>
@@ -22,12 +23,13 @@
 #define SB_LENGTH ((SB_PAGES + 1) * PAGE_SIZE)
 #define owner (current->thread.sb)
 
-struct sb_state;
+struct sb_shared;
+struct sb_thread;
 struct sb_slot;
 struct sb_control;
 
 struct sb_guest {
-	struct sb_cache *context;
+	struct sb_mm_cache *context;
 };
 
 struct sb_stats {
@@ -49,14 +51,21 @@ struct sb_outcome {
 	u32 bytes;
 };
 
-struct sb_cache {
+struct sb_mm_cache {
 	struct sb_guest io;
-	struct sb_state *state;
+	struct sb_shared *shared;
 	struct sb_control *control;
+	struct mm_struct *mm;
 	struct file *store;
 	unsigned long base;
 	struct page *control_page;
+	unsigned long users;
 	struct page *pages[SB_PAGES];
+};
+
+struct sb_dynamic {
+	struct sb_thread *thread;
+	struct sb_mm_cache *shared;
 };
 
 static_assert(PAGE_SIZE == 4096);
@@ -69,16 +78,21 @@ static_assert(offsetof(struct sb_stamp, generation) == 16);
 static_assert(sizeof(struct sb_outcome) == 16);
 static_assert(offsetof(struct sb_outcome, reason) == 8);
 static_assert(offsetof(struct sb_outcome, bytes) == 12);
-static_assert(sizeof(struct sb_cache) % 8 == 0);
+static_assert(sizeof(struct sb_mm_cache) % 8 == 0);
+static_assert(sizeof(struct sb_dynamic) % 8 == 0);
 
-extern size_t sb_state_size(void);
-extern void sb_init(struct sb_state *, struct sb_control *, u64, u32, u16, u64);
-extern const struct sb_stats *sb_snapshot(struct sb_state *, const struct sb_control *);
-extern void sb_transfer(struct sb_state *);
-extern struct sb_outcome sb_dispatch(struct sb_state *, struct sb_guest *,
-				     struct sb_control *, struct pt_regs *);
-extern int sb_recover(struct sb_state *, const struct sb_guest *,
-		      const struct sb_control *, struct pt_regs *, unsigned int);
+extern size_t sb_shared_size(void);
+extern size_t sb_thread_size(void);
+extern void sb_shared_init(struct sb_shared *, u64, u16);
+extern void sb_thread_init(struct sb_thread *, u32, u64);
+extern const struct sb_stats *sb_snapshot(struct sb_thread *, const struct sb_shared *);
+extern void sb_transfer(struct sb_thread *);
+extern struct sb_outcome sb_dispatch(struct sb_thread *, struct sb_shared *,
+				     struct sb_guest *, struct sb_control *,
+				     struct pt_regs *);
+extern int sb_recover(struct sb_thread *, const struct sb_shared *,
+		      const struct sb_guest *, const struct sb_control *,
+		      struct pt_regs *, unsigned int);
 
 const struct sb_slot *sb_pinned(const struct sb_guest *, u16);
 struct sb_slot *sb_allocate(struct sb_guest *, u16);
@@ -98,12 +112,12 @@ long sb_arm_amd64(unsigned long period, unsigned long capacity, unsigned long re
 
 long sb_amd64_stats(unsigned long out, unsigned long size)
 {
-	struct sb_cache *d = owner.cache;
+	struct sb_dynamic *d = owner.cache;
 	const struct sb_stats *stats;
 
 	if (!d || size != sizeof(*stats))
 		return -EINVAL;
-	stats = sb_snapshot(d->state, d->control);
+	stats = sb_snapshot(d->thread, d->shared->shared);
 	return copy_to_user((void __user *)out, stats, size) ? -EFAULT : 0;
 }
 
@@ -114,45 +128,55 @@ static __noreturn void failed(unsigned long ip, const char *reason, unsigned int
 	do_group_exit(125 << 8);
 }
 
-static void destroy(struct sb_cache *d)
+static void destroy(struct sb_mm_cache *mc)
 {
 	unsigned int i;
 
-	if (d->base) {
-		struct mm_struct *mm = current->mm;
+	if (mc->base) {
+		struct mm_struct *mm = mc->mm;
 		struct vm_area_struct *vma;
-		VMA_ITERATOR(vmi, mm, d->base);
+		VMA_ITERATOR(vmi, mm, mc->base);
 
 		mmap_write_lock(mm);
-		for_each_vma_range(vmi, vma, d->base + SB_LENGTH)
-			if (vma->vm_file == d->store)
+		for_each_vma_range(vmi, vma, mc->base + SB_LENGTH)
+			if (vma->vm_file == mc->store)
 				vm_flags_clear(vma, VM_SEALED);
-		do_munmap(mm, d->base, SB_LENGTH, NULL);
+		do_munmap(mm, mc->base, SB_LENGTH, NULL);
 		mmap_write_unlock(mm);
 	}
-	if (d->control_page)
-		put_page(d->control_page);
+	if (mc->control_page)
+		put_page(mc->control_page);
 	for (i = 0; i < SB_PAGES; ++i)
-		if (d->pages[i])
-			put_page(d->pages[i]);
-	if (d->store)
-		fput(d->store);
-	kvfree(d);
+		if (mc->pages[i])
+			put_page(mc->pages[i]);
+	if (mc->store)
+		fput(mc->store);
+	kvfree(mc);
 }
 
-void sb_amd64_release(void)
+void sb_amd64_release(struct mm_struct *mm)
 {
-	struct sb_cache *d = owner.cache;
+	struct sb_dynamic *d = owner.cache;
 
 	owner.cache = NULL;
 	owner.active = false;
-	if (d)
-		destroy(d);
+	if (!d)
+		return;
+	if (d->shared) {
+		struct sb_mm_cache *mc = d->shared;
+
+		if (--mc->users == 0) {
+			if (mm && mm->sb_cache == mc)
+				mm->sb_cache = NULL;
+			destroy(mc);
+		}
+	}
+	kvfree(d);
 }
 
-static int setup(struct sb_cache *d)
+static int setup(struct sb_mm_cache *mc)
 {
-	struct mm_struct *mm = current->mm;
+	struct mm_struct *mm = mc->mm;
 	struct file *file;
 	struct page *page;
 	struct vm_area_struct *vma;
@@ -162,12 +186,12 @@ static int setup(struct sb_cache *d)
 	file = shmem_file_setup("pv-amd64", SB_LENGTH, VM_NORESERVE);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
-	d->store = file;
+	mc->store = file;
 	page = shmem_read_mapping_page(file->f_mapping, 0);
 	if (IS_ERR(page))
 		return PTR_ERR(page);
-	d->control_page = page;
-	d->control = page_address(page);
+	mc->control_page = page;
+	mc->control = page_address(page);
 	set_page_dirty(page);
 
 	/* Only the first page is writable in userspace. Code and its recovery
@@ -179,7 +203,7 @@ static int setup(struct sb_cache *d)
 		err = (long)base;
 		goto unlock;
 	}
-	d->base = base;
+	mc->base = base;
 	addr = do_mmap(file, base, PAGE_SIZE, PROT_READ | PROT_WRITE,
 		       MAP_SHARED | MAP_FIXED, 0, 0, &populate, NULL);
 	if (IS_ERR_VALUE(addr)) {
@@ -216,22 +240,53 @@ unlock:
 
 static bool prepare(unsigned long pc)
 {
-	struct sb_cache *d;
+	struct mm_struct *mm = current->mm;
+	struct sb_mm_cache *mc;
+	struct sb_dynamic *d;
 	int err;
 
-	d = kvzalloc(size_add(sizeof(*d), sb_state_size()), GFP_KERNEL_ACCOUNT);
+	if (fatal_signal_pending(current))
+		return false;
+	d = kvzalloc(size_add(sizeof(*d), sb_thread_size()), GFP_KERNEL_ACCOUNT);
 	if (!d)
 		failed(pc, "task state", ENOMEM);
-	d->io.context = d;
-	d->state = (void *)(d + 1);
-	err = setup(d);
-	if (err) {
-		destroy(d);
-		if (err == -EINTR && fatal_signal_pending(current))
-			return false;
-		failed(pc, "cache mapping", -err);
+	d->thread = (void *)(d + 1);
+
+	mc = mm->sb_cache;
+	if (!mc) {
+		mc = kvzalloc(size_add(sizeof(*mc), sb_shared_size()), GFP_KERNEL_ACCOUNT);
+		if (!mc) {
+			kvfree(d);
+			failed(pc, "cache state", ENOMEM);
+		}
+		mc->mm = mm;
+		mc->io.context = mc;
+		mc->shared = (void *)(mc + 1);
+		err = setup(mc);
+		if (err) {
+			destroy(mc);
+			kvfree(d);
+			if (err == -EINTR && fatal_signal_pending(current))
+				return false;
+			failed(pc, "cache mapping", -err);
+		}
+		sb_shared_init(mc->shared, mc->base, owner.capacity);
+		/* A sibling thread may have installed mm->sb_cache while setup() slept. */
+		if (mm->sb_cache) {
+			struct sb_mm_cache *existing = mm->sb_cache;
+
+			existing->users++;
+			destroy(mc);
+			mc = existing;
+		} else {
+			mc->users = 1;
+			mm->sb_cache = mc;
+		}
+	} else {
+		mc->users++;
 	}
-	sb_init(d->state, d->control, d->base, owner.period, owner.capacity, get_random_u64());
+	d->shared = mc;
+	sb_thread_init(d->thread, owner.period, get_random_u64());
 	owner.cache = d;
 	return true;
 }
@@ -246,19 +301,19 @@ const struct sb_slot *sb_pinned(const struct sb_guest *io, u16 id)
 
 struct sb_slot *sb_allocate(struct sb_guest *io, u16 id)
 {
-	struct sb_cache *d = io->context;
+	struct sb_mm_cache *mc = io->context;
 	unsigned int off = id * SB_SLOT_SIZE, n = off / PAGE_SIZE;
 	struct page *page;
 
 	if (id >= SB_SLOTS)
 		return NULL;
-	page = d->pages[n];
+	page = mc->pages[n];
 	if (!page) {
-		page = shmem_read_mapping_page(d->store->f_mapping, n + 1);
+		page = shmem_read_mapping_page(mc->store->f_mapping, n + 1);
 		if (IS_ERR(page))
 			return NULL;
 		set_page_dirty(page);
-		d->pages[n] = page;
+		mc->pages[n] = page;
 	}
 	return page_address(page) + offset_in_page(off);
 }
@@ -284,13 +339,14 @@ bool sb_read_code(u64 pc, u8 *out, size_t n)
 void sb_amd64_transfer(void)
 {
 	if (owner.cache)
-		sb_transfer(owner.cache->state);
+		sb_transfer(owner.cache->thread);
 }
 
 bool sb_user_enter(struct pt_regs *regs, unsigned int kind)
 {
-	struct sb_cache *d = owner.cache;
-	int consumed = sb_recover(d->state, &d->io, d->control, regs, kind);
+	struct sb_dynamic *d = owner.cache;
+	int consumed = sb_recover(d->thread, d->shared->shared, &d->shared->io,
+				  d->shared->control, regs, kind);
 
 	if (unlikely(consumed < 0)) {
 		local_irq_enable();
@@ -329,7 +385,7 @@ static void fetch_fault(struct pt_regs *regs, struct sb_outcome out)
 bool sb_user_return(struct pt_regs *regs)
 {
 	struct pt_regs next = *regs;
-	struct sb_cache *d;
+	struct sb_dynamic *d;
 	struct sb_outcome out;
 
 	local_irq_enable();
@@ -338,7 +394,8 @@ bool sb_user_return(struct pt_regs *regs)
 		return false;
 	}
 	d = owner.cache;
-	out = sb_dispatch(d->state, &d->io, d->control, &next);
+	out = sb_dispatch(d->thread, d->shared->shared, &d->shared->io,
+			  d->shared->control, &next);
 	switch (out.reason) {
 	case SB_READY:
 	case SB_RETRY:

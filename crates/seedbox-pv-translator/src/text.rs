@@ -93,6 +93,15 @@ impl Mapping {
     /// Whether this mapping's facts remain valid across its entire VMA
     /// while `mm->sb_generation` and `sb_text_generation` are unchanged.
     pub fn cacheable(self) -> bool {
+        if self.present == 0 || self.executable == 0 || self.readable == 0 || self.special != 0 {
+            return false;
+        }
+        // Mutable or non-boot mappings never qualify for fixed links (`stable`
+        // is unconditionally false across the whole VMA). Presence and R/W/X
+        // flags cannot change without bumping `mm->sb_generation`.
+        if self.writable != 0 || (self.boot_file == 0 && self.exec_file == 0 && self.vdso == 0) {
+            return true;
+        }
         let initial_text = self.exec_file != 0 && self.denied_writes != 0 && self.hsm == 0;
         let library = self.boot_file != 0
             && self.exec_file == 0
@@ -100,14 +109,7 @@ impl Mapping {
             && self.writable_alias == 0
             && self.private_copy == 0
             && self.hsm == 0;
-        self.present != 0
-            && self.executable != 0
-            && self.readable != 0
-            && self.writable == 0
-            && self.shared == 0
-            && self.special == 0
-            && self.revoked == 0
-            && (self.vdso != 0 || initial_text || library)
+        self.shared == 0 && self.revoked == 0 && (self.vdso != 0 || initial_text || library)
     }
 }
 
@@ -120,13 +122,13 @@ struct VmaEntry {
     mapping: Mapping,
 }
 
-/// Small per-task cache of stable executable VMAs. Valid in zeroed storage.
+/// Small per-address-space cache of executable VMAs. Valid in zeroed storage.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VmaCache {
     next: u32,
     _pad: u32,
-    entries: [VmaEntry; 4],
+    entries: [VmaEntry; 8],
 }
 
 impl VmaCache {
@@ -179,9 +181,38 @@ mod tests {
     fn vma_cache_only_retains_cacheable_mappings_and_respects_generations() {
         let mut cache = VmaCache::default();
         let m = stable_exec(7);
-        // Non-cacheable (writable) mappings are never stored.
-        cache.insert(0x1000, 0x5000, 3, Mapping { writable: 1, ..m });
+        // Execute-only, non-executable, and special mappings are never stored.
+        cache.insert(0x1000, 0x5000, 3, Mapping { readable: 0, ..m });
         assert!(cache.lookup(0x2000, 7, 3).is_none());
+        cache.insert(0x1000, 0x5000, 3, Mapping { special: 1, ..m });
+        assert!(cache.lookup(0x2000, 7, 3).is_none());
+        // A read-only boot library with an active writer is not cached.
+        cache.insert(
+            0x1000,
+            0x5000,
+            3,
+            Mapping {
+                exec_file: 0,
+                boot_file: 1,
+                writer: 1,
+                ..m
+            },
+        );
+        assert!(cache.lookup(0x2000, 7, 3).is_none());
+
+        // Writable JIT and non-boot RO+EXEC mappings are cached until generation changes.
+        let rwx = Mapping { writable: 1, ..m };
+        cache.insert(0x6000, 0x9000, 3, rwx);
+        assert!(cache.lookup(0x7000, 7, 3).is_some());
+        assert!(cache.lookup(0x7000, 8, 3).is_none());
+        let non_boot = Mapping {
+            exec_file: 0,
+            boot_file: 0,
+            ..m
+        };
+        cache.insert(0xa000, 0xd000, 3, non_boot);
+        assert!(cache.lookup(0xb000, 7, 3).is_some());
+        assert!(!cache.lookup(0xb000, 7, 3).unwrap().stable(0xb000, 4));
 
         cache.insert(0x1000, 0x5000, 3, m);
         assert!(cache.lookup(0x1000, 7, 3).is_some());
@@ -190,13 +221,13 @@ mod tests {
         assert!(cache.lookup(0x2000, 8, 3).is_none());
         assert!(cache.lookup(0x2000, 7, 4).is_none());
 
-        // Round-robin eviction over 4 slots replaces the oldest entry.
-        for i in 1..=4u64 {
+        // Round-robin eviction over 8 slots replaces the oldest entry.
+        for i in 1..=8u64 {
             let base = 0x1_0000 * i;
             cache.insert(base, base + 0x1000, 3, m);
         }
         assert!(cache.lookup(0x2000, 7, 3).is_none());
-        for i in 1..=4u64 {
+        for i in 1..=8u64 {
             assert!(cache.lookup(0x1_0000 * i + 4, 7, 3).is_some());
         }
     }

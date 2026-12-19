@@ -420,13 +420,18 @@ void sb_dynamic_prepare(void)
 			       arm64_ftr_reg_user_value(&arm64_ftr_reg_ctrel0), &mc->io);
 		/* A sibling thread may have installed mm->sb_cache while setup() slept. */
 		if (mm->sb_cache) {
+			struct sb_mm_cache *existing = mm->sb_cache;
+
+			existing->users++;
 			destroy(mc);
-			mc = mm->sb_cache;
+			mc = existing;
 		} else {
+			mc->users = 1;
 			mm->sb_cache = mc;
 		}
+	} else {
+		mc->users++;
 	}
-	mc->users++;
 	d->shared = mc;
 	sb_thread_init(d->thread, owner.config);
 	owner.dynamic = d;

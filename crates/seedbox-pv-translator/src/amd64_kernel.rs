@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Freestanding adapter for the x86-64 Linux PV kernel.
 //!
-//! SAFETY: amd64.c is the sole caller of these symbols. It provides a
-//! zero-initialized, aligned State, the stopped task's pt_regs and a pinned
-//! control page. These ranges and the Linux descriptor are disjoint. No user
-//! pointer is dereferenced in Rust. The descriptor owns all slot loans.
+//! SAFETY: amd64.c is the sole caller of these symbols. It provides zero-
+//! initialized, aligned ThreadState and Shared objects, the stopped task's
+//! pt_regs and a pinned control page. These ranges and the Linux descriptor
+//! are disjoint. No user pointer is dereferenced in Rust. The descriptor owns
+//! all slot loans.
 #![no_std]
 pub mod amd64;
 pub mod text;
 
 use amd64::emit::Slot;
-use amd64::runtime::{Entry, Frame, Guest, Outcome, Stamp, State, Stats};
+use amd64::runtime::{Entry, Frame, Guest, Outcome, Shared, Stamp, Stats, ThreadState};
 use amd64::Control;
 use text::{Invalidation, Mapping};
 
@@ -75,45 +76,50 @@ pub extern "C" fn sb_invalidate(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_state_size() -> usize {
-    core::mem::size_of::<State>()
+pub extern "C" fn sb_shared_size() -> usize {
+    core::mem::size_of::<Shared>()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_init(
-    state: &mut State,
-    ctl: &mut Control,
-    base: u64,
-    period: u32,
-    capacity: u16,
-    seed: u64,
-) {
-    state.init(ctl, base, period, capacity, seed)
+pub extern "C" fn sb_thread_size() -> usize {
+    core::mem::size_of::<ThreadState>()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_snapshot(state: &mut State, ctl: &Control) -> *const Stats {
-    state.stats(ctl)
+pub extern "C" fn sb_shared_init(shared: &mut Shared, base: u64, capacity: u16) {
+    shared.init(base, capacity);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_transfer(state: &mut State) {
-    state.transfer();
+pub extern "C" fn sb_thread_init(thread: &mut ThreadState, period: u32, seed: u64) {
+    thread.init(period, seed);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_snapshot(thread: &mut ThreadState, shared: &Shared) -> *const Stats {
+    thread.stats(shared)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_transfer(thread: &mut ThreadState) {
+    thread.transfer();
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_dispatch(
-    state: &mut State,
+    thread: &mut ThreadState,
+    shared: &mut Shared,
     io: &mut Linux,
     ctl: &mut Control,
     frame: &mut Frame,
 ) -> Outcome {
-    state.dispatch(io, ctl, frame)
+    thread.dispatch(shared, io, ctl, frame)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_recover(
-    state: &mut State,
+    thread: &mut ThreadState,
+    shared: &Shared,
     io: &Linux,
     ctl: &Control,
     frame: &mut Frame,
@@ -125,5 +131,5 @@ pub extern "C" fn sb_recover(
         2 => Entry::Syscall,
         _ => return -1,
     };
-    state.recover(io, ctl, frame, entry).map_or(-1, i32::from)
+    thread.recover(shared, io, ctl, frame, entry).map_or(-1, i32::from)
 }
