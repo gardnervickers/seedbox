@@ -587,7 +587,9 @@ fn c_headers_match_rust_abi_constants() {
     };
 
     let dyn_h = parse("../seedbox-machine/guest/kernel/boundary/dynamic.h");
-    for (name, expected) in [
+    let dyn_expected = [
+        ("SB_ARM_DYNAMIC", 0x5342_0100),
+        ("SB_STATS", 0x5342_0101),
         ("SB_INDEX", u64::from(cache::INDEX)),
         ("SB_TARGETS", u64::from(cache::TARGETS)),
         ("SB_BUCKETS", 65536),
@@ -595,10 +597,12 @@ fn c_headers_match_rust_abi_constants() {
             "SB_FAST_SLOTS",
             u64::from((cache::ARENA - cache::TARGETS) / 16),
         ),
+        ("SB_CHAIN", 12),
         ("SB_CODE", u64::from(CODE)),
         ("SB_WORDS", WORDS as u64),
         ("SB_PAID", PAID),
         ("SB_RESUME", RESUME),
+        ("SB_LOOKUP", 0x60),
         ("SB_PAY_GATE", PAY_GATE),
         ("SB_FAST", ENTER),
         ("SB_RETRY", RETRY),
@@ -619,13 +623,37 @@ fn c_headers_match_rust_abi_constants() {
             "SB_RESUMES",
             core::mem::offset_of!(arena::Control, resumes) as u64,
         ),
+        ("SB_NEXT", 16),
+        (
+            "SB_SOURCE",
+            20 + core::mem::offset_of!(Layout, source) as u64,
+        ),
+        ("SB_COUNT", 20 + core::mem::offset_of!(Layout, count) as u64),
+        (
+            "SB_ALLOWANCE",
+            20 + core::mem::offset_of!(Layout, allowance) as u64,
+        ),
+        ("SB_FLAGS", 20 + core::mem::offset_of!(Layout, flags) as u64),
+        (
+            "SB_GUARD_ENTRY",
+            20 + core::mem::offset_of!(Layout, entry) as u64,
+        ),
         (
             "SB_STATS_BYTES",
             core::mem::size_of::<cache::Stats>() as u64,
         ),
-    ] {
+        ("SB_PAY", 0x520),
+        ("SB_MISS", 0x521),
+        ("SB_PUBLISH", 0x522),
+    ];
+    for (name, expected) in dyn_expected {
         assert_eq!(dyn_h.get(name).copied(), Some(expected), "dynamic.h {name}");
     }
+    assert_eq!(
+        dyn_h.len(),
+        dyn_expected.len(),
+        "uncovered numeric #define in dynamic.h"
+    );
 
     let amd64_h = parse("../seedbox-machine/guest/kernel/boundary/amd64.h");
     assert_eq!(
