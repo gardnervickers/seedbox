@@ -47,9 +47,9 @@ edit(process, "\tptrace_hw_copy_thread(p);",
 edit(process, "\tfpsimd_release_task(tsk);",
      "\tsb_dynamic_drop(tsk);\n\tfpsimd_release_task(tsk);")
 edit("kernel/exit.c", "\texit_mm_release(current, mm);",
-     "\tsb_dynamic_release();\n\texit_mm_release(current, mm);")
+     "\tsb_dynamic_release(mm);\n\texit_mm_release(current, mm);")
 edit("fs/exec.c", "\texec_mm_release(tsk, old_mm);",
-     "\tsb_dynamic_release();\n\texec_mm_release(tsk, old_mm);")
+     "\tsb_dynamic_release(old_mm);\n\texec_mm_release(tsk, old_mm);")
 text_hooks(edit)
 edit("arch/arm64/kernel/vdso.c", "static int __init vdso_init(void)",
      """bool sb_vdso_text(const struct vm_area_struct *vma)
@@ -72,8 +72,10 @@ edit(signal, "\t\thandle_signal(&ksig, regs);",
 entry = "arch/arm64/kernel/entry-common.c"
 frame = "current->thread.boundary.dynamic, &current->thread.boundary.probe, &regs->user_regs"
 # Only EL0 instruction and data aborts have a relevant fault address.
+# Recover to LOGICAL mode before do_mem_abort so a sleeping page fault
+# never leaves shared control-page state live across a context switch.
 edit(entry, "\tdo_mem_abort(far, esr, regs);\n\texit_to_user_mode(regs);",
-     "\tdo_mem_abort(far, esr, regs);\n\tsb_dynamic_fault(far);\n"
+     "\tsb_dynamic_abort(regs, far);\n\tdo_mem_abort(far, esr, regs);\n"
      "\texit_to_user_mode(regs);", count=2)
 edit(entry, "\tdo_el0_svc(regs);", f"\tif (unlikely(!sb_boundary_syscall({frame})))\n"
      "\t\tsb_bad_syscall(regs->pc);\n\tdo_el0_svc(regs);")

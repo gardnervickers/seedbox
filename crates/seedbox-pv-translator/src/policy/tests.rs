@@ -463,12 +463,17 @@ fn private_return_advances_exactly_one_uninterrupted_reservation_epoch() {
                         private_return,
                         ..Task::default()
                     };
-                    let first = task.resume(PC, saved, current, switches, 0, false);
+                    let mut has_fixed = 0;
+                    let first = task.resume(PC, saved, current, switches, 0, false, &mut has_fixed);
                     let keep =
                         saved != 0 && saved == current && private_return == 1 && switches == 9;
                     assert_eq!(first.epoch, if keep { saved.wrapping_add(1) } else { 0 });
                     assert_eq!(task.switches, switches);
-                    assert_eq!(task.resume(PC, 5, 5, switches, 0, false).epoch, 0);
+                    assert_eq!(
+                        task.resume(PC, 5, 5, switches, 0, false, &mut has_fixed)
+                            .epoch,
+                        0
+                    );
                 }
             }
         }
@@ -481,19 +486,27 @@ fn switches_mapping_changes_and_revocation_cancel_pending_work_once() {
         let bit = |i| ((bits >> i) & 1i32) != 0;
         let (switched, stale, changed) = (bit(0), bit(1), bit(2));
         let (fixed, cached, paid, compile) = (bit(3), bit(4), bit(5), bit(6));
+        let mut has_fixed = u8::from(cached);
         let mut task = Task {
             compile: compile.into(),
             ready: if compile { 0 } else { 0x60_100 },
             fixed: fixed.into(),
-            has_fixed: cached.into(),
             remaining: if paid { 23 } else { 0 },
             ..Task::default()
         };
-        let r = task.resume(PC, 0, 0, switched.into(), stale.into(), changed);
+        let r = task.resume(
+            PC,
+            0,
+            0,
+            switched.into(),
+            stale.into(),
+            changed,
+            &mut has_fixed,
+        );
         let fallback = 0x6000 + if paid { RESUME } else { ENTER } as u32;
         let cancelled = switched || stale || changed && (fixed || cached);
         assert_eq!(r.reset != 0, changed && cached);
-        assert_eq!(task.has_fixed != 0, cached && !changed);
+        assert_eq!(has_fixed != 0, cached && !changed);
         assert_eq!(task.fixed != 0, fixed && !changed);
         assert_eq!(
             r.offset,
@@ -505,7 +518,15 @@ fn switches_mapping_changes_and_revocation_cancel_pending_work_once() {
                 0x60_100 + CODE
             }
         );
-        let again = task.resume(PC, 0, 0, switched.into(), stale.into(), changed);
+        let again = task.resume(
+            PC,
+            0,
+            0,
+            switched.into(),
+            stale.into(),
+            changed,
+            &mut has_fixed,
+        );
         assert_eq!((again.offset, again.reset), (fallback, 0));
     }
 }
@@ -517,7 +538,8 @@ fn syscall_restart_and_explicit_same_pc_transfers_have_distinct_credit() {
             restart: PC,
             ..Task::default()
         };
-        let r = task.resume(pc, 0, 0, 0, 0, false);
+        let mut has_fixed = 0;
+        let r = task.resume(pc, 0, 0, 0, 0, false, &mut has_fixed);
         assert_eq!(task.remaining, u32::from(pc == PC));
         assert_eq!(
             r.offset,
@@ -530,7 +552,7 @@ fn syscall_restart_and_explicit_same_pc_transfers_have_distinct_credit() {
         task.fixed = 1;
         task.transfer();
         assert_eq!((task.private_return, task.fixed), (0, 0));
-        let transferred = task.resume(PC, 5, 5, 0, 0, false);
+        let transferred = task.resume(PC, 5, 5, 0, 0, false, &mut has_fixed);
         assert_eq!(
             (transferred.offset, transferred.epoch),
             (0x6000 + ENTER as u32, 0)

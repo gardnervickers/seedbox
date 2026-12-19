@@ -30,11 +30,12 @@ def text_hooks(edit):
 
     edit("include/linux/mm_types.h", "\t\tstruct rw_semaphore mmap_lock;",
          "\t\tunsigned long sb_generation;\n\t\tatomic64_t sb_text_generation;\n"
-         "\t\tbool sb_text_changed;\n"
+         "\t\tbool sb_text_changed;\n\t\tstruct sb_mm_cache *sb_cache;\n"
          "\t\tstruct rw_semaphore mmap_lock;")
     lock = "include/linux/mmap_lock.h"
     edit(lock, "\tmm_lock_seqcount_init(mm);",
          "\tmm->sb_generation = 1;\n\tatomic64_set(&mm->sb_text_generation, 0);\n"
+         "\tmm->sb_cache = NULL;\n"
          "\tmm_lock_seqcount_init(mm);")
     # Notify Rust before a VMA changes, even if a later VMA fails. Detach
     # covers munmap, MAP_FIXED and mremap. Forced writes keep the mapping.

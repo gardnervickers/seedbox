@@ -3,6 +3,7 @@
  * A task enters Linux with exactly one live set of rows. It cannot replace
  * them until its own dispatcher has left the entire arena. */
 #include <linux/file.h>
+#include <linux/irqflags.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/sched/signal.h>
@@ -16,9 +17,11 @@
 #include <asm/ptrace.h>
 #include "sb_text.h"
 
-/* The task state is opaque, zero-initialized and owned exclusively by
- * this thread. Only the final masked return borrows the pinned control page. */
-struct sb_runtime;
+/* Process-wide (mm_struct) cache state and per-thread execution state are
+ * opaque, zero-initialized Rust structs. Only the final masked return borrows
+ * the pinned control page on the sole guest CPU. */
+struct sb_shared;
+struct sb_thread;
 
 struct sb_region {
 	u32 offset, length, protection, image;
@@ -48,7 +51,7 @@ struct sb_location {
 };
 
 struct sb_guest {
-	struct sb_dynamic *context;
+	struct sb_mm_cache *context;
 	u32 length, slots;
 	void *control;
 };
@@ -84,28 +87,42 @@ static_assert(offsetof(struct sb_outcome, reason) == 12);
 
 extern struct sb_config sb_configure(u64, u64, u64);
 extern struct sb_region sb_region(struct sb_config, u32);
-extern size_t sb_runtime_size(void);
-extern void sb_init(struct sb_runtime *, u64, struct sb_config, u64, struct sb_guest *);
-extern const struct sb_stats *sb_snapshot(struct sb_runtime *, const struct sb_guest *, u32);
-extern void sb_fault(struct sb_runtime *, u64);
-extern void sb_transfer(struct sb_runtime *, struct sb_guest *);
-extern struct sb_outcome sb_break(struct sb_runtime *, struct sb_guest *, struct user_pt_regs *, u32);
+extern size_t sb_shared_size(void);
+extern size_t sb_thread_size(void);
+extern void sb_shared_init(struct sb_shared *, u64, struct sb_config, u64, struct sb_guest *);
+extern void sb_thread_init(struct sb_thread *, struct sb_config);
+extern const struct sb_stats *sb_snapshot(const struct sb_thread *, struct sb_shared *,
+					  const struct sb_guest *, u32);
+extern void sb_fault(struct sb_thread *, const struct sb_shared *, u64);
+extern void sb_transfer(struct sb_thread *, struct sb_guest *);
+extern struct sb_outcome sb_break(struct sb_thread *, struct sb_shared *,
+				  struct sb_guest *, struct user_pt_regs *, u32);
 
-struct sb_dynamic {
-	struct sb_runtime *state;
+struct sb_mm_cache {
+	struct sb_shared *shared;
 	struct sb_guest io;
 	unsigned long base;
+	struct mm_struct *mm;
 	struct file *store;
+	struct file *runtime;
 	struct page *control_page;
+	unsigned int users;
 	unsigned int pinned;
 	int page_error;
 	struct page *pages[];
 };
 
-/* Rust's Dynamic contains only the initialized prefix. */
-static_assert(offsetof(struct sb_dynamic, state) == 0);
-static_assert(offsetof(struct sb_dynamic, io) == 8);
-static_assert(offsetof(struct sb_dynamic, base) == 32);
+struct sb_dynamic {
+	struct sb_thread *thread;
+	struct sb_mm_cache *shared;
+};
+
+/* Rust's MmCache and Dynamic contain only the initialized prefixes. */
+static_assert(offsetof(struct sb_mm_cache, shared) == 0);
+static_assert(offsetof(struct sb_mm_cache, io) == 8);
+static_assert(offsetof(struct sb_mm_cache, base) == 32);
+static_assert(offsetof(struct sb_dynamic, thread) == 0);
+static_assert(offsetof(struct sb_dynamic, shared) == 8);
 
 #define owner (current->thread.boundary)
 extern u64 *seedbox_exclusive_epoch;
@@ -157,44 +174,56 @@ void sb_dynamic_drop(struct task_struct *tsk)
 		fput(tsk->thread.boundary.runtime);
 }
 
-static void destroy(struct sb_dynamic *d)
+static void destroy(struct sb_mm_cache *mc)
 {
 	unsigned int i;
 
-	if (d->base) {
-		struct mm_struct *mm = current->mm;
+	if (mc->base) {
+		struct mm_struct *mm = mc->mm;
 		struct vm_area_struct *vma;
-		VMA_ITERATOR(vmi, mm, d->base);
+		VMA_ITERATOR(vmi, mm, mc->base);
 
 		mmap_write_lock(mm);
-		for_each_vma_range(vmi, vma, d->base + d->io.length)
-			if (vma->vm_file == d->store || vma->vm_file == owner.runtime)
+		for_each_vma_range(vmi, vma, mc->base + mc->io.length)
+			if (vma->vm_file == mc->store || vma->vm_file == mc->runtime)
 				vm_flags_clear(vma, VM_SEALED);
-		do_munmap(mm, d->base, d->io.length, NULL);
+		do_munmap(mm, mc->base, mc->io.length, NULL);
 		mmap_write_unlock(mm);
 	}
-	if (d->control_page)
-		put_page(d->control_page);
-	for (i = 0; i < d->io.slots; i++)
-		if (d->pages[i])
-			put_page(d->pages[i]);
-	if (d->store)
-		fput(d->store);
-	kvfree(d);
+	if (mc->control_page)
+		put_page(mc->control_page);
+	for (i = 0; i < mc->io.slots; i++)
+		if (mc->pages[i])
+			put_page(mc->pages[i]);
+	if (mc->store)
+		fput(mc->store);
+	if (mc->runtime)
+		fput(mc->runtime);
+	kvfree(mc);
 }
 
-void sb_dynamic_release(void)
+void sb_dynamic_release(struct mm_struct *mm)
 {
 	struct sb_dynamic *d = owner.dynamic;
 
 	owner.dynamic = NULL;
-	if (d)
-		destroy(d);
+	if (!d)
+		return;
+	if (d->shared) {
+		struct sb_mm_cache *mc = d->shared;
+
+		if (--mc->users == 0) {
+			if (mm && mm->sb_cache == mc)
+				mm->sb_cache = NULL;
+			destroy(mc);
+		}
+	}
+	kvfree(d);
 }
 
-static int setup(struct sb_dynamic *d)
+static int setup(struct sb_mm_cache *mc)
 {
-	struct mm_struct *mm = current->mm;
+	struct mm_struct *mm = mc->mm;
 	struct file *file;
 	struct page *page;
 	struct vm_area_struct *vma;
@@ -202,28 +231,29 @@ static int setup(struct sb_dynamic *d)
 	unsigned int i;
 	int err = 0;
 
-	file = shmem_file_setup("pv-cache", d->io.length, VM_NORESERVE);
+	mc->runtime = get_file(owner.runtime);
+	file = shmem_file_setup("pv-cache", mc->io.length, VM_NORESERVE);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
-	d->store = file;
+	mc->store = file;
 	page = shmem_read_mapping_page(file->f_mapping, 0);
 	if (IS_ERR(page))
 		return PTR_ERR(page);
-	d->control_page = page;
-	d->io.control = page_address(page);
+	mc->control_page = page;
+	mc->io.control = page_address(page);
 	set_page_dirty(page);
 
 	/* Reserve before placing the pieces. Guard and unused runtime tail
 	 * stay inaccessible. There is never a writable executable mapping. */
 	if (mmap_write_lock_killable(mm))
 		return -EINTR;
-	base = do_mmap(file, 0, d->io.length, PROT_NONE, MAP_SHARED, 0, 0,
+	base = do_mmap(file, 0, mc->io.length, PROT_NONE, MAP_SHARED, 0, 0,
 		       &populate, NULL);
 	if (IS_ERR_VALUE(base)) {
 		err = (long)base;
 		goto unlock;
 	}
-	d->base = base;
+	mc->base = base;
 	for (i = 0; ; i++) {
 		struct sb_region r = sb_region(owner.config, i);
 		unsigned long addr;
@@ -232,7 +262,7 @@ static int setup(struct sb_dynamic *d)
 			break;
 		if (r.image)
 			image_off = r.offset;
-		addr = do_mmap(r.image ? owner.runtime : file, base + r.offset,
+		addr = do_mmap(r.image ? mc->runtime : file, base + r.offset,
 			       r.length, r.protection, MAP_FIXED | MAP_SHARED, 0,
 			       r.image ? 0 : (r.offset >> PAGE_SHIFT),
 			       &populate, NULL);
@@ -245,9 +275,9 @@ static int setup(struct sb_dynamic *d)
 		VMA_ITERATOR(vmi, mm, base);
 		unsigned long pos = base;
 
-		for_each_vma_range(vmi, vma, base + d->io.length) {
+		for_each_vma_range(vmi, vma, base + mc->io.length) {
 			if (vma->vm_start != pos ||
-			    (vma->vm_file != file && vma->vm_file != owner.runtime)) {
+			    (vma->vm_file != file && vma->vm_file != mc->runtime)) {
 				err = -EINVAL;
 				break;
 			}
@@ -258,7 +288,7 @@ static int setup(struct sb_dynamic *d)
 			vm_flags_set(vma, VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_SEALED);
 			pos = vma->vm_end;
 		}
-		if (!err && pos != base + d->io.length)
+		if (!err && pos != base + mc->io.length)
 			err = -EINVAL;
 	}
 unlock:
@@ -283,41 +313,41 @@ static __noreturn void failed(unsigned long pc, const char *reason, unsigned int
  * page on recovery, which can run with IRQs masked. */
 const void *sb_linux_pinned(const struct sb_guest *io, struct sb_location at)
 {
-	const struct sb_dynamic *d = io->context;
-	struct page *page = at.slot < io->slots ? d->pages[at.slot] : NULL;
+	const struct sb_mm_cache *mc = io->context;
+	struct page *page = at.slot < io->slots ? mc->pages[at.slot] : NULL;
 
 	return page ? page_address(page) : NULL;
 }
 
 void *sb_linux_page(struct sb_guest *io, struct sb_location at, bool allocate)
 {
-	struct sb_dynamic *d = io->context;
+	struct sb_mm_cache *mc = io->context;
 	struct page *page;
 
 	if (at.slot >= io->slots)
 		return NULL;
-	page = d->pages[at.slot];
+	page = mc->pages[at.slot];
 	if (!page && allocate) {
-		page = shmem_read_mapping_page(d->store->f_mapping, at.file_page);
+		page = shmem_read_mapping_page(mc->store->f_mapping, at.file_page);
 		if (IS_ERR(page)) {
-			d->page_error = -PTR_ERR(page);
+			mc->page_error = -PTR_ERR(page);
 			return NULL;
 		}
 		set_page_dirty(page);
-		d->pages[at.slot] = page;
-		d->pinned++;
+		mc->pages[at.slot] = page;
+		mc->pinned++;
 	}
 	return page ? page_address(page) : NULL;
 }
 
 void sb_linux_clear_index(struct sb_guest *io, u32 count)
 {
-	struct sb_dynamic *d = io->context;
+	struct sb_mm_cache *mc = io->context;
 	unsigned int i;
 
 	for (i = 0; i < min(count, io->slots); i++)
-		if (d->pages[i])
-			clear_highpage(d->pages[i]);
+		if (mc->pages[i])
+			clear_highpage(mc->pages[i]);
 }
 
 void sb_linux_sync(const u8 *start, size_t len)
@@ -347,9 +377,12 @@ struct sb_observation sb_linux_observe(void)
 }
 
 /* Called before return work, with IRQs enabled, on the first successful
- * exec and the first return in a child. An uncommitted exec keeps its cache. */
+ * exec and the first return in a child. Sibling threads sharing an mm_struct
+ * reuse the process-wide translation cache without remapping or recompiling. */
 void sb_dynamic_prepare(void)
 {
+	struct mm_struct *mm = current->mm;
+	struct sb_mm_cache *mc;
 	struct sb_dynamic *d;
 	unsigned int n = owner.config.pages;
 	int err;
@@ -358,21 +391,44 @@ void sb_dynamic_prepare(void)
 	 * dying child, including a kill while waiting for mmap_lock. */
 	if (fatal_signal_pending(current))
 		return;
-	d = kvzalloc(size_add(struct_size(d, pages, n), sb_runtime_size()), GFP_KERNEL_ACCOUNT);
+	d = kvzalloc(sizeof(*d) + sb_thread_size(), GFP_KERNEL_ACCOUNT);
 	if (!d)
 		failed(0, "task allocation", ENOMEM);
-	d->io = (struct sb_guest) { d, owner.config.length, n };
-	err = setup(d);
-	if (err) {
-		destroy(d);
-		if (err == -EINTR && fatal_signal_pending(current))
-			return;
-		failed(0, "task mapping", -err);
+	d->thread = (void *)(d + 1);
+
+	mc = mm->sb_cache;
+	if (!mc) {
+		mc = kvzalloc(size_add(struct_size(mc, pages, n), sb_shared_size()),
+			      GFP_KERNEL_ACCOUNT);
+		if (!mc) {
+			kvfree(d);
+			failed(0, "cache allocation", ENOMEM);
+		}
+		mc->mm = mm;
+		mc->io = (struct sb_guest) { mc, owner.config.length, n };
+		err = setup(mc);
+		if (err) {
+			destroy(mc);
+			kvfree(d);
+			if (err == -EINTR && fatal_signal_pending(current))
+				return;
+			failed(0, "task mapping", -err);
+		}
+		/* The opaque shared state follows the naturally aligned page pointer array. */
+		mc->shared = (void *)(mc->pages + n);
+		sb_shared_init(mc->shared, mc->base, owner.config,
+			       arm64_ftr_reg_user_value(&arm64_ftr_reg_ctrel0), &mc->io);
+		/* A sibling thread may have installed mm->sb_cache while setup() slept. */
+		if (mm->sb_cache) {
+			destroy(mc);
+			mc = mm->sb_cache;
+		} else {
+			mm->sb_cache = mc;
+		}
 	}
-	/* The opaque state follows the naturally aligned page pointer array. */
-	d->state = (void *)(d->pages + n);
-	sb_init(d->state, d->base, owner.config,
-		arm64_ftr_reg_user_value(&arm64_ftr_reg_ctrel0), &d->io);
+	mc->users++;
+	d->shared = mc;
+	sb_thread_init(d->thread, owner.config);
 	owner.dynamic = d;
 }
 
@@ -383,7 +439,7 @@ long sb_dynamic_stats(unsigned long out, unsigned long size)
 
 	if (!d || size != sizeof(*stats))
 		return -EINVAL;
-	stats = sb_snapshot(d->state, &d->io, d->pinned);
+	stats = sb_snapshot(d->thread, d->shared->shared, &d->shared->io, d->shared->pinned);
 	return copy_to_user((void __user *)out, stats, size) ? -EFAULT : 0;
 }
 
@@ -392,13 +448,20 @@ void sb_dynamic_transfer(void)
 	struct sb_dynamic *d = owner.dynamic;
 
 	if (d)
-		sb_transfer(d->state, &d->io);
+		sb_transfer(d->thread, &d->shared->io);
 }
 
-void sb_dynamic_fault(unsigned long address)
+void sb_dynamic_abort(struct pt_regs *regs, unsigned long address)
 {
-	if (owner.dynamic)
-		sb_fault(owner.dynamic->state, address);
+	struct sb_dynamic *d = owner.dynamic;
+	unsigned long flags;
+
+	if (!d)
+		return;
+	local_irq_save(flags);
+	sb_fault(d->thread, d->shared->shared, address);
+	sb_boundary_recover(d, &owner.probe, &regs->user_regs);
+	local_irq_restore(flags);
 }
 
 void sb_bad_syscall(unsigned long pc)
@@ -411,11 +474,13 @@ void sb_bad_syscall(unsigned long pc)
 bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 {
 	struct sb_dynamic *d = owner.dynamic;
-	struct sb_outcome r = sb_break(d->state, &d->io, &regs->user_regs, esr_brk_comment(esr));
+	struct sb_mm_cache *mc = d->shared;
+	struct sb_outcome r = sb_break(d->thread, mc->shared, &mc->io,
+				       &regs->user_regs, esr_brk_comment(esr));
 	void __user *addr = (void __user *)r.pc;
 
-	if (d->page_error)
-		failed(regs->pc, "cache page", d->page_error);
+	if (mc->page_error)
+		failed(regs->pc, "cache page", mc->page_error);
 	switch (r.reason) {
 	case SB_APPLICATION:
 		return false;

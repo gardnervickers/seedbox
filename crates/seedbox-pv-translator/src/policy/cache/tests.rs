@@ -7,7 +7,9 @@ use crate::{
     policy::{
         arena::Control,
         mapping::configure,
-        runtime::{Frame, Guest, Outcome, Reason, Return, Runtime, Stopped, Trap},
+        runtime::{
+            Frame, Guest, Outcome, Reason, Return, Runtime, Shared, Stopped, ThreadState, Trap,
+        },
         COMPILER, ENTER, RESUME, SYSCALL,
     },
 };
@@ -37,6 +39,7 @@ struct Host {
     mapping: Mapping,
     now: Return,
     unavailable: bool,
+    switch_on_alloc: bool,
     source: Vec<u32>,
     reads: Vec<(u64, u32)>,
     scratch: Option<Block>,
@@ -107,6 +110,11 @@ impl Pages for Host {
         if self.unavailable && !self.pages.contains_key(&at.slot) {
             return None;
         }
+        let fresh = !self.pages.contains_key(&at.slot);
+        if fresh && self.switch_on_alloc {
+            self.now.switches += 1;
+            self.switch_on_alloc = false;
+        }
         Some(
             self.pages
                 .entry(at.slot)
@@ -175,11 +183,19 @@ fn frame(pc: u64) -> Frame {
 
 fn fetch(rt: &mut Runtime, h: &mut Host, pc: u64, words: &[u32], m: Mapping) -> (Block, Fetch) {
     let mut b = Block::from_words(pc, words).unwrap();
-    rt.task.remaining = WORDS as u32;
-    assert_eq!(rt.cache.fetch(&mut rt.task, &mut b, pc, m), Fetch::Read);
-    let result = rt
-        .cache
-        .fetched(h, &mut rt.task, &b, b.count as i32 * 4, m.generation, 0);
+    rt.thread.task.remaining = WORDS as u32;
+    assert_eq!(
+        rt.shared.cache.fetch(&mut rt.thread.task, &mut b, pc, m),
+        Fetch::Read
+    );
+    let result = rt.shared.cache.fetched(
+        h,
+        &mut rt.thread.task,
+        &b,
+        b.count as i32 * 4,
+        m.generation,
+        0,
+    );
     (b, result)
 }
 
@@ -211,7 +227,7 @@ fn compile_with_credit(
         (regs.regs[0], regs.regs[2], regs.sp),
         (BASE + 1024, IMAGE, IMAGE)
     );
-    let dest = rt.cache.destination();
+    let dest = rt.shared.cache.destination();
     assert_eq!(regs.regs[1], BASE + u64::from(dest + CODE));
     translate(&mut b, regs.regs[1], regs.regs[2]).unwrap();
     regs = frame(IMAGE + 0x150);
@@ -222,7 +238,7 @@ fn compile_with_credit(
     h.now.generation = m.generation;
     assert_eq!(rt.breakpoint(h, &mut regs, 0x522), Outcome::default());
     assert_eq!(regs, before);
-    assert_eq!(rt.task.ready, dest);
+    assert_eq!(rt.thread.task.ready, dest);
     let a = h.resume(rt, &mut regs, event);
     assert_eq!(a.pc, before.pc);
     assert_eq!(a.regs[16..19], before.regs[16..19]);
@@ -284,7 +300,7 @@ fn check_links(far: bool) {
     );
     if far {
         // Exercise both ends of the actual default range without filling it.
-        rt.cache.cursor = h.length - PAGE_BYTES;
+        rt.shared.cache.cursor = h.length - PAGE_BYTES;
     }
     let (second, back) = compile(&mut rt, &mut h, target, &[0x17ff_fff0], text(1));
     assert_eq!(
@@ -303,9 +319,9 @@ fn check_links(far: bool) {
         let op = decode(at.into(), &word.to_le_bytes()).unwrap().op;
         assert_eq!(op, Op::Relative(Relative::Jump, u64::from(to + CODE + 16)));
     }
-    assert_eq!(rt.cache.stats.compilations, 2);
+    assert_eq!(rt.shared.cache.stats.compilations, 2);
     assert_eq!(
-        rt.cache.stats.row_bytes,
+        rt.shared.cache.stats.row_bytes,
         u64::from((b.emitted + back.emitted) * 2)
     );
 }
@@ -324,13 +340,16 @@ fn restoring_a_jit_version_refreshes_its_proof_and_promotes_the_old_slot() {
     m.generation = 3;
     let (_, result) = fetch(&mut rt, &mut h, PC, &[0x5280_0020, RET], m);
     assert_eq!(result, Fetch::Hit);
-    assert_eq!(rt.task.ready, old);
+    assert_eq!(rt.thread.task.ready, old);
     assert_eq!(read32(&mut h, bucket(PC)), Some(old));
     assert_eq!(read32(&mut h, old + NEXT), Some(new));
     assert_eq!(read32(&mut h, new + NEXT), Some(0));
     assert_eq!(read32(&mut h, old + 8), Some(3));
     assert_eq!(
-        (rt.cache.stats.compilations, rt.cache.stats.refreshes),
+        (
+            rt.shared.cache.stats.compilations,
+            rt.shared.cache.stats.refreshes
+        ),
         (2, 1)
     );
 }
@@ -381,11 +400,11 @@ fn miss_payment_signal_and_syscall_paths_only_change_their_own_frame() {
     assert!(rt.interrupted(&mut regs));
     rt.recover(&h, &mut regs, &c);
     assert_eq!(regs.pc, PC);
-    rt.task.transfer();
+    rt.thread.task.transfer();
     original = regs;
     h.resume(&mut rt, &mut regs, e);
     assert_eq!((regs.pc, regs.regs[17]), (IMAGE + ENTER, original.pc));
-    assert_eq!(rt.cache.stats.charges, 1);
+    assert_eq!(rt.shared.cache.stats.charges, 1);
 }
 
 // Model the dispatcher's exact live register set at its two BRK sites.
@@ -415,7 +434,7 @@ fn source_cursor_never_becomes_the_application_pc_or_x17() {
             rt.interrupt(&mut h, &mut regs);
         }
         assert_eq!(regs, frame(pc), "interrupted at {ip:#x}");
-        assert_eq!(rt.task.remaining, 64);
+        assert_eq!(rt.thread.task.remaining, 64);
         assert!(h.charges.is_empty());
     }
 }
@@ -459,13 +478,13 @@ fn payment_miss_and_compiler_round_trip_charge_the_application_once() {
     regs.regs[0] = 0;
     assert_eq!(rt.breakpoint(&mut h, &mut regs, 0x522), Outcome::default());
     assert_eq!(regs, original);
-    let dest = rt.task.ready;
+    let dest = rt.thread.task.ready;
     assert_ne!(dest, 0);
     h.resume(&mut rt, &mut regs, entry(1));
     assert_eq!(regs.pc, BASE + u64::from(dest + CODE));
     assert_eq!(regs.regs[18], u64::from(PERIOD));
     assert_eq!(h.charges, [original]);
-    assert_eq!(rt.cache.stats.charges, 1);
+    assert_eq!(rt.shared.cache.stats.charges, 1);
 }
 
 #[test]
@@ -483,7 +502,7 @@ fn miss_faults_and_interrupted_reads_never_stage_code_or_recharge() {
         let (mut rt, mut h) = system(32);
         h.mapping = mapping;
         let mut regs = frame(pc);
-        rt.task.remaining = 7;
+        rt.thread.task.remaining = 7;
         h.resume(&mut rt, &mut regs, entry(1));
         h.now = Return {
             generation,
@@ -497,7 +516,7 @@ fn miss_faults_and_interrupted_reads_never_stage_code_or_recharge() {
         assert_eq!(regs, frame(pc));
         assert_eq!(h.reads.len(), reads);
         assert!(h.scratch.is_none() && h.pages.is_empty() && h.charges.is_empty());
-        assert_eq!((rt.task.compile, rt.task.ready), (0, 0));
+        assert_eq!((rt.thread.task.compile, rt.thread.task.ready), (0, 0));
         let c = h.resume(
             &mut rt,
             &mut regs,
@@ -529,7 +548,7 @@ fn private_faults_preserve_reservations_and_paid_work_only_across_uninterrupted_
     ] {
         let (mut rt, mut h) = system(1);
         let mut regs = frame(PC);
-        rt.task.remaining = 7;
+        rt.thread.task.remaining = 7;
         h.resume(&mut rt, &mut regs, entry(1));
         regs.regs[18] = 3;
         h.control.epoch = 9;
@@ -771,7 +790,13 @@ fn masked_return_matches_separate_interrupt_and_resume() {
                     rt.interrupt(&mut h, &mut regs);
                     h.resume(&mut rt, &mut regs, info)
                 };
-                (regs, c, rt.task, rt.cache.stats.resets, h.charges)
+                (
+                    regs,
+                    c,
+                    rt.thread.task,
+                    rt.shared.cache.stats.resets,
+                    h.charges,
+                )
             };
             assert_eq!(run(true), run(false));
         }
@@ -809,9 +834,9 @@ fn syscall_return_rechecks_text_and_cannot_carry_a_reservation() {
                 );
                 assert_eq!(regs.pc, IMAGE + if restart { RESUME } else { ENTER });
                 assert_eq!(regs.regs[18], 3);
-                assert_eq!(rt.task.switches, switches);
-                assert_eq!(rt.task.restart, 0);
-                assert_eq!(rt.cache.stats.resets, u64::from(revoked));
+                assert_eq!(rt.thread.task.switches, switches);
+                assert_eq!(rt.thread.task.restart, 0);
+                assert_eq!(rt.shared.cache.stats.resets, u64::from(revoked));
             }
         }
     }
@@ -851,7 +876,7 @@ fn mapping_changes_and_forced_writes_revoke_only_the_affected_proofs() {
 fn fetch_checks_execution_before_reading_and_never_crosses_a_page() {
     let (mut rt, mut h) = system(32);
     let mut b = Block::from_words(PC, &[RET]).unwrap();
-    rt.task.remaining = 64;
+    rt.thread.task.remaining = 64;
     let m = text(6);
     for (pc, m, expected) in [
         (PC + 2, m, Fetch::Unaligned),
@@ -860,10 +885,16 @@ fn fetch_checks_execution_before_reading_and_never_crosses_a_page() {
         (PC, Mapping { special: 1, ..m }, Fetch::Denied),
         (BASE + u64::from(ARENA), m, Fetch::Denied),
     ] {
-        assert_eq!(rt.cache.fetch(&mut rt.task, &mut b, pc, m), expected);
+        assert_eq!(
+            rt.shared.cache.fetch(&mut rt.thread.task, &mut b, pc, m),
+            expected
+        );
     }
     let pc = PC + 4092;
-    assert_eq!(rt.cache.fetch(&mut rt.task, &mut b, pc, m), Fetch::Read);
+    assert_eq!(
+        rt.shared.cache.fetch(&mut rt.thread.task, &mut b, pc, m),
+        Fetch::Read
+    );
     assert_eq!((b.count, b.allowance, b.generation, b.fixed), (1, 64, 6, 1));
     for (n, gen, sw, expected) in [
         (3, 6, 0, Fetch::Truncated),
@@ -871,11 +902,13 @@ fn fetch_checks_execution_before_reading_and_never_crosses_a_page() {
         (4, 6, 1, Fetch::Retry),
     ] {
         assert_eq!(
-            rt.cache.fetched(&mut h, &mut rt.task, &b, n, gen, sw),
+            rt.shared
+                .cache
+                .fetched(&mut h, &mut rt.thread.task, &b, n, gen, sw),
             expected
         );
     }
-    assert_eq!(rt.task.compile, 0);
+    assert_eq!(rt.thread.task.compile, 0);
     assert!(h.pages.is_empty());
     for proof in [
         Mapping { shared: 1, ..m },
@@ -892,7 +925,12 @@ fn fetch_checks_execution_before_reading_and_never_crosses_a_page() {
             ..m
         },
     ] {
-        assert_eq!(rt.cache.fetch(&mut rt.task, &mut b, PC, proof), Fetch::Read);
+        assert_eq!(
+            rt.shared
+                .cache
+                .fetch(&mut rt.thread.task, &mut b, PC, proof),
+            Fetch::Read
+        );
         assert_eq!(b.fixed, 0);
     }
     let vdso = Mapping {
@@ -900,15 +938,21 @@ fn fetch_checks_execution_before_reading_and_never_crosses_a_page() {
         exec_file: 0,
         ..m
     };
-    assert_eq!(rt.cache.fetch(&mut rt.task, &mut b, PC, vdso), Fetch::Read);
+    assert_eq!(
+        rt.shared.cache.fetch(&mut rt.thread.task, &mut b, PC, vdso),
+        Fetch::Read
+    );
     assert_eq!(b.fixed, 1);
-    rt.task.remaining = 3;
-    assert_eq!(rt.cache.fetch(&mut rt.task, &mut b, PC, vdso), Fetch::Read);
+    rt.thread.task.remaining = 3;
+    assert_eq!(
+        rt.shared.cache.fetch(&mut rt.thread.task, &mut b, PC, vdso),
+        Fetch::Read
+    );
     assert_eq!((b.fixed, b.count), (0, 3));
     let xom = Mapping { readable: 0, ..m };
     let (_, b) = compile(&mut rt, &mut h, PC, &[RET], xom);
     assert_eq!((b.fixed, b.generation, b.guard), (0, 0, 0));
-    assert_eq!(rt.cache.stats.execute_only, 1);
+    assert_eq!(rt.shared.cache.stats.execute_only, 1);
 }
 
 #[test]
@@ -927,16 +971,16 @@ fn identical_bytes_reuse_the_guard_but_only_readable_mappings_validate_in_user_m
             ..shared
         };
         let (_, result) = fetch(&mut rt, &mut h, PC, &[RET], mapping);
-        assert_eq!((result, rt.task.ready), (Fetch::Hit, off));
+        assert_eq!((result, rt.thread.task.ready), (Fetch::Hit, off));
         let header = resident(&h, off).unwrap();
         assert_eq!(&header[8..16], &expected.to_le_bytes());
         let mut regs = frame(PC);
         h.resume(&mut rt, &mut regs, entry(generation));
         assert_eq!(regs.pc, BASE + u64::from(off + CODE));
     }
-    assert_eq!(rt.cache.stats.compilations, 1);
-    assert_eq!(rt.cache.stats.refreshes, 2);
-    assert_eq!(rt.cache.stats.execute_only, 1);
+    assert_eq!(rt.shared.cache.stats.compilations, 1);
+    assert_eq!(rt.shared.cache.stats.refreshes, 2);
+    assert_eq!(rt.shared.cache.stats.execute_only, 1);
 }
 
 fn library() -> Mapping {
@@ -985,8 +1029,11 @@ fn boot_text_requires_a_clean_private_mapping_and_no_writer() {
         (Mapping { writable: 1, ..m }, 64, 0),
         (Mapping { shared: 1, ..m }, 64, 0),
     ] {
-        rt.task.remaining = allowance;
-        assert_eq!(rt.cache.fetch(&mut rt.task, &mut b, PC, map), Fetch::Read);
+        rt.thread.task.remaining = allowance;
+        assert_eq!(
+            rt.shared.cache.fetch(&mut rt.thread.task, &mut b, PC, map),
+            Fetch::Read
+        );
         assert_eq!(b.fixed, fixed, "{map:?}");
     }
     for change in [false, true] {
@@ -1017,8 +1064,8 @@ fn a_write_after_fetch_discards_the_pending_compile_without_another_debit() {
     let c = h.resume(&mut rt, &mut regs, now);
     assert_eq!(regs.pc, IMAGE + RESUME);
     assert_eq!((c.pc, c.remaining), (PC, WORDS as u32));
-    assert_eq!((rt.task.fixed, rt.task.compile), (0, 0));
-    assert_eq!(rt.cache.stats.resets, 0);
+    assert_eq!((rt.thread.task.fixed, rt.thread.task.compile), (0, 0));
+    assert_eq!(rt.shared.cache.stats.resets, 0);
     assert!(h.charges.is_empty());
 }
 
@@ -1031,7 +1078,7 @@ fn a_file_write_retires_each_threads_links_once_even_without_a_vma_change() {
         if ready {
             let (_, f) = fetch(&mut rt, &mut h, PC, &[RET], library());
             assert_eq!(f, Fetch::Hit);
-            assert_eq!(rt.task.ready, off);
+            assert_eq!(rt.thread.task.ready, off);
         }
         let mut regs = frame(PC);
         let now = Return {
@@ -1041,12 +1088,12 @@ fn a_file_write_retires_each_threads_links_once_even_without_a_vma_change() {
         let c = h.resume(&mut rt, &mut regs, now);
         assert_eq!(regs.pc, IMAGE + RESUME);
         assert_eq!(c.remaining, WORDS as u32);
-        assert_eq!(rt.cache.stats.resets, 1);
+        assert_eq!(rt.shared.cache.stats.resets, 1);
         assert_eq!(read32(&mut h, bucket(PC)), Some(0));
-        assert_eq!((rt.task.has_fixed, rt.task.ready), (0, 0));
+        assert_eq!((rt.shared.cache.has_fixed, rt.thread.task.ready), (0, 0));
         let mut regs = frame(PC);
         h.resume(&mut rt, &mut regs, now);
-        assert_eq!(rt.cache.stats.resets, 1);
+        assert_eq!(rt.shared.cache.stats.resets, 1);
         assert!(h.charges.is_empty());
     }
 }
@@ -1062,26 +1109,26 @@ fn a_stale_compile_cannot_publish_or_report_a_spurious_unsupported_instruction()
         assert_eq!(regs, frame(PC));
         b.error = 0xff00_0001;
         b.count = 2;
+        h.now = Return {
+            generation,
+            switches,
+            ..Return::default()
+        };
+        assert_eq!(rt.publish(&mut h, PC, 1, &b), Outcome::default());
+        assert_eq!(rt.shared.cache.stats.abandoned, 1);
+        h.now = entry(7);
         assert_eq!(
-            rt.publish(&mut h, PC, 1, &b, generation, switches),
-            Outcome::default()
-        );
-        assert_eq!(rt.cache.stats.abandoned, 1);
-        assert_eq!(
-            rt.publish(&mut h, PC, 1, &b, 7, 0),
+            rt.publish(&mut h, PC, 1, &b),
             Outcome {
                 pc: PC + 8,
                 word: b.error,
                 reason: Reason::Unsupported
             }
         );
-        assert_eq!(
-            rt.publish(&mut h, PC, 0, &b, 7, 0).reason,
-            Reason::InvalidBlock
-        );
+        assert_eq!(rt.publish(&mut h, PC, 0, &b).reason, Reason::InvalidBlock);
         assert!(h.events.is_empty());
-        assert_eq!(rt.cache.destination(), ARENA);
-        assert_eq!(rt.task.ready, 0);
+        assert_eq!(rt.shared.cache.destination(), ARENA);
+        assert_eq!(rt.thread.task.ready, 0);
     }
 }
 
@@ -1123,7 +1170,7 @@ fn payment_recovers_a_displaced_target_without_changing_the_charge() {
         dispatch_gate(&mut h, &mut regs, 0x140, 1);
         assert_eq!(rt.breakpoint(&mut h, &mut regs, 0x520), Outcome::default());
         assert_eq!(regs, frame(pc));
-        assert_eq!(rt.task.remaining, 64);
+        assert_eq!(rt.thread.task.remaining, 64);
         assert_eq!(h.charges.len(), i + 1);
         assert_eq!(h.charges[i], frame(pc));
         let pair = bytes(&mut h, TARGETS).unwrap();
@@ -1158,19 +1205,19 @@ fn refresh_only_reuses_resident_targets_and_preserves_their_guard() {
 
     let at = Location::new(off, h.length).unwrap();
     let page = h.pages.remove(&at.slot).unwrap();
-    assert_eq!(rt.cache.refresh_target(&mut h, PC), None);
+    assert_eq!(rt.shared.cache.refresh_target(&mut h, PC), None);
     assert!(!h.pages.contains_key(&at.slot));
     assert_eq!(read32(&mut h, TARGETS), Some(alias as u32));
     h.pages.insert(at.slot, page);
-    rt.cache.refresh_target(&mut h, PC).unwrap();
+    rt.shared.cache.refresh_target(&mut h, PC).unwrap();
     assert_eq!(resident(&h, TARGETS).unwrap()[..16], saved);
 
-    rt.cache.reset(&mut h);
-    rt.cache.refresh_target(&mut h, PC).unwrap();
+    rt.shared.cache.reset(&mut h);
+    rt.shared.cache.refresh_target(&mut h, PC).unwrap();
     assert_eq!(resident(&h, TARGETS).unwrap()[..16], [0; 16]);
     let slot = Location::new(TARGETS, h.length).unwrap();
     h.pages.remove(&slot.slot);
-    assert_eq!(rt.cache.refresh_target(&mut h, PC), None);
+    assert_eq!(rt.shared.cache.refresh_target(&mut h, PC), None);
     assert!(!h.pages.contains_key(&slot.slot));
 }
 
@@ -1230,15 +1277,15 @@ fn capacity_reset_erases_pending_links_and_restarts_publication_at_the_first_slo
         read32(&mut h, TARGETS + 16 * ((PC as u32 >> 2) & (FAST_SLOTS - 1))),
         Some(0)
     );
-    assert_eq!(rt.cache.stats.resets, 1);
+    assert_eq!(rt.shared.cache.stats.resets, 1);
     let mut info = entry(2);
     info.text_generation = 1;
     let mut regs = frame(PC);
     h.resume(&mut rt, &mut regs, info);
     assert_eq!(read32(&mut h, bucket(PC + 64)), Some(0));
-    assert_eq!(rt.cache.stats.resets, 2);
+    assert_eq!(rt.shared.cache.stats.resets, 2);
     h.resume(&mut rt, &mut regs, info);
-    assert_eq!(rt.cache.stats.resets, 2);
+    assert_eq!(rt.shared.cache.stats.resets, 2);
 }
 
 #[test]
@@ -1250,32 +1297,32 @@ fn a_full_arena_can_refresh_a_version_until_a_new_publication_needs_space() {
     };
     let (first, _) = compile(&mut rt, &mut h, PC, &[RET], mutable(1));
     // Skip to the last page. Only the first and final pages need backing.
-    rt.cache.cursor = h.length - PAGE_BYTES;
+    rt.shared.cache.cursor = h.length - PAGE_BYTES;
     for i in 1..=PAGE_BYTES / CODE {
-        if rt.cache.destination() == ARENA {
+        if rt.shared.cache.destination() == ARENA {
             break;
         }
         let (off, _) = compile(&mut rt, &mut h, PC + 4 * u64::from(i), &[RET], mutable(1));
         assert!(off >= h.length - PAGE_BYTES);
     }
-    assert_eq!(rt.cache.cursor, h.length);
-    assert!(rt.cache.used < rt.cache.capacity);
+    assert_eq!(rt.shared.cache.cursor, h.length);
+    assert!(rt.shared.cache.used < rt.shared.cache.capacity);
     assert_eq!(h.pages.keys().filter(|&&k| k >= INDEX_PAGES).count(), 2);
 
     let (_, hit) = fetch(&mut rt, &mut h, PC, &[RET], mutable(2));
     assert_eq!(hit, Fetch::Hit);
-    assert_eq!(rt.task.ready, first);
-    assert_eq!(rt.cache.stats.resets, 0);
-    assert_eq!(rt.cache.stats.refreshes, 1);
+    assert_eq!(rt.thread.task.ready, first);
+    assert_eq!(rt.shared.cache.stats.resets, 0);
+    assert_eq!(rt.shared.cache.stats.refreshes, 1);
     let mut regs = frame(PC);
     h.resume(&mut rt, &mut regs, entry(2));
     assert_eq!(regs.pc, BASE + u64::from(first + CODE));
 
     let (new, _) = compile(&mut rt, &mut h, PC, &[0x9100_0400, RET], mutable(2));
     assert_eq!(new, ARENA);
-    assert_eq!(rt.cache.stats.resets, 1);
+    assert_eq!(rt.shared.cache.stats.resets, 1);
     assert_eq!(read32(&mut h, new + NEXT), Some(0));
-    assert_eq!(rt.cache.stats.charges, 0);
+    assert_eq!(rt.shared.cache.stats.charges, 0);
 }
 
 #[test]
@@ -1311,8 +1358,8 @@ fn variable_slots_pack_up_to_the_last_safe_page_offset_and_recover_from_pinned_b
         assert_eq!(h.pages.len(), before);
     }
     assert!(crossings > 3);
-    assert_eq!(rt.cache.stats.resets, 0);
-    assert_eq!(rt.cache.stats.compilations, 96);
+    assert_eq!(rt.shared.cache.stats.resets, 0);
+    assert_eq!(rt.shared.cache.stats.compilations, 96);
 }
 
 #[test]
@@ -1326,14 +1373,14 @@ fn colliding_pcs_keep_distinct_versions_and_a_bounded_search() {
     }
     let (_, result) = fetch(&mut rt, &mut h, pc(1), &[RET], text(1));
     assert_eq!(result, Fetch::Hit);
-    assert_eq!(rt.task.ready, offsets[1]);
+    assert_eq!(rt.thread.task.ready, offsets[1]);
     assert_eq!(read32(&mut h, bucket(PC)), Some(offsets[1]));
     assert_eq!(read32(&mut h, offsets[1] + NEXT), Some(offsets[CHAIN]));
     assert_eq!(read32(&mut h, offsets[2] + NEXT), Some(offsets[0]));
-    let before = rt.cache.stats.collisions;
+    let before = rt.shared.cache.stats.collisions;
     let (_, result) = fetch(&mut rt, &mut h, PC, &[RET], text(1));
     assert_eq!(result, Fetch::Compile);
-    assert_eq!(rt.cache.stats.collisions - before, CHAIN as u64);
+    assert_eq!(rt.shared.cache.stats.collisions - before, CHAIN as u64);
 }
 
 #[test]
@@ -1390,7 +1437,7 @@ fn publication_links_multiple_callers_to_one_target() {
             Op::Relative(Relative::Jump, u64::from(dest + CODE + 16))
         );
     }
-    assert!(rt.cache.pending(PC).iter().all(|p| p.source == 0));
+    assert!(rt.shared.cache.pending(PC).iter().all(|p| p.source == 0));
 }
 
 #[test]
@@ -1403,7 +1450,7 @@ fn invalid_output_cannot_reset_the_arena_or_publish_a_deferred_patch() {
         assert_eq!(f, Fetch::Compile);
         translate(
             &mut b,
-            BASE + u64::from(rt.cache.destination() + CODE),
+            BASE + u64::from(rt.shared.cache.destination() + CODE),
             IMAGE,
         )
         .unwrap();
@@ -1419,14 +1466,12 @@ fn invalid_output_cannot_reset_the_arena_or_publish_a_deferred_patch() {
             _ => b.steps[0].word = 100,
         }
         h.events.clear();
-        assert_eq!(
-            rt.publish(&mut h, to, 0, &b, 7, 0).reason,
-            Reason::InvalidBlock
-        );
+        h.now = entry(7);
+        assert_eq!(rt.publish(&mut h, to, 0, &b).reason, Reason::InvalidBlock);
         assert!(h.events.is_empty(), "change {i}");
-        assert_eq!(rt.cache.stats.resets, 0);
+        assert_eq!(rt.shared.cache.stats.resets, 0);
         assert_eq!(read32(&mut h, bucket(PC)), Some(first));
-        assert_eq!(rt.cache.pending(to)[0].pc, to);
+        assert_eq!(rt.shared.cache.pending(to)[0].pc, to);
     }
 }
 
@@ -1575,11 +1620,12 @@ fn missing_storage_fails_before_publication() {
     assert_eq!(action, Fetch::Compile);
     translate(&mut block, BASE + u64::from(ARENA + CODE), IMAGE).unwrap();
     h.unavailable = true;
+    h.now = entry(1);
     assert_eq!(
-        rt.publish(&mut h, PC, 0, &block, 1, 0).reason,
+        rt.publish(&mut h, PC, 0, &block).reason,
         Reason::InvalidBlock
     );
-    assert_eq!(rt.task.ready, 0);
+    assert_eq!(rt.thread.task.ready, 0);
     assert!(h.events.is_empty());
     assert_eq!(read32(&mut h, bucket(PC)), Some(0));
 }
@@ -1587,7 +1633,7 @@ fn missing_storage_fails_before_publication() {
 #[test]
 fn a_link_through_linux_pays_the_last_credit_before_executing_the_successor() {
     let (mut rt, mut h) = system(8);
-    assert!(rt.cache.continuation(&h, PC).is_none());
+    assert!(rt.shared.cache.continuation(&h, PC).is_none());
     let (off, b) = compile(&mut rt, &mut h, PC, &[RET], text(1));
     let mut regs = frame(PC - 4);
     h.resume(&mut rt, &mut regs, entry(1));
@@ -1608,7 +1654,7 @@ fn a_link_through_linux_pays_the_last_credit_before_executing_the_successor() {
     assert_eq!(rt.breakpoint(&mut h, &mut regs, 0x524), Outcome::default());
     assert_eq!(regs, logical);
     assert_eq!(h.charges, [logical]);
-    assert_eq!(rt.task.remaining, 64);
+    assert_eq!(rt.thread.task.remaining, 64);
 }
 
 #[test]
@@ -1621,7 +1667,7 @@ fn only_an_immutable_syscall_successor_can_link_to_a_fresh_debit() {
         (true, false, false, true),
     ] {
         let (mut rt, mut h) = system(8);
-        assert_eq!(rt.cache.continuation(&h, PC), None);
+        assert_eq!(rt.shared.cache.continuation(&h, PC), None);
         let mut m = text(1);
         m.writable = u8::from(!fixed);
         let (off, b) = compile(&mut rt, &mut h, PC, &[RET], m);
@@ -1649,9 +1695,9 @@ fn only_an_immutable_syscall_successor_can_link_to_a_fresh_debit() {
             assert_eq!(regs.regs[17], logical.regs[17]);
             rt.interrupt(&mut h, &mut regs);
             assert_eq!(regs, logical);
-            assert_eq!(rt.task.remaining, 0);
-            rt.cache.reset(&mut h);
-            assert_eq!(rt.cache.continuation(&h, PC), None);
+            assert_eq!(rt.thread.task.remaining, 0);
+            rt.shared.cache.reset(&mut h);
+            assert_eq!(rt.shared.cache.continuation(&h, PC), None);
         } else {
             assert_eq!(regs.pc, IMAGE + if restart { RESUME } else { ENTER });
             assert_eq!(regs.regs[17], logical.pc);
@@ -1664,9 +1710,110 @@ fn alternating_syscall_sites_keep_direct_continuations() {
     let (mut rt, mut h) = system(8);
     let (off_a, _) = compile(&mut rt, &mut h, PC, &[RET], text(1));
     let (off_b, _) = compile(&mut rt, &mut h, PC + 16, &[RET], text(1));
-    assert_eq!(rt.cache.continuation(&h, PC), Some(off_a + CODE + 16));
-    assert_eq!(rt.cache.continuation(&h, PC + 16), Some(off_b + CODE + 16));
+    assert_eq!(
+        rt.shared.cache.continuation(&h, PC),
+        Some(off_a + CODE + 16)
+    );
+    assert_eq!(
+        rt.shared.cache.continuation(&h, PC + 16),
+        Some(off_b + CODE + 16)
+    );
     // Subsequent lookups hit the direct-mapped cache without clearing each other.
-    assert_eq!(rt.cache.continuation(&h, PC), Some(off_a + CODE + 16));
-    assert_eq!(rt.cache.continuation(&h, PC + 16), Some(off_b + CODE + 16));
+    assert_eq!(
+        rt.shared.cache.continuation(&h, PC),
+        Some(off_a + CODE + 16)
+    );
+    assert_eq!(
+        rt.shared.cache.continuation(&h, PC + 16),
+        Some(off_b + CODE + 16)
+    );
+}
+
+#[test]
+fn shared_cache_reused_across_threads_and_revoked_once() {
+    let cfg = configure(PERIOD.into(), 4096, 32).unwrap();
+    let mut shared = Shared::default();
+    let mut t1 = ThreadState::default();
+    let mut t2 = ThreadState::default();
+    let mut control = Control::default();
+    shared.init(BASE, cfg, u64::MAX, &mut control);
+    t1.init(cfg);
+    t2.init(cfg);
+    let mut h = Host {
+        length: cfg.length,
+        control,
+        mapping: text(1),
+        source: std::vec![RET; WORDS],
+        now: entry(1),
+        ..Host::default()
+    };
+
+    // Thread 1 misses and publishes a fixed block at PC.
+    let now = h.now;
+    let mut r1 = frame(PC);
+    t1.task.remaining = WORDS as u32;
+    let mut c = h.control;
+    t1.resume(&mut shared, &mut h, &mut r1, &mut c, now);
+    h.control = c;
+    r1.pc = IMAGE + super::super::MISS_GATE;
+    r1.regs[17] = PC;
+    assert_eq!(
+        t1.breakpoint(&mut shared, &mut h, &mut r1, 0x521),
+        Outcome::default()
+    );
+    let mut block = h.compiled();
+    translate(&mut block, BASE + u64::from(ARENA + CODE), IMAGE).unwrap();
+    h.stage(&block);
+    c = h.control;
+    t1.resume(&mut shared, &mut h, &mut r1, &mut c, now);
+    h.control = c;
+    r1.pc = IMAGE + super::super::PUBLISH_GATE;
+    r1.regs[0] = 0;
+    assert_eq!(
+        t1.breakpoint(&mut shared, &mut h, &mut r1, 0x522),
+        Outcome::default()
+    );
+    assert_eq!(shared.cache.stats.compilations, 1);
+    assert_eq!(shared.cache.has_fixed, 1);
+    let off = t1.task.ready;
+    assert_ne!(off, 0);
+
+    // Thread 2 immediately sees the compiled block in the shared index and continuation cache.
+    assert_eq!(read32(&mut h, bucket(PC)), Some(off));
+    assert_eq!(shared.cache.continuation(&h, PC), Some(off + CODE + 16));
+
+    // A text revocation observed by Thread 2 resets the shared cache once;
+    // Thread 1 returning next sees the updated text_generation and does not double-reset.
+    let revoked = Return {
+        text_generation: 2,
+        ..entry(1)
+    };
+    let mut r2 = frame(PC);
+    c = h.control;
+    t2.resume(&mut shared, &mut h, &mut r2, &mut c, revoked);
+    h.control = c;
+    assert_eq!(shared.cache.stats.resets, 1);
+    assert_eq!(shared.cache.has_fixed, 0);
+    assert_eq!(read32(&mut h, bucket(PC)), Some(0));
+
+    let mut r1_again = frame(PC);
+    c = h.control;
+    t1.resume(&mut shared, &mut h, &mut r1_again, &mut c, revoked);
+    h.control = c;
+    assert_eq!(shared.cache.stats.resets, 1);
+}
+
+#[test]
+fn shared_cache_abandons_publish_if_page_alloc_switches_threads() {
+    let (mut rt, mut h) = system(16);
+    let (mut block, action) = fetch(&mut rt, &mut h, PC, &[RET], text(1));
+    assert_eq!(action, Fetch::Compile);
+    translate(&mut block, BASE + u64::from(ARENA + CODE), IMAGE).unwrap();
+    h.now = entry(1);
+    h.switch_on_alloc = true;
+    assert_eq!(rt.publish(&mut h, PC, 0, &block), Outcome::default());
+    assert_eq!(rt.shared.cache.stats.abandoned, 1);
+    assert_eq!(rt.shared.cache.stats.compilations, 0);
+    assert_eq!(rt.shared.cache.destination(), ARENA);
+    assert_eq!(read32(&mut h, bucket(PC)), Some(0));
 }

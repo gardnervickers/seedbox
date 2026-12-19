@@ -45,7 +45,9 @@
 #ifdef __KERNEL__
 #ifndef __ASSEMBLY__
 struct task_struct;
+struct mm_struct;
 struct pt_regs;
+struct sb_mm_cache;
 struct sb_dynamic;
 struct sb_boundary;
 
@@ -53,10 +55,10 @@ long sb_arm_dynamic(unsigned long period, unsigned long text,
 		    unsigned long size, unsigned long capacity);
 long sb_dynamic_stats(unsigned long out, unsigned long size);
 void sb_dynamic_drop(struct task_struct *tsk);
-void sb_dynamic_release(void);
+void sb_dynamic_release(struct mm_struct *mm);
 void sb_dynamic_prepare(void);
 void sb_dynamic_transfer(void);
-void sb_dynamic_fault(unsigned long address);
+void sb_dynamic_abort(struct pt_regs *regs, unsigned long address);
 bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr);
 #endif
 #endif

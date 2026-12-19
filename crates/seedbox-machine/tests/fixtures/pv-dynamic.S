@@ -107,6 +107,7 @@ indirect:
 jumped:
     mov x28, #8
     write hot
+    stats before_child
     mov x0, #0x111                  // CLONE_VM | SIGCHLD
     adr x1, stack_top
     mov x2, #0
@@ -126,16 +127,31 @@ jumped:
     ldr w10, [x9]
     cbnz w10, failed
     adr x9, child_state
+    adr x11, before_child
     mov x28, #9
     ldr x10, [x9]
+    ldr x12, [x11]
+    cmp x10, x12
+    b.ls failed
+    sub x10, x10, x12
     cmp x10, #127
     b.lo failed
-    ldr x10, [x9, #16]             // clone return, loop entry, loop including stats
-    cmp x10, #3
-    b.ne failed
+    ldr x10, [x9, #16]             // shared mm cache: only child's new blocks compile
+    ldr x12, [x11, #16]
+    cmp x10, x12
+    b.ls failed
+    sub x10, x10, x12
+    cmp x10, #2
+    b.lo failed
+    cmp x10, #4
+    b.hi failed
     ldr x10, [x9, #32]
+    ldr x12, [x11, #32]
+    cmp x10, x12
+    b.ls failed
+    sub x10, x10, x12
     cmp x10, #130
-    b.ne failed
+    b.lo failed
     stats last
     adr x9, last
     ldr x10, [x9]
@@ -250,6 +266,7 @@ digit: .ascii "?\n"
 .bss
 .balign 16
 first: .skip SB_STATS_BYTES
+before_child: .skip SB_STATS_BYTES
 last: .skip SB_STATS_BYTES
 child_state: .skip SB_STATS_BYTES
 status: .skip 16

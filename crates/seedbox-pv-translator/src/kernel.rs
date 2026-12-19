@@ -19,7 +19,7 @@ use policy::{
     cache::{Invalidation, Location, Mapping, Pages, Pinned, Stats},
     mapping::{self, Config, Region},
     probe::{Gate, Map, Probe},
-    runtime::{Frame, Guest, Outcome, Return, Runtime, Stopped, OUTPUT},
+    runtime::{Frame, Guest, Outcome, Return, Shared, Stopped, ThreadState, OUTPUT},
     Block, WORDS,
 };
 
@@ -182,13 +182,18 @@ pub extern "C" fn sb_invalidate(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_runtime_size() -> usize {
-    core::mem::size_of::<Runtime>()
+pub extern "C" fn sb_shared_size() -> usize {
+    core::mem::size_of::<Shared>()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_init(
-    state: &mut Runtime,
+pub extern "C" fn sb_thread_size() -> usize {
+    core::mem::size_of::<ThreadState>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_shared_init(
+    shared: &mut Shared,
     base: u64,
     config: Config,
     ctr: u64,
@@ -197,36 +202,51 @@ pub extern "C" fn sb_init(
     // SAFETY: setup has pinned the fresh control page before first use and
     // the owner is stopped with exclusive access to the control page.
     let control = unsafe { &mut *guest.control };
-    state.init(base, config, ctr, control);
+    shared.init(base, config, ctr, control);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_thread_init(thread: &mut ThreadState, config: Config) {
+    thread.init(config);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_snapshot<'a>(
-    state: &'a mut Runtime,
+    thread: &ThreadState,
+    shared: &'a mut Shared,
     guest: &LinuxGuest,
     pages: u32,
 ) -> &'a Stats {
-    state.snapshot(pages, guest.control().resumes)
+    thread.snapshot(shared, pages, guest.control().resumes)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_fault(state: &mut Runtime, address: u64) {
-    state.memory_fault(address);
+pub extern "C" fn sb_fault(thread: &mut ThreadState, shared: &Shared, address: u64) {
+    thread.memory_fault(shared, address);
 }
 
-/// Prefix of sb_dynamic. Linux passes a null pointer until the stopped
-/// task owns both initialized fields, clears it before teardown and
-/// never shares the state with a child. Callbacks through guest.context
-/// access only the disjoint Linux fields after this prefix.
+/// Prefix of sb_mm_cache, owned by one mm_struct and shared by all threads
+/// in that address space on the sole guest vCPU.
 #[repr(C)]
-pub struct Dynamic<'a> {
-    state: &'a mut Runtime,
+pub struct MmCache<'a> {
+    shared: &'a mut Shared,
     guest: LinuxGuest,
 }
 
+/// Prefix of sb_dynamic, owned exclusively by one task_struct. Linux passes
+/// a null pointer until both fields are initialized and clears it before
+/// teardown.
+#[repr(C)]
+pub struct Dynamic<'a> {
+    thread: &'a mut ThreadState,
+    mm: &'a mut MmCache<'a>,
+}
+
 const _: () = {
-    assert!(core::mem::offset_of!(Dynamic, guest) == 8);
-    assert!(core::mem::size_of::<Dynamic>() == 32);
+    assert!(core::mem::offset_of!(MmCache, guest) == 8);
+    assert!(core::mem::size_of::<MmCache>() == 32);
+    assert!(core::mem::offset_of!(Dynamic, mm) == 8);
+    assert!(core::mem::size_of::<Dynamic>() == 16);
 };
 
 #[unsafe(no_mangle)]
@@ -236,7 +256,7 @@ pub extern "C" fn sb_boundary_recover(
     frame: &mut Frame,
 ) {
     match dynamic {
-        Some(d) => d.state.interrupt(&mut d.guest, frame),
+        Some(d) => d.thread.interrupt(d.mm.shared, &mut d.mm.guest, frame),
         None => probe.recover(frame),
     }
 }
@@ -252,13 +272,15 @@ pub extern "C" fn sb_boundary_return(
         probe.enter(frame);
         return;
     };
-    let info = d.guest.observe();
+    let info = d.mm.guest.observe();
     // SAFETY: IRQs are masked on the sole guest CPU through final return.
-    // No EL0 task can access this pinned, initialized page during the loan.
-    // Recovery and index clearing touch only disjoint cache pages and
-    // cannot schedule.
-    let control = unsafe { &mut *d.guest.control };
-    d.state.resume(&mut d.guest, frame, control, info);
+    // Every sibling thread in the same mm is in LOGICAL mode while stopped,
+    // so no EL0 task can access this pinned, initialized control page during
+    // the loan. Recovery and index clearing touch only disjoint cache pages
+    // and cannot schedule.
+    let control = unsafe { &mut *d.mm.guest.control };
+    d.thread
+        .resume(d.mm.shared, &mut d.mm.guest, frame, control, info);
 }
 
 #[unsafe(no_mangle)]
@@ -268,24 +290,25 @@ pub extern "C" fn sb_boundary_syscall(
     frame: &mut Frame,
 ) -> bool {
     match dynamic {
-        Some(d) => d.state.syscall(frame, d.guest.control()),
+        Some(d) => d.thread.syscall(d.mm.shared, frame, d.mm.guest.control()),
         None => probe.syscall(frame),
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_transfer(state: &mut Runtime, guest: &mut LinuxGuest) {
-    state.transfer(guest);
+pub extern "C" fn sb_transfer(thread: &mut ThreadState, guest: &mut LinuxGuest) {
+    thread.transfer(guest);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_break(
-    state: &mut Runtime,
+    thread: &mut ThreadState,
+    shared: &mut Shared,
     guest: &mut LinuxGuest,
     frame: &mut Frame,
     immediate: u32,
 ) -> Outcome {
-    state.breakpoint(guest, frame, immediate)
+    thread.breakpoint(shared, guest, frame, immediate)
 }
 
 // The fixed probe uses the same application-only register prefix and

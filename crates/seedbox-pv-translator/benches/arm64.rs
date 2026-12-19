@@ -128,32 +128,37 @@ fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
             pc: PC,
             ..Frame::default()
         };
-        rt.task.restart = PC - 4;
+        rt.thread.task.restart = PC - 4;
         rt.resume(&mut pages, &mut frame, &mut initial, info);
         if frame.pc != RUNTIME + ENTER || rt.recover(&pages, &mut frame, &initial).pc != PC {
             return Err("bad syscall miss".into());
         }
     }
-    rt.task.remaining = b.allowance;
-    rt.task.available = b.count as u8;
-    rt.task.readable = 1;
-    rt.task.fixed = b.fixed;
-    rt.task.fetched_generation = b.generation;
+    rt.thread.task.remaining = b.allowance;
+    rt.thread.task.available = b.count as u8;
+    rt.thread.task.readable = 1;
+    rt.thread.task.fixed = b.fixed;
+    rt.thread.task.fetched_generation = b.generation;
     // Populate a page so recovery must walk past other packed slots.
     for _ in 0..12 {
-        rt.cache
-            .publish(&mut pages, &mut rt.task, PC, b)
+        rt.shared
+            .cache
+            .publish(&mut pages, &mut rt.thread.task, PC, b)
             .ok_or("publication failed")?;
     }
     Ok(match name {
         "publish" => measure(1, || {
-            black_box(rt.cache.publish(&mut pages, &mut rt.task, PC, black_box(b)));
+            black_box(
+                rt.shared
+                    .cache
+                    .publish(&mut pages, &mut rt.thread.task, PC, black_box(b)),
+            );
         }),
         "reuse" => {
             let mut lookup = || {
-                rt.cache.fetched(
+                rt.shared.cache.fetched(
                     &mut pages,
-                    &mut rt.task,
+                    &mut rt.thread.task,
                     black_box(b),
                     4 * b.count as i32,
                     b.generation,
@@ -168,7 +173,7 @@ fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
             })
         }
         "restore" => {
-            let pc = BASE + u64::from(rt.task.ready + CODE + 6 * 4);
+            let pc = BASE + u64::from(rt.thread.task.ready + CODE + 6 * 4);
             let mut frame = Frame::default();
             let control = Control::default();
             let mut restore = || {
@@ -191,7 +196,7 @@ fn cache_case(name: &str, b: &Block) -> Result<[f64; 3], String> {
                 ..Frame::default()
             };
             let next = if linked { PC } else { PC + 4 };
-            let debit = BASE + u64::from(rt.task.ready + CODE + 16);
+            let debit = BASE + u64::from(rt.thread.task.ready + CODE + 16);
             frame.regs[16..19].copy_from_slice(&[16, 17, 18]);
             let control = &mut initial;
             rt.resume(&mut pages, &mut frame, control, info);

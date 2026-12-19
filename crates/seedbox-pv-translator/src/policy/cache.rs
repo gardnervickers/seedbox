@@ -302,6 +302,7 @@ pub struct Cache {
     used: u32,
     cursor: u32,
     row_bytes: u32,
+    pub has_fixed: u8,
     pub stats: Stats,
     continuations: [Continuation; CONTINUATIONS],
     pending: [[Pending; CALLERS]; PENDING],
@@ -316,6 +317,7 @@ impl Default for Cache {
             used: 0,
             cursor: 0,
             row_bytes: 0,
+            has_fixed: 0,
             stats: Stats::default(),
             continuations: [Continuation::default(); CONTINUATIONS],
             pending: [[Pending::default(); CALLERS]; PENDING],
@@ -352,9 +354,20 @@ impl Cache {
         self.used = 0;
         self.cursor = ARENA;
         self.row_bytes = 0;
+        self.has_fixed = 0;
         self.continuations.fill(Continuation::default());
         self.pending.as_flattened_mut().fill(Pending::default());
         self.stats.resets += 1;
+    }
+
+    /// Pin the arena and index pages that `publish` will write, before
+    /// re-checking for an intervening context switch and mutating cache state.
+    pub fn prepare_publish(&self, pages: &mut impl Pages, pc: u64) -> Option<()> {
+        let off = self.destination();
+        let _ = bytes(pages, off)?;
+        let _ = bytes(pages, fast_slot(pc))?;
+        let _ = bytes(pages, bucket(pc))?;
+        Some(())
     }
 
     fn pending(&mut self, pc: u64) -> &mut [Pending; CALLERS] {
@@ -541,7 +554,6 @@ impl Cache {
         let off = self.destination();
         if off == ARENA && self.used != 0 {
             self.reset(pages);
-            task.has_fixed = 0;
         }
         let next = read32(pages, bucket(pc))?;
         encode(bytes(pages, off)?, b, l, next)?;
@@ -570,7 +582,7 @@ impl Cache {
         self.stats.words += u64::from(b.count);
         self.stats.emitted += u64::from(words);
         self.install(pages, pc, off, l)?;
-        task.has_fixed |= b.fixed;
+        self.has_fixed |= b.fixed;
         task.ready = off;
         Some(())
     }
