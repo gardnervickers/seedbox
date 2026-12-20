@@ -206,7 +206,7 @@ pub fn boot_length(store: &ContentStore, boot: &ContentDigest) -> Result<u64> {
 }
 #[cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
+    all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
 ))]
 enum BootFactory {
     Pv(seedbox_machine_pv::machine::pv::Factory),
@@ -215,7 +215,7 @@ enum BootFactory {
 pub struct OciBootFactory {
     #[cfg(any(
         all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
     ))]
     factory: BootFactory,
 }
@@ -228,7 +228,7 @@ impl OciBootFactory {
     ) -> Result<Self> {
         #[cfg(any(
             all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
+            all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
         ))]
         {
             let factory = if let Some(qemu) = &runtime.qemu {
@@ -254,7 +254,7 @@ impl OciBootFactory {
         }
         #[cfg(not(any(
             all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
+            all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
         )))]
         {
             let _ = (engine, runtime, epoch, blocks);
@@ -264,7 +264,7 @@ impl OciBootFactory {
     pub fn boot(&self, request: OciBoot<'_>, store: &ContentStore) -> Result<BootArchive> {
         #[cfg(any(
             all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
+            all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
         ))]
         {
             use seedbox_machine::{
@@ -353,7 +353,7 @@ impl OciBootFactory {
         }
         #[cfg(not(any(
             all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
+            all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
         )))]
         {
             let OciBoot {

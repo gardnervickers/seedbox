@@ -255,7 +255,7 @@ impl Native {
                 // compiled for bd-877 and verified on hardware separately.
                 #[cfg(any(
                     all(target_os = "linux", target_arch = "x86_64"),
-                    all(target_os = "macos", target_arch = "aarch64")
+                    all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
                 ))]
                 {
                     pv::PVMachine::from_snapshot_in(executable, snapshot, scratch_root).map(
@@ -267,7 +267,7 @@ impl Native {
                 }
                 #[cfg(not(any(
                     all(target_os = "linux", target_arch = "x86_64"),
-                    all(target_os = "macos", target_arch = "aarch64")
+                    all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
                 )))]
                 {
                     Err(super::policy::PV_INCOMPLETE.into())
