@@ -1329,7 +1329,6 @@ impl PVMachine {
                 })
             }
             Stop::PoweredOff => {
-                self.end_boot(true, time, 3)?;
                 self.state = State::Exited;
                 Ok(StopReason::Exited {
                     reached: Timestamp::from_nanos(time),
@@ -1339,7 +1338,6 @@ impl PVMachine {
             // A guest reset request ends this boot; only an accepted Reboot
             // request starts another one.
             Stop::Reset => {
-                self.end_boot(false, time, 3)?;
                 self.state = State::Crashed;
                 Ok(StopReason::Exited {
                     reached: Timestamp::from_nanos(time),
@@ -1980,6 +1978,14 @@ impl SplitRun<(), std::io::Error> for PVMachine {
                     .take_timed()
                     .ok_or("PV delivered a timed frame its inbox did not offer")?;
             }
+            self.guest
+                .observe_ordered(context, std::mem::take(&mut self.writes))?;
+            // Retire after delivery. Otherwise the terminal witness and state
+            // count this run's output batch as pending, making both depend on
+            // where the caller happened to stop just before shutdown or reset.
+            if let StopReason::Exited { reached, reason } = stopped {
+                self.end_boot(reason == ExitReason::Shutdown, reached.as_nanos(), 3)?;
+            }
             if held {
                 self.state = State::Blocked(None);
                 stopped = StopReason::Blocked {
@@ -1987,8 +1993,6 @@ impl SplitRun<(), std::io::Error> for PVMachine {
                     deadline: None,
                 };
             }
-            self.guest
-                .observe_ordered(context, std::mem::take(&mut self.writes))?;
             // The hit follows this run's writes, which are no later.
             if let Some(payload) = self.hit.take() {
                 context

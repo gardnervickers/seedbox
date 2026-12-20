@@ -5,7 +5,7 @@ use seedbox_machine::pv::{Inbox, Outbox, Output, Response as GuestResponse};
 use std::collections::VecDeque;
 
 /// Two lifecycle TX descriptors made available separately around console
-/// writes, with PV charges between them, then a yield to the bound.
+/// writes, with PV charges between them and power-off at 11 ns.
 fn image() -> Vec<u8> {
     #[cfg(target_arch = "aarch64")]
     let source = r#".text
@@ -57,7 +57,8 @@ _start:
  bl charge
  mov w0, #69
  str w0, [x22]
- str xzr, [x21, #24]
+ mov x19, #6
+ bl charge
  movz x0, #8
  movk x0, #0x8400, lsl #16
  hvc #0
@@ -129,7 +130,8 @@ _start:
  mov $0x3f8, %dx
  mov $69, %al
  out %al, %dx
- movq $0, 24(%r13)
+ mov $6, %rbx
+ call charge
  movq $1, 40(%r13)
 charge:
  mov (%r12), %rax
@@ -180,11 +182,47 @@ fn run(machine: &mut PVMachine, now: u64, upto: u64) -> Vec<Output> {
             at(upto),
         )
         .unwrap();
-    assert!(
-        matches!(stopped, StopReason::BoundaryReached),
-        "unexpected stop: {stopped:?}"
-    );
+    let expected = if upto < 11 {
+        StopReason::BoundaryReached
+    } else {
+        StopReason::Exited {
+            reached: at(11),
+            reason: ExitReason::Shutdown,
+        }
+    };
+    assert_eq!(stopped, expected);
     outputs
+}
+
+#[test]
+#[ignore = "requires a native SEEDBOX_PV_WORKER and SEEDBOX_PV_CLANG/SEEDBOX_PV_LD"]
+fn native_shutdown_evidence_does_not_depend_on_the_last_console_batch() {
+    let worker = guest::input("SEEDBOX_PV_WORKER");
+    let image = image();
+    let run_to_end = |split| {
+        let mut vm =
+            PVMachine::from_boot_inputs(&worker, image.clone(), b"initrd".to_vec()).unwrap();
+        vm.configure_policy(
+            "console",
+            &BackendPolicy {
+                full_state: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut outputs = run(&mut vm, 0, split);
+        if split < 12 {
+            outputs.extend(run(&mut vm, split, 12));
+        }
+        assert_eq!(vm.console, b"ACE");
+        let witness = vm.execution_evidence().unwrap().unwrap();
+        let state = vm.state_evidence().unwrap().unwrap().digest;
+        (outputs, witness, state)
+    };
+    // All writes, one write, or no writes arrive with the final worker reply.
+    let whole = run_to_end(12);
+    assert_eq!(whole, run_to_end(3));
+    assert_eq!(whole, run_to_end(10));
 }
 #[test]
 #[ignore = "requires a native SEEDBOX_PV_WORKER and SEEDBOX_PV_CLANG/SEEDBOX_PV_LD"]
