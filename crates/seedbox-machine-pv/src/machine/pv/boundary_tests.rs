@@ -327,6 +327,21 @@ fn amd64_architectural_state_at_transfers_and_partial_string_faults() {
     };
     let native = instructions(0);
     assert!(native.starts_with("DYNAMIC INSTRUCTIONS ") && native.ends_with("\nDYNAMIC PASS"));
+    // The guest is offered no XOP, LWP, FMA4, TBM or RTM, and the fixture
+    // has checked that their encodings fault under translation.
+    assert!(native.contains("\nDYNAMIC ABSENT 0 0\n"), "{native}");
+    // A compatibility-mode or fast system call is copied, so it must fault
+    // exactly as it does without translation. The untranslated run decides
+    // which signal that is; only "it faulted" is assumed here.
+    let copied: Vec<&str> = native
+        .lines()
+        .filter(|line| line.starts_with("DYNAMIC COPIED "))
+        .collect();
+    assert_eq!(copied.len(), 4, "{native}");
+    for line in copied {
+        let signal = line.split_whitespace().nth(3).unwrap();
+        assert_ne!(signal, "0", "{line}");
+    }
     for period in [1, 97] {
         assert_eq!(instructions(period), native, "period {period}");
     }

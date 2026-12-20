@@ -1,6 +1,7 @@
 /* Check the architectural values a signal or an application sees on either
  * side of a rewritten x86-64 instruction. Run unchanged under native Linux. */
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -102,9 +103,46 @@ static unsigned char *volatile expected;
 static volatile int backwards;
 static unsigned char source[700];
 
+/* Instructions this guest cannot run: a feature its CPUID does not
+ * advertise, or a transition its kernel has no gate for. Each must fault
+ * where it stands, with the original instruction's address in the frame,
+ * instead of ending the thread group. */
+static volatile sig_atomic_t probe_signal, probe_code;
+static char *volatile probe_ip;
+static char *volatile probe_resume;
+
+#define REFUSED(name, bytes)                                                                 \
+    static void name(void)                                                                   \
+    {                                                                                        \
+        __asm__ volatile("lea 1f(%%rip),%%rax\n\t"                                           \
+                         "mov %%rax,%0\n\t"                                                  \
+                         "lea 2f(%%rip),%%rax\n\t"                                           \
+                         "mov %%rax,%1\n\t"                                                  \
+                         "1: " bytes "\n\t"                                                  \
+                         "2:"                                                                \
+                         : "=m"(probe_ip), "=m"(probe_resume)                                \
+                         :                                                                   \
+                         : "rax", "memory");                                                 \
+    }
+REFUSED(xop, ".byte 0x8f, 0xe9, 0x78, 0xc1, 0xc0") /* VPHADDBW %xmm0,%xmm0 */
+REFUSED(xabort, ".byte 0xc6, 0xf8, 0x00")
+REFUSED(xbegin, ".byte 0xc7, 0xf8, 0x00, 0x00, 0x00, 0x00")
+REFUSED(int80, "int $0x80")
+REFUSED(sysenter, "sysenter")
+REFUSED(sysexit, "sysexit")
+REFUSED(sysret, "sysret")
+
 static void handler(int sig, siginfo_t *info, void *opaque)
 {
     greg_t *g = ((ucontext_t *)opaque)->uc_mcontext.gregs;
+    if (probe_ip) {
+        if (g[REG_RIP] != (greg_t)probe_ip)
+            _exit(13);
+        probe_signal = sig;
+        probe_code = info->si_code;
+        g[REG_RIP] = (greg_t)probe_resume;
+        return;
+    }
     if (sig == SIGFPE) {
         if (info->si_code != FPE_INTDIV || info->si_addr != divide_ip ||
             g[REG_RIP] != (greg_t)divide_ip || g[REG_RSI] != 551 ||
@@ -167,11 +205,71 @@ static void strings(void)
     }
 }
 
+static unsigned leaf(unsigned function, unsigned index, int want_ebx)
+{
+    unsigned eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid"
+                     : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                     : "a"(function), "c"(index));
+    (void)eax;
+    (void)edx;
+    return want_ebx ? ebx : ecx;
+}
+
+/* XOP, LWP, FMA4 and TBM in extended feature ECX, and RTM in leaf 7 EBX. */
+#define ABSENT_ECX ((1u << 11) | (1u << 15) | (1u << 16) | (1u << 21))
+#define ABSENT_EBX (1u << 11)
+
+static void refused(uint32_t period)
+{
+    static const struct {
+        const char *name;
+        void (*run)(void);
+    } absent[] = {{"xop", xop}, {"xabort", xabort}, {"xbegin", xbegin}},
+      copied[] = {{"int80", int80},
+                  {"sysenter", sysenter},
+                  {"sysexit", sysexit},
+                  {"sysret", sysret}};
+
+    /* Hiding a feature in CPUID does not disable it in hardware, so the
+     * guest must be told it has none of these before the translator starts
+     * answering their encodings with #UD. */
+    unsigned ecx = leaf(0x80000001, 0, 0), ebx = leaf(7, 0, 1);
+    printf("DYNAMIC ABSENT %x %x\n", ecx & ABSENT_ECX, ebx & ABSENT_EBX);
+    for (unsigned i = 0; i < sizeof(absent) / sizeof(absent[0]); ++i) {
+        probe_signal = 0;
+        probe_code = 0;
+        absent[i].run();
+        probe_ip = NULL;
+        /* Under translation the feature is absent and the encoding must
+         * raise #UD. Without translation the host processor may still
+         * implement it, so require only that it faults no other way. */
+        CHECK(probe_signal == SIGILL || (!period && !probe_signal));
+        CHECK(probe_signal != SIGILL || probe_code == ILL_ILLOPN);
+    }
+    /* These fault natively too: no gate for vector 0x80, an invalid
+     * SYSENTER_CS and a ring-0 pair. Report the signal and code rather than
+     * assuming them: the untranslated run is the oracle, and SYSENTER is
+     * #UD rather than #GP in long mode on an AMD processor. */
+    for (unsigned i = 0; i < sizeof(copied) / sizeof(copied[0]); ++i) {
+        probe_signal = 0;
+        probe_code = 0;
+        copied[i].run();
+        probe_ip = NULL;
+        printf("DYNAMIC COPIED %s %d %d\n", copied[i].name, (int)probe_signal,
+               (int)probe_code);
+    }
+}
+
 int main(void)
 {
+    uint32_t settings[2] = {0};
+    int fd = open("/settings", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0 && read(fd, settings, sizeof(settings)) == sizeof(settings) && !close(fd));
     struct sigaction action = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO};
     sigemptyset(&action.sa_mask);
-    CHECK(!sigaction(SIGSEGV, &action, NULL) && !sigaction(SIGFPE, &action, NULL));
+    CHECK(!sigaction(SIGSEGV, &action, NULL) && !sigaction(SIGFPE, &action, NULL) &&
+          !sigaction(SIGILL, &action, NULL));
     CHECK(calls() == 71 && identifier() == getpid());
     CHECK(divide() == 554 && faults == 1);
     strings();
@@ -180,5 +278,6 @@ int main(void)
     uint64_t count = 0x1234567800000000, src = 0, dst = 0;
     __asm__ volatile("addr32 rep movsb" : "+c"(count), "+S"(src), "+D"(dst) : : "memory");
     printf("DYNAMIC INSTRUCTIONS %016lx\n", count);
+    refused(settings[0]);
     return 0;
 }
