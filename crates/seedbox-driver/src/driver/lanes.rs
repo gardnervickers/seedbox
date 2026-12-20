@@ -372,7 +372,8 @@ where
         let first_untaken = run.timed.get(taken).map(|&index| window.arrivals[index].at);
         let last_timed_wakeup = if taken > 0 {
             let at = window.arrivals[run.timed[taken - 1]].at;
-            Some(self.execution.machines[id.0].machine_time(id, at)?)
+            // Telemetry only: a time that does not map excludes no gap.
+            self.execution.machines[id.0].machine_time(id, at).ok()
         } else {
             None
         };
