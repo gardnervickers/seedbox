@@ -19,6 +19,7 @@ impl Network {
             counts,
             cuts,
             partitions,
+            wire_coverage: _,
         } = self;
         config.put(e)?;
         members.put(e)?;

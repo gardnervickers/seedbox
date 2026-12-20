@@ -370,6 +370,12 @@ where
         }
         self.stops.timed_taken(taken);
         let first_untaken = run.timed.get(taken).map(|&index| window.arrivals[index].at);
+        let last_timed_wakeup = if taken > 0 {
+            let at = window.arrivals[run.timed[taken - 1]].at;
+            Some(self.execution.machines[id.0].machine_time(id, at)?)
+        } else {
+            None
+        };
         let report = self.receive_run(result, run.offered);
         let accepted = self.accept_run(
             report,
@@ -378,6 +384,7 @@ where
             run.lower,
             run.start,
             run.upto,
+            last_timed_wakeup,
         )?;
         // A timed inbox's run stops no later than the first frame it did
         // not take.

@@ -181,6 +181,7 @@ impl Wire for Network {
             connections,
             queue_counts,
             counts,
+            wire_coverage: _,
         } = self;
         config.put(e)?;
         members.put(e)?;
@@ -243,6 +244,7 @@ impl Wire for Network {
             connections,
             queue_counts,
             counts,
+            wire_coverage: WireCoverage::default(),
         })
     }
 }

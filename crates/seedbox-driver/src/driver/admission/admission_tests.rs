@@ -128,6 +128,8 @@ fn internal(d: &Driver<Mock>) -> (Vec<u8>, Playback) {
             staged: entry.staged.clone(),
             last_ended_published: entry.last_ended_published,
             powered_on_at: entry.powered_on_at,
+            active_cpu_ns: 0,
+            boundary_hits: 0,
         }
         .put(&mut e)
         .unwrap();

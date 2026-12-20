@@ -197,6 +197,103 @@ pub(crate) struct Network {
     cuts: BTreeMap<(MachineId, MachineId), u32>,
     /// The directed pairs each active partition handle cut.
     partitions: BTreeMap<String, Vec<(MachineId, MachineId)>>,
+    /// Strictly observational AFL-style wire-protocol edge coverage.
+    /// Never serialized into checkpoints or evidence; zero effect on execution.
+    wire_coverage: WireCoverage,
+}
+
+/// Strictly observational wire-protocol edge-coverage tracker.
+#[derive(Clone, Default)]
+struct WireCoverage {
+    edges: BTreeMap<u16, u8>,
+    last_token: u16,
+}
+
+impl WireCoverage {
+    fn observe(&mut self, from: MachineId, to: MachineId, frame: &[u8]) {
+        // Parse Ethernet + IPv4 + TCP/UDP header safely without allocation.
+        let mut proto = 0u8;
+        let mut dst_port = 0u16;
+        let mut tcp_flags = 0u8;
+        let mut payload_len = frame.len();
+        if frame.len() >= 14 {
+            let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+            if ethertype == 0x0800 && frame.len() >= 34 {
+                let ihl = ((frame[14] & 0x0f) as usize) * 4;
+                proto = frame[23];
+                let l4 = 14 + ihl;
+                if ihl >= 20 && frame.len() >= l4 + 4 {
+                    dst_port = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
+                    if proto == 6 && frame.len() >= l4 + 14 {
+                        // FIN/SYN/RST/PSH/ACK/URG
+                        tcp_flags = frame[l4 + 13] & 0x3f;
+                        let data_off = ((frame[l4 + 12] >> 4) as usize) * 4;
+                        payload_len = frame.len().saturating_sub(l4 + data_off.max(20));
+                    } else {
+                        payload_len = frame.len().saturating_sub(l4 + 8);
+                    }
+                }
+            }
+        }
+        let size_bucket = if payload_len == 0 {
+            0u8
+        } else {
+            (usize::BITS - payload_len.leading_zeros()).min(15) as u8
+        };
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut h, from.0 as u64);
+        mix(&mut h, to.0 as u64);
+        mix(&mut h, proto as u64);
+        mix(&mut h, dst_port as u64);
+        mix(&mut h, tcp_flags as u64);
+        mix(&mut h, size_bucket as u64);
+        let cur = ((h ^ (h >> 16) ^ (h >> 32)) & 0xffff) as u16;
+        let edge = (self.last_token >> 1) ^ cur;
+        self.last_token = cur;
+        let slot = self.edges.entry(edge).or_insert(0);
+        *slot = slot.saturating_add(1);
+    }
+
+    fn bucketed_edges(&self) -> Vec<(u16, u8)> {
+        self.edges
+            .iter()
+            .map(|(&edge, &hits)| {
+                let bucket = match hits {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    3 => 3,
+                    4..=7 => 4,
+                    8..=15 => 5,
+                    16..=31 => 6,
+                    32..=127 => 7,
+                    _ => 8,
+                };
+                (edge, bucket)
+            })
+            .collect()
+    }
+}
+
+/// Strictly observational snapshot of network & wire-protocol state at a barrier.
+/// Reads committed Driver state only; never affects execution, RNG, or evidence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldFootprint {
+    pub open_connections: usize,
+    pub in_flight_frames: usize,
+    pub total_delivered: u64,
+    pub total_dropped: u64,
+    pub per_machine_names: Vec<String>,
+    pub per_machine_sent: Vec<u64>,
+    pub per_machine_active_cpu_ns: Vec<u64>,
+    pub per_machine_boundary_hits: Vec<u64>,
+    pub per_machine_exited: Vec<bool>,
+    /// AFL-style directed wire-protocol edge coverage: `(edge_id, hit_bucket)`.
+    pub wire_edges: Vec<(u16, u8)>,
 }
 
 /// The receiver's name, length-prefixed, mixed with the sender's seed.
@@ -228,6 +325,34 @@ impl Network {
             in_flight: BTreeMap::new(),
             cuts: BTreeMap::new(),
             partitions: BTreeMap::new(),
+            wire_coverage: WireCoverage::default(),
+        }
+    }
+
+    /// Observe committed network counts, open connection count, in-flight
+    /// backlog, and wire-protocol edge coverage without modifying any state.
+    pub(crate) fn footprint(&self, open_connections: usize) -> WorldFootprint {
+        let mut total_delivered = 0u64;
+        let mut total_dropped = 0u64;
+        for c in self.counts.values() {
+            total_delivered = total_delivered.saturating_add(c.delivered);
+            total_dropped = total_dropped
+                .saturating_add(c.loss_dropped)
+                .saturating_add(c.partition_dropped)
+                .saturating_add(c.queue_dropped)
+                .saturating_add(c.receiver_dropped);
+        }
+        WorldFootprint {
+            open_connections,
+            in_flight_frames: self.in_flight.len(),
+            total_delivered,
+            total_dropped,
+            per_machine_names: self.members.iter().map(|m| m.name.clone()).collect(),
+            per_machine_sent: self.members.iter().map(|m| m.sent).collect(),
+            per_machine_active_cpu_ns: Vec::new(),
+            per_machine_boundary_hits: Vec::new(),
+            per_machine_exited: Vec::new(),
+            wire_edges: self.wire_coverage.bucketed_edges(),
         }
     }
 

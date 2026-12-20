@@ -137,6 +137,8 @@ pub(super) struct AcceptedRun {
     outputs: Vec<crate::pv::Output>,
     /// The run's reached position, in machine time.
     position: Timestamp,
+    /// Active machine-time nanoseconds executed during this run.
+    active_ns: u64,
     /// A pending timer, in machine time.
     timer: Option<Timestamp>,
     last_ended: Option<u64>,
@@ -196,7 +198,7 @@ where
         let mut accepted = Vec::with_capacity(reports.len());
         for report in reports {
             let (start, bound, _, lower) = bounds[&report.id];
-            accepted.push(self.accept_run(report, start, bound, lower, now, upto)?);
+            accepted.push(self.accept_run(report, start, bound, lower, now, upto, None)?);
         }
         self.confirm_offered_commands(&offered_commands, rebooting)?;
         self.commit_runs(accepted, &offered_stops, rebooting);
@@ -438,6 +440,7 @@ where
         lower: Timestamp,
         now: Timestamp,
         upto: Timestamp,
+        last_timed_wakeup: Option<Timestamp>,
     ) -> Result<AcceptedRun, Error<M::Error>> {
         let RunReport {
             id,
@@ -515,12 +518,24 @@ where
             StopReason::Blocked { reached, .. } | StopReason::Exited { reached, .. } => reached,
         };
         debug_assert!(simulated >= lower && simulated <= upto);
+        // When a timed run consumes future frames (`last_timed_wakeup`), the
+        // machine may have been asleep between `start` and the timed frame's
+        // arrival; do not charge that idle gap as active CPU when the run
+        // ended Blocked/Exited.
+        let active_start = match (last_timed_wakeup, stopped) {
+            (Some(wakeup), StopReason::Blocked { .. } | StopReason::Exited { .. }) => {
+                entry.position.max(start).max(wakeup)
+            }
+            _ => entry.position.max(start),
+        };
+        let active_ns = reached.as_nanos().saturating_sub(active_start.as_nanos());
         Ok(AcceptedRun {
             id,
             reached: simulated,
             stopped: converted,
             outputs,
             position: reached,
+            active_ns,
             timer,
             last_ended,
         })
@@ -562,6 +577,7 @@ where
             stopped,
             outputs,
             position,
+            active_ns,
             timer,
             last_ended,
         } in accepted
@@ -583,6 +599,10 @@ where
             entry.timer = timer;
             entry.last_ended_published = last_ended;
             entry.powered_on_at = None;
+            entry.active_cpu_ns = entry.active_cpu_ns.saturating_add(active_ns);
+            if matches!(stopped, StopReason::BoundaryReached) {
+                entry.boundary_hits = entry.boundary_hits.saturating_add(1);
+            }
             entry
                 .staged
                 .extend(outputs.into_iter().map(|output| MachineResponse {
