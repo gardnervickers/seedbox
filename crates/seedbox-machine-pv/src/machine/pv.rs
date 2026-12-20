@@ -276,10 +276,7 @@ pub enum Restored {
 }
 /// Whether this backend records guest writes, which retained snapshots need.
 const RETAINS: bool = cfg!(any(
-    all(
-        target_arch = "aarch64",
-        any(target_os = "macos", target_os = "linux")
-    ),
+    all(target_arch = "aarch64", target_os = "macos"),
     all(target_arch = "x86_64", target_os = "linux")
 ));
 /// The machine's disk: its immutable base and, between boots, its store.
