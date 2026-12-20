@@ -62,7 +62,7 @@ pub(in super::super) trait Backend: Sized {
     fn view(&mut self, _address: u64, _page: Rc<Memory>) -> Result<bool> {
         Ok(false)
     }
-    fn capture(&self) -> Result<Architecture>;
+    fn capture(&mut self) -> Result<Architecture>;
     /// Never substitute the opaque GIC snapshot blob for actual register state.
     fn stopped_parts(&mut self) -> Result<Vec<(String, String)>> {
         Err("PV ARM actual stopped GIC/register evidence is not yet available; no snapshot-byte fallback".into())

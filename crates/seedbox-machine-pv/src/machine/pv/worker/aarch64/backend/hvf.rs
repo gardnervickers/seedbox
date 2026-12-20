@@ -572,7 +572,7 @@ impl Backend for Native {
         gic.icc = self.icc_inventory()?;
         arm::parts(&cpu, &gic)
     }
-    fn capture(&self) -> Result<Architecture> {
+    fn capture(&mut self) -> Result<Architecture> {
         if self.held.is_some() || self.poisoned {
             return Err("HVF capture needs healthy completed stop".into());
         }

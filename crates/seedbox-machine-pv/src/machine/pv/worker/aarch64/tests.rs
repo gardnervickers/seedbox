@@ -203,7 +203,7 @@ impl Backend for Scripted {
     // Retained snapshots keep no native state of the script, and no test
     // snapshots a machine whose program writes guest RAM, so there is
     // nothing to track, collect or reset.
-    fn capture(&self) -> Result<Architecture> {
+    fn capture(&mut self) -> Result<Architecture> {
         Ok(Architecture {
             core: Vec::new(),
             system: BTreeMap::new(),

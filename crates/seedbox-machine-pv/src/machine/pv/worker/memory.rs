@@ -330,7 +330,36 @@ impl Memory {
         }
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         sys_icache_invalidate(live.as_mut_ptr().cast(), GRANULE);
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        linux_aarch64_icache_invalidate(live.as_ptr() as usize, GRANULE);
     }
+}
+
+/// Clean D-cache to PoU and invalidate I-cache for `[start, start + len)` on
+/// Linux aarch64 after rewinding a live RAM granule.
+///
+/// # Safety
+///
+/// `[start, start + len)` must point to a live, mapped guest RAM region.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+unsafe fn linux_aarch64_icache_invalidate(start: usize, len: usize) {
+    let ctr: u64;
+    std::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+    let dline = 4usize << ((ctr >> 16) & 0xf);
+    let iline = 4usize << (ctr & 0xf);
+    let end = start + len;
+    let mut p = start & !(dline - 1);
+    while p < end {
+        std::arch::asm!("dc cvau, {}", in(reg) p, options(nostack, preserves_flags));
+        p += dline;
+    }
+    std::arch::asm!("dsb ish", options(nostack, preserves_flags));
+    let mut p = start & !(iline - 1);
+    while p < end {
+        std::arch::asm!("ic ivau, {}", in(reg) p, options(nostack, preserves_flags));
+        p += iline;
+    }
+    std::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
 }
 /// A whole file mapped to read. The file is a boot input written once before
 /// its worker starts and never changed while the worker lives. Pages are read
