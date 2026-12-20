@@ -16,7 +16,7 @@ CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-"$PWD/target"}")
 export CARGO_TARGET_DIR
 flake=$(bash tools/dev-flake.sh)
 build_guest() { nix build --no-link --print-out-paths -L "$flake#$1"; }
-assets=$(build_guest machinePvTranslator)
+assets=$(build_guest machinePvAssets)
 probe=$(build_guest machinePvBoundary)
 fixtures=$(build_guest machinePvTestFixtures)
 
@@ -43,7 +43,7 @@ check instructions -p seedbox-driver --test pv_instructions -- --ignored
 
 if [[ $suite == native ]]; then exit 0; fi
 
-# Opt-in, PV-only SDK for fresh application runs, replay and checkpoint tests.
+# Private, PV-only SDK for fresh application runs, replay and checkpoint tests.
 unset SEEDBOX_PV_WORKER SEEDBOX_PV_ASSETS SEEDBOX_PV_PROGRESS_FIXTURE \
   SEEDBOX_BOUNDARY_KERNEL SEEDBOX_DYNAMIC_ASSETS SEEDBOX_PV_CLANG SEEDBOX_PV_LD
 feature=application-tests,long-application-tests

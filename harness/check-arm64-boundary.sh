@@ -104,9 +104,9 @@ COPYFILE_DISABLE=1 tar -cf - flake.nix flake.lock nix/filesystem-tools.nix bench
 sandbox = false"
       build_guest() { nix build --max-jobs 1 --no-link --print-out-paths -L "path:/source#$1"; }
       if [ "$SUITE" = debug ]; then
-        translator=$(build_guest machinePvTranslatorDebug)
+        translator=$(build_guest machinePvAssetsDebug)
       else
-        translator=$(build_guest machinePvTranslator)
+        translator=$(build_guest machinePvAssets)
       fi
       if [ "$SUITE" = bench ] || [ "$SUITE" = verify ]; then
         fixtures=$(build_guest benchFixtures)

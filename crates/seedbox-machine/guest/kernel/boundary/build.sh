@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The opt-in kernel uses the normal ARM64 configuration and audits. Keep
+# The translator kernel uses the normal ARM64 configuration and audits. Keep
 # the object tree directly under the source so Kbuild records relative
 # paths in its dependency files across independent Nix build directories.
 set -euo pipefail

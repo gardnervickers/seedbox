@@ -22,7 +22,9 @@ For just the host and native checks, use `cargo xtask arm64 native` or
 `bash harness/check-arm64-boundary.sh` in the dev shell. To follow a full
 pass with host timings and alternating guest comparisons, run
 `cargo xtask arm64 verify /path/to/reference/pv/aarch64`. The reference
-directory must contain the four original PV assets. Before timing, the
+directory must hold a separately supplied guest's kernel, init,
+command-line and progress.tar; the shipped assets are the translator, so a
+DynamoRIO reference comes from a checkout that still builds one. Before timing, the
 runner checks exclusive updates at three progress budgets. The comparison
 uses one signed worker and one set of fixtures for both guests. It defaults to
 `indirect getppid-20 go-work`. Supply other case names after the directory
@@ -51,7 +53,7 @@ Each run keeps its application reports under the private Cargo target.
 
 ## Reading the results
 
-`verify` runs the application suites on the opt-in guest. It uses the
+`verify` runs the application suites on the shipped guest. It uses the
 reference guest for paired benchmarks. Check the suite logs for replay
 `MATCH` and fresh-run comparisons of the outcome, execution witness, full
 state and fault history. Compare full state within a build. Guest RAM
@@ -271,7 +273,7 @@ identifies the vDSO by its mapping object and denies writes to the running
 executable. A protection change, removal or forced write to either disables
 fixed links for the address space.
 
-The opt-in kernel also marks regular ramfs files unpacked from the boot
+The translator kernel also marks regular ramfs files unpacked from the boot
 archive. A private, readable, executable mapping can use fixed links while
 the file remains marked and there is no write permission, writer, writable
 shared alias or private copy. Granting write access through any name
