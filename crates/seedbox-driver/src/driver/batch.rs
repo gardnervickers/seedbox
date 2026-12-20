@@ -432,6 +432,7 @@ where
     /// a blocked or exited position to the earliest simulation time at or
     /// after `lower` that reaches it, a timer to the earliest at or after
     /// `now`, the run's start.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn accept_run(
         &self,
         report: RunReport<M::Error>,
