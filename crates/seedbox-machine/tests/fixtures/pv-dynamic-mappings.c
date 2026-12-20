@@ -1,5 +1,6 @@
 /* Linux AArch64. The handler verifies the logical PC and siginfo, then
- * either returns to the caller or retries the same instruction after repair. */
+ * returns to the caller, retries the same instruction after repair, or
+ * steps over it. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -31,9 +32,9 @@
     exit(1); \
 } } while (0)
 
-enum { MISSES = 1, RESETS = 3, CHARGES = 4, DEBITS = 14 };
+enum { MISSES = 1, RESETS = 3, CHARGES = 4, DEBITS = 14, UNDEFINED = 15 };
 static uint32_t period;
-static volatile sig_atomic_t expected, code, observed, repair;
+static volatile sig_atomic_t expected, code, observed, repair, step_over;
 static uintptr_t volatile address;
 
 /* Both the normal return and an edited signal frame must expose the
@@ -141,6 +142,8 @@ static void fault(int signal, siginfo_t *info, void *context)
     if (repair) {
         if (mprotect((void *)address, PAGE, RX)) _exit(81);
         repair = 0;
+    } else if (step_over) {
+        uc->uc_mcontext.pc = address + 4;
     } else {
         uc->uc_mcontext.pc = uc->uc_mcontext.regs[30];
         uc->uc_mcontext.regs[0] = 111;
@@ -221,6 +224,50 @@ static uint64_t counter(unsigned index)
         return 0;
     check(!prctl(SB_STATS, stats, sizeof(stats), 0, 0));
     return stats[index];
+}
+
+/* Encodings the processor refuses outside UDF: an unallocated word, a
+ * reserved field and an instruction that is UNDEFINED at EL0. A stale
+ * function pointer, a JIT guard word or a feature probe reaches one of
+ * these, so each must raise SIGILL at its own instruction and a handler
+ * must be able to step over it and continue in the same block. */
+static void undefined_words(uint32_t *page)
+{
+    static const uint32_t words[] = {
+        0x00200000, /* reserved group outside UDF */
+        0x02000000, /* unallocated top-level group */
+        0xffffffff, /* unallocated Advanced SIMD row */
+        0x3e000000, /* floating-point row with S set */
+        0x55000010, /* conditional branch with o1 set */
+        0x74000000, /* unallocated branch group row */
+        0xd4000002, /* HVC at EL0 */
+        0xd69f03e0, /* ERET at EL0 */
+        0xd61f0001, /* BR with a nonzero op4 */
+        0xb9c00000, /* LDR with a reserved size and opc */
+        0xed400000, /* load/store pair with opc 11 */
+        0x0c000c00, /* ST4 .1D with Q clear */
+        0xdc000000, /* literal load with opc 11 for the vector bank */
+        0x12400400, /* 32-bit logical immediate with N set */
+        0x0bc00000, /* add/subtract shifted register with shift 11 */
+        0x1ac01800, /* reserved data-processing (2 source) opcode */
+    };
+    uint64_t before = counter(UNDEFINED);
+    for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        /* Name the word on the console so a failure below identifies it. */
+        fprintf(stderr, "undefined %08x\n", words[i]);
+        page[0] = words[i];
+        page[1] = 0x52800b40; /* mov w0, #90 */
+        page[2] = 0xd65f03c0; /* ret */
+        __builtin___clear_cache((char *)page, (char *)(page + 3));
+        expect_fault(page, SIGILL, ILL_ILLOPC, 111);
+        step_over = 1;
+        expect_fault(page, SIGILL, ILL_ILLOPC, 90);
+        step_over = 0;
+    }
+    /* Each word is compiled at least once. Earlier UDF and DCPS entries
+     * on this page are counted the same way. */
+    if (period)
+        check(counter(UNDEFINED) >= before + sizeof(words) / sizeof(words[0]));
 }
 
 /* A vDSO change revokes the child's proof. The parent still has its
@@ -613,6 +660,7 @@ int main(void)
         expect_fault(p, SIGILL, ILL_ILLOPC, 111);
         expect_fault(p, SIGILL, ILL_ILLOPC, 111);
     }
+    undefined_words(p);
     p[0] = 0xd420a400; /* Application BRK with the private pay immediate. */
     __builtin___clear_cache((char *)p, (char *)(p + 1));
     expect_fault(p, SIGTRAP, TRAP_BRKPT, 111);
