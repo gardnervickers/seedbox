@@ -70,6 +70,28 @@ fn rip_spill_excludes_both_operands_and_tracks_store_commit() {
     assert_eq!(&s.code[17..22], &[0xc4, 0xe2, 0xc3, 0xf6, 0x33]);
 }
 
+/// An absent feature's encoding becomes the faulting form at the original
+/// instruction, and nothing after it is compiled: #UD always traps.
+#[test]
+fn absent_features_compile_to_the_faulting_form_and_end_the_slot() {
+    for (bytes, consumed) in [
+        (&[0x8f, 0xe9, 0x78, 0xc1, 0xc0][..], 2usize), // XOP VPHADDBW
+        (&[0xc6, 0xf8, 0x11], 3),                      // XABORT
+        (&[0xc7, 0xf8, 1, 2, 3, 4], 6),                // XBEGIN
+        (&[0x0f, 0x0b], 2),                            // UD2 itself
+    ] {
+        let mut input = bytes.to_vec();
+        input.extend_from_slice(&[0x90, 0xc3]); // never reached
+        let s = compile(&input, 64);
+        assert_eq!(usize::from(s.source_len), consumed, "{bytes:x?}");
+        assert_eq!(&s.source[..consumed], &bytes[..consumed]);
+        let at = s.length - 2;
+        assert_eq!(&s.code[at as usize..s.length as usize], &[0x0f, 0x0b]);
+        assert_eq!(s.row(at).unwrap().how, ORIGINAL);
+        assert_eq!(s.row(at).unwrap().offset, 0);
+    }
+}
+
 #[test]
 fn short_branches_and_loops_keep_their_original_predicate() {
     for bytes in [&[0x74, 0xfe][..], &[0xe2, 0xfe], &[0x67, 0xe3, 0xfd]] {

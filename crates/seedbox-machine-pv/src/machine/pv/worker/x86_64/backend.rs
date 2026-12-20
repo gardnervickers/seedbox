@@ -159,8 +159,20 @@ fn guest_cpuid(mut cpuid: CpuId) -> CpuId {
                 entry.edx = 0;
             }
             (4, _) | (0x8000_001d, _) => entry.eax &= !(0x3f << 26),
-            // SVM, core/NB/LLC performance counters, MONITORX.
-            (0x8000_0001, _) => entry.ecx &= !(1 << 2 | 1 << 23 | 1 << 24 | 1 << 28 | 1 << 29),
+            // SVM, core/NB/LLC performance counters, MONITORX, and the
+            // Bulldozer-era extensions the translator does not model and
+            // answers with #UD: XOP, LWP, FMA4 and TBM.
+            (0x8000_0001, _) => {
+                entry.ecx &= !(1 << 2
+                    | 1 << 11
+                    | 1 << 15
+                    | 1 << 16
+                    | 1 << 21
+                    | 1 << 23
+                    | 1 << 24
+                    | 1 << 28
+                    | 1 << 29)
+            }
             (0x8000_0007, _) => entry.edx = 1 << 8, // Invariant TSC only.
             (0x8000_0008, _) => {
                 entry.ecx &= !0xff;
