@@ -117,7 +117,7 @@ impl Native {
     pub(super) fn read_xsave(&self) -> Result<Vec<u8>> {
         // XSAVE2 includes dynamically sized banks (e.g. AMX), not the legacy
         // fixed 4KiB snapshot field. Allocation size comes from this actual VM.
-        let size = self._vm.check_extension_int(Cap::Xsave2);
+        let size = self.vm.check_extension_int(Cap::Xsave2);
         let mut bytes = Vec::new();
         if size > 0 {
             let size = usize::try_from(size).map_err(|_| "PV XSAVE2 size")?;
@@ -148,7 +148,7 @@ impl Native {
     }
     pub(super) fn restore_xsave(&self, bytes: &[u8]) -> Result<()> {
         let base = std::mem::size_of::<kvm_xsave>();
-        let reported = self._vm.check_extension_int(Cap::Xsave2);
+        let reported = self.vm.check_extension_int(Cap::Xsave2);
         if reported <= 0 {
             let area = from_raw::<kvm_xsave>(bytes, "XSAVE")?;
             return checked("KVM_SET_XSAVE", unsafe { self.cpu.set_xsave(&area) });
