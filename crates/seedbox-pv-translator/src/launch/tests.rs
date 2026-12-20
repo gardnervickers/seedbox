@@ -35,3 +35,25 @@ fn the_guest_decodes_little_endian_fields_and_revalidates_them() {
         assert_eq!(Launch::decode(&bytes), None);
     }
 }
+
+#[test]
+fn kernel_compiler_has_no_image_and_is_specific_to_amd64() {
+    let launch = Launch::amd64(u32::MAX).unwrap();
+    let bytes = launch.encode();
+    assert_eq!(bytes, *b"SBXAMD1\0\xff\xff\xff\xff\0\0\0\0");
+    assert_eq!(Launch::decode_amd64(&bytes), Some(launch));
+    assert_eq!(Launch::decode(&bytes), None);
+    assert_eq!(Launch::amd64(0), None);
+    for i in 0..16 {
+        let mut bad = bytes;
+        if (8..12).contains(&i) {
+            continue;
+        }
+        bad[i] ^= 1;
+        assert_eq!(Launch::decode_amd64(&bad), None);
+    }
+    assert_eq!(
+        Launch::decode_amd64(&Launch::new(1, 516).unwrap().encode()),
+        None
+    );
+}

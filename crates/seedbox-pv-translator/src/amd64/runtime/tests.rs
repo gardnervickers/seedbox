@@ -1,0 +1,402 @@
+use super::*;
+
+const PC: u64 = 0x400000;
+const BASE: u64 = 0x7f00_0000_0000;
+
+struct Linux {
+    text: [u8; 2 * PAGE],
+    slots: [Slot; 4],
+    immutable: bool,
+    stamp: Stamp,
+    switch_on_read: bool,
+    reads: usize,
+    charges: usize,
+    clock_reads: core::cell::Cell<u64>,
+    pages: usize,
+    executable: bool,
+    readable: bool,
+    truncated: bool,
+}
+
+impl Guest for Linux {
+    fn slot(&self, id: u16) -> Option<&Slot> {
+        self.slots.get(usize::from(id))
+    }
+    fn writable(&mut self, id: u16) -> Option<&mut Slot> {
+        self.slots.get_mut(usize::from(id))
+    }
+    fn observe(&self) -> Stamp {
+        self.stamp
+    }
+    fn mapping(&self, pc: u64) -> Mapping {
+        Mapping {
+            present: u8::from(pc.wrapping_sub(PC) < (self.pages * PAGE) as u64),
+            executable: self.executable.into(),
+            readable: self.readable.into(),
+            boot_file: self.immutable.into(),
+            ..Mapping::default()
+        }
+    }
+    fn read(&mut self, pc: u64, out: &mut [u8]) -> bool {
+        self.reads += 1;
+        assert!(pc as usize % PAGE + out.len() <= PAGE);
+        if self.switch_on_read {
+            self.stamp.switches += 1;
+            self.switch_on_read = false;
+        }
+        let start = (pc - PC) as usize;
+        out.copy_from_slice(&self.text[start..start + out.len()]);
+        !self.truncated
+    }
+    fn charge(&mut self) {
+        self.charges += 1;
+    }
+    fn clock(&self) -> u64 {
+        let n = self.clock_reads.get();
+        self.clock_reads.set(n + 1);
+        0x1234_5678_9012_3456 + n
+    }
+}
+
+struct Task {
+    state: State,
+    linux: Linux,
+    ctl: Control,
+    frame: Frame,
+}
+
+impl Task {
+    fn new(bytes: &[u8], period: u32) -> Self {
+        let mut task = Self {
+            linux: Linux {
+                text: [0xcc; 2 * PAGE],
+                slots: [const { Slot::EMPTY }; 4],
+                stamp: Stamp::default(),
+                immutable: true,
+                switch_on_read: false,
+                reads: 0,
+                charges: 0,
+                clock_reads: core::cell::Cell::new(0),
+                pages: 2,
+                executable: true,
+                readable: true,
+                truncated: false,
+            },
+            frame: Frame {
+                ip: PC,
+                ..Frame::default()
+            },
+            ctl: Control::default(),
+            state: State {
+                stats: Stats::default(),
+                base: 0,
+                text: 0,
+                seed: 0,
+                restart: 0,
+                original_count: 0,
+                tail: 0,
+                piece: 0,
+                period: 0,
+                capacity: 0,
+                used: 0,
+                pending: 0,
+                at: 0,
+                remaining: 0,
+                restart_left: 0,
+                extra: 0,
+                buckets: [0; BUCKETS],
+            },
+        };
+        task.linux.text[..bytes.len()].copy_from_slice(bytes);
+        task.state.init(&mut task.ctl, BASE, period, 4, 42);
+        task
+    }
+    fn dispatch(&mut self) -> Outcome {
+        for _ in 0..5 {
+            let outcome = self
+                .state
+                .dispatch(&mut self.linux, &mut self.ctl, &mut self.frame);
+            if outcome.reason != Reason::Retry {
+                return outcome;
+            }
+        }
+        panic!("failed to reach an application operation")
+    }
+    fn enter(&mut self) -> usize {
+        assert_eq!(self.dispatch().reason, Reason::Ready);
+        ((self.frame.ip - BASE - PAGE as u64) as usize) / emit::SIZE
+    }
+    fn recover(&mut self, slot: usize, offset: u8, entry: Entry) -> bool {
+        let after = match entry {
+            Entry::Interrupt => 0,
+            Entry::Break => 1,
+            Entry::Syscall => 2,
+        };
+        self.frame.ip =
+            self.state.address(slot as u16) + emit::ENTRY as u64 + u64::from(offset) + after;
+        self.state
+            .recover(&self.linux, &self.ctl, &mut self.frame, entry)
+            .unwrap()
+    }
+    fn stop(&mut self, id: usize, how: u8, entry: Entry) -> bool {
+        let slot = &self.linux.slots[id];
+        let offset = (0..slot.length)
+            .find(|&n| slot.row(n).unwrap().how == how)
+            .unwrap();
+        self.recover(id, offset, entry)
+    }
+}
+
+#[test]
+fn debit_once_through_eviction_splits_and_fetch_retries() {
+    for capacity in [1, 4] {
+        for period in [1, 2, 5] {
+            let mut t = Task::new(&[0x90; 128], period);
+            t.state.capacity = capacity;
+            t.linux.switch_on_read = true;
+            while t.frame.ip < PC + 128 {
+                let id = t.enter();
+                t.stop(id, emit::FIRST, Entry::Break);
+            }
+            assert_eq!(t.frame.ip, PC + 128);
+            assert_eq!(t.state.stats(&t.ctl).debits, 2);
+            assert_eq!(t.linux.charges, 2 / period as usize);
+        }
+    }
+}
+
+#[test]
+fn first_fetch_fault_and_a_real_straddling_instruction_keep_their_address() {
+    let mut t = Task::new(&[], 1);
+    t.linux.pages = 1;
+    t.frame.ip += PAGE as u64 - 2;
+    t.linux.text[PAGE - 2..PAGE + 1].copy_from_slice(&[0x90, 0x0f, 0x05]);
+    let id = t.enter();
+    assert_eq!(t.linux.reads, 1);
+    t.stop(id, emit::FIRST, Entry::Break);
+    assert_eq!(t.frame.ip, PC + PAGE as u64 - 1);
+    let fault = t.dispatch();
+    assert_eq!(fault.reason, Reason::Unmapped);
+    assert_eq!(fault.address, PC + PAGE as u64);
+    assert_eq!(t.linux.charges, 1);
+    t.linux.pages = 2;
+    let id = t.enter();
+    t.stop(id, emit::SYSCALL, Entry::Syscall);
+    assert_eq!(t.frame.ip, PC + PAGE as u64 + 1);
+    assert_eq!(t.frame.cx, t.frame.ip);
+    assert_eq!(t.linux.charges, 1);
+    t.frame.ip -= 2; // kernel restart
+    t.enter();
+    assert_eq!(t.linux.charges, 1);
+}
+
+#[test]
+fn mutable_alias_and_permission_changes_always_revalidate() {
+    let mut t = Task::new(&[0xeb, 0xfe], 9);
+    t.linux.immutable = false;
+    let first = t.enter();
+    t.stop(first, emit::FIRST, Entry::Break);
+    t.linux.text[1] = 0;
+    let next = t.enter();
+    assert_ne!(first, next);
+    assert_eq!(t.state.stats.links, 0);
+    t.stop(next, emit::FIRST, Entry::Break);
+    assert_eq!(t.frame.ip, PC + 2);
+    t.frame.ip = PC;
+    t.linux.executable = false;
+    assert_eq!(t.dispatch().reason, Reason::Denied);
+    t.linux.executable = true;
+    t.linux.truncated = true;
+    assert_eq!(t.dispatch().reason, Reason::Truncated);
+}
+
+#[test]
+fn inaccessible_and_nonexecutable_fetches_have_distinct_page_faults() {
+    let mut t = Task::new(&[], 1);
+    t.linux.executable = false;
+    t.linux.readable = false;
+    assert_eq!(t.dispatch().reason, Reason::Inaccessible);
+    assert_eq!(t.linux.reads, 0);
+
+    t.linux.readable = true;
+    assert_eq!(t.dispatch().reason, Reason::Denied);
+    assert_eq!(t.linux.reads, 1);
+    t.linux.truncated = true;
+    assert_eq!(t.dispatch().reason, Reason::Truncated);
+    assert_eq!(t.linux.reads, 2);
+    assert_eq!(t.linux.charges, 1);
+}
+
+#[test]
+fn links_enter_before_debit_and_invalidating_text_retires_incoming_edges() {
+    let mut t = Task::new(&[0xeb, 0xfe], 4);
+    let id = t.enter();
+    t.stop(id, emit::FIRST, Entry::Break);
+    assert_eq!(id, t.enter());
+    let slot = &t.linux.slots[id];
+    assert_eq!(slot.code[slot.body as usize], 0xe9);
+    assert_eq!(t.state.stats.links, 1);
+    assert_eq!(t.linux.reads, 1);
+    t.recover(id, 0, Entry::Interrupt);
+    t.linux.stamp.text += 1;
+    t.linux.text[1] = 0;
+    let next = t.enter();
+    t.stop(next, emit::FIRST, Entry::Break);
+    assert_eq!(t.frame.ip, PC + 2);
+    assert_eq!(t.state.stats.resets, 1);
+}
+
+#[test]
+fn meter_uses_stored_credit_as_the_commit_point() {
+    for (at, left, stored) in [
+        (0, 0, 1),
+        (7, 0, 1),
+        (16, 0, 1),
+        (22, 64, 0),
+        (26, 64, 0),
+        (27, 64, 1),
+    ] {
+        let mut t = Task::new(&[0xeb, 0xfe], 3);
+        let id = t.enter();
+        t.frame.cx = if at == 0 { 123 } else { 0 };
+        t.ctl.saved = 123;
+        t.ctl.credits = stored;
+        t.recover(id, at, Entry::Interrupt);
+        assert_eq!(t.frame.cx, 123);
+        assert_eq!(t.state.remaining, left);
+        t.enter();
+        assert_eq!(t.linux.charges, usize::from(at != 27));
+    }
+}
+
+#[test]
+fn partial_rep_restores_full_counter_and_only_charges_new_pieces() {
+    let mut t = Task::new(&[0xf3, 0xa4], 1);
+    t.frame.cx = 600;
+    t.frame.flags = 1 << 10;
+    let first = t.enter();
+    assert_eq!(t.frame.cx, 256);
+    t.frame.cx -= 111;
+    t.stop(first, emit::STRING, Entry::Interrupt);
+    assert_eq!(t.frame.cx, 489);
+    let id = t.enter();
+    assert_eq!(t.frame.cx, 145);
+    for expected in [344, 88, 0] {
+        t.frame.cx = 0;
+        t.stop(id, emit::STRING_DONE, Entry::Break);
+        assert_eq!(t.frame.cx, expected);
+        if expected != 0 {
+            assert_eq!(t.enter(), id);
+            assert_eq!(t.frame.cx, expected.min(256));
+        }
+    }
+    assert_eq!(t.frame.ip, PC + 2);
+    assert_eq!(t.frame.flags, 1 << 10);
+    assert_eq!(t.state.remaining, 63);
+    assert_eq!(t.linux.charges, 3);
+}
+
+#[test]
+fn zero_count_addr32_rep_preserves_the_native_counter_result() {
+    // An address-size override selects ECX. With zero iterations we did
+    // not replace RCX, so recovery must leave the hardware result alone.
+    let original = 0x1234_5678_0000_0000;
+    for completed in [original, 0] {
+        let mut t = Task::new(&[0x67, 0xf3, 0xa4], 1);
+        t.frame.cx = original;
+        let id = t.enter();
+        assert_eq!(t.frame.cx, original);
+        t.frame.cx = completed;
+        t.stop(id, emit::STRING_DONE, Entry::Break);
+        assert_eq!(t.frame.cx, completed);
+        assert_eq!(t.frame.ip, PC + 3);
+        assert_eq!(t.linux.charges, 1);
+    }
+}
+
+#[test]
+fn rep_compare_can_stop_exactly_at_a_piece_boundary() {
+    for (prefix, flags) in [(0xf2, ZF), (0xf3, 0)] {
+        let mut t = Task::new(&[prefix, 0xa6], 1);
+        t.frame.cx = 1024;
+        let id = t.enter();
+        t.frame.cx = 0;
+        t.frame.flags = flags;
+        t.stop(id, emit::STRING_DONE, Entry::Break);
+        assert_eq!(t.frame.ip, PC + 2);
+        assert_eq!(t.frame.cx, 768);
+        assert_eq!(t.linux.charges, 1);
+    }
+}
+
+#[test]
+fn interrupted_clock_reads_advance_time_once_without_splitting_a_logical_block() {
+    // RDTSC, RDTSCP, SYSCALL. Keep only one slot so resuming at a new
+    // instruction also exercises cache turnover between clock reads.
+    let mut t = Task::new(&[0x0f, 0x31, 0x0f, 0x01, 0xf9, 0x0f, 0x05], 1);
+    t.state.capacity = 1;
+    t.frame.cx = 77;
+    for (reads, how, offset) in [(0, emit::RDTSC, 2), (1, emit::RDTSCP, 5)] {
+        let before = t.frame;
+        let id = t.enter();
+        t.stop(id, how, Entry::Interrupt);
+        assert_eq!(t.frame, before);
+        assert_eq!(t.linux.clock_reads.get(), reads);
+
+        let id = t.enter();
+        t.stop(id, how, Entry::Break);
+        assert_eq!(t.linux.clock_reads.get(), reads + 1);
+        assert_eq!(t.frame.ip, PC + offset);
+        assert_eq!(t.frame.ax, 0x9012_3456 + reads);
+        assert_eq!(t.frame.dx, 0x1234_5678);
+        assert_eq!(t.frame.cx, if how == emit::RDTSCP { 0 } else { 77 });
+    }
+    let id = t.enter();
+    t.stop(id, emit::SYSCALL, Entry::Syscall);
+    assert_eq!(t.linux.charges, 1);
+    assert_eq!(t.state.stats(&t.ctl).debits, 1);
+}
+
+#[test]
+fn entropy_commits_only_at_the_trap_and_preserves_other_flags() {
+    for (bytes, mask) in [
+        (&[0x66, 0x0f, 0xc7, 0xf0][..], 0xffffu64),
+        (&[0x0f, 0xc7, 0xf8], 0xffff_ffff),
+        (&[0x48, 0x0f, 0xc7, 0xf0], u64::MAX),
+    ] {
+        let mut t = Task::new(bytes, 1);
+        t.frame.ax = u64::MAX;
+        t.frame.flags = 0xcd7;
+        let id = t.enter();
+        t.stop(id, emit::RANDOM, Entry::Interrupt);
+        assert_eq!(t.frame.ax, u64::MAX);
+        assert_eq!(t.state.stats.draws, 0);
+        t.enter();
+        t.stop(id, emit::RANDOM, Entry::Break);
+        assert_eq!(t.frame.flags, 0x403);
+        let high = if mask == 0xffff { !mask } else { 0 };
+        assert_eq!(t.frame.ax, high | (0xbdd7_3226_2feb_6e95 & mask));
+        assert_eq!(t.state.stats.draws, 1);
+        assert_eq!(t.linux.charges, 1);
+    }
+}
+
+#[test]
+fn serializing_fallthrough_refetches_mutable_text_without_a_new_debit() {
+    for opcode in [&[0x0f, 0xa2][..], &[0x0f, 0x01, 0xe8]] {
+        let mut t = Task::new(opcode, 1);
+        t.linux.immutable = false;
+        let end = opcode.len();
+        t.linux.text[end..end + 3].copy_from_slice(&[0xb0, 42, 0xc3]);
+        let first = t.enter();
+        assert_eq!(usize::from(t.linux.slots[first].source_len), end);
+        t.linux.text[end + 1] = 83;
+        t.stop(first, emit::FIRST, Entry::Break);
+        assert_eq!(t.frame.ip, PC + end as u64);
+        let next = t.enter();
+        assert_eq!(t.state.remaining, 63);
+        assert_eq!(t.linux.slots[next].source[..3], [0xb0, 83, 0xc3]);
+        assert_eq!(t.linux.charges, 1);
+        assert_eq!(t.state.stats.links, 0);
+    }
+}

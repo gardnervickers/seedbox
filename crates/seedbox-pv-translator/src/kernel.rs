@@ -10,6 +10,7 @@
 #![no_std]
 pub mod launch;
 pub mod policy;
+pub mod text;
 use core::sync::atomic::{AtomicU32, Ordering};
 use policy::{
     arena::{Control, Page},

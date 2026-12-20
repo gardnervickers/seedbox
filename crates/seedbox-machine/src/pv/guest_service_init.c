@@ -64,7 +64,7 @@ static int report_kernel_evidence(pid_t application) {
         if (count < 0 && errno == EINTR) continue;
         if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
         if (count <= 0) { if (!count) errno = EIO; return -1; }
-#ifdef SBX_ARM64_TRANSLATOR
+#ifdef SBX_PV_TRANSLATOR
         /* A failed translation terminates the task before it can report the
          * fault. Forward the kernel's diagnostic to the test application log. */
         const char *message = memchr(record, ';', (size_t)count);

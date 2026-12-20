@@ -46,7 +46,7 @@ For a focused run, use `cargo xtask arm64 applications clock_reboot` or
 `cargo xtask arm64 long_applications redis_aof etcd_lease`. Use
 `cargo xtask arm64 determinism` to check fresh runs, replay, stops and
 branching. Omit the test names to run the selected suite. The runner builds
-a release CLI with `seedbox-machine-pv/arm64-translator` and prepares a
+a release CLI with `seedbox-machine-pv/pv-translator` and prepares a
 private PV-only runtime package.
 Each run keeps its application reports under the private Cargo target.
 
@@ -297,7 +297,7 @@ a hit on the aligned address. For truncated three- and 35-word blocks the
 fixture compares cold and warm fault addresses, cache misses and credits
 spent, including the partially consumed period.
 
-The [transition fixture](../crates/seedbox-machine/src/pv/guest_arm64_transitions.c)
+The [transition fixture](../crates/seedbox-machine/src/pv/guest_translator_transitions.c)
 checks system-register reads into X16 and X18, successful and failed exec
 after vfork, and a non-root launch of an execute-only file. It also checks
 the original PC on a floating-point trap. For MOPS copy and set operations,

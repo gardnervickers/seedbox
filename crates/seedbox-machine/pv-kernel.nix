@@ -1,5 +1,5 @@
 # Import with native Linux packages for the guest architecture (aarch64 or
-# x86_64), or aarch64 pkgsCross on Linux. The recipe follows the target platform.
+# x86_64), or pkgsCross on Linux. The recipe follows the target platform.
 #
 # With `debug = true` (aarch64 only) the result is instead a vmlinux with DWARF
 # for host-side inspection of the shipped kernel. It compiles the same source
@@ -23,6 +23,7 @@ let
           root = ../seedbox-pv-translator/src;
           fileset = pkgs.lib.fileset.unions [
             ../seedbox-pv-translator/src/kernel.rs
+            ../seedbox-pv-translator/src/text.rs
             ../seedbox-pv-translator/src/launch.rs
             ../seedbox-pv-translator/src/policy/mapping.rs
             ../seedbox-pv-translator/src/policy.rs
@@ -39,6 +40,8 @@ let
         mkdir "$out"
         cp ${./guest/kernel/boundary/boundary.c} "$out/boundary.c"
         cp ${./guest/kernel/boundary/dynamic.c} "$out/dynamic.c"
+        cp ${./guest/kernel/boundary/sb_text.c} "$out/sb_text.c"
+        cp ${./guest/kernel/boundary/sb_text.h} "$out/sb_text.h"
         # Compile the freestanding policy and Linux adapter. The kernel keeps
         # its existing toolchain and config, including CONFIG_RUST=n.
         rustc --edition=2021 --crate-name sb_policy --crate-type lib --emit=obj \
@@ -86,6 +89,7 @@ let
     root = ./guest/kernel/boundary;
     fileset = pkgs.lib.fileset.unions [
       ./guest/kernel/boundary/apply.py
+      ./guest/kernel/boundary/sb_text.py
       ./guest/kernel/boundary/boundary.h
       ./guest/kernel/boundary/dynamic.h
     ];
@@ -93,7 +97,41 @@ let
   objects = pkgs.runCommand "seedbox-arm64-boundary-objects" boundaryAttributes ''
     bash ${./guest/kernel/boundary/build.sh} objects ${archive} ${./guest/kernel/arm64} ${hooks}
   '';
-  kernel = if boundary then pkgs.runCommand "seedbox-arm64-boundary-kernel" boundaryAttributes ''
+  amd64Inputs = pkgs.lib.fileset.toSource {
+    root = ./guest/kernel/boundary;
+    fileset = pkgs.lib.fileset.unions [
+      ./guest/kernel/boundary/amd64.c
+      ./guest/kernel/boundary/amd64.h
+      ./guest/kernel/boundary/amd64.py
+      ./guest/kernel/boundary/amd64.imports
+      ./guest/kernel/boundary/sb_text.c
+      ./guest/kernel/boundary/sb_text.h
+      ./guest/kernel/boundary/sb_text.py
+    ];
+  };
+  amd64Policy = pkgs.lib.fileset.toSource {
+    root = ../seedbox-pv-translator/src;
+    fileset = pkgs.lib.fileset.unions [
+      ../seedbox-pv-translator/src/amd64_kernel.rs
+      ../seedbox-pv-translator/src/amd64.rs
+      ../seedbox-pv-translator/src/text.rs
+      (pkgs.lib.fileset.fileFilter (f: f.hasExt "rs" && f.name != "tests.rs")
+        ../seedbox-pv-translator/src/amd64)
+    ];
+  };
+  kernel = if boundary && platform.isx86_64 then assert !debug;
+    # objtool and its libelf checks run on the build host. Keep the
+    # unprefixed tools native even with the GNU/Linux cross-compiler.
+    pkgs.buildPackages.runCommand "seedbox-amd64-translator-kernel" (attributes // {
+      nativeBuildInputs = [ pkgs.buildPackages.stdenv.cc pkgs.buildPackages.rustc ]
+        ++ attributes.nativeBuildInputs;
+      RUST_SRC_PATH = pkgs.buildPackages.rustPlatform.rustLibSrc;
+      NIX_NO_SELF_RPATH = 1;
+    }) ''
+      bash ${./guest/kernel/boundary/build-amd64.sh} ${archive} ${./guest/kernel/x86_64} \
+        ${amd64Inputs} ${amd64Policy}
+    ''
+  else if boundary then pkgs.runCommand "seedbox-arm64-boundary-kernel" boundaryAttributes ''
     bash ${./guest/kernel/boundary/build.sh} image ${objects} ${inputs} ${./guest/kernel/arm64}
   '' else pkgs.runCommand "seedbox-machine-pv-kernel-${source.version}" attributes ''
     bash ${inputs}/build.sh ${archive} ${inputs} "$out"

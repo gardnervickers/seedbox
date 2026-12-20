@@ -1,0 +1,139 @@
+use super::*;
+
+fn check(bytes: &[u8], effect: Op) {
+    for i in 0..bytes.len() {
+        assert_eq!(
+            decode(&bytes[..i]),
+            Err(Error::Truncated),
+            "{bytes:x?} at {i}"
+        );
+    }
+    let mut following = [0xcc; 16];
+    following[..bytes.len()].copy_from_slice(bytes);
+    let inst = decode(&following).unwrap();
+    assert_eq!(inst.bytes, bytes);
+    assert_eq!(inst.op, effect);
+}
+
+#[test]
+fn only_request_the_page_containing_the_last_required_byte() {
+    for bytes in [
+        &[0x90][..],
+        &[0xf3, 0x0f, 0x1e, 0xfa],
+        &[0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0, 0, 0, 0],
+        &[0x48, 0xb9, 1, 2, 3, 4, 5, 6, 7, 8],
+        &[0x67, 0x48, 0xa1, 0, 0, 0, 0],
+        &[0x66, 0xf7, 0x05, 1, 2, 3, 4, 5, 6],
+        &[0xf0, 0x48, 0x0f, 0xb1, 0x0d, 0, 0, 0, 0],
+        &[0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0, 0, 0],
+        &[0x48, 0xc7, 0x44, 0x24, 4, 1, 2, 3, 4],
+        &[0xc5, 0xf8, 0x77],
+        &[0xc4, 0xe2, 0x7d, 0x18, 0x05, 1, 2, 3, 4],
+        &[0xc4, 0xe3, 0x79, 0x0f, 0x05, 1, 2, 3, 4, 0xff],
+        &[0x62, 0xf1, 0xfd, 0x48, 0x6f, 0x44, 0x24, 1],
+        &[0x0f, 0x3a, 0x0f, 0xe8, 3],
+        &[0x66, 0x0f, 0x78, 0xc0, 1, 2],
+    ] {
+        check(bytes, Op::Copy);
+    }
+    let mut max = [0x66; 15];
+    max[14] = 0x90;
+    check(&max, Op::Copy);
+    assert_eq!(decode(&[0x66; 15]), Err(Error::TooLong));
+    max[14] = 0x0f;
+    assert_eq!(decode(&max), Err(Error::TooLong));
+}
+
+#[test]
+fn addressing_lengths_cover_every_modrm_and_sib() {
+    for address in [0x67, 0x64] {
+        for m in 0u8..=255 {
+            for sib in 0u8..=255 {
+                let mut bytes = [address, 0x4f, 0x8b, m, sib, 0, 0, 0, 0];
+                let extra = m & 0xc7;
+                let indexed = m >> 6 != 3 && m & 7 == 4;
+                let disp = match m >> 6 {
+                    0 if extra == 5 || indexed && sib & 7 == 5 => 4,
+                    1 => 1,
+                    2 => 4,
+                    _ => 0,
+                };
+                let len = 4 + usize::from(indexed) + disp;
+                bytes[len..].fill(0xcc);
+                let inst = decode(&bytes).unwrap();
+                assert_eq!(inst.bytes.len(), len);
+                assert_eq!(inst.relative(), extra == 5);
+                assert_eq!(inst.address32, address == 0x67);
+            }
+        }
+    }
+}
+
+#[test]
+fn transfer_operand_sizes_are_independent_of_stack_and_address_sizes() {
+    check(&[0x75, 0x80], Op::Condition(5, -128));
+    check(&[0x0f, 0x8e, 0xfe, 0xff, 0xff, 0xff], Op::Condition(14, -2));
+    check(&[0xe8, 0xfe, 0xff, 0xff, 0xff], Op::Call(-2));
+    check(&[0x67, 0xe3, 0x80], Op::Loop(0xe3, -128));
+    check(&[0xff, 0x54, 0x24, 0x08], Op::Indirect { call: true });
+    check(&[0x41, 0xff, 0xe2], Op::Indirect { call: false });
+    check(&[0xf3, 0xc3], Op::Return(0));
+    check(&[0xc2, 0x34, 0x12], Op::Return(0x1234));
+    check(&[0x0f, 5], Op::Syscall);
+    check(&[0xcd, 3], Op::Breakpoint);
+    check(&[0xf0, 0x0f, 5], Op::Invalid);
+    assert_eq!(decode(&[0xcd, 0x80]), Err(Error::Unsupported));
+    assert_eq!(decode(&[0x0f, 0x34]), Err(Error::Unsupported));
+}
+
+#[test]
+fn distinguish_entropy_timestamp_and_string_forms() {
+    for group in [0xf0, 0xf8] {
+        for r in 0..16 {
+            for (prefix, wide, width) in [(0x66, 0, 2), (0x2e, 0, 4), (0x66, 8, 8)] {
+                check(
+                    &[prefix, 0x40 | wide | (r >> 3), 0x0f, 0xc7, group | (r & 7)],
+                    Op::Random { register: r, width },
+                );
+            }
+        }
+    }
+    check(
+        &[0x49, 0x66, 0x0f, 0xc7, 0xf0],
+        Op::Random {
+            register: 0,
+            width: 2,
+        },
+    );
+    check(&[0x0f, 0xc7, 0x30], Op::Copy);
+    check(&[0xf3, 0x0f, 0xc7, 0xf8], Op::ProcessorId { register: 0 });
+    check(
+        &[0xf3, 0x49, 0x0f, 0xc7, 0xff],
+        Op::ProcessorId { register: 15 },
+    );
+    check(&[0x0f, 0x01, 0xfd], Op::Invalid);
+    check(&[0x0f, 0x33], Op::Copy);
+    for op in [0xfa, 0xfb] {
+        check(&[0x0f, 0x01, op], Op::MonitorHint);
+    }
+    for prefix in [0xf2, 0xf3, 0x66] {
+        check(&[prefix, 0x0f, 0xae, 0xf1], Op::Invalid);
+    }
+    check(&[0x0f, 0x01, 0xf9], Op::Timestamp { auxiliary: true });
+    check(&[0x0f, 0x31], Op::Timestamp { auxiliary: false });
+    check(
+        &[0xf2, 0xae],
+        Op::Repeat {
+            compare: true,
+            equal: false,
+        },
+    );
+    check(
+        &[0xf3, 0x48, 0xa5],
+        Op::Repeat {
+            compare: false,
+            equal: true,
+        },
+    );
+    check(&[0xf3, 0x90], Op::Copy);
+}

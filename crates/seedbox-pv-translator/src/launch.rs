@@ -8,6 +8,7 @@ pub const INDEX: u32 = 0x10000;
 pub const IMAGE_SIZE: core::ops::RangeInclusive<u64> =
     (COMPILER - RUNTIME + 4) as u64..=(INDEX - RUNTIME) as u64;
 
+const AMD64: [u8; 8] = *b"SBXAMD1\0";
 const MAGIC: [u8; 8] = *b"SBXARM1\0";
 
 #[repr(C)]
@@ -28,6 +29,21 @@ impl Launch {
         })
     }
 
+    /// AMD64 embeds its compiler in the kernel and carries no image.
+    pub fn amd64(period: u32) -> Option<Self> {
+        (period != 0).then_some(Self {
+            period,
+            image_size: 0,
+        })
+    }
+
+    pub fn decode_amd64(bytes: &[u8; 16]) -> Option<Self> {
+        if bytes[..8] != AMD64 || bytes[12..] != [0; 4] {
+            return None;
+        }
+        Self::amd64(u32::from_le_bytes(bytes[8..12].try_into().ok()?))
+    }
+
     pub fn period(self) -> u32 {
         self.period
     }
@@ -38,7 +54,7 @@ impl Launch {
 
     pub fn encode(self) -> [u8; 16] {
         let mut bytes = [0; 16];
-        bytes[..8].copy_from_slice(&MAGIC);
+        bytes[..8].copy_from_slice(if self.image_size == 0 { &AMD64 } else { &MAGIC });
         bytes[8..12].copy_from_slice(&self.period.to_le_bytes());
         bytes[12..].copy_from_slice(&self.image_size.to_le_bytes());
         bytes

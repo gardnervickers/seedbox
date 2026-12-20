@@ -1,0 +1,85 @@
+use super::*;
+
+const BASE: u64 = 0x7f00_0000_0000;
+const PC: u64 = 0x40_0000;
+const ADDRESS: u64 = BASE + 4096;
+
+fn compile(input: &[u8], left: u8) -> Slot {
+    let mut slot = Slot::EMPTY;
+    slot.compile(PC, left, ADDRESS, BASE, input).unwrap();
+    slot
+}
+
+#[test]
+fn only_logical_entries_have_a_meter() {
+    let first = compile(&[0x90, 0x90, 0x0f], 64);
+    assert_eq!(first.source_len, 2);
+    assert_eq!(first.destinations[0], PC + 2);
+    assert!(first.body > 0);
+    assert_eq!(first.row(first.body + 2).unwrap().left, 62);
+    let suffix = compile(&[0x90, 0xc3], 62);
+    assert_eq!(suffix.body, 0);
+    assert_eq!(suffix.row(0).unwrap().left, 62);
+    assert_eq!(suffix.row(suffix.length - 1).unwrap().how, INDIRECT);
+    let boundary = compile(&[0x90, 0x90, 0x90], 2);
+    assert_eq!(boundary.source_len, 2);
+    assert_eq!(boundary.row(2).unwrap().left, 0);
+}
+
+#[test]
+fn call_pushes_the_application_return_and_links_only_the_exit() {
+    let mut s = compile(&[0xe8, 0xfb, 0xff, 0xff, 0xff], 64);
+    assert_eq!(s.literal, PC + 5);
+    assert_eq!(s.destinations[0], PC);
+    assert_eq!(s.link(s.body, -1), None);
+    let edge = s.body + 6;
+    assert_eq!(s.row(edge).unwrap().how, FIRST);
+    s.link(edge, -8).unwrap();
+    assert_eq!(
+        &s.code[edge as usize..s.length as usize],
+        &[0xe9, 0xf8, 0xff, 0xff, 0xff]
+    );
+}
+
+#[test]
+fn rip_spill_excludes_both_operands_and_tracks_store_commit() {
+    let mut s = compile(&[0x48, 0x89, 0x35, 1, 0, 0, 0], 7);
+    assert_eq!(&s.code[7..9], &[0x48, 0xbf]);
+    assert_eq!(&s.code[9..17], &(PC + 8).to_le_bytes());
+    assert_eq!(&s.code[17..20], &[0x48, 0x89, 0x37]);
+    assert_eq!(
+        s.row(17).unwrap(),
+        Row {
+            at: 7,
+            offset: 0,
+            left: 7,
+            how: 8
+        }
+    );
+    assert_eq!(
+        s.row(20).unwrap(),
+        Row {
+            at: 20,
+            offset: 7,
+            left: 6,
+            how: 8
+        }
+    );
+    s = compile(&[0xc4, 0xe2, 0xc3, 0xf6, 0x35, 0, 0, 0, 0], 8);
+    assert_eq!(&s.code[7..9], &[0x48, 0xbb]);
+    assert_eq!(&s.code[17..22], &[0xc4, 0xe2, 0xc3, 0xf6, 0x33]);
+}
+
+#[test]
+fn short_branches_and_loops_keep_their_original_predicate() {
+    for bytes in [&[0x74, 0xfe][..], &[0xe2, 0xfe], &[0x67, 0xe3, 0xfd]] {
+        let s = compile(bytes, 1);
+        let n = bytes.len();
+        assert_eq!(&s.code[..n - 1], &bytes[..n - 1]);
+        assert_eq!(s.code[n - 1], 5);
+        assert_eq!(s.destinations, [PC + n as u64, PC]);
+        for (offset, how) in [(n, FIRST), (n + 5, SECOND)] {
+            assert_eq!(s.row(offset as u8).unwrap().how, how);
+        }
+    }
+}
