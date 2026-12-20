@@ -679,10 +679,12 @@ impl Backend for Native {
         if !self.created {
             return Err("HVF reset without VM".into());
         }
-        self.poisoned = true;
         if self.writable.is_some() {
             self.collect()?;
         }
+        // A successful collection clears the flag, so set it afterwards: a
+        // failure below leaves the VM without a usable vCPU.
+        self.poisoned = true;
         unsafe {
             if let Some(cpu) = self.cpu.take() {
                 checked("HVF vCPU destroy", hv_vcpu_destroy(cpu))?;
