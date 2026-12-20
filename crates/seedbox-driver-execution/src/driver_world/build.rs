@@ -1,5 +1,5 @@
 //! Construct stopped native Drivers from explicit retained service inputs.
-mod conversion;
+pub(super) mod conversion;
 #[cfg(test)]
 mod policy_tests;
 use super::{
@@ -221,7 +221,7 @@ fn fresh(request: &wire::Request) -> Result<Worker<Native>> {
 /// The initial machines with `allowCrashes`, by name. A spawned machine's
 /// definition carries its own, and restored Drivers keep the set their
 /// checkpoint captured.
-fn allow_crashes(prepared: &wire::Prepared) -> std::collections::BTreeSet<String> {
+pub(super) fn allow_crashes(prepared: &wire::Prepared) -> std::collections::BTreeSet<String> {
     std::iter::once(&prepared.oracle)
         .chain(&prepared.machines)
         .filter(|machine| machine.allow_crashes)
@@ -452,21 +452,21 @@ fn encode(snapshot: Snapshot, writer: &mut BufWriter<fs::File>) -> Result<()> {
     snapshot.write_to(writer).map_err(bad)
 }
 /// The engine executable a PV inventory runs; TCG machines run QEMU instead.
-fn pv_engine(inventory: &Inventory) -> Option<&Artifact> {
+pub(super) fn pv_engine(inventory: &Inventory) -> Option<&Artifact> {
     match inventory {
         Inventory::Pv { executable, .. } => Some(executable),
         Inventory::Tcg { .. } => None,
     }
 }
-struct Assets {
-    executable: PathBuf,
-    inputs: Option<crate::runtime_assets::Inputs>,
-    guest_assets: PathBuf,
-    inventory: Inventory,
+pub(super) struct Assets {
+    pub(super) executable: PathBuf,
+    pub(super) inputs: Option<crate::runtime_assets::Inputs>,
+    pub(super) guest_assets: PathBuf,
+    pub(super) inventory: Inventory,
 }
 /// `materialized` is the engine executable the parent materialized for this
 /// request, when its inventory runs one (PV).
-fn materialize_factory(
+pub(super) fn materialize_factory(
     inventory: &Inventory,
     materialized: Option<&Artifact>,
     output: &Path,
@@ -735,7 +735,7 @@ fn driver_limits(encoded: u64) -> Result<seedbox_driver::driver::DecodeLimits> {
 /// before anything that large is allocated. Bodies are digest-checked before
 /// they are decoded.
 const NATIVE_DECODED_BYTES: u64 = 1 << 40;
-fn native_limits(encoded: u64) -> Result<seedbox_machine::snapshot::DecodeLimits> {
+pub(super) fn native_limits(encoded: u64) -> Result<seedbox_machine::snapshot::DecodeLimits> {
     Ok(seedbox_machine::snapshot::DecodeLimits {
         encoded_bytes: encoded,
         allocation_bytes: allocation(encoded)?

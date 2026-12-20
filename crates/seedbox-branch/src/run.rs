@@ -87,6 +87,12 @@ where
         }
     }
 
+    /// Drop the Driver (parking any retained workers for in-place rewind)
+    /// while keeping this run's program and trace as a history to rewind from.
+    pub fn into_parts(self) -> (Program, Trace) {
+        (self.program, self.trace)
+    }
+
     /// The breakpoint inputs that fell due when no machine had declared
     /// their name, and so did nothing.
     pub fn missed(&self) -> &[InputKey] {

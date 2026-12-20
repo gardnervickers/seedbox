@@ -8,6 +8,7 @@ mod doctor;
 pub use doctor::{doctor, DoctorReport};
 pub(crate) mod binding;
 pub(crate) mod boot;
+pub mod branch;
 mod build;
 mod checkpoint;
 mod events;
