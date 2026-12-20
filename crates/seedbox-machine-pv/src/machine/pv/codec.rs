@@ -27,7 +27,7 @@ const NATIVE: u8 = 1;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const NATIVE: u8 = 2;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-const NATIVE: u8 = 3;
+const NATIVE: u8 = 0;
 const PAGE: u64 = 16384;
 
 struct Count {
