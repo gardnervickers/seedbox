@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-2.0
+//! Freestanding ARM64 kernel entry points. Compiled directly by rustc.
+//! The ordinary library tests the same policy without these symbols.
+//!
+//! SAFETY: each exported name has exactly one definition in the guest.
+//! The declarations and layout checks are in boundary.h, dynamic.c and boundary.c.
+//! Linux lends the stopped task's kernel-private state, not a user pointer.
+//! Compiler output and control reads use private copies. Only the final
+//! IRQ-masked return takes a short exclusive loan of the control page.
+#![no_std]
+pub mod launch;
+pub mod policy;
+use core::sync::atomic::{AtomicU32, Ordering};
+use policy::{
+    arena::{Control, Page},
+    cache::{Invalidation, Location, Mapping, Pages, Pinned, Stats},
+    mapping::{self, Config, Region},
+    probe::{Gate, Map, Probe},
+    runtime::{Frame, Guest, Outcome, Return, Runtime, Stopped, OUTPUT},
+    Block, WORDS,
+};
+
+/// Only Linux constructs this descriptor. The context is opaque. The
+/// control pointer is the kernel mapping of the task's pinned first page.
+#[repr(C)]
+pub struct LinuxGuest {
+    context: *mut core::ffi::c_void,
+    length: u32,
+    slots: u32,
+    control: *mut Control,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<LinuxGuest>() == 24);
+    assert!(core::mem::offset_of!(LinuxGuest, control) == 16);
+};
+
+// SAFETY: dynamic.c provides these exact signatures for a stopped task.
+// The descriptor and Runtime are disjoint. Linux never accesses Runtime
+// through the context. Page loans are tied to the descriptor borrow and
+// cannot alias a writable EL0 mapping. The separate control page is
+// borrowed only during the masked return below.
+// The address-based flush has an additional call-site invariant.
+unsafe extern "C" {
+    safe fn sb_linux_pinned(io: &LinuxGuest, at: Location) -> Option<&Page>;
+    safe fn sb_linux_page(io: &mut LinuxGuest, at: Location, allocate: bool) -> Option<&mut Page>;
+    safe fn sb_linux_clear_index(io: &mut LinuxGuest, count: u32);
+    fn sb_linux_sync(start: *const u8, len: usize);
+    safe fn sb_linux_mapping(pc: u64) -> Mapping;
+    safe fn sb_linux_read(pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
+    safe fn sb_linux_observe() -> Return;
+    safe fn sb_boundary_charge();
+}
+
+impl Pinned for LinuxGuest {
+    fn length(&self) -> u32 {
+        self.length
+    }
+    fn pinned(&self, at: Location) -> Option<&Page> {
+        sb_linux_pinned(self, at)
+    }
+    fn clear_index(&mut self, count: u32) {
+        sb_linux_clear_index(self, count)
+    }
+}
+
+impl Pages for LinuxGuest {
+    fn page(&mut self, at: Location) -> Option<&mut Page> {
+        sb_linux_page(self, at, true)
+    }
+    fn sync(&mut self, at: Location, len: u32) -> Option<()> {
+        let page = self.pinned(at)?;
+        let bytes = page.get(at.within as usize..)?.get(..len as usize)?;
+        // SAFETY: the checked span stays pinned for the synchronous flush.
+        unsafe { sb_linux_sync(bytes.as_ptr(), bytes.len()) };
+        Some(())
+    }
+    fn release(&mut self, at: Location, value: u32) -> Option<()> {
+        let page = sb_linux_page(self, at, false)?;
+        let head = page.get_mut(at.within as usize..)?.first_chunk_mut::<4>()?;
+        if !head.as_ptr().cast::<AtomicU32>().is_aligned() {
+            return None;
+        }
+        // SAFETY: the four aligned bytes are exclusively borrowed from a
+        // pinned index page. EL0 reads this word with LDAR after return.
+        let word = unsafe { AtomicU32::from_ptr(head.as_mut_ptr().cast()) };
+        word.store(value, Ordering::Release);
+        Some(())
+    }
+}
+
+impl Stopped for LinuxGuest {
+    fn control(&self) -> Control {
+        // SAFETY: setup pins a page-aligned, initialized page until teardown.
+        // The owner is stopped on the sole vCPU. All bit patterns are valid
+        // and no reference to the EL0-writable bytes escapes this copy.
+        unsafe { self.control.read() }
+    }
+    fn clear_epoch(&mut self) {
+        // SAFETY: the same pinned mapping is writable. Change only the
+        // reservation word, without borrowing the rest of the page.
+        unsafe { (*self.control).epoch = 0 }
+    }
+    fn observe(&self) -> Return {
+        sb_linux_observe()
+    }
+}
+
+impl LinuxGuest {
+    fn scratch(&self) -> *mut Block {
+        self.control.wrapping_byte_add(OUTPUT).cast()
+    }
+}
+
+impl Guest for LinuxGuest {
+    fn mapping(&self, pc: u64) -> Mapping {
+        sb_linux_mapping(pc)
+    }
+    fn read(&mut self, pc: u64, source: &mut [u32; WORDS], count: u32) -> i32 {
+        sb_linux_read(pc, source, count)
+    }
+    fn stage(&mut self, block: &Block) {
+        // SAFETY: OUTPUT is aligned and fits inside the pinned page.
+        // The stopped owner cannot run its compiler during this copy.
+        unsafe { self.scratch().copy_from_nonoverlapping(block, 1) };
+    }
+    fn compiled(&self) -> Block {
+        // SAFETY: same pinned storage. All bit patterns are valid. Take
+        // a private snapshot before checking any untrusted field.
+        unsafe { self.scratch().read() }
+    }
+    fn charge(&mut self, _: &Frame) {
+        sb_boundary_charge()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_configure(period: u64, size: u64, capacity: u64) -> Config {
+    mapping::configure(period, size, capacity).unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_region(config: Config, index: u32) -> Region {
+    config.region(index).unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_invalidate(
+    mapping: Mapping,
+    start: u64,
+    end: u64,
+    mapping_change: bool,
+) -> Invalidation {
+    mapping.invalidate(start..end, mapping_change)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_runtime_size() -> usize {
+    core::mem::size_of::<Runtime>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_init(
+    state: &mut Runtime,
+    base: u64,
+    config: Config,
+    ctr: u64,
+    guest: &mut LinuxGuest,
+) {
+    let mut control = guest.control();
+    state.init(base, config, ctr, &mut control);
+    // SAFETY: setup has pinned the fresh control page before first use.
+    unsafe { guest.control.write(control) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_snapshot<'a>(
+    state: &'a mut Runtime,
+    guest: &LinuxGuest,
+    pages: u32,
+) -> &'a Stats {
+    state.snapshot(pages, guest.control().resumes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_fault(state: &mut Runtime, address: u64) {
+    state.memory_fault(address);
+}
+
+/// Prefix of sb_dynamic. Linux passes a null pointer until the stopped
+/// task owns both initialized fields, clears it before teardown and
+/// never shares the state with a child. Callbacks through guest.context
+/// access only the disjoint Linux fields after this prefix.
+#[repr(C)]
+pub struct Dynamic<'a> {
+    state: &'a mut Runtime,
+    guest: LinuxGuest,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Dynamic, guest) == 8);
+    assert!(core::mem::size_of::<Dynamic>() == 32);
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_boundary_recover(
+    dynamic: Option<&mut Dynamic>,
+    probe: &mut Probe,
+    frame: &mut Frame,
+) {
+    match dynamic {
+        Some(d) => d.state.interrupt(&mut d.guest, frame),
+        None => probe.recover(frame),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_boundary_return(
+    dynamic: Option<&mut Dynamic>,
+    probe: &mut Probe,
+    frame: &mut Frame,
+) {
+    let Some(d) = dynamic else {
+        probe.recover(frame);
+        probe.enter(frame);
+        return;
+    };
+    let info = d.guest.observe();
+    // SAFETY: IRQs are masked on the sole guest CPU through final return.
+    // No EL0 task can access this pinned, initialized page during the loan.
+    // Recovery and index clearing touch only disjoint cache pages and
+    // cannot schedule.
+    let control = unsafe { &mut *d.guest.control };
+    d.state.resume(&mut d.guest, frame, control, info);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_boundary_syscall(
+    dynamic: Option<&mut Dynamic>,
+    probe: &mut Probe,
+    frame: &mut Frame,
+) -> bool {
+    match dynamic {
+        Some(d) => d.state.syscall(frame, &d.guest.control()),
+        None => probe.syscall(frame),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_transfer(state: &mut Runtime, guest: &mut LinuxGuest) {
+    state.transfer(guest);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_break(
+    state: &mut Runtime,
+    guest: &mut LinuxGuest,
+    frame: &mut Frame,
+    immediate: u32,
+) -> Outcome {
+    state.breakpoint(guest, frame, immediate)
+}
+
+// The fixed probe uses the same application-only register prefix and
+// a per-task copy of the map. Kernel state, PSTATE and SP are never
+// imported from a recovery row.
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_probe_rows(count: u64, reserved: u64) -> u32 {
+    Map::row_count(count, reserved).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_probe_install(p: &mut Probe, map: &Map) -> bool {
+    p.install(map)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_probe_span(entry: u64) -> u32 {
+    Probe::image_span(entry).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_probe_start(p: &mut Probe, base: u64) {
+    p.start(base);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_probe_break(p: &mut Probe, frame: &mut Frame, immediate: u32) -> Gate {
+    p.breakpoint(frame, immediate)
+}

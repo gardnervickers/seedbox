@@ -797,7 +797,43 @@ pub fn boot_runtime_configured(
         prefix,
         Some(environment),
         formatter,
-        Some(runtime),
+        Some(Runtime::Overlay(runtime)),
+        ALIGNED_FILE_BYTES,
+    )
+}
+
+enum Runtime<'a> {
+    Overlay(&'a FilesystemArchive),
+    #[cfg(feature = "arm64-translator")]
+    Arm64 {
+        launch: seedbox_pv_translator::launch::Launch,
+        image: &'a [u8],
+    },
+}
+
+#[cfg(feature = "arm64-translator")]
+pub use seedbox_pv_translator::launch::IMAGE_SIZE as ARM64_COMPILER_SIZE;
+
+/// Test runtime supplied as guest bytes, independent of the image filesystem.
+/// Only the application child arms its next successful native exec.
+#[cfg(feature = "arm64-translator")]
+pub fn boot_translated(
+    application: &PreparedApplication,
+    bootstrap: &GuestBootstrap,
+    environment: Option<&GuestEnvironment>,
+    formatter: Option<&[u8]>,
+    period: u32,
+    image: &[u8],
+) -> Result<BootSegments, DefinitionError> {
+    let launch = seedbox_pv_translator::launch::Launch::new(period.into(), image.len() as u64)
+        .ok_or_else(|| invalid("invalid ARM64 progress period or compiler image length"))?;
+    package(
+        application,
+        bootstrap,
+        &[],
+        environment,
+        formatter,
+        Some(Runtime::Arm64 { launch, image }),
         ALIGNED_FILE_BYTES,
     )
 }
@@ -882,9 +918,23 @@ fn package(
     prefix: &[String],
     environment: Option<&GuestEnvironment>,
     formatter: Option<&[u8]>,
-    runtime: Option<&FilesystemArchive>,
+    runtime: Option<Runtime<'_>>,
     aligned_from: usize,
 ) -> Result<BootSegments, DefinitionError> {
+    let plain = recipe(&application.launch, prefix)?;
+    let (runtime, launch) = match runtime {
+        Some(Runtime::Overlay(tree)) => (Some(tree), plain),
+        #[cfg(feature = "arm64-translator")]
+        Some(Runtime::Arm64 { launch, image }) => {
+            let header = launch.encode();
+            let mut bytes = Vec::with_capacity(header.len() + image.len() + plain.len());
+            bytes.extend_from_slice(&header);
+            bytes.extend_from_slice(image);
+            bytes.extend_from_slice(&plain);
+            (None, bytes)
+        }
+        None => (None, plain),
+    };
     let setup = environment
         .map(|e| environment::recipe(e, prefix))
         .transpose()?;
@@ -948,9 +998,8 @@ fn package(
             }
         }
     }
-    let recipe = recipe(&application.launch, prefix)?;
     Ok(BootSegments {
-        machine: machine_segment(bootstrap, &recipe, setup.as_deref(), aligned_from)?,
+        machine: machine_segment(bootstrap, &launch, setup.as_deref(), aligned_from)?,
         runtime: runtime_segment(
             &bootstrap.init,
             formatter,

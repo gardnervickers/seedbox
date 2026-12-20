@@ -5,12 +5,14 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
+arm64-translator = ["dep:seedbox-pv-translator"]
 dynamorio-tests = []
 dynamorio-isolated-tests = []
 test-support = ["dep:seedbox-test-time"]
 
 [dependencies]
 seedbox-engine-protocol.workspace = true
+seedbox-pv-translator = { workspace = true, optional = true }
 seedbox-test-time = { workspace = true, optional = true }
 libc.workspace = true
 serde.workspace = true

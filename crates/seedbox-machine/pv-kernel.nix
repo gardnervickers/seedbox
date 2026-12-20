@@ -6,7 +6,7 @@
 # and config with -g and then checks, before it is accepted, that its loaded
 # image is the shipped Image byte for byte; see guest/kernel/debug/identity.py.
 # The shipped derivation is unchanged by this option.
-{ pkgs, debug ? false }:
+{ pkgs, debug ? false, boundary ? false }:
 let
   source = builtins.fromJSON (builtins.readFile ./guest/kernel/source.json);
   archive = pkgs.fetchurl {
@@ -16,7 +16,50 @@ let
   prefix = pkgs.stdenv.cc.targetPrefix;
   platform = pkgs.stdenv.hostPlatform;
   inputs =
-    if platform.isAarch64 then ./guest/kernel/arm64
+    if boundary then assert platform.isAarch64 && !debug;
+      pkgs.runCommand "seedbox-arm64-boundary-inputs" {
+        nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc pkgs.python3 ];
+        policy = pkgs.lib.fileset.toSource {
+          root = ../seedbox-pv-translator/src;
+          fileset = pkgs.lib.fileset.unions [
+            ../seedbox-pv-translator/src/kernel.rs
+            ../seedbox-pv-translator/src/launch.rs
+            ../seedbox-pv-translator/src/policy/mapping.rs
+            ../seedbox-pv-translator/src/policy.rs
+            ../seedbox-pv-translator/src/policy/arena.rs
+            ../seedbox-pv-translator/src/policy/cache.rs
+            ../seedbox-pv-translator/src/policy/scratch.rs
+            ../seedbox-pv-translator/src/policy/probe.rs
+            ../seedbox-pv-translator/src/policy/recovery.rs
+            ../seedbox-pv-translator/src/policy/runtime.rs
+            ../seedbox-pv-translator/src/policy/task.rs
+          ];
+        };
+      } ''
+        mkdir "$out"
+        cp ${./guest/kernel/boundary/boundary.c} "$out/boundary.c"
+        cp ${./guest/kernel/boundary/dynamic.c} "$out/dynamic.c"
+        # Compile the freestanding policy and Linux adapter. The kernel keeps
+        # its existing toolchain and config, including CONFIG_RUST=n.
+        rustc --edition=2021 --crate-name sb_policy --crate-type lib --emit=obj \
+          -O -C panic=abort -C no-redzone=yes -C no-vectorize-loops -C no-vectorize-slp \
+          -C relocation-model=static -C force-frame-pointers=yes -C force-unwind-tables=no \
+          "$policy/kernel.rs" -o policy.o
+        # Kbuild expects one .text section and no userspace unwind tables.
+        echo 'SECTIONS { .text : { *(.text .text.*) } /DISCARD/ : { *(.eh_frame) } }' > policy.lds
+        ld -r -T policy.lds policy.o -o "$out/policy.o"
+        # Only the explicit Linux interface and scalar memory routines
+        # may be unresolved before the final kernel link.
+        nm -u "$out/policy.o" | awk '{print $NF}' > imports
+        grep -Fx -f ${./guest/kernel/boundary/policy.imports} imports > permitted
+        if ! diff -u imports permitted; then
+          echo "unexpected Rust policy dependency" >&2
+          exit 1
+        fi
+        bash ${../seedbox-pv-translator/guest/check-instructions.sh} "$out/policy.o" \
+          ${./guest/kernel/arm64/audit.py}
+      ''
+    else if platform.isAarch64 then ./guest/kernel/arm64
     else if platform.isx86_64 then ./guest/kernel/x86_64
     else throw "seedbox-machine PV kernel supports aarch64 and x86_64 guests";
   attributes = {
@@ -31,7 +74,28 @@ let
     HOST_CXX = "${pkgs.buildPackages.stdenv.cc}/bin/c++";
     TARGET_OBJDUMP = "${pkgs.stdenv.cc.bintools}/bin/${prefix}objdump";
   };
-  kernel = pkgs.runCommand "seedbox-machine-pv-kernel-${source.version}" attributes ''
+  boundaryAttributes = attributes // {
+    nativeBuildInputs = attributes.nativeBuildInputs ++ [ pkgs.buildPackages.zstd ];
+    # The embedded vDSO must not retain the path of the object archive
+    # (or any other build output) as a userspace library search path.
+    NIX_NO_SELF_RPATH = 1;
+  };
+  # Header and hook changes affect Linux itself. Only the final Kbuild
+  # invocation sees the two adapter sources and the Rust object.
+  hooks = pkgs.lib.fileset.toSource {
+    root = ./guest/kernel/boundary;
+    fileset = pkgs.lib.fileset.unions [
+      ./guest/kernel/boundary/apply.py
+      ./guest/kernel/boundary/boundary.h
+      ./guest/kernel/boundary/dynamic.h
+    ];
+  };
+  objects = pkgs.runCommand "seedbox-arm64-boundary-objects" boundaryAttributes ''
+    bash ${./guest/kernel/boundary/build.sh} objects ${archive} ${./guest/kernel/arm64} ${hooks}
+  '';
+  kernel = if boundary then pkgs.runCommand "seedbox-arm64-boundary-kernel" boundaryAttributes ''
+    bash ${./guest/kernel/boundary/build.sh} image ${objects} ${inputs} ${./guest/kernel/arm64}
+  '' else pkgs.runCommand "seedbox-machine-pv-kernel-${source.version}" attributes ''
     bash ${inputs}/build.sh ${archive} ${inputs} "$out"
   '';
 in

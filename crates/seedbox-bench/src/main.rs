@@ -69,6 +69,17 @@ fn default_lock() -> String {
 enum Command {
     /// List the benches and their tiers.
     List,
+    /// Run just the selected PV fixtures. Raw measurements for local iteration.
+    Micro {
+        #[arg(long)]
+        a: PathBuf,
+        #[arg(long, default_value_t = std::num::NonZeroU32::MIN)]
+        repeat: std::num::NonZeroU32,
+        #[arg(required = true, value_delimiter = ',')]
+        bench: Vec<String>,
+        #[command(flatten)]
+        inputs: Inputs,
+    },
     /// Print a variant's input digests for a tier.
     Id {
         #[arg(long)]
@@ -230,13 +241,19 @@ fn sanitize(name: &str) -> String {
 /// process may take it again; otherwise back-to-back blocks starve them.
 struct Lock(Option<PathBuf>);
 impl Lock {
-    fn take(path: &str, tier: Tier) -> Lock {
+    fn take(path: &str, tier: Tier) -> Result<Lock, String> {
         if tier == Tier::C || path.is_empty() {
-            return Lock(None);
+            return Ok(Lock(None));
         }
         let path = PathBuf::from(path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
         let mut waited = false;
-        while std::fs::create_dir(&path).is_err() {
+        while let Err(e) = std::fs::create_dir(&path) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists || path.is_file() {
+                return Err(format!("{}: {e}", path.display()));
+            }
             if !waited {
                 eprintln!("waiting for {}", path.display());
                 waited = true;
@@ -244,13 +261,18 @@ impl Lock {
             // Polling a directory another agent owns: there is no event to wait on.
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
-        Lock(Some(path))
+        Ok(Lock(Some(path)))
+    }
+    fn release(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir(path);
+        }
     }
 }
 impl Drop for Lock {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = std::fs::remove_dir(path);
+        if self.0.is_some() {
+            self.release();
             std::thread::sleep(std::time::Duration::from_secs(3));
         }
     }
@@ -278,6 +300,47 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     b.args.join(" ")
                 );
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Micro {
+            a,
+            repeat,
+            bench,
+            inputs,
+        } => {
+            let cases = bench::pv_cases(&bench)?;
+            let variant = Variant::load(&a)?;
+            let mut pv = Adapter::new(Tier::P, &variant, &[], &inputs, &inputs.fixtures)?;
+            let mut lock = Lock::take(&inputs.lock, Tier::P)?;
+            for case in cases {
+                let mut check = None;
+                for _ in 0..repeat.get() {
+                    let (m, _) = pv.launch(case)?;
+                    if m.check.is_empty() || check.as_ref().is_some_and(|old| old != &m.check) {
+                        return Err(format!("{} missing or inconsistent work check", case.name));
+                    }
+                    let (scope, sim, counters) = match m.sim_ns {
+                        Some(ns) => ("window", ns, m.window_counters),
+                        None => (
+                            "launch",
+                            m.sim_total_ns.ok_or("missing PV time")?,
+                            m.whole_counters,
+                        ),
+                    };
+                    let counters = counters
+                        .map(|c| format!("  {} instructions  {} cycles", c.instructions, c.cycles))
+                        .unwrap_or_default();
+                    println!(
+                        "{:14} {scope}  {:8.3} ms host  {sim} ns guest{counters}  check={}",
+                        case.name,
+                        m.value_ns as f64 / 1e6,
+                        m.check
+                    );
+                    check = Some(m.check);
+                }
+            }
+            // This session never retakes the lock. The inter-block yield is unnecessary.
+            lock.release();
             Ok(ExitCode::SUCCESS)
         }
         Command::Id { a, tier } => {
@@ -335,7 +398,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     &inputs,
                     &scratch,
                 )?;
-                let _lock = Lock::take(&inputs.lock, tier.into());
+                let _lock = Lock::take(&inputs.lock, tier.into())?;
                 let (m, stderr) = adapter.launch(b)?;
                 println!(
                     "== {} {} check={} sim_total_ns={:?}",
@@ -396,7 +459,7 @@ fn native(
         let ops = b.ops.max(1) as f64;
         let (mut n, mut d, mut sim) = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..=pairs {
-            let lock = Lock::take(&inputs.lock, tier);
+            let lock = Lock::take(&inputs.lock, tier)?;
             let mut run = |native_first: bool| -> Result<_, String> {
                 let first = if native_first {
                     &mut native
@@ -516,7 +579,7 @@ fn guard(name: &str, v: &Variant, inputs: &Inputs) -> Result<ExitCode, String> {
             // call per bounded block (2,000,000) and a million more for the
             // loader, stdio and exit, at the variant's factor.
             p.sim_limit_ns = 5_000_000_000 + 3_000_000 * u64::from(variant.factor);
-            let lock = Lock::take(&inputs.lock, Tier::P);
+            let lock = Lock::take(&inputs.lock, Tier::P)?;
             let result = p.launch(&g1);
             drop(lock);
             let ok = matches!(&result, Ok((m, _)) if m.check == "EXCLUSIVE=OK COUNT=2000");

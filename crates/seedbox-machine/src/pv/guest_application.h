@@ -1,6 +1,10 @@
 #ifndef SBX_GUEST_APPLICATION_H
 #define SBX_GUEST_APPLICATION_H
 struct sbx_application {
+#ifdef SBX_ARM64_TRANSLATOR
+    unsigned int period, compiler_size;
+    void *compiler;
+#endif
     char **arguments;
     char **execution_prefix;
     char **environment;

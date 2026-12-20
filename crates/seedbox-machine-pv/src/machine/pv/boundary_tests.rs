@@ -1,0 +1,252 @@
+//! Boots the test-only ARM64 kernel directly, without an application runtime.
+use super::*;
+use seedbox_machine::{
+    clock::SimulationClock, machine::ExecutionEvidence, rng::SeededRng,
+    test_support::test_environment::Environment,
+};
+use seedbox_test_time::HangGuard;
+use std::time::Duration;
+
+fn boot(initrd: Vec<u8>) -> PVMachine {
+    boot_with_args(initrd, TEST_COMMAND_LINE.into())
+}
+
+fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
+    let mut vm = PVMachine::construct_with_memory(
+        &guest::input("SEEDBOX_PV_WORKER"),
+        fs::read(guest::input("SEEDBOX_BOUNDARY_KERNEL")).unwrap(),
+        initrd,
+        args,
+        None,
+        None,
+        128 << 20,
+    )
+    .unwrap();
+    vm.configure_policy(
+        "boundary",
+        &BackendPolicy {
+            seed: 42,
+            timer_jitter_ns: 0,
+            stop_tolerance_ns: 0,
+            torn_writes: false,
+            full_state: true,
+            seeded_pv_speed: false,
+            boot_end_evidence: true,
+            controller: None,
+        },
+    )
+    .unwrap();
+    vm
+}
+
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    reached: Timestamp,
+    execution: ExecutionEvidence,
+    state: String,
+    output: String,
+}
+
+type Checkpoint = (Snapshot, u64, SeededRng);
+
+fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Option<Checkpoint>) {
+    let clock = Arc::new(SimulationClock::new(now));
+    let mut env = Environment::configured(vm, rng, clock.clone());
+    let mut snapshot = None;
+    let guard = HangGuard::new("boundary probe", Duration::from_secs(120));
+    let reached = loop {
+        guard.remaining().unwrap();
+        // Change the stop interval on both validation runs. In particular, a
+        // barrier can land partway through an individual 1000 ns charge.
+        let upto = now + if save { 500_000 } else { 731_009 };
+        let stop = env.run(&mut (), Timestamp::from_nanos(upto)).unwrap();
+        let console = String::from_utf8_lossy(&env.console);
+        assert!(
+            upto < 5_000_000_000
+                && !console.contains("BOUNDARY FAIL")
+                && !console.contains("DYNAMIC FAIL")
+                && !console.contains("pv-translator:")
+                && !console.contains("BOUNDARY BOOT ERROR"),
+            "{stop:?}: {console}"
+        );
+        now = match stop {
+            StopReason::BoundaryReached => upto,
+            StopReason::Blocked {
+                deadline: Some(t), ..
+            } => t.as_nanos(),
+            StopReason::Exited {
+                reason: ExitReason::Shutdown,
+                reached,
+            } => break reached,
+            _ => panic!("{stop:?}: {console}"),
+        };
+        clock.set(now);
+        if save
+            && snapshot.is_none()
+            && (console.contains("BOUNDARY READY") || console.contains("DYNAMIC READY"))
+        {
+            assert!(!console.contains("BOUNDARY CHARGED"));
+            assert!(!console.contains("DYNAMIC HOT"));
+            snapshot = Some((env.snapshot().unwrap(), now, env.rng.clone()));
+        }
+    };
+    let console = String::from_utf8_lossy(&env.console);
+    eprintln!("{console}");
+    let output = console
+        .lines()
+        .filter(|line| {
+            (line.starts_with("BOUNDARY ") || line.starts_with("DYNAMIC "))
+                && !line.ends_with("READY")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let execution = PVMachine::execution_evidence(&mut env).unwrap().unwrap();
+    let state = PVMachine::state_evidence(&mut env).unwrap().unwrap().digest;
+    (
+        Outcome {
+            reached,
+            execution,
+            state,
+            output,
+        },
+        snapshot,
+    )
+}
+
+#[test]
+#[ignore = "requires the ARM64 boundary experiment kernel, static init and signed PV worker"]
+fn arm64_kernel_boundary() {
+    let initrd = guest::initrd_program(
+        &fs::read(guest::input("SEEDBOX_BOUNDARY_INIT")).unwrap(),
+        &[(
+            "template",
+            0o644,
+            &fs::read(guest::input("SEEDBOX_BOUNDARY_TEMPLATE")).unwrap(),
+        )],
+    );
+    let result = replay(initrd, 15_416);
+    assert_eq!(
+        result.output,
+        "BOUNDARY CHARGED\nBOUNDARY RECOVERED\nBOUNDARY ROWS\nBOUNDARY DECODED\nBOUNDARY RSEQ\nBOUNDARY EINTR\nBOUNDARY RESTARTED\nBOUNDARY PASS"
+    );
+}
+
+fn dynamic(app: &str, period: u32, capacity: u32) -> Vec<u8> {
+    let dir = guest::input("SEEDBOX_DYNAMIC_ASSETS");
+    let settings = [period.to_le_bytes(), capacity.to_le_bytes()].concat();
+    let program = fs::read(dir.join(app)).unwrap();
+    let mut files = vec![
+        ("app", 0o755, program.as_slice()),
+        ("settings", 0o644, settings.as_slice()),
+    ];
+    // Independent boot files with no open writers at startup. Each
+    // contains the same two instructions, MOV W0,#37 and RET.
+    let code = [0x5280_04a0_u32, 0xd65f_03c0].map(u32::to_le_bytes);
+    if app == "mappings" {
+        for file in ["library", "truncated", "private", "shared"] {
+            files.push((file, 0o644, code.as_flattened()));
+        }
+    } else if app == "transitions" {
+        files.push(("execute-only", 0o111, program.as_slice()));
+    }
+    guest::initrd_program(&fs::read(dir.join("supervisor")).unwrap(), &files)
+}
+
+#[test]
+#[ignore = "requires the ARM64 dynamic test kernel, guest programs and signed PV worker"]
+fn arm64_dynamic_cache() {
+    let result = replay(dynamic("app", 1, 8), 4096);
+    assert_eq!(
+        result.output,
+        "DYNAMIC HOT\nDYNAMIC PRIVATE\nDYNAMIC SIMD\nDYNAMIC PASS"
+    );
+}
+
+#[test]
+#[ignore = "requires the ARM64 translator, charge fixture and signed PV worker"]
+fn arm64_dynamic_charges_survive_cache_turnover_and_physical_splits() {
+    for (capacity, expected) in [(1, "COLD"), (0, "WARM")] {
+        let vm = boot(dynamic("charges", 98, capacity));
+        let (result, _) = run(vm, 0, SeededRng::new(17), false);
+        assert_eq!(result.output, format!("DYNAMIC {expected}\nDYNAMIC PASS"));
+    }
+}
+
+#[test]
+#[ignore = "requires the ARM64 translator, exclusive fixtures and signed PV worker"]
+fn arm64_dynamic_exclusives() {
+    for name in [
+        "epoch",
+        "overlap",
+        "consume",
+        "discard",
+        "fault",
+        "fault-pair",
+    ] {
+        for period in [1, 97] {
+            eprintln!("exclusive {name} period={period}");
+            let vm = boot(dynamic(name, period, 8));
+            let (result, _) = run(vm, 0, SeededRng::new(17), false);
+            assert_eq!(result.output, "DYNAMIC PASS");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
+fn arm64_dynamic_transitions() {
+    for period in [0, 1, 97] {
+        eprintln!("transitions period={period}");
+        let vm = boot(dynamic("transitions", period, 0));
+        let (result, _) = run(vm, 0, SeededRng::new(17), false);
+        assert_eq!(result.output, "DYNAMIC TRANSITIONS\nDYNAMIC PASS");
+    }
+}
+
+#[test]
+#[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
+fn arm64_dynamic_publication() {
+    for (name, periods) in [
+        ("mappings", &[0, 1, 2, 32, 97, 10_000, u32::MAX][..]),
+        ("jit-pages", &[1, 97][..]),
+    ] {
+        for &period in periods {
+            eprintln!("publication {name} period={period}");
+            let vm = boot(dynamic(name, period, 0));
+            let (result, _) = run(vm, 0, SeededRng::new(17), false);
+            assert!(result.output.ends_with("DYNAMIC PASS"));
+            if name == "mappings" {
+                assert!(result.output.starts_with("DYNAMIC MAPPINGS"));
+                // The ordinary test kernel defaults to tmpfs. Repeat on the
+                // ramfs root used by application images with the same input.
+                assert!(result.output.contains("DYNAMIC TMPFS"));
+                let vm = boot_with_args(
+                    dynamic(name, period, 0),
+                    format!("{TEST_COMMAND_LINE} rootfstype=ramfs"),
+                );
+                let (result, _) = run(vm, 0, SeededRng::new(17), false);
+                assert_eq!(
+                    result.output,
+                    "DYNAMIC MAPPINGS\nDYNAMIC RAMFS\nDYNAMIC PASS"
+                );
+            }
+        }
+    }
+}
+
+fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
+    let (reference, saved) = run(boot(initrd.clone()), 0, SeededRng::new(17), true);
+    let (snapshot, now, rng) = saved.expect("capture in the metered loop");
+    // At most one stop interval of the metered work can have completed.
+    assert!(reference.reached.as_nanos() - now >= charges * priced_syscall_ns(1000) - 500_000);
+    let branch = PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
+    assert_eq!(reference, run(branch, now, rng, false).0);
+    assert_eq!(reference, run(boot(initrd), 0, SeededRng::new(17), false).0);
+    eprintln!(
+        "boundary reached={}ns witness={} full_state={}",
+        reference.reached.as_nanos(),
+        reference.execution.witness,
+        reference.state
+    );
+    reference
+}

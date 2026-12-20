@@ -39,6 +39,17 @@ macro_rules! startup {
 }
 
 pub const BENCHES: &[Bench] = &[
+    // Small fixed-work windows for local iteration. Keep the argument
+    // vectors identical when these are selected for a paired comparison.
+    bench!("int-10", CP, "gpb", ["int", "10"]),
+    bench!("indirect-4", CP, "gpb", ["indirect", "4"]),
+    bench!("fib-50", CP, "gpb", ["fib", "50"]),
+    bench!("ret-a-1", CP, "ret", ["A", "1000000"]),
+    bench!("ret-c-1", CP, "ret", ["C", "1000000"]),
+    bench!("ret-g-2", CP, "ret", ["G", "2000000"]),
+    bench!("getppid-1", CP, "gpb", ["getppid", "1"]),
+    bench!("clock-1", CP, "gpb", ["clock", "1"]),
+    bench!("go-work-1", CP, "go-work", ["1"]),
     // Returns (row 1): recursive fib, fib(25) x 2000, and the shadow-stack chains.
     bench!("fib", CP, "gpb", ["fib", "2000"]),
     bench!("ret-a", CP, "ret", ["A", "20000000"]),
@@ -134,6 +145,19 @@ pub fn find(name: &str) -> Result<&'static Bench, String> {
         .ok_or_else(|| format!("unknown bench {name}; `seedbox-bench list` shows them"))
 }
 
+pub fn pv_cases(names: &[String]) -> Result<Vec<&'static Bench>, String> {
+    names
+        .iter()
+        .map(|name| {
+            let bench = find(name)?;
+            if !bench.tiers.contains(&P) {
+                return Err(format!("{name} has no PV fixture"));
+            }
+            Ok(bench)
+        })
+        .collect()
+}
+
 /// The work line every fixture prints: `... wall_ns=<window> check=<value>`.
 /// Returns the fixture's own window (its clock: host time in Colima,
 /// simulated time under PV) and the check.
@@ -150,6 +174,16 @@ pub fn parse_work_line(stdout: &str) -> Option<(u64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn micro_selects_only_requested_pv_cases_before_launch() {
+        let cases = pv_cases(&["ret-c-1".into(), "indirect-4".into()]).unwrap();
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0].args, ["C", "1000000"]);
+        assert_eq!(cases[1].args, ["indirect", "4"]);
+        assert!(pv_cases(&["int-10".into(), "missing".into()]).is_err());
+        assert!(pv_cases(&["jvm-work-0".into()]).is_err());
+    }
 
     #[test]
     fn names_are_unique_and_every_bench_has_a_tier() {

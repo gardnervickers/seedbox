@@ -64,6 +64,16 @@ static int report_kernel_evidence(pid_t application) {
         if (count < 0 && errno == EINTR) continue;
         if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
         if (count <= 0) { if (!count) errno = EIO; return -1; }
+#ifdef SBX_ARM64_TRANSLATOR
+        /* A failed translation terminates the task before it can report the
+         * fault. Forward the kernel's diagnostic to the test application log. */
+        const char *message = memchr(record, ';', (size_t)count);
+        if (message && record + count - ++message >= 14 && !memcmp(message, "pv-translator:", 14)) {
+            struct sbx_service log = { .write = write_all, .sink = &management };
+            if (sbx_service_log(&log, 1, (const unsigned char *)message, record + count - message))
+                return -1;
+        }
+#endif
         size_t length = oom_report_frame(record, (size_t)count, application, frame);
         if (length && write_all(&management, frame, length)) return -1;
         length = sbx_crash_frame(record, (size_t)count, crash);

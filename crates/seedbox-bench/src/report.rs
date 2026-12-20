@@ -150,7 +150,7 @@ pub fn run_session(s: Session, inputs: &Inputs) -> Result<ExitCode, String> {
     // One warm-up launch per variant and bench, discarded (rule 1).
     // P and J hold the HVF lock for one scheduled block (each bench's four
     // launches) and yield it between blocks (see Lock).
-    let lock = Lock::take(&inputs.lock, s.tier);
+    let lock = Lock::take(&inputs.lock, s.tier)?;
     'session: for bench in &benches {
         for (adapter, v) in [(&mut a, &s.a), (&mut b, &s.b)] {
             let r = adapter.launch(bench);
@@ -166,7 +166,7 @@ pub fn run_session(s: Session, inputs: &Inputs) -> Result<ExitCode, String> {
     drop(lock);
     if correctness.is_none() {
         'blocks: for block in &schedule {
-            let _lock = Lock::take(&inputs.lock, s.tier);
+            let _lock = Lock::take(&inputs.lock, s.tier)?;
             for &i in &block.benches {
                 let bench = benches[i];
                 for role in block.pattern {

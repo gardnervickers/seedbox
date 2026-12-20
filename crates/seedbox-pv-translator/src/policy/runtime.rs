@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: GPL-2.0
+//! State transitions at the ARM64 Linux boundary. No Linux structure,
+//! address of a kernel object or user-space reference survives a call.
+use super::{
+    arena::{self, Control, Registers, Restored, PAGE},
+    cache::{Cache, Fetch, Location, Mapping, Pages, Pinned, Stats},
+    mapping::Config,
+    Block, Task, COMPILER, SYSCALL, WORDS,
+};
+
+const RUNTIME: u64 = crate::launch::RUNTIME as u64;
+/// Byte offset of the compiler scratch block within the pinned control page.
+pub const OUTPUT: usize = 1024;
+const _: () = {
+    assert!(core::mem::size_of::<Control>() <= OUTPUT);
+    assert!(OUTPUT.is_multiple_of(core::mem::align_of::<Block>()));
+    assert!(OUTPUT + core::mem::size_of::<Block>() <= PAGE);
+};
+
+/// Mirrors user_pt_regs, the application-only prefix of Linux pt_regs.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub regs: Registers,
+    pub sp: u64,
+    pub pc: u64,
+    pub pstate: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Return {
+    pub switches: u64,
+    pub generation: u64,
+    pub epoch: u64,
+    pub text_generation: u64,
+}
+
+/// Operations available with IRQs masked. Recovery takes a snapshot.
+/// No allocation, publication or scheduling.
+pub trait Stopped: Pinned {
+    fn observe(&self) -> Return;
+    fn control(&self) -> Control;
+    fn clear_epoch(&mut self);
+}
+
+/// Private traps may allocate, read executable memory and charge time.
+pub trait Guest: Stopped + Pages {
+    fn mapping(&self, pc: u64) -> Mapping;
+    fn read(&mut self, pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
+    fn stage(&mut self, block: &Block);
+    fn compiled(&self) -> Block;
+    fn charge(&mut self, frame: &Frame);
+}
+
+/// Linux translates fault dispositions to signals or a terminal diagnostic.
+#[repr(u32)]
+#[derive(Default, Debug, PartialEq, Eq)]
+pub enum Reason {
+    #[default]
+    Handled,
+    Application,
+    Unaligned,
+    Unmapped,
+    Denied,
+    Truncated,
+    InvalidFetch,
+    Unsupported,
+    InvalidBlock,
+    CompilerFault,
+}
+
+#[repr(C)]
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub pc: u64,
+    pub word: u32,
+    pub reason: Reason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Trap {
+    Miss,
+    Publish,
+    Pay,
+    Linked,
+}
+
+// Always valid in zeroed kernel storage. The state has no pointers and
+// the stopped task is its only writer.
+#[repr(C)]
+#[derive(Default)]
+pub struct Runtime {
+    pub task: Task,
+    // W18 owns the credit during translated execution. Linux and the
+    // compiler leave its recovered value in private task storage.
+    credits: u32,
+    period: u32,
+    mode: u32,
+    // File writes can invalidate fixed links across address spaces.
+    // Sample both kinds of revocation on the last return to userspace.
+    text_generation: u64,
+    pub cache: Cache,
+    saved: Frame,
+}
+
+const LOGICAL: u32 = 0;
+const DISPATCH: u32 = 1;
+const COMPILING: u32 = 2;
+const _: () = {
+    assert!(core::mem::align_of::<Runtime>() <= 8);
+    assert!(core::mem::size_of::<Frame>() == 272);
+    assert!(core::mem::offset_of!(Frame, pc) == 256);
+    assert!(core::mem::size_of::<Return>() == 32);
+    assert!(core::mem::size_of::<Outcome>() == 16);
+};
+
+// Copy the anchor and credit separately from the dispatch target. The
+// compiler barrier prevents merging adjacent slots into a SIMD transfer
+// while the application's vectors are live. No hardware fence is needed.
+fn copy_borrowed(dst: &mut Registers, src: &Registers) {
+    dst[16] = src[16];
+    dst[18] = src[18];
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    dst[17] = src[17];
+}
+
+impl Runtime {
+    pub fn init(&mut self, base: u64, config: Config, ctr: u64, control: &mut Control) {
+        self.cache.init(base, config.length, config.capacity);
+        self.period = config.period;
+        self.credits = config.period;
+        // Require explicit instruction-cache publication even on a CPU
+        // that advertises automatic instruction coherence (CTR_EL0.DIC).
+        control.ctr = ctr & !(1 << 29);
+    }
+
+    pub fn snapshot(&mut self, pages: u32, resumes: u64) -> &Stats {
+        self.cache
+            .snapshot(pages, self.period, self.credits, resumes)
+    }
+
+    /// Final IRQ-masked return. A completed syscall has no pending fetch
+    /// or reservation. If Linux did not restart it or revoke the mapping,
+    /// its fixed successor can use the normal linked entry with X17 live.
+    pub fn resume(
+        &mut self,
+        pages: &mut impl Pinned,
+        frame: &mut Frame,
+        control: &mut Control,
+        info: Return,
+    ) {
+        let restart = self.task.restart;
+        if restart != 0 && restart != frame.pc && info.text_generation == self.text_generation {
+            if let Some(debit) = self.cache.continuation(frame.pc) {
+                self.task.restart = 0;
+                self.task.switches = info.switches;
+                control.epoch = 0;
+                control.generation = info.generation;
+                control.regs[16] = frame.regs[16];
+                control.regs[18] = frame.regs[18];
+                self.enter(frame, debit);
+                return;
+            }
+        }
+        self.recover_and_resume(pages, frame, control, info);
+    }
+
+    #[inline(never)]
+    fn recover_and_resume(
+        &mut self,
+        pages: &mut impl Pinned,
+        frame: &mut Frame,
+        control: &mut Control,
+        info: Return,
+    ) {
+        if self.interrupted(frame) && self.recover(pages, frame, control).clear_epoch != 0 {
+            control.epoch = 0;
+        }
+        self.resume_logical(pages, frame, control, info);
+    }
+
+    // The input frame now belongs to the application.
+    pub(super) fn resume_logical(
+        &mut self,
+        pages: &mut impl Pinned,
+        frame: &mut Frame,
+        control: &mut Control,
+        info: Return,
+    ) {
+        let entry = self.task.resume(
+            frame.pc,
+            control.epoch,
+            info.epoch,
+            info.switches,
+            info.generation,
+            self.text_generation != info.text_generation,
+        );
+        self.text_generation = info.text_generation;
+        if entry.reset != 0 {
+            self.cache.reset(pages);
+        }
+        let base = self.cache.base;
+        control.generation = info.generation;
+        control.epoch = entry.epoch;
+        if entry.offset == COMPILER {
+            self.saved = *frame;
+            self.mode = COMPILING;
+            frame.regs[0] = base + OUTPUT as u64;
+            frame.regs[1] = base + u64::from(self.cache.destination() + super::CODE);
+            frame.regs[2] = base + RUNTIME;
+            frame.sp = base + RUNTIME;
+            frame.pc = base + u64::from(COMPILER);
+        } else {
+            control.pc = frame.pc;
+            control.remaining = self.task.remaining;
+            copy_borrowed(&mut control.regs, &frame.regs);
+            frame.regs[17] = frame.pc;
+            self.enter(frame, entry.offset);
+        }
+    }
+
+    fn enter(&mut self, frame: &mut Frame, offset: u32) {
+        let base = self.cache.base;
+        frame.regs[16] = base;
+        frame.regs[18] = self.credits.into();
+        self.mode = DISPATCH;
+        frame.pc = base + u64::from(offset);
+    }
+
+    // Don't copy control data at ordinary syscall exits or after the
+    // compiler. A compiler interruption restores its entire input frame.
+    pub(super) fn interrupted(&mut self, frame: &mut Frame) -> bool {
+        if self.mode == COMPILING {
+            *frame = self.saved;
+            self.mode = LOGICAL;
+        }
+        self.mode == DISPATCH
+    }
+
+    pub fn recover(&mut self, pages: &impl Pinned, frame: &mut Frame, c: &Control) -> Restored {
+        let off = frame.pc.wrapping_sub(self.cache.base);
+        let r = if self.cache.contains(off) {
+            Location::new(off as u32, pages.length())
+                .and_then(|at| pages.pinned(at))
+                .map(|p| arena::restore(Some(p), off as u32 % PAGE as u32, c, &mut frame.regs))
+        } else if (RUNTIME..u64::from(COMPILER)).contains(&off) {
+            Some(arena::restore(
+                None,
+                (off - RUNTIME) as u32,
+                c,
+                &mut frame.regs,
+            ))
+        } else {
+            None
+        }
+        .unwrap_or_default();
+        frame.pc = r.pc;
+        // An absent recovery row or a bad saved W18 must never let the
+        // next debit wrap from zero. Require payment at the next entry.
+        self.credits = if (1..=self.period).contains(&r.credits) {
+            r.credits
+        } else {
+            1
+        };
+        self.task.remaining = u32::from(r.remaining);
+        self.mode = LOGICAL;
+        r
+    }
+
+    pub fn syscall(&mut self, frame: &mut Frame, control: &Control) -> bool {
+        let credits = frame.regs[18] as u32;
+        if self.mode != DISPATCH
+            || frame.pc != self.cache.base + RUNTIME + SYSCALL + 4
+            || !(1..=self.period).contains(&credits)
+        {
+            return false;
+        }
+        self.credits = credits;
+        frame.pc = frame.regs[17];
+        copy_borrowed(&mut frame.regs, &control.regs);
+        self.mode = LOGICAL;
+        self.task.remaining = 0;
+        self.task.restart = frame.pc.wrapping_sub(4);
+        true
+    }
+
+    pub fn transfer(&mut self, guest: &mut impl Stopped) {
+        guest.clear_epoch();
+        self.task.transfer();
+    }
+
+    // A first touch of a translator page is private, just like a miss.
+    // Use the fault address, not the translated PC. A fault on application
+    // data must still break the reservation. Signal delivery clears it too.
+    pub fn memory_fault(&mut self, address: u64) {
+        if self.mode != LOGICAL && self.cache.private_address(address) {
+            self.task.private_return = 1;
+        }
+    }
+
+    pub fn interrupt(&mut self, guest: &mut impl Stopped, frame: &mut Frame) {
+        if self.interrupted(frame) {
+            let saved = guest.control();
+            if self.recover(guest, frame, &saved).clear_epoch != 0 {
+                guest.clear_epoch();
+            }
+        }
+    }
+
+    /// Capture the compiler status before restoring its application frame.
+    /// A real application BRK stays on Linux's normal exception path.
+    pub fn breakpoint(
+        &mut self,
+        guest: &mut impl Guest,
+        frame: &mut Frame,
+        immediate: u32,
+    ) -> Outcome {
+        let Some(trap) = self.trap(guest, frame, immediate) else {
+            if self.mode == COMPILING {
+                // A private compiler panic must never turn into SIGTRAP at
+                // the application's saved PC.
+                self.interrupt(guest, frame);
+                return Outcome {
+                    pc: frame.pc,
+                    word: immediate,
+                    reason: Reason::CompilerFault,
+                };
+            }
+            return Outcome {
+                reason: Reason::Application,
+                ..Outcome::default()
+            };
+        };
+        let error = frame.regs[0] as u32;
+        self.interrupt(guest, frame);
+        match trap {
+            Trap::Miss => return self.miss(guest, frame.pc),
+            Trap::Publish => {
+                let block = guest.compiled();
+                let now = guest.observe();
+                return self.publish(guest, frame.pc, error, &block, now.generation, now.switches);
+            }
+            Trap::Pay => {
+                guest.charge(frame);
+                self.paid();
+                let _ = self.cache.refresh_target(guest, frame.pc);
+            }
+            Trap::Linked => {}
+        }
+        Outcome::default()
+    }
+
+    fn miss(&mut self, guest: &mut impl Guest, pc: u64) -> Outcome {
+        let mut block = Block::default();
+        let mut fetch = self
+            .cache
+            .fetch(&mut self.task, &mut block, pc, guest.mapping(pc));
+        if fetch == Fetch::Read {
+            let copied = guest.read(pc, &mut block.source, block.count);
+            let now = guest.observe();
+            fetch = self.cache.fetched(
+                guest,
+                &mut self.task,
+                &block,
+                copied,
+                now.generation,
+                now.switches,
+            );
+        }
+        let reason = match fetch {
+            Fetch::Compile => {
+                guest.stage(&block);
+                return Outcome::default();
+            }
+            Fetch::Hit | Fetch::Retry => return Outcome::default(),
+            Fetch::Unaligned => Reason::Unaligned,
+            Fetch::Unmapped => Reason::Unmapped,
+            Fetch::Denied => Reason::Denied,
+            Fetch::Truncated => Reason::Truncated,
+            Fetch::Read | Fetch::Invalid => Reason::InvalidFetch,
+        };
+        Outcome {
+            pc,
+            word: fetch as u32,
+            reason,
+        }
+    }
+
+    pub(super) fn trap(
+        &mut self,
+        pages: &mut impl Pages,
+        frame: &Frame,
+        immediate: u32,
+    ) -> Option<Trap> {
+        let off = frame.pc.wrapping_sub(self.cache.base);
+        let ip = off.wrapping_sub(RUNTIME);
+        let trap = match (self.mode, ip, immediate) {
+            (COMPILING, 0x150, 0x522) => Trap::Publish,
+            (DISPATCH, 0x144, 0x521) => Trap::Miss,
+            (DISPATCH, 0x140, 0x520) => Trap::Pay,
+            (DISPATCH, _, 0x524) if frame.regs[18] == 0 && self.cache.contains(off) => Trap::Pay,
+            (DISPATCH, _, super::RETURN_TRAP)
+                if self.cache.contains(off)
+                    && self
+                        .cache
+                        .learn(pages, off as u32, frame.regs[17])
+                        .is_some() =>
+            {
+                Trap::Linked
+            }
+            _ => return None,
+        };
+        self.task.private_return = 1;
+        Some(trap)
+    }
+
+    pub(super) fn paid(&mut self) {
+        self.task.remaining = WORDS as u32;
+        self.cache.stats.charges += 1;
+        self.credits = self.period;
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        pages: &mut impl Pages,
+        pc: u64,
+        error: u32,
+        b: &Block,
+        generation: u64,
+        switches: u64,
+    ) -> Outcome {
+        if self.task.switches != switches || self.task.fetched_generation != generation {
+            self.cache.stats.abandoned += 1;
+        } else if error != 0 {
+            return Outcome {
+                pc: pc.wrapping_add(4 * u64::from(b.count.min(WORDS as u32))),
+                word: b.error,
+                reason: Reason::Unsupported,
+            };
+        } else if self.cache.publish(pages, &mut self.task, pc, b).is_none() {
+            return Outcome {
+                pc,
+                word: b.count,
+                reason: Reason::InvalidBlock,
+            };
+        }
+        Outcome::default()
+    }
+}

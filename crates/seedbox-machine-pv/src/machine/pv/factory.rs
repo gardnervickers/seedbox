@@ -16,12 +16,47 @@ use std::{
 pub struct Factory {
     worker: PathBuf,
     bootstrap: GuestBootstrap,
-    runtime: FilesystemArchive,
+    runtime: Runtime,
     formatter: Option<Vec<u8>>,
     scratch_root: Option<PathBuf>,
     policy: Option<BackendPolicy>,
     retention: Option<Retention>,
     progress_budget: seedbox_spec::progress::ProgressBudget,
+}
+enum Runtime {
+    Archive(FilesystemArchive),
+    #[cfg(all(feature = "arm64-translator", target_arch = "aarch64"))]
+    Arm64(Vec<u8>),
+}
+
+impl Runtime {
+    fn load(bytes: Vec<u8>) -> io::Result<Self> {
+        #[cfg(all(feature = "arm64-translator", target_arch = "aarch64"))]
+        {
+            let mut tar = tar::Archive::new(bytes.as_slice());
+            let mut entries = tar.entries()?;
+            if let Some(Ok(mut entry)) = entries.next() {
+                if entry.path()?.as_ref() == Path::new("arm64-compiler") {
+                    if !entry.header().entry_type().is_file()
+                        || !seedbox_machine::application::ARM64_COMPILER_SIZE
+                            .contains(&entry.size())
+                    {
+                        return Err(io::Error::other("invalid ARM64 compiler"));
+                    }
+                    let mut image = Vec::new();
+                    std::io::Read::read_to_end(&mut entry, &mut image)?;
+                    if entries.next().is_some() {
+                        return Err(io::Error::other("unexpected ARM64 runtime entry"));
+                    }
+                    return Ok(Self::Arm64(image));
+                }
+            }
+        }
+        validate_runtime(&bytes)?;
+        Ok(Self::Archive(
+            FilesystemArchive::new(bytes).map_err(io::Error::other)?,
+        ))
+    }
 }
 impl Factory {
     /// Load and validate the explicit offline-built guest asset directory once.
@@ -45,8 +80,7 @@ impl Factory {
         assets::elf(&init, guest::ELF_MACHINE, true)?;
         let command_line = assets::arguments(guest_assets, 2048)?;
         let bytes = assets::read(guest_assets, "progress.tar")?;
-        validate_runtime(&bytes)?;
-        let runtime = FilesystemArchive::new(bytes).map_err(io::Error::other)?;
+        let runtime = Runtime::load(bytes)?;
         let path = guest_assets.join("mke2fs");
         let formatter = match std::fs::read(&path) {
             Ok(bytes) => {
@@ -162,21 +196,42 @@ impl Factory {
             .map_err(io::Error::other)?;
         self.assemble_configured(definition, environment)
     }
+    #[cfg(all(feature = "arm64-translator", target_arch = "aarch64"))]
+    fn translated(
+        &self,
+        definition: &MachineDefinition,
+        environment: Option<&GuestEnvironment>,
+        image: &[u8],
+    ) -> io::Result<BootSegments> {
+        seedbox_machine::application::boot_translated(
+            &definition.application,
+            &self.bootstrap,
+            environment,
+            self.formatter.as_deref(),
+            self.progress_budget.get(),
+            image,
+        )
+        .map_err(io::Error::other)
+    }
     /// The configured segments, once attachments are checked.
     fn assemble_configured(
         &self,
         definition: &MachineDefinition,
         environment: &GuestEnvironment,
     ) -> io::Result<BootSegments> {
-        boot_runtime_configured(
-            &definition.application,
-            &self.runtime,
-            &runtime_prefix(self.progress_budget),
-            &self.bootstrap,
-            environment,
-            self.formatter.as_deref(),
-        )
-        .map_err(io::Error::other)
+        match &self.runtime {
+            #[cfg(all(feature = "arm64-translator", target_arch = "aarch64"))]
+            Runtime::Arm64(image) => self.translated(definition, Some(environment), image),
+            Runtime::Archive(runtime) => boot_runtime_configured(
+                &definition.application,
+                runtime,
+                &runtime_prefix(self.progress_budget),
+                &self.bootstrap,
+                environment,
+                self.formatter.as_deref(),
+            )
+            .map_err(io::Error::other),
+        }
     }
     fn create_selected(
         &mut self,
@@ -189,18 +244,20 @@ impl Factory {
                 .map_err(io::Error::other)?;
         }
         boot::RamLayout::native(definition.resources.memory_bytes).map_err(io::Error::other)?;
-        let initrd = match environment {
-            Some(environment) => self.assemble_configured(definition, environment)?.concat(),
-            None => boot_derived(
+        let initrd = match (&self.runtime, environment) {
+            (Runtime::Archive(runtime), None) => boot_derived(
                 &with_runtime(
                     &definition.application,
-                    &self.runtime,
+                    runtime,
                     &runtime_prefix(self.progress_budget),
                 )
                 .map_err(io::Error::other)?,
                 &self.bootstrap,
             )
             .map_err(io::Error::other)?,
+            #[cfg(all(feature = "arm64-translator", target_arch = "aarch64"))]
+            (Runtime::Arm64(image), None) => self.translated(definition, None, image)?.concat(),
+            (_, Some(environment)) => self.assemble_configured(definition, environment)?.concat(),
         };
         self.construct_archive(definition, initrd)
     }

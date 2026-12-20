@@ -2073,6 +2073,7 @@ dependencies = [
  "hex",
  "libc",
  "seedbox-engine-protocol",
+ "seedbox-pv-translator",
  "seedbox-test",
  "seedbox-test-time",
  "serde",
@@ -2138,6 +2139,10 @@ dependencies = [
  "serde_yaml_ng",
  "tempfile",
 ]
+
+[[package]]
+name = "seedbox-pv-translator"
+version = "0.1.0"
 
 [[package]]
 name = "seedbox-server"

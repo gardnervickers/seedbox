@@ -1,7 +1,7 @@
 {
   description = "Seedbox simulator: deterministic multi-VM world on KVM";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-  outputs = { nixpkgs, ... }:
+  outputs = { self, nixpkgs, ... }:
     let
       systems = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
       # Test-only SDK fixture uses the same complete wheel lock as the guest.
@@ -51,6 +51,39 @@
       packages = nixpkgs.lib.genAttrs systems (system:
         let
           pkgs = import nixpkgs { inherit system; };
+          # The ARM64 benchmark can rebuild the dispatcher and compiler
+          # independently of the test launchers and kernel.
+          boundaryKernel = import ./crates/seedbox-machine/pv-kernel.nix {
+            inherit pkgs;
+            boundary = true;
+          };
+          boundaryHeaders = pkgs.lib.fileset.toSource {
+            root = ./crates/seedbox-machine/guest/kernel/boundary;
+            fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "h")
+              ./crates/seedbox-machine/guest/kernel/boundary;
+          };
+          translatorSource = ./crates/seedbox-pv-translator;
+          translatorLibrary = pkgs.lib.fileset.difference
+            (pkgs.lib.fileset.fileFilter (file: file.hasExt "rs" && file.name != "tests.rs")
+              (translatorSource + "/src"))
+            (pkgs.lib.fileset.unions [
+              (translatorSource + "/src/kernel.rs")
+              (translatorSource + "/src/init.rs")
+              (translatorSource + "/src/policy/tests")
+            ]);
+          arm64Compiler = pkgs.runCommand "seedbox-arm64-compiler" {
+            nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc pkgs.python3 ];
+            translator = pkgs.lib.fileset.toSource {
+              root = translatorSource;
+              fileset = pkgs.lib.fileset.unions [
+                translatorLibrary
+                (translatorSource + "/guest")
+              ];
+            };
+          } ''
+            bash "$translator/guest/build.sh" "$translator" \
+              ${boundaryHeaders} "$out" ${./crates/seedbox-machine/guest/kernel/arm64/audit.py}
+          '';
           machineTcg = rec {
             qemu = import ./nix/tcg.nix { inherit pkgs; };
             kernel = import ./nix/tcg-kernel.nix { inherit pkgs; };
@@ -88,19 +121,19 @@
               inherit pkgs;
               withFixture = true;
             }).${if arm then "aarch64" else "x86_64"};
+            # Avoid a second, smaller tmpfs quota during initramfs unpacking;
+            # the VM's configured physical RAM remains the memory limit.
+            # ARM: virtio-net without TX NAPI asks for no used-buffer
+            # interrupt after a transmit. The device completes frames inside
+            # the kick, and every interrupt it then raised cost two more
+            # trapped MMIO accesses (status, acknowledge).
+            commandLine = if arm
+              then "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init rootfstype=ramfs nokaslr nosmp maxcpus=1 random.trust_cpu=off random.trust_bootloader=on mitigations=off panic=-1 loglevel=4 virtio_net.napi_tx=0"
+              else "console=ttyS0 rdinit=/init rootfstype=ramfs random.trust_cpu=off random.trust_bootloader=on panic=-1 loglevel=4";
             assets = import ./crates/seedbox-machine/guest-assets.nix {
-              inherit pkgs progress;
+              inherit pkgs progress commandLine;
               kernel = "${kernel}/kernel";
               init = "${guest}/bin/init";
-              # Avoid a second, smaller tmpfs quota during initramfs unpacking;
-              # the VM's configured physical RAM remains the memory limit.
-              # ARM: virtio-net without TX NAPI asks for no used-buffer
-              # interrupt after a transmit. The device completes frames inside
-              # the kick, and every interrupt it then raised cost two more
-              # trapped MMIO accesses (status, acknowledge).
-              commandLine = if arm
-                then "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init rootfstype=ramfs nokaslr nosmp maxcpus=1 random.trust_cpu=off random.trust_bootloader=on mitigations=off panic=-1 loglevel=4 virtio_net.napi_tx=0"
-                else "console=ttyS0 rdinit=/init rootfstype=ramfs random.trust_cpu=off random.trust_bootloader=on panic=-1 loglevel=4";
             };
             testFixtures = import ./crates/seedbox-machine/pv-test-fixtures.nix { inherit pkgs guest; };
           };
@@ -126,6 +159,76 @@
           # seedbox-bench's measurement-only guest programs (bench/fixtures).
           benchFixtures = import ./bench/fixtures.nix { inherit pkgs; };
         } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isAarch64) {
+          # Candidate application assets are selected only by a test build.
+          machinePvTranslator = let
+            armGuest = (import ./crates/seedbox-machine/guest.nix {
+              inherit pkgs;
+              arm64Translator = true;
+            }).aarch64;
+          in pkgs.runCommand "seedbox-arm64-translator-assets" {} ''
+            mkdir "$out"
+            cp ${boundaryKernel}/kernel "$out/kernel"
+            cp ${armGuest}/bin/init "$out/init"
+            cp ${self.packages.${system}.machineGuestFormatter}/bin/mke2fs "$out/mke2fs"
+            printf %s '${machinePv.commandLine}' > "$out/command-line"
+            cp ${arm64Compiler}/runtime arm64-compiler
+            tar --format=ustar --mtime=@0 --owner=0 --group=0 --mode=0444 \
+              -cf "$out/progress.tar" arm64-compiler
+          '';
+          # Test-only kernel, launcher and template, separate from normal PV assets.
+          machinePvBoundary = let
+            probe = pkgs.runCommand "seedbox-arm64-probe" {
+              nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc ];
+              translator = pkgs.lib.fileset.toSource {
+                root = translatorSource;
+                fileset = pkgs.lib.fileset.unions [
+                  translatorLibrary
+                  (translatorSource + "/examples/boundary")
+                ];
+              };
+              exclusives = ./harness/acceptance/images/exclusives;
+            } ''
+              mkdir "$out"
+              cp ${arm64Compiler}/runtime "$out/runtime"
+              cp "$out/runtime" .
+              cc -nostdlib -static -no-pie -Wl,-s,-e,_start \
+                -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/tests/fixtures/pv-dynamic-init.S} -o "$out/supervisor"
+              cc -nostdlib -static -no-pie -Wl,-s,-e,_start \
+                -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/tests/fixtures/pv-dynamic.S} -o "$out/app"
+              cc -nostdlib -static -no-pie -Wl,-s,-e,_start \
+                -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/tests/fixtures/pv-dynamic-charges.S} -o "$out/charges"
+              for scenario in epoch overlap consume discard fault; do
+                cc -nostdlib -static -no-pie -Wl,-s,-e,_start \
+                  "$exclusives/exclusive-$scenario.S" -o "$out/$scenario"
+              done
+              cc -nostdlib -static -no-pie -Wl,-s,-e,_start -Wa,--defsym,PAIR=1 \
+                "$exclusives/exclusive-fault.S" -o "$out/fault-pair"
+              cc -O2 -Wall -Wextra -Werror -static -L${pkgs.glibc.static}/lib \
+                -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/tests/fixtures/pv-dynamic-mappings.c} -o "$out/mappings"
+              cc -O2 -Wall -Wextra -Werror -static -L${pkgs.glibc.static}/lib \
+                -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/src/pv/guest_arm64_transitions.c} -o "$out/transitions"
+              cc -O2 -static -pthread -L${pkgs.glibc.static}/lib \
+                "$exclusives/jit-pages.c" -o "$out/jit-pages"
+              # Drop local symbols, including the assembler's temporary filename.
+              cc -nostdlib -static -no-pie -Wl,-s,-e,_start,-z,max-page-size=4096 \
+                -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/tests/fixtures/pv-boundary.S} -o "$out/template"
+              test "$(objdump -h "$out/template" | awk '$2 == ".text" {print $6}')" = 00001000
+              rustc --edition=2021 -O --crate-type=rlib --crate-name=seedbox_pv_translator \
+                "$translator/src/lib.rs"
+              rustc --edition=2021 -O -C panic=abort -C strip=symbols -C target-feature=+crt-static \
+                -L native=${pkgs.glibc.static}/lib --extern seedbox_pv_translator=libseedbox_pv_translator.rlib \
+                "$translator/examples/boundary/main.rs" -o "$out/init"
+            '';
+          in pkgs.runCommand "seedbox-arm64-boundary" {} ''
+            mkdir "$out"
+            cp ${probe}/* ${boundaryKernel}/kernel "$out/"
+          '';
           # The shipped PV kernel's vmlinux with DWARF, for tools/guest-inspect.
           machinePvKernelDebug = machinePv.kernelDebug;
         }
