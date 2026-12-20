@@ -46,8 +46,7 @@ For a focused run, use `cargo xtask arm64 applications clock_reboot` or
 `cargo xtask arm64 long_applications redis_aof etcd_lease`. Use
 `cargo xtask arm64 determinism` to check fresh runs, replay, stops and
 branching. Omit the test names to run the selected suite. The runner builds
-a release CLI with `seedbox-machine-pv/pv-translator` and prepares a
-private PV-only runtime package.
+a release CLI and prepares a private PV-only runtime package.
 Each run keeps its application reports under the private Cargo target.
 
 ## Reading the results

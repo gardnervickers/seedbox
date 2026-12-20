@@ -139,7 +139,7 @@ sandbox = false"
 
 prepare_bench() {
   cargo build --release --locked -p seedbox-bench -p seedbox-machine-pv \
-    --features seedbox-machine-pv/pv-translator --bin seedbox-bench --bin seedbox-pv-worker
+    --bin seedbox-bench --bin seedbox-pv-worker
   cp "$CARGO_TARGET_DIR/release/seedbox-pv-worker" "$run/worker"
   /usr/bin/codesign --force --sign - --entitlements crates/seedbox-machine/hvf.entitlements.plist "$run/worker"
   mkdir -p "$bench_dir"
@@ -168,8 +168,8 @@ if [[ $suite == bench ]]; then
 fi
 
 cargo test --locked -p seedbox-pv-translator
-cargo test --locked -p seedbox-machine-pv --features pv-translator --lib machine::pv::factory::tests::archive_bytes
-cargo build --locked -p seedbox-machine-pv --features pv-translator --bin seedbox-pv-worker
+cargo test --locked -p seedbox-machine-pv --lib machine::pv::factory::tests::archive_bytes
+cargo build --locked -p seedbox-machine-pv --bin seedbox-pv-worker
 export SEEDBOX_PV_WORKER="$run/worker"
 cp "$CARGO_TARGET_DIR/debug/seedbox-pv-worker" "$SEEDBOX_PV_WORKER"
 /usr/bin/codesign --force --sign - --entitlements crates/seedbox-machine/hvf.entitlements.plist "$SEEDBOX_PV_WORKER"
@@ -179,7 +179,7 @@ export SEEDBOX_DYNAMIC_ASSETS="$run"
 if [[ $suite == debug ]]; then
   export SEEDBOX_BOUNDARY_DEBUG=1
 fi
-cargo test --locked -p seedbox-machine-pv --features pv-translator --lib -- \
+cargo test --locked -p seedbox-machine-pv --lib -- \
   --ignored machine::pv::boundary_tests:: --test-threads 1 --nocapture 2>&1 | tee "$run/results"
 # A filter matching zero tests also exits successfully.
 grep -q '^BOUNDARY PASS' "$run/results"
@@ -190,7 +190,7 @@ if [[ $suite == debug ]] && grep -Ei '(BUG:|KASAN:|UBSAN:|WARNING: CPU:|possible
 fi
 
 export SEEDBOX_PV_ASSETS="$run/pv/aarch64" SEEDBOX_PV_PROGRESS_FIXTURE="$run/cpu-loop"
-cargo test --locked -p seedbox-machine-pv --features pv-translator --test pv_progress -- \
+cargo test --locked -p seedbox-machine-pv --test pv_progress -- \
   --ignored --test-threads 1 --nocapture 2>&1 | tee "$run/progress-results"
 if [[ $suite == debug ]] && grep -Ei '(BUG:|KASAN:|UBSAN:|WARNING: CPU:|possible .*lock|sleeping function called from invalid context)' "$run/progress-results"; then
   echo "kernel sanitizer/lockdep diagnostic detected in pv_progress debug run" >&2
@@ -243,7 +243,7 @@ if [[ -n "$suite" && "$suite" != debug ]]; then
     endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
     if [[ $endpoint == unix://* ]]; then export DOCKER_HOST="$endpoint"; fi
   fi
-  cargo build --release --locked -p seedbox --features "seedbox-machine-pv/pv-translator,$feature"
+  cargo build --release --locked -p seedbox --features "$feature"
   export SEEDBOX_TEST_CLI="$run/seedbox" SEEDBOX_ASSET_DIR="$run/sdk"
   cp "$CARGO_TARGET_DIR/release/seedbox" "$SEEDBOX_TEST_CLI"
   /usr/bin/codesign --force --sign - --entitlements crates/seedbox-machine/hvf.entitlements.plist "$SEEDBOX_TEST_CLI"

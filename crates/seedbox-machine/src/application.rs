@@ -804,26 +804,22 @@ pub fn boot_runtime_configured(
 
 enum Runtime<'a> {
     Overlay(&'a FilesystemArchive),
-    #[cfg(feature = "pv-translator")]
     Translated {
         launch: seedbox_pv_translator::launch::Launch,
         image: &'a [u8],
     },
 }
 
-#[cfg(feature = "pv-translator")]
 pub use seedbox_pv_translator::launch::IMAGE_SIZE as ARM64_COMPILER_SIZE;
 
-/// The opt-in kernel uses an embedded AMD64 compiler or a retained ARM64
+/// The translator kernel uses an embedded AMD64 compiler or a retained ARM64
 /// compiler image. Neither is installed in the application's filesystem.
-#[cfg(feature = "pv-translator")]
 pub enum Translator {
     Arm64(Vec<u8>),
     Amd64,
 }
 
 /// Only the application child arms its next successful native exec.
-#[cfg(feature = "pv-translator")]
 pub fn boot_translated(
     application: &PreparedApplication,
     bootstrap: &GuestBootstrap,
@@ -939,7 +935,6 @@ fn package(
     let plain = recipe(&application.launch, prefix)?;
     let (runtime, launch) = match runtime {
         Some(Runtime::Overlay(tree)) => (Some(tree), plain),
-        #[cfg(feature = "pv-translator")]
         Some(Runtime::Translated { launch, image }) => {
             let header = launch.encode();
             let mut bytes = Vec::with_capacity(header.len() + image.len() + plain.len());

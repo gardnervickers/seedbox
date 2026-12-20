@@ -38,8 +38,7 @@ implementation can change simulated time and the contents of guest RAM.
 
 ## Launch and recovery
 
-Build `seedbox-machine-pv` with the `pv-translator` feature and provide
-the `machinePvTranslator` assets together. The single `amd64-kernel` file
+Provide the `machinePvTranslator` assets. The single `amd64-kernel` file
 in `progress.tar` selects a launch record carrying the period and no
 compiler image. Init arms the application child before exec. The kernel
 starts translation at the first successful ELF entry, including the
