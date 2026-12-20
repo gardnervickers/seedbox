@@ -260,3 +260,71 @@ fn chunks_of_durable_zero_writes_digest_as_untouched_zero_chunks() {
         untouched.state_digest(false).unwrap()
     );
 }
+
+#[test]
+fn structured_crash_disk_modes_select_exact_deterministic_survivors() {
+    use crate::pv::CrashDiskMode;
+    let mut store = Store::zeroed(64).unwrap();
+    // Write 16 sectors (two 4 KiB pages: sectors 0..16), left unflushed.
+    for s in 0..16u64 {
+        store.write(s, &[(s as u8) + 1; SECTOR]).unwrap();
+    }
+
+    let (_, lost_all, surv_all) = store
+        .crash_survivors_with_mode(Some((9, "db")), Some(CrashDiskMode::AllLost), 0)
+        .unwrap();
+    assert_eq!(lost_all, 16);
+    assert!(surv_all.is_empty());
+
+    let (_, lost_pre, surv_pre) = store
+        .crash_survivors_with_mode(
+            None,
+            Some(CrashDiskMode::PrefixPermille { permille: 250 }),
+            0,
+        )
+        .unwrap();
+    assert_eq!(surv_pre, vec![0, 1, 2, 3]);
+    assert_eq!(lost_pre, 12);
+
+    let (_, lost_suf, surv_suf) = store
+        .crash_survivors_with_mode(
+            None,
+            Some(CrashDiskMode::SuffixPermille { permille: 250 }),
+            0,
+        )
+        .unwrap();
+    assert_eq!(surv_suf, vec![12, 13, 14, 15]);
+    assert_eq!(lost_suf, 12);
+
+    let (_, lost_win, surv_win) = store
+        .crash_survivors_with_mode(
+            None,
+            Some(CrashDiskMode::DropWindowPermille {
+                start_permille: 250,
+                drop_permille: 250,
+            }),
+            0,
+        )
+        .unwrap();
+    assert_eq!(surv_win, vec![0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15]);
+    assert_eq!(lost_win, 4);
+
+    let (_, lost_lo, surv_lo) = store
+        .crash_survivors_with_mode(None, Some(CrashDiskMode::Tear4k { keep_upper: false }), 0)
+        .unwrap();
+    assert_eq!(surv_lo, vec![0, 1, 2, 3, 8, 9, 10, 11]);
+    assert_eq!(lost_lo, 8);
+
+    let (_, lost_hi, surv_hi) = store
+        .crash_survivors_with_mode(None, Some(CrashDiskMode::Tear4k { keep_upper: true }), 0)
+        .unwrap();
+    assert_eq!(surv_hi, vec![4, 5, 6, 7, 12, 13, 14, 15]);
+    assert_eq!(lost_hi, 8);
+
+    // mode == None matches legacy crash_survivors identically.
+    let (_, l1, s1) = store.crash_survivors(Some((42, "db")), 3).unwrap();
+    let (_, l2, s2) = store
+        .crash_survivors_with_mode(Some((42, "db")), None, 3)
+        .unwrap();
+    assert_eq!((l1, s1), (l2, s2));
+}

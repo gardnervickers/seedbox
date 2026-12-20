@@ -519,6 +519,7 @@ pub(super) fn action_name(action: FaultAction) -> Result<&'static str> {
             seedbox_machine::pv::DeviceFault::DiskError { .. } => "disk_error",
             seedbox_machine::pv::DeviceFault::DiskLatency { .. } => "disk_latency",
             seedbox_machine::pv::DeviceFault::Preempt { .. } => "preempt",
+            seedbox_machine::pv::DeviceFault::CrashDisk { .. } => "crash_disk",
         },
         FaultAction::Heal => "heal",
         FaultAction::Application(command) => match command {
@@ -662,6 +663,7 @@ fn control_action(
                     machine: machine()?,
                     ppm: ppm.into(),
                 },
+                DeviceFault::CrashDisk { .. } => return Ok(None),
             }
         }
         FaultAction::Heal => Action::Heal { handle: handle()? },
