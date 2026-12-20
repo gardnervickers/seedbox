@@ -345,7 +345,9 @@ counter immediately before and after logical entry 98 in both runs.
 A word no sub-decoder recognizes gets one of two answers. An encoding that
 is architecturally unallocated, UNDEFINED at EL0, or part of an extension
 this kernel does not offer becomes the permanently undefined word, so the
-application takes its own SIGILL. An encoding the processor would execute, or
+application takes its own SIGILL; the translator counts those words in its
+statistics and warns once per task (`pv-undefined:`) so a decoder gap cannot
+hide as an application bug. An encoding the processor would execute, or
 whose behavior is IMPLEMENTATION DEFINED, stays fatal: the thread group
 exits with status 125 after a `pv-translator:` line naming the family
 (unpredictable, system, atomic, load/store, or unmodelled), the application

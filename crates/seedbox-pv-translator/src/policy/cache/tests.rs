@@ -1133,6 +1133,41 @@ fn a_stale_compile_cannot_publish_or_report_a_spurious_unsupported_instruction()
     }
 }
 
+// A block with an undefined word is published like any other. The counter
+// and the reported word let a fixture or the host notice a decoder that
+// mistook a live encoding for an undefined one.
+#[test]
+fn a_published_undefined_word_is_counted_and_reported_once() {
+    let (mut rt, mut h) = system(32);
+    let (mut b, f) = fetch(
+        &mut rt,
+        &mut h,
+        PC,
+        &[0xd503_201f, 0xffff_ffff, RET],
+        text(7),
+    );
+    assert_eq!(f, Fetch::Compile);
+    let mut regs = frame(PC);
+    h.resume(&mut rt, &mut regs, entry(7));
+    let dest = rt.shared.cache.destination();
+    translate(&mut b, BASE + u64::from(dest + CODE), IMAGE).unwrap();
+    assert_eq!((b.count, b.undefined, b.undefined_at), (3, 1, 1));
+    h.now = entry(7);
+    assert_eq!(
+        rt.publish(&mut h, PC, 0, &b),
+        Outcome {
+            pc: PC + 4,
+            word: 0xffff_ffff,
+            reason: Reason::UndefinedWord,
+        }
+    );
+    assert_eq!(rt.shared.cache.stats.undefined, 1);
+    assert_eq!(rt.thread.task.ready, dest);
+    // dynamic.c asserts the same two positions in enum sb_reason.
+    assert_eq!(Reason::UndefinedWord as u32, 10);
+    assert_eq!(Reason::UnmodelledMemory as u32, 17);
+}
+
 #[test]
 fn a_collision_in_the_small_index_uses_four_distinct_buckets() {
     for i in 0..4 {

@@ -212,9 +212,12 @@ pub struct Stats {
     pub execute_only: u64,
     pub abandoned: u64,
     pub debits: u64,
+    /// Words compiled as the undefined encoding. A workload that executes no
+    /// trap word of its own must leave this at zero.
+    pub undefined: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<Stats>() == 120);
+const _: () = assert!(core::mem::size_of::<Stats>() == 128);
 
 impl Exit {
     // Check even deferred patches before changing any published state.

@@ -183,7 +183,7 @@ fn stop_before_unreachable_bytes_and_reject_invalid_source() {
 #[test]
 fn undefined_words_compile_in_place_and_are_counted() {
     let b = build(&[0xffff_ffff]);
-    assert_eq!(b.count, 1);
+    assert_eq!((b.count, b.undefined, b.undefined_at), (1, 1, 0));
     // One emitted word, borrowing nothing, recovering to the original PC.
     assert_eq!(b.code[1], 0);
     assert_eq!(
@@ -196,7 +196,7 @@ fn undefined_words_compile_in_place_and_are_counted() {
     // A following instruction and a conditional exit still compile: the
     // guest reaches them only if the application handles the trap.
     let b = build(&[0x5400_0040, 0xffff_ffff, 0xd4a0_0001, NOP]);
-    assert_eq!(b.count, 4);
+    assert_eq!((b.count, b.undefined, b.undefined_at), (4, 2, 1));
     assert_eq!((b.code[2], b.code[3]), (0, 0));
     assert_eq!(
         b.steps[2],
@@ -212,6 +212,8 @@ fn undefined_words_compile_in_place_and_are_counted() {
             restore: 0
         }
     );
+    let b = build(&[NOP; 2]);
+    assert_eq!((b.undefined, b.undefined_at), (0, 0));
 }
 
 #[test]

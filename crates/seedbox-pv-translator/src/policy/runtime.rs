@@ -80,6 +80,8 @@ pub enum Reason {
     Unsupported,
     InvalidBlock,
     CompilerFault,
+    /// Handled, but the published block contains an undefined encoding.
+    UndefinedWord,
     InvalidWindow,
     OutOfRange,
     Overflow,
@@ -569,6 +571,18 @@ impl ThreadState {
                 pc,
                 word: b.count,
                 reason: Reason::InvalidBlock,
+            };
+        }
+        // A decoder that classified a live instruction as undefined would
+        // look like an application bug, so count every undefined word and
+        // report the first one in this block for a rate-limited warning.
+        if b.undefined != 0 {
+            cache.stats.undefined += u64::from(b.undefined.min(WORDS as u32));
+            let at = (b.undefined_at as usize).min(WORDS - 1);
+            return Outcome {
+                pc: pc.wrapping_add(4 * at as u64),
+                word: b.source.get(at).copied().unwrap_or_default(),
+                reason: Reason::UndefinedWord,
             };
         }
         Outcome::default()

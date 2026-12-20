@@ -731,6 +731,8 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
     block.count = 0;
     block.emitted = 0;
     block.literals = 0;
+    block.undefined = 0;
+    block.undefined_at = 0;
     block.published = 0;
     block.guard = 0;
     block.leaf = 0;
@@ -788,7 +790,13 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
             }
             Op::Brk(_) => e.copy(w, i.reads, i.writes),
             Op::Skip => e.copy(0xd503_201f, 0, 0),
-            Op::Undefined => e.copy(0, 0, 0),
+            Op::Undefined => {
+                if e.block.undefined == 0 {
+                    e.block.undefined_at = e.block.count;
+                }
+                e.block.undefined += 1;
+                e.copy(0, 0, 0);
+            }
             Op::ThreadReadOnly => e.copy(mov((w & 31) as u8, 31), 0, i.writes),
             Op::CacheType => e.cache_type((w & 31) as u8),
             Op::Publish => {
