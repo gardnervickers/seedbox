@@ -2,8 +2,8 @@ extern crate std;
 
 use super::*;
 use crate::{
-    aarch64::{decode, Op, Relative},
-    block::translate,
+    aarch64::{decode, Family, Op, Relative},
+    block::{translate, Error},
     policy::{
         arena::Control,
         mapping::configure,
@@ -1114,11 +1114,12 @@ fn a_stale_compile_cannot_publish_or_report_a_spurious_unsupported_instruction()
             switches,
             ..Return::default()
         };
-        assert_eq!(rt.publish(&mut h, PC, 1, &b), Outcome::default());
+        let refused = Error::Unsupported(Family::Unknown).code();
+        assert_eq!(rt.publish(&mut h, PC, refused, &b), Outcome::default());
         assert_eq!(rt.shared.cache.stats.abandoned, 1);
         h.now = entry(7);
         assert_eq!(
-            rt.publish(&mut h, PC, 1, &b),
+            rt.publish(&mut h, PC, refused, &b),
             Outcome {
                 pc: PC + 8,
                 word: b.error,

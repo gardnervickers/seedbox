@@ -337,10 +337,25 @@ counter immediately before and after logical entry 98 in both runs.
 | Integer, FP, Advanced SIMD, crypto, address modes, acquire/release and LSE | Execute the original word. Expose application X16 and X18 for explicit and implicit operands. FP and SIMD never spill into the compiler. |
 | ADR, ADRP and literals | Form original addresses. Integer and vector loads still access application memory and can fault there. |
 | Branches, calls, returns, SVC | Dispatch using logical targets and link addresses. Linux sees the original syscall successor for restart. |
-| UDF, HLT and DCPS1–3 | Deliver SIGILL at the original instruction. This lets a JIT invalidate an entry with a debug-only instruction and handle the trap in application code. |
+| UDF, HLT, DCPS1–3 and the other encodings the processor refuses | Deliver SIGILL at the original instruction. This lets a JIT invalidate an entry with a debug-only instruction and handle the trap in application code, and leaves a feature probe or a stale function pointer behaving as it does without translation. |
 | TLS, counters, flags, wait hints | Leave application TLS, NZCV and Linux counter emulation intact. Return zero for TPIDRRO_EL0. Elide waits so a thread can still reach progress. |
 | CTR_EL0, IC IVAU and DSB | Clear DIC in the guest-visible cache type. Execute maintenance and end the logical block at publication. |
 | Load/store exclusive and CLREX | Retain the address, values, size and epoch. Compare under a fresh native exclusive pair, retry physical monitor loss, and recover successful stores without repeating them. |
+
+A word no sub-decoder recognizes gets one of two answers. An encoding that
+is architecturally unallocated, UNDEFINED at EL0, or part of an extension
+this kernel does not offer becomes the permanently undefined word, so the
+application takes its own SIGILL. An encoding the processor would execute, or
+whose behavior is IMPLEMENTATION DEFINED, stays fatal: the thread group
+exits with status 125 after a `pv-translator:` line naming the family
+(unpredictable, system, atomic, load/store, or unmodelled), the application
+PC and the word. That covers the reserved register fields and writeback
+shapes, the unmodelled atomic extensions (LSE128, LRCPC3, THE, D128), the
+system-register and cache-maintenance space outside the EL0 set, MOPS
+without a model, and the tagged and three-source reserved fields. Faking
+SIGILL there would hide an incomplete decoder. The remaining fatal reasons
+name themselves too: an invalid compiler window, an arena out of branch
+range, a logical address overflow, an invalid block and a compiler trap.
 
 The guest kernel can advance a live reservation across a private trap or a
 resolved fault on a translator page only if the epoch is unchanged and no

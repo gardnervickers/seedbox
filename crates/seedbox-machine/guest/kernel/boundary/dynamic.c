@@ -33,7 +33,9 @@ struct sb_observation {
 
 enum sb_reason {
 	SB_HANDLED, SB_APPLICATION, SB_UNALIGNED, SB_UNMAPPED, SB_DENIED,
-	SB_TRUNCATED, SB_INVALID_FETCH, SB_UNSUPPORTED, SB_INVALID_BLOCK, SB_COMPILER_FAULT
+	SB_TRUNCATED, SB_INVALID_FETCH, SB_UNSUPPORTED, SB_INVALID_BLOCK, SB_COMPILER_FAULT,
+	SB_INVALID_WINDOW, SB_OUT_OF_RANGE, SB_OVERFLOW,
+	SB_UNPREDICTABLE, SB_SYSTEM_REGISTER, SB_UNMODELLED_ATOMIC, SB_UNMODELLED_MEMORY
 };
 
 struct sb_outcome {
@@ -505,7 +507,21 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 		force_sig_fault(SIGSEGV, r.reason == SB_UNMAPPED ? SEGV_MAPERR : SEGV_ACCERR, addr);
 		return true;
 	case SB_UNSUPPORTED:
-		failed(r.pc, "unsupported instruction", r.word);
+		failed(r.pc, "unmodelled instruction", r.word);
+	case SB_UNPREDICTABLE:
+		failed(r.pc, "unpredictable instruction", r.word);
+	case SB_SYSTEM_REGISTER:
+		failed(r.pc, "unmodelled system instruction", r.word);
+	case SB_UNMODELLED_ATOMIC:
+		failed(r.pc, "unmodelled atomic instruction", r.word);
+	case SB_UNMODELLED_MEMORY:
+		failed(r.pc, "unmodelled load/store instruction", r.word);
+	case SB_OVERFLOW:
+		failed(r.pc, "logical address overflow", r.word);
+	case SB_OUT_OF_RANGE:
+		failed(r.pc, "arena out of branch range", r.word);
+	case SB_INVALID_WINDOW:
+		failed(r.pc, "invalid compiler window", r.word);
 	case SB_COMPILER_FAULT:
 		failed(r.pc, "compiler trap", r.word);
 	case SB_INVALID_BLOCK:

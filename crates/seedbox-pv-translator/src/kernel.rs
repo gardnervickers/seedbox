@@ -154,7 +154,11 @@ impl Guest for LinuxGuest {
         unsafe { self.scratch().read() }
     }
     fn compile(&mut self, block: &mut Block, address: u64, runtime: u64) -> Option<u32> {
-        Some(u32::from(block::translate(block, address, runtime).is_err()))
+        Some(
+            block::translate(block, address, runtime)
+                .err()
+                .map_or(0, block::Error::code),
+        )
     }
     fn charge(&mut self, _: &Frame) {
         sb_boundary_charge()

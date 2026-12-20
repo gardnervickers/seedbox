@@ -64,8 +64,10 @@ pub trait Guest: Stopped + Pages {
 }
 
 /// Linux translates fault dispositions to signals or a terminal diagnostic.
+/// Every terminal reason names its own cause: a run that ends in one is
+/// diagnosed from the kernel log alone.
 #[repr(u32)]
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum Reason {
     #[default]
     Handled,
@@ -78,6 +80,32 @@ pub enum Reason {
     Unsupported,
     InvalidBlock,
     CompilerFault,
+    InvalidWindow,
+    OutOfRange,
+    Overflow,
+    Unpredictable,
+    SystemRegister,
+    UnmodelledAtomic,
+    UnmodelledMemory,
+}
+
+impl Reason {
+    /// Name the compiler's refusal. The status arrives in a register the
+    /// EL0 compiler owns, so an unexpected code stays a fatal refusal.
+    fn compiled(code: u32) -> Self {
+        use crate::aarch64::Family::*;
+        use crate::block::Error;
+        match code {
+            c if c == Error::InvalidWindow.code() => Self::InvalidWindow,
+            c if c == Error::OutOfRange.code() => Self::OutOfRange,
+            c if c == Error::Overflow.code() => Self::Overflow,
+            c if c == Error::Unsupported(Unpredictable).code() => Self::Unpredictable,
+            c if c == Error::Unsupported(System).code() => Self::SystemRegister,
+            c if c == Error::Unsupported(Atomic).code() => Self::UnmodelledAtomic,
+            c if c == Error::Unsupported(Memory).code() => Self::UnmodelledMemory,
+            _ => Self::Unsupported,
+        }
+    }
 }
 
 #[repr(C)]
@@ -519,7 +547,7 @@ impl ThreadState {
             return Outcome {
                 pc: pc.wrapping_add(4 * u64::from(b.count.min(WORDS as u32))),
                 word: b.error,
-                reason: Reason::Unsupported,
+                reason: Reason::compiled(error),
             };
         }
         // Pin the arena and index pages before mutating any shared cache

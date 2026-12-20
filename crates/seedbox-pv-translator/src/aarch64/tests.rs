@@ -87,39 +87,170 @@ fn reject_partial_unaligned_and_unknown_inputs() {
     }
     assert_eq!(decode(4092, &nop).unwrap().op, Op::Copy);
     assert_eq!(decode(4094, &nop), Err(Error::Unaligned));
-    for word in [
-        0xffff_ffffu32,
-        0xc840_7c00,             // LDXR with a status field
-        0xc800_0001,             // STXR with two data registers
-        0x1240_0400,             // logical W with N set
-        0x9240_fc00,             // all-ones logical immediate
-        0x9340_0000 ^ (1 << 22), // SBFM with N clear
-        0x0bc0_0000,
-        0x0a00_8000,
-        0x52c0_0000,
-        0x3280_0000, // invalid shifts/opc
-        0x5500_0010,
-        0xd61f_0001,
-        0xd400_0002, // reserved branch, malformed BR, HVC
-        0xd4a0_0000, // reserved neighbors of DCPS1..3
-        0xd4a0_0004,
-        0xf840_8400,
-        0xf800_0c00, // load/store writeback overlapping Rt
-        0xb9c0_0000,
-        0xdc00_0000, // reserved SIMD literal
-        0x1901_0440, // unallocated MOPS (bit 26 clear for CPY)
-        0x1dc2_0420, // MTE SETGP (bit 26 set for SET)
-        0x19c2_c420, // unallocated MOPS SET op2[3:2] == 11
-        0x0c00_0c00, // undefined ST4 .1D (Q=0, size=3)
-        0x0d40_9400, // undefined LD1 single 64-bit with S=1
-        0x9e62_2000, // invalid 0x9e FCMP
+}
+
+// An encoding the processor would execute, or whose behavior is
+// IMPLEMENTATION DEFINED, must never be answered with a faked SIGILL.
+#[test]
+fn allocated_encodings_without_a_model_stay_fatal_and_name_their_family() {
+    for (word, family) in [
+        (0xc840_7c00u32, Family::Atomic),     // LDXR with a status field
+        (0xc800_0001, Family::Atomic),        // STXR with two data registers
+        (0x0821_7c00, Family::Atomic),        // CASP with an odd pair
+        (0xf820_d001, Family::Atomic),        // LS64 with an odd transfer base
+        (0x3820_9000, Family::Atomic),        // atomic opcode above the modelled set
+        (0xf840_8400, Family::Memory),        // LDR X0,[X0],#8 overwrites its base
+        (0xf800_0c00, Family::Memory),        // STR writeback overlapping Rt
+        (0xa8c1_0400, Family::Memory),        // LDP X0,X1,[X0],#16
+        (0x1901_0440, Family::Memory),        // unallocated MOPS (bit 26 clear for CPY)
+        (0x1dc2_0420, Family::Memory),        // MTE SETGP (bit 26 set for SET)
+        (0x19c2_c420, Family::Memory),        // unallocated MOPS SET op2[3:2] == 11
+        (0xd518_0000, Family::System),        // MSR to a register Linux may emulate
+        (0xd538_1000, Family::System),        // MRS outside the EL0 identification page
+        (0xd50b_7020, Family::System),        // cache maintenance outside the EL0 set
+        (0x9b40_0400, Family::Unpredictable), // SMULH with Ra not 31
+        (0x9180_4010, Family::Unpredictable), // ADDG with a nonzero reserved field
+        (0x11e0_0000, Family::Unpredictable), // minimum/maximum immediate opc
     ] {
         assert_eq!(
             decode(0, &word.to_le_bytes()),
-            Err(Error::Unsupported(word)),
-            "unexpectedly accepted {word:#x}"
+            Err(Error::Unsupported(family)),
+            "{word:#x}"
         );
     }
+}
+
+// Everything else the sub-decoders reject is unallocated, UNDEFINED at EL0,
+// or an extension this kernel does not offer, so the guest must reproduce
+// the processor's own undefined-instruction exception.
+#[test]
+fn unallocated_encodings_become_the_undefined_word() {
+    for word in [
+        0x0020_0000u32, // reserved group outside UDF
+        0x0200_0000,    // top-level op1 0001
+        0x0600_0000,    // top-level op1 0011
+        0xffff_ffff,
+        0x3e00_0000, // FP/SIMD rows with S set
+        0x8e00_0000, // vector rows with bit 31 set
+        0x9f00_0000, // three-source floating point with M set
+        0xcf00_0000, // crypto rows outside 0xce
+        0x9e62_2000, // 0x9e FCMP with M set
+        0x1240_0400, // logical W with N set
+        0x9240_fc00, // all-ones logical immediate
+        0x9300_0000, // SBFM with N clear
+        0x52c0_0000, // MOVZ W with hw above 1
+        0x3280_0000, // 32-bit logical immediate with N set
+        0x1200_f800, // all-ones element in a 32-bit logical immediate
+        0x0b20_1400, // add extended register with imm3 above 4
+        0x0bc0_0000, // add/subtract shifted register with shift 11
+        0x0a00_8000, // logical shifted register, 32-bit with shift 32
+        0x5ac0_2400, // data processing (1 source) opcode above ABS
+        0x1ac0_1800, // data processing (2 source) reserved opcode
+        0x1a80_0800, // conditional select with op2 bit 1 set
+        0x5500_0010, // conditional branch with o1 set
+        0x5600_0000, // conditional branch with the high op1 bit set
+        0x7400_0000, // unallocated branch group row
+        0xf400_0000,
+        0xd400_0002, // HVC at EL0
+        0xd400_0003, // SMC at EL0
+        0xd460_0000, // TCANCEL without FEAT_TME
+        0xd4a0_0000, // reserved neighbours of DCPS1..3
+        0xd4a0_0004,
+        0xd61f_0001, // BR with a nonzero op4
+        0xd69f_03e0, // ERET at EL0
+        0xd6bf_03e0, // DRPS at EL0
+        0xd700_0000, // unallocated branch-register opc
+        0x8c00_0000, // SIMD structures with bit 31 set
+        0x0c00_0c00, // undefined ST4 .1D (Q=0, size=3)
+        0x0c20_0000, // SIMD structures with a nonzero Rm and no writeback
+        0x0d40_9400, // undefined LD1 single 64-bit with S=1
+        0xdc00_0000, // reserved SIMD literal
+        0xed40_0000, // load/store pair with opc 11
+        0x6840_0000, // LDPSW has no non-temporal form
+        0xb9c0_0000, // LDR unsigned offset with size 10 and opc 11
+        0xf8c0_0000, // LDUR with size 11 and opc 11
+        0x7cc0_0400, // vector LDR post-index with opc 11 and a nonzero size
+        0xf8e0_0800, // register offset with option bit 1 clear
+        0x99c0_0000, // LDAPUR with size 10 and opc 11
+    ] {
+        let i = decode(0, &word.to_le_bytes()).unwrap_or_else(|e| panic!("{word:#x}: {e:?}"));
+        assert_eq!(i.op, Op::Undefined, "{word:#x}");
+        assert_eq!((i.reads, i.writes, i.memory), (0, 0, Memory::None));
+    }
+}
+
+// Both sides of every mask the verdict table uses: the neighbouring
+// encodings must keep translating or stay fatal.
+#[test]
+fn verdict_boundaries_leave_their_neighbours_alone() {
+    for (word, op) in [
+        (0x0430_5a10u32, Op::Undefined), // SVE, the group below op1 0011
+        (0x1800_0000, Op::Relative(Relative::Literal, 0x1234)), // literal LDR W
+        (0x9800_0000, Op::Relative(Relative::Literal, 0x1234)), // literal LDRSW
+        (0xd800_0000, Op::Skip),         // literal PRFM, the integer half of opc 11
+        (0xce00_0000, Op::Copy),         // crypto, the top byte below 0xcf
+        (0x9e00_0000, Op::Copy),         // floating point to integer with M set
+        (0x5e00_0000, Op::Copy),         // SIMD scalar, the row below 0x5f
+        (0x1b00_0000, Op::Copy),         // MADD, in the three-source group kept fatal
+        (0x9bc0_7c00, Op::Copy),         // UMULH with Ra 31
+        (0xf940_0000, Op::Copy),         // LDR unsigned offset with size 11 and opc 01
+        (0xf980_0000, Op::Copy),         // PRFM, the allocated size 11 opc 10
+        (0xf880_0000, Op::Copy),         // PRFUM, its unscaled form
+        (0xf860_6800, Op::Copy),         // register offset with option bit 1 set
+        (0x9900_0000, Op::Copy),         // STLUR with size 10 and opc 00
+        (0x2c40_0000, Op::Copy),         // vector LDNP with opc 00
+        (0x6940_4000, Op::Copy),         // LDPSW with a signed offset
+        (0x0c40_0000, Op::Copy),         // LD4 multiple structures
+        (0xd503_201f, Op::Copy),         // HINT space, in the system row kept fatal
+        (0xd65f_03c0, Op::Indirect(Indirect::Return, 30)),
+    ] {
+        assert_eq!(at(word).op, op, "{word:#x}");
+    }
+}
+
+// The three classes partition the whole encoding space, every one of them
+// is reachable, and the top-level rules agree with an independent reading
+// of the group selector in bits 28:25.
+#[test]
+fn every_word_has_exactly_one_verdict() {
+    // Mid-range, so no logical branch target can leave the address space.
+    const PC: u64 = 1 << 40;
+    let (mut copied, mut undefined, mut fatal) = (0u32, 0u32, 0u32);
+    let mut state = 0x243f_6a88_85a3_08d3u64;
+    for _ in 0..(1 << 18) {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let w = (state >> 32) as u32;
+        // Read the group selector as a top byte rather than a mask: the four
+        // groups below data-processing hold no allocated A64 encoding at all.
+        let group = ((w >> 24) as u8 >> 1) & 15;
+        let reserved = group < 4;
+        match decode(PC, &w.to_le_bytes()) {
+            Ok(i) if i.op == Op::Undefined => undefined += 1,
+            Ok(_) => {
+                copied += 1;
+                assert!(!reserved, "{w:#x} translated in op1 {group}");
+            }
+            Err(Error::Unsupported(_)) => {
+                fatal += 1;
+                // Only the groups holding allocated encodings without a model.
+                assert!(
+                    matches!(group, 4 | 5 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14),
+                    "{w:#x} refused in op1 {group}"
+                );
+            }
+            Err(e) => panic!("{w:#x}: {e:?}"),
+        }
+        if reserved {
+            assert_eq!(
+                decode(PC, &w.to_le_bytes()).unwrap().op,
+                Op::Undefined,
+                "{w:#x}"
+            );
+        }
+    }
+    assert!(copied > 0 && undefined > 0 && fatal > 0);
 }
 
 #[test]
