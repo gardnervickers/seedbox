@@ -280,6 +280,8 @@ pub fn runtime_digest(inputs: &PreparedInputs, store: &ContentStore) -> Result<C
 /// Materialize a retained Driver preparation into `inputs_dir` (hard-linking
 /// store objects where possible) and return a [`Prepared`] ready for
 /// [`super::branch::Session::open`].
+/// The resolved policy has no timer jitter and no stop tolerance, whatever
+/// schedule a server run of the same profile used.
 pub fn materialize_prepared(
     inputs: &PreparedInputs,
     store: &ContentStore,
@@ -297,6 +299,12 @@ pub fn materialize_prepared(
     let mut prepared: Prepared = serde_json::from_slice(&bytes)?;
     validate_inventory(&inputs.profile, &prepared.inventory)?;
     let binding = super::binding::Binding::new(runtime.clone())?;
+    // As `request` does for a server run: the bound runtime must be the
+    // archive this preparation retained.
+    let archive = match &prepared.inventory {
+        wire::Inventory::Pv { runtime, .. } | wire::Inventory::Tcg { runtime, .. } => runtime,
+    };
+    binding.wire.validate_archive(archive).map_err(bad)?;
     let engine_digest = crate::settled::file_digest(engine_executable)?;
     {
         let policy = match &mut prepared.inventory {
