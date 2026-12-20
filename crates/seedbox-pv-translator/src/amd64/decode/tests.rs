@@ -82,8 +82,29 @@ fn transfer_operand_sizes_are_independent_of_stack_and_address_sizes() {
     check(&[0x0f, 5], Op::Syscall);
     check(&[0xcd, 3], Op::Breakpoint);
     check(&[0xf0, 0x0f, 5], Op::Invalid);
-    assert_eq!(decode(&[0xcd, 0x80]), Err(Error::Unsupported));
-    assert_eq!(decode(&[0x0f, 0x34]), Err(Error::Unsupported));
+    // These fault on the processor and kernel the guest actually has, so
+    // they are copied and the fault is reported at the original PC: vector
+    // 0x80 has no gate, SYSENTER_CS is invalid, and SYSEXIT and SYSRET are
+    // ring-0 instructions.
+    for copied in [
+        &[0xcd, 0x80][..],
+        &[0x0f, 0x34],
+        &[0x0f, 0x35],
+        &[0x0f, 0x07],
+    ] {
+        check(copied, Op::Copy);
+    }
+    // A far transfer still has no model: its destination selector is
+    // outside the translation model entirely.
+    for far in [
+        &[0xff, 0x1c, 0x24][..],
+        &[0xff, 0x2c, 0x24],
+        &[0xca, 0x34, 0x12],
+        &[0xcb],
+        &[0xcf],
+    ] {
+        assert_eq!(decode(far), Err(Error::Unsupported), "{far:x?}");
+    }
 }
 
 /// An instruction belonging to a feature the guest is not offered must
