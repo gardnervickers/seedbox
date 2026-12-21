@@ -312,22 +312,28 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
     let (snapshot, now, rng) = saved.expect("capture in the metered loop");
     // At most one stop interval of the metered work can have completed.
     assert!(reference.reached.as_nanos() - now >= charges * priced_syscall_ns(1000) - 500_000);
-    let check = |other: Outcome| {
+    // Which legs differ in full state is itself evidence, so every leg runs
+    // and they are reported together: a restore that loses something shows up
+    // in the restored legs alone, while a stop interval that changes what the
+    // machine keeps shows up in the fresh boot as well.
+    let mut differences = Vec::new();
+    let mut check = |leg: &str, other: Outcome| {
         // Exact architectural determinism: reached, witness and output.
         assert_eq!(
             (reference.reached, &reference.execution, &reference.output),
-            (other.reached, &other.execution, &other.output)
+            (other.reached, &other.execution, &other.output),
+            "{leg}"
         );
         // KASAN/lockdep debug kernels can record different kernel-internal
         // timestamps in RAM across different BoundaryReached intervals, so
         // only the comparison above applies to them.
         if std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_none() && reference.state != other.state {
-            panic!(
-                "full state {} differs from {}:\n{}",
-                reference.state.digest,
+            differences.push(format!(
+                "{leg} is {} against the reference's {}:\n{}",
                 other.state.digest,
+                reference.state.digest,
                 stop_scenario::differences(&look(&reference), &look(&other))
-            );
+            ));
         }
     };
     let branch = PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
@@ -338,15 +344,26 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
             branch.restored()
         );
     }
-    check(run(branch, now, rng.clone(), false).0);
+    check(
+        "the restored branch",
+        run(branch, now, rng.clone(), false).0,
+    );
     if RETAINS {
         // Rewind a second time in the same parked worker to verify repeated reuse.
         let second =
             PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
         assert!(matches!(second.restored(), Some(Restored::Rewound { .. })));
-        check(run(second, now, rng, false).0);
+        check("the second rewind", run(second, now, rng, false).0);
     }
-    check(run(boot(initrd), 0, SeededRng::new(17), false).0);
+    check(
+        "a fresh boot",
+        run(boot(initrd), 0, SeededRng::new(17), false).0,
+    );
+    assert!(
+        differences.is_empty(),
+        "full state differs:\n{}",
+        differences.join("\n")
+    );
     eprintln!(
         "boundary reached={}ns witness={} full_state={}",
         reference.reached.as_nanos(),
