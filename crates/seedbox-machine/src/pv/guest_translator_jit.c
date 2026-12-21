@@ -116,10 +116,10 @@ static uint64_t counter(unsigned index)
 
 enum { LANES = 2, LANE_SLOTS = 31, STRIDE = 16, SEQUENCE = 12, CHILD_SLOT = 63 };
 enum { ROUNDS = 128, CALLS_PER_ROUND = 16, CALLS_PER_YIELD = 8, LIFETIMES = 256 };
-/* A round whose signal never arrives is a hang, so the handshake cap is a
- * prerequisite failure. The storm's writers and executors are free running
- * and simply stop at theirs; that they ran while the processes were created
- * is checked separately, so a short budget cannot pass quietly. */
+/* Neither cap is an invariant: beyond its cap a thread stops making calls
+ * and waits, and the storm's free-running writers and executors simply stop.
+ * That each of them ran while the processes were created is checked
+ * separately, so a short budget cannot pass quietly. */
 enum { ROUND_CAP = 4096, STORM_BUDGET = 8192 };
 /* One for each of fork+exec, vfork+exec and posix_spawn. */
 enum { EXEC_CHILDREN = 3, PATCH_CHILDREN = 2 };
@@ -304,11 +304,15 @@ static void *lane_executor(void *argument)
         /* The writer's publication completed before it released us. */
         synchronize();
         /* A fixed run of calls, then more until this round's signal has been
-         * acknowledged, so the signal lands on a thread that is executing
-         * freshly published code rather than waiting inside Linux. */
+         * acknowledged, so the signal normally lands on a thread that is
+         * executing freshly published code rather than waiting inside Linux.
+         * Beyond the cap this stops calling and waits, because how many
+         * turns the other lane needs is the scheduler's business, not an
+         * invariant: a signal that never arrives is a hang for the host's
+         * guard to report, not a wrong answer. */
         for (uint32_t n = 0; n < CALLS_PER_ROUND ||
-             __atomic_load_n(&lane->handled, __ATOMIC_ACQUIRE) < round; n++) {
-            require(n < ROUND_CAP);
+             (n < ROUND_CAP &&
+              __atomic_load_n(&lane->handled, __ATOMIC_ACQUIRE) < round); n++) {
             uint32_t got = (uint32_t)invoke(slot);
             lane->calls++;
             if (got != round)
@@ -320,6 +324,7 @@ static void *lane_executor(void *argument)
             if (n % CALLS_PER_YIELD == CALLS_PER_YIELD - 1)
                 sched_yield();
         }
+        futex_wait_while(&lane->handled, round - 1);
         publish_word(&lane->acked, round);
     }
     return NULL;
@@ -404,9 +409,10 @@ static void *storm_writer(void *argument)
     for (; !__atomic_load_n(&storm_stop, __ATOMIC_ACQUIRE) && i < STORM_BUDGET; i++) {
         unsigned index = k * 32 + (unsigned)(i % LANE_SLOTS);
         unsigned char *slot = slot_of(index);
-        /* The slots start on the other variant, so the first visit to each of
-         * them already changes its bytes. */
-        toggle(slot, (int)(i & 1) ^ 1);
+        /* One variant per pass over the lane's slots, starting opposite the
+         * one they were initialized with, so every visit to every slot
+         * changes its instruction whatever the slot count's parity. */
+        toggle(slot, (int)((i / LANE_SLOTS) & 1));
         publish(slot, SEQUENCE);
         __atomic_add_fetch(&written[k], 1, __ATOMIC_RELAXED);
         sched_yield();
@@ -440,7 +446,9 @@ static void *storm_executor(void *argument)
 }
 
 /* Map, publish into, call and unmap a page of its own, so addresses are
- * released and reused while the executors run. */
+ * released and handed out again while the writers and executors are live.
+ * Each lifetime answers exactly, so the count is the oracle; where the
+ * lifetimes fall relative to the children is the scheduler's business. */
 static void *storm_mapper(void *argument)
 {
     (void)argument;
