@@ -16,11 +16,13 @@
  * a disarmed ITIMER_REAL forgets its interval while the CPU itimers keep
  * theirs, timer_settime hands back the value it replaced, a dead thread id is
  * refused with EINVAL, queued realtime signals are delivered once each with no
- * loss and no duplicates, and overrun accounting adds up -- the expirations a
- * timer makes equal the deliveries plus the overruns the kernel reports for
- * them through two independent interfaces (si_overrun and timer_getoverrun).
- * The same binary at period 0 (no translation), period 1 and period 97 must
- * print this line identically.
+ * loss and no duplicates, and overrun accounting holds together: one signal
+ * is pending however many times a blocked periodic timer expired, the two
+ * interfaces that report its overruns (si_overrun and timer_getoverrun) agree,
+ * and over the same window a period five times as long accounts for strictly
+ * fewer expirations, because the ratio of window to period decides that and no
+ * host time does. The same binary at period 0 (no translation), period 1 and
+ * period 97 must print this line identically.
  *
  * CLASS TWO, time-dependent observations, the second report line. The exact
  * expiry counts, the delivery order, the overrun values, the remaining times
@@ -41,9 +43,10 @@
  * userspace spin advances nothing at period 0:
  *   - A deadline reached while every thread is blocked in the kernel. Waiting
  *     for a timer therefore means blocking in read() on a timerfd, in
- *     sigwaitinfo, in ppoll or on a futex -- never spinning. advance_us()
- *     below is the fixture's one-shot timerfd: its positive signal is the
- *     expiry of the timer that is this family's own subject.
+ *     rt_sigtimedwait with no deadline, in ppoll or on a futex -- never
+ *     spinning. advance_us() below is the fixture's one-shot timerfd: its
+ *     positive signal is the expiry of the timer that is this family's own
+ *     subject.
  *   - A system call's charge. Loops that poll kernel state (sigpending, a
  *     liveness tgkill) make one syscall an iteration, so they advance time and
  *     terminate; a timer armed for a microsecond is pending after one or two.
