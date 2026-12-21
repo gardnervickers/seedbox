@@ -31,6 +31,10 @@ function fail(msg) {
 const mix = (h, x) => Math.imul(h ^ (x | 0), 16777619) ^ (h >>> 13);
 const hex = (h) => (h >>> 0).toString(16).padStart(8, '0');
 
+// Results that exist only to keep warm-up and tier-probe calls from being
+// dead code.
+let sink = 0;
+
 let rs = 1;
 function rnd() { // xorshift32
   rs ^= rs << 13; rs >>>= 0;
@@ -144,9 +148,8 @@ function wasm() {
   e.load(0);
   const tiers = [];
   if (%IsLiftoffFunction(e.load)) tiers.push('liftoff');
-  let warm = 0;
   for (let n = 0; n < 2000 && !%IsTurboFanFunction(e.load); n++) {
-    for (let i = 0; i < 2000; i++) warm = (warm + e.load((i % 4000) * 4)) | 0;
+    for (let i = 0; i < 2000; i++) sink = (sink + e.load((i % 4000) * 4)) | 0;
   }
   if (%IsTurboFanFunction(e.load)) tiers.push('turbofan');
   emit('wasm.tiers', tiers.join(','));
@@ -206,7 +209,6 @@ function wasm() {
   }
   emit('wasm.traps', traps);
   emit('wasm', hex(h));
-  if (warm === 0x7fffffff) fail('unreachable'); // keep the warm-up observable
 }
 
 // ---------------------------------------------------------------------------
@@ -358,13 +360,11 @@ async function jit() {
   // The two hottest small functions in the workload: `add`, whose feedback the
   // rounds above made polymorphic and then megamorphic, and `mix`, which every
   // digest in this image runs through.
-  let probe = 0;
   const optimized = [
-    ['add', tierUp(add, 100, () => { for (let i = 0; i < 20000; i++) probe = add(probe, 1) | 0; })],
-    ['mix', tierUp(mix, 100, () => { for (let i = 0; i < 20000; i++) probe = mix(probe, i); })],
+    ['add', tierUp(add, 100, () => { for (let i = 0; i < 20000; i++) sink = add(sink, 1) | 0; })],
+    ['mix', tierUp(mix, 100, () => { for (let i = 0; i < 20000; i++) sink = mix(sink, i); })],
   ];
   emit('jit.optimized', optimized.filter(([, ok]) => ok).map(([n]) => n).join(','));
-  if (probe === 0x7fffffff) fail('unreachable'); // keep the probe calls observable
 }
 
 // ---------------------------------------------------------------------------
