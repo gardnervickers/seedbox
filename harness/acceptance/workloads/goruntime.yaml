@@ -1,0 +1,9 @@
+name: go-runtime
+# The oracle is the whole workload: one Go binary runs each runtime scenario in
+# its own child process and folds the verdict into its exit status
+# (images/goruntime/main.go).
+machines: {}
+oracle:
+  build:
+    context: "../images/goruntime"
+    dockerfile: Dockerfile
