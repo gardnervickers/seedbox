@@ -387,16 +387,17 @@ The helper URL-encodes the current checkout root, including linked Git worktrees
 and paths containing spaces or URL syntax characters.
 
 `cargo xtask build` and `build-assets` initialize missing submodules before
-preparing assets. For direct Nix asset or fixture builds, initialize explicitly
-and request submodules on the initial fetch so Nix includes live DR edits:
+preparing assets. The PV guest assets no longer read the submodule; for direct
+Nix builds of the DR fixtures, initialize explicitly and request submodules on
+the initial fetch so Nix includes live DR edits:
 
 ```sh
 bash tools/bootstrap-submodules.sh
 seedbox_flake="$(bash tools/dev-flake.sh)?submodules=1"
-nix build "$seedbox_flake#machinePvAssets"
+nix build "$seedbox_flake#dynamorioTestFixtures"
 ```
 
-Bare `.#machinePvAssets` excludes the translator source. The maintained fork has
+A bare `.#` reference excludes the fork's source. The maintained fork has
 no nested gitlinks: Seedbox's SDK, progress client and test fixtures do not use
 upstream's optional elfutils, libipt or zlib source checkouts. drsyms remains
 excluded from the SDK build.
@@ -503,6 +504,9 @@ budget, extra translator options and the epoch) on fixed-work benches at three
 tiers: C runs a fixture under `drrun` and the progress client in Colima, P runs
 it in one PV machine through `Factory` (no server or images), and J runs a
 pinned project (`bench/projects`) through the CLI with one server per variant.
+The shipped guest is the Seedbox translator, so tier C and any paired
+comparison against DynamoRIO need a `progress.tar` and PV asset directory
+supplied from a checkout that still builds them.
 
 Before any launch the runner hashes every input the tier reads, including each
 member of a driver runtime, and refuses a pair that differs outside the
@@ -604,8 +608,9 @@ tools/guest-inspect/drgn.sh KERNEL_DIR cores/n1.core tasks.py --stacks
 
 `KERNEL_DIR` is `machinePvKernelDebug`, an `aarch64-linux` package (on a Mac,
 build it in the Linux container `cargo xtask build-assets` uses and copy it
-out). It holds the shipped Image, and the shipped kernel's source and config
-built with `-g`, accepted only if it loads as the shipped Image byte for byte.
+out). It builds the kernel without the translator, so it does not yet describe
+the shipped Image; it holds that build's Image, and its source and config built
+with `-g`, accepted only if it loads as that Image byte for byte.
 A snapshot that booted another Image is refused.
 Its System.map and `.text` must match, and only the kernel's and the vDSO's
 GNU build IDs may differ, since the linker hashes debug sections too; the

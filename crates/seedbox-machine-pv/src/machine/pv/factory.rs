@@ -1,5 +1,4 @@
 use super::{boot, PVMachine, Retention};
-#[cfg(feature = "pv-translator")]
 use seedbox_machine::application::Translator;
 use seedbox_machine::application::{
     boot_derived, boot_runtime_configured, with_runtime, BootSegments, GuestBootstrap,
@@ -27,12 +26,10 @@ pub struct Factory {
 }
 enum Runtime {
     Archive(FilesystemArchive),
-    #[cfg(feature = "pv-translator")]
     Translated(Translator),
 }
 
 impl Runtime {
-    #[cfg(feature = "pv-translator")]
     fn translator(bytes: &[u8], machine: u16) -> io::Result<Option<Translator>> {
         let mut tar = tar::Archive::new(bytes);
         let mut entries = tar.entries()?;
@@ -66,7 +63,6 @@ impl Runtime {
     }
 
     fn load(bytes: Vec<u8>) -> io::Result<Self> {
-        #[cfg(feature = "pv-translator")]
         if let Some(translator) = Self::translator(&bytes, guest::ELF_MACHINE)? {
             return Ok(Self::Translated(translator));
         }
@@ -214,7 +210,6 @@ impl Factory {
             .map_err(io::Error::other)?;
         self.assemble_configured(definition, environment)
     }
-    #[cfg(feature = "pv-translator")]
     fn translated(
         &self,
         definition: &MachineDefinition,
@@ -238,7 +233,6 @@ impl Factory {
         environment: &GuestEnvironment,
     ) -> io::Result<BootSegments> {
         match &self.runtime {
-            #[cfg(feature = "pv-translator")]
             Runtime::Translated(translator) => {
                 self.translated(definition, Some(environment), translator)
             }
@@ -275,7 +269,6 @@ impl Factory {
                 &self.bootstrap,
             )
             .map_err(io::Error::other)?,
-            #[cfg(feature = "pv-translator")]
             (Runtime::Translated(translator), None) => {
                 self.translated(definition, None, translator)?.concat()
             }
