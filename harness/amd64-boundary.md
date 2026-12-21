@@ -1,8 +1,8 @@
 # AMD64 PV translator
 
-The AMD64 translator is an opt-in guest for Linux x86-64 KVM. The ordinary
-PV build still uses DynamoRIO. Both translators use the existing progress
-budget. The [ARM64 harness](arm64-boundary.md) exercises the other ISA.
+The AMD64 translator is the PV guest for Linux x86-64 KVM: `machinePvAssets`
+builds it and the ordinary suites run it. Both translators use the existing
+progress budget. The [ARM64 harness](arm64-boundary.md) exercises the other ISA.
 
 ## Run
 
@@ -38,8 +38,7 @@ implementation can change simulated time and the contents of guest RAM.
 
 ## Launch and recovery
 
-Build `seedbox-machine-pv` with the `pv-translator` feature and provide
-the `machinePvTranslator` assets together. The single `amd64-kernel` file
+Provide the `machinePvAssets` guest. The single `amd64-kernel` file
 in `progress.tar` selects a launch record carrying the period and no
 compiler image. Init arms the application child before exec. The kernel
 starts translation at the first successful ELF entry, including the
