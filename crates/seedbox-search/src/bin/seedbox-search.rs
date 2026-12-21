@@ -1,6 +1,14 @@
-use clap::{Parser, Subcommand};
-use seedbox_search::oracles::{elle, linearizability};
-use std::{io::Write, path::PathBuf, process::ExitCode};
+use clap::{Args, Parser, Subcommand};
+use seedbox_search::{
+    oracles::{elle, linearizability},
+    runner::{
+        bench_rewind, replay_project_reproducer, shrink_project_reproducer, ColdReplayResult,
+        ProjectInputs,
+    },
+    shrink::ShrinkReport,
+    triage_failure, Failure,
+};
+use std::{io::Write, path::PathBuf, process::ExitCode, time::Duration};
 
 /// Write one result line to stdout, reporting a write error rather than
 /// panicking on it.
@@ -21,8 +29,130 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Args)]
+struct CommonArgs {
+    /// Project directory or seedbox.yaml file.
+    project: PathBuf,
+    /// Path to the signed seedbox binary (PV worker).
+    #[arg(long)]
+    engine: PathBuf,
+    /// Path to driver-runtime.tar.gz.
+    #[arg(long)]
+    runtime: PathBuf,
+    /// Content store cache directory [default: user cache directory].
+    #[arg(long, env = "SEEDBOX_SEARCH_CACHE")]
+    cache: Option<PathBuf>,
+    /// Simulation seed.
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// Snapshot store memory limit per worker in MiB.
+    #[arg(long, default_value_t = 512)]
+    snapshot_limit_mib: u64,
+    /// Verify full RAM on every snapshot and rewind.
+    #[arg(long)]
+    verify_snapshots: bool,
+    /// Enable torn-write crash disk loss on service volumes.
+    #[arg(long)]
+    torn_writes: bool,
+}
+
+impl CommonArgs {
+    fn inputs(&self) -> Result<ProjectInputs, String> {
+        Ok(ProjectInputs {
+            project: self.project.clone(),
+            engine: self.engine.clone(),
+            runtime_archive: self.runtime.clone(),
+            cache_dir: cache_directory(
+                self.cache.clone(),
+                std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+                std::env::var_os("HOME").map(PathBuf::from),
+            )?,
+            seed: self.seed,
+            snapshot_limit_bytes: self.snapshot_limit_mib.saturating_mul(1 << 20),
+            verify_snapshots: self.verify_snapshots,
+            torn_writes: self.torn_writes,
+        })
+    }
+}
+
+/// Where exported OCI layers are cached between runs.
+///
+/// A fixed path under `/tmp` is shared by every user and every concurrent
+/// campaign on the host, so the location is the flag, then
+/// `SEEDBOX_SEARCH_CACHE`, then the user's own cache directory. Taking the
+/// lookups as arguments keeps the choice testable and keeps the environment
+/// selecting only paths, never anything that changes a result.
+fn cache_directory(
+    explicit: Option<PathBuf>,
+    xdg_cache_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    // An empty or relative XDG/HOME value names a directory in whatever the
+    // working directory happens to be, which is not a cache location; only an
+    // explicit --cache is taken as given.
+    let absolute = |p: PathBuf| p.is_absolute().then_some(p);
+    explicit
+        .or_else(|| {
+            xdg_cache_home
+                .and_then(absolute)
+                .map(|p| p.join("seedbox-search"))
+        })
+        .or_else(|| {
+            home.and_then(absolute)
+                .map(|p| p.join(".cache/seedbox-search"))
+        })
+        .ok_or_else(|| {
+            "no cache location: pass --cache, or set SEEDBOX_SEARCH_CACHE, XDG_CACHE_HOME or HOME to an absolute path"
+                .to_owned()
+        })
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Measure boot, retained snapshot save, and in-place rewind latency on a real project.
+    BenchRewind {
+        #[command(flatten)]
+        common: CommonArgs,
+        #[arg(long, default_value_t = 15)]
+        ready_timeout_s: u64,
+        #[arg(long, default_value_t = 500)]
+        step_ms: u64,
+        #[arg(long, default_value_t = 5)]
+        cycles: usize,
+    },
+    /// Cold-boot replay a saved reproducer JSON file from time 0.
+    Replay {
+        #[command(flatten)]
+        common: CommonArgs,
+        /// Path to saved reproducer JSON.
+        #[arg(long)]
+        repro: PathBuf,
+        /// Optional machine name (e.g. "n2", "m2", "oracle", or "all") whose logs to dump.
+        #[arg(long)]
+        dump_logs: Option<String>,
+        /// Override replay horizon in simulated milliseconds.
+        #[arg(long)]
+        until_ms: Option<u64>,
+    },
+    /// Re-shrink a saved reproducer JSON file offline via in-place rewind.
+    Shrink {
+        #[command(flatten)]
+        common: CommonArgs,
+        /// Path to input reproducer JSON.
+        #[arg(long)]
+        repro: PathBuf,
+        /// Path to write the minimized reproducer JSON.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Minimum fault duration in milliseconds during tightening.
+        #[arg(long, default_value_t = 10)]
+        min_ms: u64,
+        /// Maximum shrink candidate evaluations.
+        #[arg(long, default_value_t = 64)]
+        max_evals: usize,
+        #[arg(long)]
+        verify_cold: bool,
+    },
     /// Verify a recorded JSON history with the formal Porcupine linearizability or Elle list-append isolation checker.
     #[command(
         long_about = "Verify a recorded JSON history with the formal Porcupine \
@@ -44,6 +174,76 @@ enum Command {
         /// Path to JSON file containing either `[HistoryOp, ...]` or `[Txn, ...]`.
         history: PathBuf,
     },
+}
+
+fn print_failure(label: &str, f: &Failure) -> Result<(), String> {
+    let triage = triage_failure(f);
+    out!(
+        "  {label} [{:?}] {:?} at {:.3}s: {}",
+        triage.class,
+        f.kind,
+        f.at.as_nanos() as f64 / 1e9,
+        f.detail
+    );
+    let inputs: Vec<_> = f
+        .program
+        .delivered()
+        .iter()
+        .chain(f.program.pending())
+        .collect();
+    if !inputs.is_empty() {
+        out!("    inputs ({}):", inputs.len());
+        for inp in &inputs {
+            out!(
+                "      @{:.3}s key={} {:?}",
+                inp.at.as_nanos() as f64 / 1e9,
+                inp.key.as_str(),
+                inp.what
+            );
+        }
+    }
+    if !f.oracle_tail.is_empty() {
+        out!("    oracle_tail:");
+        for line in &f.oracle_tail {
+            out!("      {line}");
+        }
+    }
+    if !f.service_alerts.is_empty() {
+        out!("    service_alerts:");
+        for line in &f.service_alerts {
+            out!("      {line}");
+        }
+    }
+    Ok(())
+}
+
+fn print_shrunk(s: &ShrinkReport) -> Result<(), String> {
+    out!(
+        "  SHRUNK: {} -> {} inputs in {} evals ({:.1}ms): {}",
+        s.original_inputs,
+        s.minimized_inputs,
+        s.evaluations,
+        s.elapsed.as_secs_f64() * 1e3,
+        s.failure.detail,
+    );
+    print_failure("MINIMAL", &s.failure)
+}
+
+fn print_cold(cold: Option<&ColdReplayResult>) -> Result<(), String> {
+    if let Some(c) = cold {
+        out!(
+            "  COLD_REPLAY: reproduced={} matched_kind={} elapsed={:.1}ms",
+            c.reproduced,
+            c.matched_kind,
+            c.elapsed.as_secs_f64() * 1e3
+        );
+        if let Some(f) = &c.failure {
+            for line in f.oracle_tail.iter().rev().take(5).rev() {
+                out!("    cold_oracle: {line}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Exit codes. These tools are scripted against, so a model violation, an
@@ -132,6 +332,86 @@ fn main() -> ExitCode {
 /// code back to `main`; everything else returns a contextual error.
 fn run(command: Command, exit: &mut u8) -> Result<(), String> {
     match command {
+        Command::BenchRewind {
+            common,
+            ready_timeout_s,
+            step_ms,
+            cycles,
+        } => bench_rewind(
+            &common.inputs()?,
+            Duration::from_secs(ready_timeout_s),
+            Duration::from_millis(step_ms),
+            cycles,
+        )
+        .and_then(|report| {
+            out!(
+                "prepare={:.1}ms boot={:.1}ms save={:.1}ms ready_sim={:.3}s services={:?}",
+                report.prepare_wall.as_secs_f64() * 1e3,
+                report.boot_wall.as_secs_f64() * 1e3,
+                report.save_wall.as_secs_f64() * 1e3,
+                report.ready_at_ns as f64 / 1e9,
+                report.services,
+            );
+            for (i, c) in report.cycles.iter().enumerate() {
+                out!(
+                    "  cycle {}: rewind={:.2}ms advance={:.2}ms rewound={} exported={} loaded={} pages={}",
+                    i + 1,
+                    c.rewind_wall.as_secs_f64() * 1e3,
+                    c.advance_wall.as_secs_f64() * 1e3,
+                    c.restore.rewound,
+                    c.restore.exported,
+                    c.restore.loaded,
+                    c.restore.pages_rewritten,
+                );
+            }
+                Ok(())
+            }),
+        Command::Replay {
+            common,
+            repro,
+            dump_logs,
+            until_ms,
+        } => replay_project_reproducer(&common.inputs()?, &repro, dump_logs.as_deref(), until_ms)
+            .and_then(|r| {
+                out!(
+                    "replay prepare={:.1}ms replay={:.1}ms reproduced={} matched_kind={}",
+                    r.prepare_wall.as_secs_f64() * 1e3,
+                    r.replay_wall.as_secs_f64() * 1e3,
+                    r.reproduced,
+                    r.matched_kind,
+                );
+                if let Some(f) = &r.failure {
+                    print_failure("REPLAYED", f)?;
+                }
+                if !r.dumped_logs.is_empty() {
+                    out!("  dumped_logs ({}):", r.dumped_logs.len());
+                    for line in &r.dumped_logs {
+                        out!("    {line}");
+                    }
+                }
+                Ok(())
+            }),
+        Command::Shrink {
+            common,
+            repro,
+            out,
+            min_ms,
+            max_evals,
+            verify_cold,
+        } => shrink_project_reproducer(
+            &common.inputs()?,
+            &repro,
+            out.as_deref(),
+            Duration::from_millis(min_ms),
+            max_evals,
+            verify_cold,
+        )
+        .and_then(|(s, cold, prep)| {
+            out!("shrink prepare={:.1}ms", prep.as_secs_f64() * 1e3);
+            print_shrunk(&s)?;
+            print_cold(cold.as_ref())?;
+                Ok(())
+            }),
         Command::CheckHistory {
             mode,
             isolation,
@@ -149,9 +429,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 }
                 "elle" | "isolation" => {
                     let level = match isolation.to_ascii_lowercase().as_str() {
-                        "rc" | "read-committed" | "read_committed" => {
-                            elle::IsolationLevel::ReadCommitted
-                        }
+                        "rc" | "read-committed" | "read_committed" => elle::IsolationLevel::ReadCommitted,
                         "si" | "snapshot" | "snapshot-isolation" | "repeatable-read" => {
                             elle::IsolationLevel::SnapshotIsolation
                         }
@@ -163,9 +441,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     *exit = report_elle(&txns, level)?;
                     Ok(())
                 }
-                other => Err(format!(
-                    "unknown check-history mode `{other}` (use linearizability or elle)"
-                )),
+                other => Err(format!("unknown check-history mode `{other}` (use linearizability or elle)")),
             })
         }
     }
@@ -290,5 +566,49 @@ mod tests {
             },
         ];
         assert_eq!(report_elle(&aborted_read, level).unwrap(), EXIT_VIOLATION);
+    }
+    #[test]
+    fn the_cache_location_is_explicit_and_never_a_shared_tmp_path() {
+        let explicit = cache_directory(
+            Some(PathBuf::from("/w/cache")),
+            Some(PathBuf::from("/x")),
+            Some(PathBuf::from("/h")),
+        )
+        .unwrap();
+        assert_eq!(explicit, PathBuf::from("/w/cache"));
+        assert_eq!(
+            cache_directory(None, Some(PathBuf::from("/x")), Some(PathBuf::from("/h"))).unwrap(),
+            PathBuf::from("/x/seedbox-search")
+        );
+        assert_eq!(
+            cache_directory(None, None, Some(PathBuf::from("/h"))).unwrap(),
+            PathBuf::from("/h/.cache/seedbox-search")
+        );
+        let err = cache_directory(None, None, None).unwrap_err();
+        assert!(err.contains("--cache"), "{err}");
+
+        // An empty or relative XDG value names a directory under whatever the
+        // working directory happens to be, so it is not a cache location.
+        assert_eq!(
+            cache_directory(None, Some(PathBuf::from("")), Some(PathBuf::from("/h"))).unwrap(),
+            PathBuf::from("/h/.cache/seedbox-search")
+        );
+        assert_eq!(
+            cache_directory(
+                None,
+                Some(PathBuf::from("relative/cache")),
+                Some(PathBuf::from("/h"))
+            )
+            .unwrap(),
+            PathBuf::from("/h/.cache/seedbox-search")
+        );
+        let err = cache_directory(None, Some(PathBuf::from("")), Some(PathBuf::from("home")))
+            .unwrap_err();
+        assert!(err.contains("absolute"), "{err}");
+        // An explicit --cache is the user's own choice, relative or not.
+        assert_eq!(
+            cache_directory(Some(PathBuf::from("cache")), None, None).unwrap(),
+            PathBuf::from("cache")
+        );
     }
 }

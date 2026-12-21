@@ -2148,11 +2148,15 @@ version = "0.1.0"
 name = "seedbox-search"
 version = "0.1.0"
 dependencies = [
+ "bollard",
  "clap",
+ "seedbox-application",
  "seedbox-branch",
  "seedbox-driver",
+ "seedbox-driver-execution",
  "seedbox-engine-protocol",
  "seedbox-machine",
+ "seedbox-spec",
  "serde",
  "serde_json",
  "sha2",
