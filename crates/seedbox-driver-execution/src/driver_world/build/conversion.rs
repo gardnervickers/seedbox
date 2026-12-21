@@ -9,7 +9,7 @@ use seedbox_driver::driver::SpawnDefinition;
 /// which boots that archive, so its filesystem is not read. A spawnable
 /// machine's definition stays in the Driver's state and evidence until it is
 /// spawned, so it is read whole.
-pub(super) fn definitions(
+pub(in crate::driver_world) fn definitions(
     prepared: &wire::Prepared,
 ) -> Result<(
     MachineDefinition,

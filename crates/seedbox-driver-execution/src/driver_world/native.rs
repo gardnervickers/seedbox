@@ -202,6 +202,25 @@ impl Native {
             Self::Tcg { .. } => {}
         }
     }
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    ))]
+    pub(super) fn retain_snapshots(&mut self, retention: pv::Retention) {
+        if let Self::Pv { machine, .. } = self {
+            machine.retain_snapshots(retention);
+        }
+    }
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    ))]
+    pub(super) fn restored(&self) -> Option<pv::Restored> {
+        match self {
+            Self::Pv { machine, .. } => machine.restored(),
+            Self::Tcg { .. } => None,
+        }
+    }
     /// The descriptor-backed branch decodes exactly one body, restores the live
     /// target, then drops the decoded Snapshot before the next Driver callback.
     pub(super) fn restore(
@@ -498,6 +517,17 @@ impl Factory {
     }
     pub(super) fn environments(&self) -> Environments {
         self.environments.clone()
+    }
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    ))]
+    pub(super) fn with_retained_snapshots(mut self, retention: pv::Retention) -> Self {
+        self.inner = match self.inner {
+            FactoryKind::Pv(factory) => FactoryKind::Pv(factory.with_retained_snapshots(retention)),
+            other => other,
+        };
+        self
     }
     pub(super) fn create(
         &mut self,

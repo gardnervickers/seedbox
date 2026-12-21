@@ -91,6 +91,8 @@ impl<M> ExecutionState<M> {
                 staged,
                 last_ended_published,
                 powered_on_at,
+                active_cpu_ns: _,
+                boundary_hits: _,
             } = entry;
             rng.put(&mut e)?;
             lifecycle.put(&mut e)?;
