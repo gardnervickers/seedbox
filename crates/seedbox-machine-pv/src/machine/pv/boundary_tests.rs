@@ -240,11 +240,17 @@ fn arm64_dynamic_publication() {
 }
 
 fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
-    let (reference, saved) = run(boot(initrd.clone()), 0, SeededRng::new(17), true);
+    let mut initial = boot(initrd.clone());
+    if RETAINS {
+        initial.retain_snapshots(Retention {
+            limit_bytes: u64::MAX,
+            verify: true,
+        });
+    }
+    let (reference, saved) = run(initial, 0, SeededRng::new(17), true);
     let (snapshot, now, rng) = saved.expect("capture in the metered loop");
     // At most one stop interval of the metered work can have completed.
     assert!(reference.reached.as_nanos() - now >= charges * priced_syscall_ns(1000) - 500_000);
-    let branch = PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
     let check = |other: Outcome| {
         if std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_some() {
             // KASAN/lockdep debug kernels can record different kernel-internal
@@ -258,7 +264,22 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
             assert_eq!(reference, other);
         }
     };
-    check(run(branch, now, rng, false).0);
+    let branch = PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
+    if RETAINS {
+        assert!(
+            matches!(branch.restored(), Some(Restored::Rewound { pages }) if pages > 0),
+            "expected in-place rewind on retaining backend, got {:?}",
+            branch.restored()
+        );
+    }
+    check(run(branch, now, rng.clone(), false).0);
+    if RETAINS {
+        // Rewind a second time in the same parked worker to verify repeated reuse.
+        let second =
+            PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
+        assert!(matches!(second.restored(), Some(Restored::Rewound { .. })));
+        check(run(second, now, rng, false).0);
+    }
     check(run(boot(initrd), 0, SeededRng::new(17), false).0);
     eprintln!(
         "boundary reached={}ns witness={} full_state={}",

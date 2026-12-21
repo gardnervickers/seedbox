@@ -2,8 +2,8 @@ extern crate std;
 
 use super::*;
 use crate::{
-    aarch64::{decode, Op, Relative},
-    block::translate,
+    aarch64::{decode, Family, Op, Relative},
+    block::{translate, Error},
     policy::{
         arena::Control,
         mapping::configure,
@@ -1186,11 +1186,12 @@ fn a_stale_compile_cannot_publish_or_report_a_spurious_unsupported_instruction()
             switches,
             ..Return::default()
         };
-        assert_eq!(rt.publish(&mut h, PC, 1, &b), Outcome::default());
+        let refused = Error::Unsupported(Family::Unknown).code();
+        assert_eq!(rt.publish(&mut h, PC, refused, &b), Outcome::default());
         assert_eq!(rt.shared.cache.stats.abandoned, 1);
         h.now = entry(7);
         assert_eq!(
-            rt.publish(&mut h, PC, 1, &b),
+            rt.publish(&mut h, PC, refused, &b),
             Outcome {
                 pc: PC + 8,
                 word: b.error,
@@ -1202,6 +1203,41 @@ fn a_stale_compile_cannot_publish_or_report_a_spurious_unsupported_instruction()
         assert_eq!(rt.shared.cache.destination(), ARENA);
         assert_eq!(rt.thread.task.ready, 0);
     }
+}
+
+// A block with an undefined word is published like any other. The counter
+// and the reported word let a fixture or the host notice a decoder that
+// mistook a live encoding for an undefined one.
+#[test]
+fn a_published_undefined_word_is_counted_and_reported_once() {
+    let (mut rt, mut h) = system(32);
+    let (mut b, f) = fetch(
+        &mut rt,
+        &mut h,
+        PC,
+        &[0xd503_201f, 0xffff_ffff, RET],
+        text(7),
+    );
+    assert_eq!(f, Fetch::Compile);
+    let mut regs = frame(PC);
+    h.resume(&mut rt, &mut regs, entry(7));
+    let dest = rt.shared.cache.destination();
+    translate(&mut b, BASE + u64::from(dest + CODE), IMAGE).unwrap();
+    assert_eq!((b.count, b.undefined, b.undefined_at), (3, 1, 1));
+    h.now = entry(7);
+    assert_eq!(
+        rt.publish(&mut h, PC, 0, &b),
+        Outcome {
+            pc: PC + 4,
+            word: 0xffff_ffff,
+            reason: Reason::UndefinedWord,
+        }
+    );
+    assert_eq!(rt.shared.cache.stats.undefined, 1);
+    assert_eq!(rt.thread.task.ready, dest);
+    // dynamic.c asserts the same two positions in enum sb_reason.
+    assert_eq!(Reason::UndefinedWord as u32, 10);
+    assert_eq!(Reason::UnmodelledMemory as u32, 17);
 }
 
 #[test]

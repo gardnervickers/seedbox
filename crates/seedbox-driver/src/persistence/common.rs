@@ -14,7 +14,8 @@ wire_enum!(foreign Request; units {0=>Crash,1=>Reboot,2=>Shutdown,9=>ResumeBreak
 wire_enum!(DiskOp; units {0=>Read,1=>Write,2=>Flush,3=>Any} tuples {} records {});
 wire_enum!(DiskEffect; units {0=>Eio,1=>Corrupt} tuples {} records {});
 wire_enum!(DiskScope; units {0=>All,1=>Data} tuples {} records {});
-wire_enum!(DeviceFault; units {} tuples {} records {0=>DiskError{op,ppm,effect,scope},1=>DiskLatency{op,latency_ns,jitter_ns},2=>Preempt{ppm}});
+wire_enum!(CrashDiskMode; units {0=>AllLost} tuples {} records {1=>PrefixPermille{permille},2=>SuffixPermille{permille},3=>DropWindowPermille{start_permille,drop_permille},4=>Tear4k{keep_upper}});
+wire_enum!(DeviceFault; units {} tuples {} records {0=>DiskError{op,ppm,effect,scope},1=>DiskLatency{op,latency_ns,jitter_ns},2=>Preempt{ppm},3=>CrashDisk{mode}});
 wire_struct!(FaultCounts { matched, affected });
 wire_enum!(EvidenceDisposition; units {0=>Live,1=>Crashed,2=>Shutdown} tuples {} records {3=>Exited{code}});
 use seedbox_engine_protocol::out_of_memory::Kill;

@@ -4,7 +4,7 @@
 //! worker starts from it and heals report counts over every boot.
 use super::protocol::{BootFaults, FaultReport, InstalledFault};
 use seedbox_machine::machine::disk::fault::Hold;
-use seedbox_machine::pv::{DeviceFault, FaultCounts};
+use seedbox_machine::pv::{CrashDiskMode, DeviceFault, FaultCounts};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Faults {
@@ -67,8 +67,26 @@ impl Faults {
                 fault: f.fault,
             })
     }
+    /// Whether `fault` is handled purely host-side (never forwarded to the worker).
+    pub(super) fn is_host_only(fault: DeviceFault) -> bool {
+        matches!(fault, DeviceFault::CrashDisk { .. })
+    }
+    /// Whether `id` is currently installed as a host-only fault.
+    pub(super) fn is_installed_host_only(&self, id: u64) -> bool {
+        self.installed
+            .iter()
+            .find(|f| f.id == id)
+            .is_some_and(|f| Self::is_host_only(f.fault))
+    }
+    /// Most recently installed structured crash-disk mode override, if any.
+    pub(super) fn crash_disk_mode(&self) -> Option<CrashDiskMode> {
+        self.installed.iter().rev().find_map(|f| match f.fault {
+            DeviceFault::CrashDisk { mode } => Some(mode),
+            _ => None,
+        })
+    }
     /// Heal `id`, adding the live boot's counts to those of ended boots. A
-    /// preempt fault counts nothing, so its heal reports no counts.
+    /// preempt or crash-disk fault counts nothing, so its heal reports no counts.
     pub(super) fn heal(&mut self, id: u64, live: FaultCounts) -> Result<(), String> {
         let index = self
             .installed
@@ -77,7 +95,10 @@ impl Faults {
             .ok_or("PV heal of an uninstalled fault")?;
         let fault = self.installed.remove(index);
         let counts = add(fault.ended, live)?;
-        if !matches!(fault.fault, DeviceFault::Preempt { .. }) {
+        if !matches!(
+            fault.fault,
+            DeviceFault::Preempt { .. } | DeviceFault::CrashDisk { .. }
+        ) {
             self.healed.push((id, counts));
         }
         Ok(())
@@ -95,18 +116,19 @@ impl Faults {
         self.holds.push(hold);
         Ok(())
     }
-    /// Whether a live boot has anything to report: an installed fault or a
-    /// hold still counting.
+    /// Whether a live boot has anything worker-side to report: a worker-owned
+    /// installed fault or a hold still counting.
     pub(super) fn live(&self) -> bool {
-        !self.installed.is_empty() || !self.holds.is_empty()
+        self.installed.iter().any(|f| !Self::is_host_only(f.fault)) || !self.holds.is_empty()
     }
-    /// What a fresh worker for physical boot `boot` starts with.
+    /// What a fresh worker for physical boot `boot` starts with (worker-side faults only).
     pub(super) fn boot(&self, boot: u64) -> BootFaults {
         BootFaults {
             boot,
             installed: self
                 .installed
                 .iter()
+                .filter(|f| !Self::is_host_only(f.fault))
                 .map(|f| InstalledFault {
                     id: f.id,
                     seed: f.seed,

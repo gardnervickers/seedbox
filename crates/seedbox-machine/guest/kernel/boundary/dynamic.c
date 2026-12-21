@@ -35,7 +35,9 @@ struct sb_observation {
 
 enum sb_reason {
 	SB_HANDLED, SB_APPLICATION, SB_UNALIGNED, SB_UNMAPPED, SB_DENIED,
-	SB_TRUNCATED, SB_INVALID_FETCH, SB_UNSUPPORTED, SB_INVALID_BLOCK, SB_COMPILER_FAULT
+	SB_TRUNCATED, SB_INVALID_FETCH, SB_UNSUPPORTED, SB_INVALID_BLOCK, SB_COMPILER_FAULT,
+	SB_UNDEFINED_WORD, SB_INVALID_WINDOW, SB_OUT_OF_RANGE, SB_OVERFLOW,
+	SB_UNPREDICTABLE, SB_SYSTEM_REGISTER, SB_UNMODELLED_ATOMIC, SB_UNMODELLED_MEMORY
 };
 
 struct sb_outcome {
@@ -86,6 +88,9 @@ static_assert(offsetof(struct sb_observation, text_generation) == 24);
 static_assert(sizeof(struct sb_outcome) == 16);
 static_assert(offsetof(struct sb_outcome, word) == 8);
 static_assert(offsetof(struct sb_outcome, reason) == 12);
+/* Rust's Reason is repr(u32) in this order; the host test pins its end. */
+static_assert(SB_UNDEFINED_WORD == 10);
+static_assert(SB_UNMODELLED_MEMORY == 17);
 
 extern struct sb_config sb_configure(u64, u64, u64);
 extern struct sb_region sb_region(struct sb_config, u32);
@@ -523,8 +528,33 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 		current->thread.fault_address = r.pc;
 		force_sig_fault(SIGSEGV, r.reason == SB_UNMAPPED ? SEGV_MAPERR : SEGV_ACCERR, addr);
 		return true;
+	case SB_UNDEFINED_WORD:
+		/* Not a refusal: the guest reproduces the undefined instruction and
+		 * the application takes its own SIGILL. Warn so a decoder that
+		 * mistakes a live encoding for an undefined one leaves a trail.
+		 * printk's limiter is per call site, so a task that publishes many
+		 * such blocks can silence another task's first one; the statistics
+		 * counter, not this line, is the complete record. */
+		pr_warn_ratelimited("pv-undefined: task %d (%s) at %#lx: %#x\n",
+				    current->pid, current->comm, (unsigned long)r.pc,
+				    r.word);
+		return true;
 	case SB_UNSUPPORTED:
-		failed(r.pc, "unsupported instruction", r.word);
+		failed(r.pc, "unmodelled instruction", r.word);
+	case SB_UNPREDICTABLE:
+		failed(r.pc, "unpredictable instruction", r.word);
+	case SB_SYSTEM_REGISTER:
+		failed(r.pc, "unmodelled system instruction", r.word);
+	case SB_UNMODELLED_ATOMIC:
+		failed(r.pc, "unmodelled atomic instruction", r.word);
+	case SB_UNMODELLED_MEMORY:
+		failed(r.pc, "unmodelled load/store instruction", r.word);
+	case SB_OVERFLOW:
+		failed(r.pc, "logical address overflow", r.word);
+	case SB_OUT_OF_RANGE:
+		failed(r.pc, "arena out of branch range", r.word);
+	case SB_INVALID_WINDOW:
+		failed(r.pc, "invalid compiler window", r.word);
 	case SB_COMPILER_FAULT:
 		failed(r.pc, "compiler trap", r.word);
 	case SB_INVALID_BLOCK:

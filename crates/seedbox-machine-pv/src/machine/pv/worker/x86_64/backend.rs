@@ -1,7 +1,10 @@
 //! Linux x86-64 KVM adapter with a userspace interrupt controller. It holds one
 //! unfinished port or MMIO instruction at most; host cancellations hold none.
 //! All deterministic scheduling and device policy belong to Machine.
-use super::{memory::Memory, Result};
+use super::{
+    memory::{Memory, GRANULE},
+    Result,
+};
 use kvm_bindings::*;
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 use serde::{Deserialize, Serialize};
@@ -276,15 +279,102 @@ enum Held {
 
 pub(crate) struct Native {
     cpu: VcpuFd,
-    _vm: VmFd,
+    vm: VmFd,
+    kvm: Kvm,
     msrs: Vec<u32>,
     held: Option<Held>,
     injected: bool,
-    _ram: Rc<Memory>,
-    _page: Rc<Memory>,
+    tracking: bool,
+    ram: Rc<Memory>,
+    page: Rc<Memory>,
 }
 
 impl Native {
+    fn build(
+        kvm: &Kvm,
+        ram: &Rc<Memory>,
+        page: &Rc<Memory>,
+        tracking: bool,
+    ) -> Result<(VmFd, VcpuFd, Vec<u32>)> {
+        let vm = checked("KVM_CREATE_VM", kvm.create_vm())?;
+        let supported_cpuid = checked(
+            "KVM_GET_SUPPORTED_CPUID",
+            kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES),
+        )?;
+        // Host performance counters are not guest time sources: no vPMU.
+        // KVM with its PMU disabled globally may offer no disable capability.
+        let pmu_parameter = std::fs::read_to_string("/sys/module/kvm/parameters/enable_pmu").ok();
+        if pmu_needs_disable(
+            vm.check_extension_raw(KVM_CAP_PMU_CAPABILITY.into()),
+            supported_cpuid.as_slice(),
+            module_pmu_disabled(pmu_parameter.as_deref()),
+        )? {
+            checked(
+                "disable guest PMU",
+                vm.enable_cap(&kvm_enable_cap {
+                    cap: KVM_CAP_PMU_CAPABILITY,
+                    args: [KVM_PMU_CAP_DISABLE.into(), 0, 0, 0],
+                    ..Default::default()
+                }),
+            )?;
+        }
+        // Required by VMX; harmless on SVM. Reserved from every RAM segment.
+        checked("KVM_SET_TSS_ADDR", vm.set_tss_address(0xfffb_d000))?;
+        // KVM reserves three TSS pages and one identity-map page; both are
+        // wholly inside the layout's high aperture, even with RAM above 4 GiB.
+        checked(
+            "KVM_SET_IDENTITY_MAP_ADDR",
+            vm.set_identity_map_address(0xfffb_c000),
+        )?;
+        let flags = if tracking { KVM_MEM_LOG_DIRTY_PAGES } else { 0 };
+        let layout = ram.layout()?;
+        for (slot, region) in layout.segments.iter().enumerate() {
+            unsafe {
+                checked(
+                    "map guest RAM segment",
+                    vm.set_user_memory_region(kvm_userspace_memory_region {
+                        slot: slot as u32,
+                        flags,
+                        guest_phys_addr: region.start,
+                        memory_size: region.end - region.start,
+                        userspace_addr: ram.ptr().add((region.start - layout.base) as usize) as u64,
+                    }),
+                )?;
+            }
+        }
+        unsafe {
+            checked(
+                "map PV page",
+                vm.set_user_memory_region(kvm_userspace_memory_region {
+                    slot: layout.segments.len() as u32,
+                    flags: 0,
+                    guest_phys_addr: 0x0a00_0000,
+                    memory_size: page.len() as u64,
+                    userspace_addr: page.ptr() as u64,
+                }),
+            )?;
+        }
+        let cpu = checked("KVM_CREATE_VCPU", vm.create_vcpu(0))?;
+        // Without this, KVM serves Hyper-V synthetic MSRs (host-time counters)
+        // to a guest RDMSR even though CPUID advertises no Hyper-V interface.
+        if kvm.check_extension_raw(KVM_CAP_HYPERV_ENFORCE_CPUID.into()) <= 0 {
+            return Err("PV KVM cannot enforce Hyper-V CPUID".into());
+        }
+        checked(
+            "enforce Hyper-V CPUID",
+            cpu.enable_cap(&kvm_enable_cap {
+                cap: KVM_CAP_HYPERV_ENFORCE_CPUID,
+                args: [1, 0, 0, 0],
+                ..Default::default()
+            }),
+        )?;
+        checked(
+            "KVM_SET_CPUID2",
+            cpu.set_cpuid2(&guest_cpuid(supported_cpuid)),
+        )?;
+        let msrs = msr_list(kvm, &cpu)?;
+        Ok((vm, cpu, msrs))
+    }
     fn read_msrs(&self) -> Result<Vec<(u32, u64)>> {
         let entries: Vec<_> = self
             .msrs
@@ -324,90 +414,17 @@ impl Backend for Native {
         if !kvm.check_extension(Cap::ImmediateExit) {
             return Err("PV KVM immediate exit capability required".into());
         }
-        let vm = checked("KVM_CREATE_VM", kvm.create_vm())?;
-        let supported_cpuid = checked(
-            "KVM_GET_SUPPORTED_CPUID",
-            kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES),
-        )?;
-        // Host performance counters are not guest time sources: no vPMU.
-        // KVM with its PMU disabled globally may offer no disable capability.
-        let pmu_parameter = std::fs::read_to_string("/sys/module/kvm/parameters/enable_pmu").ok();
-        if pmu_needs_disable(
-            vm.check_extension_raw(KVM_CAP_PMU_CAPABILITY.into()),
-            supported_cpuid.as_slice(),
-            module_pmu_disabled(pmu_parameter.as_deref()),
-        )? {
-            checked(
-                "disable guest PMU",
-                vm.enable_cap(&kvm_enable_cap {
-                    cap: KVM_CAP_PMU_CAPABILITY,
-                    args: [KVM_PMU_CAP_DISABLE.into(), 0, 0, 0],
-                    ..Default::default()
-                }),
-            )?;
-        }
-        // Required by VMX; harmless on SVM. Reserved from every RAM segment.
-        checked("KVM_SET_TSS_ADDR", vm.set_tss_address(0xfffb_d000))?;
-        // KVM reserves three TSS pages and one identity-map page; both are
-        // wholly inside the layout's high aperture, even with RAM above 4 GiB.
-        checked(
-            "KVM_SET_IDENTITY_MAP_ADDR",
-            vm.set_identity_map_address(0xfffb_c000),
-        )?;
-        let layout = ram.layout()?;
-        for (slot, region) in layout.segments.iter().enumerate() {
-            unsafe {
-                checked(
-                    "map guest RAM segment",
-                    vm.set_user_memory_region(kvm_userspace_memory_region {
-                        slot: slot as u32,
-                        flags: 0,
-                        guest_phys_addr: region.start,
-                        memory_size: region.end - region.start,
-                        userspace_addr: ram.ptr().add((region.start - layout.base) as usize) as u64,
-                    }),
-                )?;
-            }
-        }
-        unsafe {
-            checked(
-                "map PV page",
-                vm.set_user_memory_region(kvm_userspace_memory_region {
-                    slot: layout.segments.len() as u32,
-                    flags: 0,
-                    guest_phys_addr: 0x0a00_0000,
-                    memory_size: page.len() as u64,
-                    userspace_addr: page.ptr() as u64,
-                }),
-            )?;
-        }
-        let cpu = checked("KVM_CREATE_VCPU", vm.create_vcpu(0))?;
-        // Without this, KVM serves Hyper-V synthetic MSRs (host-time counters)
-        // to a guest RDMSR even though CPUID advertises no Hyper-V interface.
-        if kvm.check_extension_raw(KVM_CAP_HYPERV_ENFORCE_CPUID.into()) <= 0 {
-            return Err("PV KVM cannot enforce Hyper-V CPUID".into());
-        }
-        checked(
-            "enforce Hyper-V CPUID",
-            cpu.enable_cap(&kvm_enable_cap {
-                cap: KVM_CAP_HYPERV_ENFORCE_CPUID,
-                args: [1, 0, 0, 0],
-                ..Default::default()
-            }),
-        )?;
-        checked(
-            "KVM_SET_CPUID2",
-            cpu.set_cpuid2(&guest_cpuid(supported_cpuid)),
-        )?;
-        let msrs = msr_list(&kvm, &cpu)?;
+        let (vm, cpu, msrs) = Self::build(&kvm, &ram, &page, false)?;
         Ok(Self {
             cpu,
-            _vm: vm,
+            vm,
+            kvm,
             msrs,
             held: None,
             injected: false,
-            _ram: ram,
-            _page: page,
+            tracking: false,
+            ram,
+            page,
         })
     }
     fn boot(&mut self, boot: Boot) -> Result<()> {
@@ -720,6 +737,71 @@ impl Backend for Native {
         // The kvm_run interruptibility outputs are stale for this fresh vCPU;
         // an immediate window exit refreshes them from the restored state.
         self.request_window(false);
+        Ok(())
+    }
+    fn track(&mut self) -> Result<()> {
+        if !self.tracking {
+            let layout = self.ram.layout()?;
+            for (slot, region) in layout.segments.iter().enumerate() {
+                unsafe {
+                    checked(
+                        "KVM track RAM writes",
+                        self.vm.set_user_memory_region(kvm_userspace_memory_region {
+                            slot: slot as u32,
+                            flags: KVM_MEM_LOG_DIRTY_PAGES,
+                            guest_phys_addr: region.start,
+                            memory_size: region.end - region.start,
+                            userspace_addr: self
+                                .ram
+                                .ptr()
+                                .add((region.start - layout.base) as usize)
+                                as u64,
+                        }),
+                    )?;
+                }
+            }
+            self.tracking = true;
+        }
+        Ok(())
+    }
+    fn collect(&mut self) -> Result<()> {
+        if !self.tracking {
+            return Err("PV KVM RAM writes are not tracked".into());
+        }
+        let layout = self.ram.layout()?;
+        for (slot, region) in layout.segments.iter().enumerate() {
+            let size = usize::try_from(region.end - region.start)
+                .map_err(|_| "PV KVM RAM segment size")?;
+            let bitmap = checked(
+                "KVM_GET_DIRTY_LOG",
+                self.vm.get_dirty_log(slot as u32, size),
+            )?;
+            let base_page = (region.start - layout.base) as usize / GRANULE;
+            let page_count = size / GRANULE;
+            for (word_index, &word) in bitmap.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    let page = word_index * 64 + bit;
+                    if page < page_count {
+                        self.ram.mark_page(base_page + page);
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn reset(&mut self) -> Result<()> {
+        if self.tracking {
+            self.collect()?;
+        }
+        let (vm, cpu, msrs) = Self::build(&self.kvm, &self.ram, &self.page, self.tracking)?;
+        self.cpu = cpu;
+        self.vm = vm;
+        self.msrs = msrs;
+        self.held = None;
+        self.injected = false;
         Ok(())
     }
 }
