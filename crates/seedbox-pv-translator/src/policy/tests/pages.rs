@@ -1,3 +1,5 @@
+extern crate std;
+
 use super::*;
 use crate::policy::arena::{restore, Control, Page, Registers, Restored, PAGE};
 
@@ -298,6 +300,160 @@ fn physical_exit_limits_preserve_the_remaining_allowance_for_all_mappings() {
             let (b, l) = compiled(&input, true);
             assert!(b.emitted as usize <= EMITTED);
             assert!(l.size <= 1024);
+        }
+    }
+}
+
+#[test]
+fn every_word_in_coalesced_folded_and_fused_expansions_recovers_precisely() {
+    let cases: &[(&str, &[u32], bool)] = &[
+        // Go stack-check prologue: ldr x16, [x28, #16]; sub x17, sp, #0x1a0; cmp x17, x16; b.ls +16
+        (
+            "x16_write_mid_read",
+            &[0xf940_0b90, 0xd106_83f1, 0xeb10_023f, 0x5400_0089],
+            true,
+        ),
+        // Consecutive X16 reads without write: add x1, x16, #1; add x2, x16, #2
+        ("x16_read_read", &[0x9100_0601, 0x9100_0a02], true),
+        // Consecutive X18 instructions with a middle non-X18 copy
+        (
+            "x18_run_with_mid",
+            &[0x9100_0652, 0x9100_0820, 0x9100_0e52],
+            true,
+        ),
+        // Outlined atomic pattern: adrp x16, ...; ldrb w16, [x16, #0]; cbz w16, +16; nop
+        (
+            "adrp_ldrb_cbz_x16",
+            &[0x9000_0010, 0x3940_0210, 0x3400_0090, 0xd503_201f],
+            true,
+        ),
+        // Same pattern on X18
+        (
+            "adrp_ldrb_cbz_x18",
+            &[0x9000_0012, 0x3940_0252, 0x3400_0092, 0xd503_201f],
+            true,
+        ),
+        // Fused unpaired LDAXR + ADD + STLXR + CBNZ loop
+        (
+            "fused_ldaxr_stlxr",
+            &[0xc85f_fc01, 0x9100_0422, 0xc803_fc02, 0x35ff_ffa3],
+            true,
+        ),
+        // Non-leaf RET with site-local inline SB_FAST
+        ("nonleaf_ret_inline_fast", &[0x9000_0000, 0xd65f_03c0], true),
+    ];
+
+    for &(name, words, fixed) in cases {
+        let mut page = [0; PAGE];
+        let (b, layout) = compiled(words, fixed);
+        put(&mut page, 0, &b, layout);
+        let (c, base_regs) = inputs();
+        // Derive the expected liveness from the emitted instructions and the
+        // decoder, independently of the rows the emitter wrote. X16 holds the
+        // application value from its load out of the control page, or from a
+        // write by the original instruction, until the anchor is restored,
+        // and the control page copy goes stale from such a write until the
+        // value is stored back. Where only the register has the value the row
+        // must say so; where only the control page has it the row must not.
+        let mut holds = false;
+        let mut current = true;
+        let mut live_credit = false;
+        for local in 0..usize::from(layout.emitted) {
+            let step = b.steps[local];
+            let word = b.code[local];
+            let (before_holds, before_current) = (holds, current);
+            let expected_credit = live_credit;
+            if word & 0xffff_fc1f == 0xf940_4010 {
+                // ldr x16, [xN, #128]
+                holds = true;
+            } else if word & 0xffff_fc1f == 0xf900_4010 {
+                // str x16, [xN, #128]
+                current = true;
+            } else if word & 0xffe0_ffff == 0xaa00_03f0 {
+                // mov x16, xN
+                holds = false;
+            } else if word == 0xf940_4a12 {
+                // ldr x18, [x16, #144]
+                live_credit = true;
+            } else if word == 0xf940_7e12 {
+                // ldr x18, [x16, #248]
+                live_credit = false;
+            } else if decode(PC + 4 * local as u64, &word.to_le_bytes())
+                .is_ok_and(|i| i.writes & (1 << 16) != 0)
+            {
+                holds = true;
+                current = false;
+            }
+            if step.restore < 128 {
+                let live = step.restore & LIVE_X16 != 0;
+                if !before_holds {
+                    assert!(!live, "{name}@{local} X16 is not in the register");
+                } else if !before_current {
+                    assert!(live, "{name}@{local} only the register has X16");
+                }
+            }
+            assert_eq!(
+                step.word & LIVE_CREDIT != 0,
+                expected_credit,
+                "{name}@{local} credit liveness"
+            );
+            assert!(
+                valid_step(step, layout.count, b.literals),
+                "{name} word {local}: invalid step {step:?}"
+            );
+            let mut regs = base_regs;
+            let r = restore(Some(&page), CODE + 4 * local as u32, &c, &mut regs);
+            let n = step.word & !LIVE_CREDIT;
+            // Credit must match saved_credit iff X18 is live application data.
+            if step.word & LIVE_CREDIT != 0 {
+                assert_eq!(
+                    regs[CREDIT as usize], base_regs[CREDIT as usize],
+                    "{name}@{local}"
+                );
+                assert_eq!(r.credits, c.saved_credit as u32, "{name}@{local}");
+            } else {
+                assert_eq!(
+                    regs[CREDIT as usize], c.regs[CREDIT as usize],
+                    "{name}@{local}"
+                );
+                assert_eq!(
+                    r.credits, base_regs[CREDIT as usize] as u32,
+                    "{name}@{local}"
+                );
+            }
+            let x16_live = step.restore < 128 && step.restore & LIVE_X16 != 0;
+            assert_eq!(
+                regs[ANCHOR as usize],
+                if x16_live {
+                    base_regs[ANCHOR as usize]
+                } else {
+                    c.regs[ANCHOR as usize]
+                },
+                "{name}@{local}"
+            );
+            // Unborrowed callee-saved registers are never overwritten by recovery.
+            for reg in 19..30 {
+                assert_eq!(regs[reg], base_regs[reg], "{name}@{local} x{reg}");
+            }
+            // Logical PC is either an in-block word or an explicit transfer target.
+            if step.restore < 128 && step.restore & TRANSFER == 0 {
+                assert_eq!(r.pc, PC + 4 * u64::from(n), "{name}@{local}");
+            }
+            if step.restore == LOADED_SINGLE {
+                assert_eq!(
+                    regs[usize::from(b.results[0])],
+                    c.value[0],
+                    "{name}@{local}"
+                );
+            }
+            if step.restore == STORED {
+                assert_eq!(
+                    regs[usize::from(b.results[1])],
+                    c.value[0],
+                    "{name}@{local}"
+                );
+                assert_eq!(r.clear_epoch, 1, "{name}@{local}");
+            }
         }
     }
 }

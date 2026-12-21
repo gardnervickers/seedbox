@@ -34,7 +34,7 @@ echo "AMD64 test logs in $run"
 check() {
   local log="$run/$1.log"
   shift
-  cargo test --locked "$@" --test-threads 1 --nocapture 2>&1 | tee "$log"
+  cargo test --locked "$@" --nocapture --test-threads 1 2>&1 | tee "$log"
   grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"
 }
 check boundary -p seedbox-machine-pv --features pv-translator --lib -- \
@@ -45,12 +45,14 @@ check instructions -p seedbox-driver --features seedbox-machine-pv/pv-translator
 if [[ $suite == native ]]; then exit 0; fi
 
 # Opt-in, PV-only SDK for fresh application runs, replay and checkpoint tests.
+unset SEEDBOX_PV_WORKER SEEDBOX_PV_ASSETS SEEDBOX_PV_PROGRESS_FIXTURE \
+  SEEDBOX_BOUNDARY_KERNEL SEEDBOX_DYNAMIC_ASSETS SEEDBOX_PV_CLANG SEEDBOX_PV_LD
 feature=application-tests,long-application-tests
 cargo build --release --locked -p seedbox --features "seedbox-machine-pv/pv-translator,$feature"
 export SEEDBOX_TEST_CLI="$CARGO_TARGET_DIR/release/seedbox"
 export SEEDBOX_ASSET_DIR="$run/sdk" SEEDBOX_TEST_REPORT_DIR="$run"
 mkdir -p "$run/pv/x86_64" "$run/sdk/x86_64"
-cp "$assets"/* "$run/pv/x86_64/"
+cp --no-preserve=mode "$assets"/* "$run/pv/x86_64/"
 (
   cd "$run"
   printf %s x86_64-linux >host-system
@@ -61,6 +63,8 @@ if [[ $suite == all ]]; then
   for name in applications long_applications determinism; do
     check "$name" -p seedbox --features "$feature" --test "$name" --
   done
-else
+elif (( $# > 0 )); then
   check "$suite" -p seedbox --features "$feature" --test "$suite" -- --exact "$@"
+else
+  check "$suite" -p seedbox --features "$feature" --test "$suite" --
 fi

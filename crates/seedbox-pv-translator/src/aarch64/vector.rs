@@ -16,6 +16,8 @@ pub(super) fn decode(i: &mut Instruction) -> bool {
                     _ => i.writes = rd,
                 }
                 i.writes_nzcv = w & 0xffff_fc00 == 0x1e7e_0000; // FJCVTZS
+            } else if w >> 24 == 0x9e {
+                return false;
             } else if w & 0x3c00 == 0x2000 {
                 i.writes_nzcv = true; // FCMP, FCMPE
             } else if w & 0xc00 == 0x400 || w & 0xc00 == 0xc00 {

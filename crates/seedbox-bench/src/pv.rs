@@ -9,7 +9,8 @@ use crate::{
 };
 use seedbox_machine::{
     application::{
-        boot_derived_configured, with_runtime, GuestBootstrap, GuestEnvironment, Kernel,
+        boot_archive_configured, boot_derived_configured, with_runtime, GuestBootstrap,
+        GuestEnvironment, Kernel,
     },
     clock::Clock,
     definition::{FilesystemArchive, Launch, MachineDefinition, PreparedApplication, Resources},
@@ -57,7 +58,7 @@ pub struct Pv {
 }
 struct Custom {
     bootstrap: GuestBootstrap,
-    runtime: FilesystemArchive,
+    runtime: Option<FilesystemArchive>,
     formatter: Option<Vec<u8>>,
     prefix: Vec<String>,
     checked: bool,
@@ -101,7 +102,7 @@ impl Pv {
     }
 
     /// The same machine with the application run natively: no translator
-    /// prefix, the runtime still in the filesystem, so boot is unchanged.
+    /// prefix and no progress runtime, so only the workload differs.
     pub fn native(variant: &Variant, fixtures: &Path) -> Result<Self, String> {
         Self::with_mode(variant, &[], fixtures, true)
     }
@@ -122,8 +123,11 @@ impl Pv {
             None
         } else {
             let read = |name| assets::read(dir, name).map_err(|e| e.to_string());
-            let runtime =
-                FilesystemArchive::new(read("progress.tar")?).map_err(|e| e.to_string())?;
+            let runtime = if native {
+                None
+            } else {
+                Some(FilesystemArchive::new(read("progress.tar")?).map_err(|e| e.to_string())?)
+            };
             Some(Custom {
                 bootstrap: GuestBootstrap {
                     kernel: Kernel {
@@ -221,35 +225,47 @@ impl Pv {
         let mut machine = match self.custom.as_mut() {
             None => self.factory.create_configured(&definition, &environment),
             Some(custom) => {
-                let archive = |prefix: &[String]| {
-                    let derived = with_runtime(&definition.application, &custom.runtime, prefix)
-                        .map_err(|e| e.to_string())?;
-                    boot_derived_configured(
-                        &derived,
+                let bytes = match &custom.runtime {
+                    None => boot_archive_configured(
+                        &definition.application,
                         &custom.bootstrap,
                         &environment,
                         custom.formatter.as_deref(),
                     )
                     .map(|segments| segments.concat())
-                    .map_err(|e| e.to_string())
-                };
-                if !custom.checked {
-                    let base = prefix_without_extra(&custom.prefix);
-                    let expected = self
-                        .factory
-                        .boot_archive_configured(&definition, &environment)
-                        .map_err(|e| e.to_string())?
-                        .concat();
-                    if archive(&base)? != expected {
-                        return Err(
-                            "the bench's copy of the production translator prefix no longer \
-                                    matches Factory's; update seedbox-bench pv.rs"
-                                .into(),
-                        );
+                    .map_err(|e| e.to_string())?,
+                    Some(runtime) => {
+                        let archive = |prefix: &[String]| {
+                            let derived = with_runtime(&definition.application, runtime, prefix)
+                                .map_err(|e| e.to_string())?;
+                            boot_derived_configured(
+                                &derived,
+                                &custom.bootstrap,
+                                &environment,
+                                custom.formatter.as_deref(),
+                            )
+                            .map(|segments| segments.concat())
+                            .map_err(|e| e.to_string())
+                        };
+                        if !custom.checked {
+                            let base = prefix_without_extra(&custom.prefix);
+                            let expected = self
+                                .factory
+                                .boot_archive_configured(&definition, &environment)
+                                .map_err(|e| e.to_string())?
+                                .concat();
+                            if archive(&base)? != expected {
+                                return Err(
+                                    "the bench's copy of the production translator prefix no longer \
+                                            matches Factory's; update seedbox-bench pv.rs"
+                                        .into(),
+                                );
+                            }
+                            custom.checked = true;
+                        }
+                        archive(&custom.prefix)?
                     }
-                    custom.checked = true;
-                }
-                let bytes = archive(&custom.prefix)?;
+                };
                 self.factory.create_boot_archive(&definition, bytes)
             }
         }

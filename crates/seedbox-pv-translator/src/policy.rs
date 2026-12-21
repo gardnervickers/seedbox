@@ -16,13 +16,18 @@ pub use task::{Entry, Task, COMPILER};
 
 pub const WORDS: usize = 64;
 pub const EMITTED: usize = 96;
+pub(crate) const PAID: u64 = 0x1c;
+pub const RESUME: u64 = 0x40;
+pub(crate) const PAY_GATE: u64 = 0x140;
+pub(crate) const MISS_GATE: u64 = 0x144;
+pub const SYSCALL: u64 = 0x148;
+pub(crate) const PUBLISH_GATE: u64 = 0x150;
 pub const ENTER: u64 = 0x160;
 pub(crate) const RETRY: u64 = 0x184;
 pub const SLOW: u64 = 0x1a0;
 pub const VERIFY: u64 = 0x1dc;
+pub(crate) const VERIFIED_PAID: u64 = 0x1f8;
 pub(crate) const SHARED_GUARD: u8 = 3;
-pub const RESUME: u64 = 0x40;
-pub const SYSCALL: u64 = 0x148;
 
 pub const ANCHOR: u8 = 16;
 pub const TARGET: u8 = 17;
@@ -38,11 +43,21 @@ pub const DIRECT_CALL: u8 = 136;
 pub const LEAF_RETURN: u8 = 137;
 
 pub const SAVE_PAIR: u32 = 0xa907_3e0e;
+/// Private breakpoint immediates. The dispatcher assembles the first three
+/// at its gates; the two return traps sit inline in published blocks.
+pub(crate) const PAY_IMM: u32 = 0x520;
+pub(crate) const MISS_IMM: u32 = 0x521;
+pub(crate) const PUBLISH_IMM: u32 = 0x522;
+pub(crate) const UNPAID_IMM: u32 = 0x524;
 pub const RETURN_TRAP: u32 = 0x525;
-pub const RETURN_PROBE: [u32; 4] = [
-    0x1400_0003, // b fallback, replaced by ldr x17, target.pc
+pub const RETURN_TRAP2: u32 = 0x526;
+pub const RETURN_PROBE: [u32; 7] = [
+    0x1400_0003, // b slot2, replaced by ldr x17, target1.pc
     0xca1e_0231, // eor x17,x17,x30
-    0xd503_201f, // nop, replaced by cbz x17, target.restore
+    0xd503_201f, // nop, replaced by cbz x17, target1.restore
+    0x1400_0003, // slot2: b fallback, replaced by ldr x17, target2.pc
+    0xca1e_0231, // eor x17,x17,x30
+    0xd503_201f, // nop, replaced by cbz x17, target2.restore
     0xaa1e_03f1, // fallback: mov x17, x30
 ];
 
@@ -180,10 +195,18 @@ pub fn layout(b: Build) -> Option<Layout> {
 
 pub fn pack(b: Build, rows: &[Step; EMITTED]) -> Option<Layout> {
     let valid = layout(b)?;
-    rows.iter()
-        .take(usize::from(valid.emitted))
-        .all(|row| valid_step(*row, valid.count, b.literals))
-        .then_some(valid)
+    let count = valid.count;
+    let has_literals = b.literals != 0;
+    let mut ok = true;
+    for &step in rows.get(..usize::from(valid.emitted))? {
+        let n = step.word & !LIVE_CREDIT;
+        ok &= (n <= count)
+            & (step.restore <= LOADED_SINGLE)
+            & ((step.word < LIVE_CREDIT) | (step.restore < TRANSFER))
+            & ((step.restore != CHECK_STORE) | (n < count))
+            & ((step.restore != DIRECT_CALL) | has_literals);
+    }
+    ok.then_some(valid)
 }
 
 #[repr(C)]

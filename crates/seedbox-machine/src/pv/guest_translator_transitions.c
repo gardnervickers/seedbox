@@ -150,10 +150,11 @@ static void mops(void)
 #else
 static void system_registers(void)
 {
-    uint32_t lo, hi, aux;
+    uint32_t lo, hi;
+    uint64_t aux = UINT64_MAX;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     uint64_t first = ((uint64_t)hi << 32) | lo;
-    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
     uint64_t last = ((uint64_t)hi << 32) | lo;
     check(first && last > first && !aux);
 }
@@ -192,23 +193,38 @@ static void vfork_exec(char **args)
 }
 
 /* A new sibling may still be waiting to make its first user return when
- * exec or exit_group kills it. If scheduled, it waits on the open pipe. */
+ * exec or exit_group kills it, or may already own a live cache. */
+struct sibling_pipes {
+    int wait_fd;
+    int ready_fd;
+};
+
 static void *sibling(void *arg)
 {
-    char byte;
-    if (read(*(int *)arg, &byte, 1) == 0)
+    struct sibling_pipes *p = arg;
+    char byte = 'R';
+    if (p->ready_fd >= 0 && write(p->ready_fd, &byte, 1) != 1)
+        _exit(5);
+    if (read(p->wait_fd, &byte, 1) == 0)
         _exit(4);
     return NULL;
 }
 
-static void replace_group(char **args, int replace)
+static void replace_group(char **args, int replace, int sync)
 {
     pid_t pid = fork();
     if (!pid) {
         pthread_t thread;
-        int fd[2];
-        check(!pipe2(fd, O_CLOEXEC));
-        check(!pthread_create(&thread, NULL, sibling, &fd[0]));
+        int wait_pipe[2], ready_pipe[2] = {-1, -1};
+        check(!pipe2(wait_pipe, O_CLOEXEC));
+        if (sync)
+            check(!pipe2(ready_pipe, O_CLOEXEC));
+        struct sibling_pipes pipes = {.wait_fd = wait_pipe[0], .ready_fd = ready_pipe[1]};
+        check(!pthread_create(&thread, NULL, sibling, &pipes));
+        if (sync) {
+            char byte;
+            check(read(ready_pipe[0], &byte, 1) == 1 && byte == 'R');
+        }
         if (replace) {
             execv(args[0], args);
             _exit(3);
@@ -241,8 +257,10 @@ int main(int argc, char **argv)
     char *args[] = {"/execute-only", active ? "1" : "0", NULL};
     vfork_exec(args);
     check(translated() == active);
-    replace_group(args, 0);
-    replace_group(args, 1);
+    replace_group(args, 0, 0);
+    replace_group(args, 1, 0);
+    replace_group(args, 0, 1);
+    replace_group(args, 1, 1);
     puts("DYNAMIC TRANSITIONS");
     return 0;
 }

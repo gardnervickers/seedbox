@@ -123,7 +123,7 @@ int main(void)
     CHECK(!sigaction(SIGILL, &action, NULL));
     critical_section();
     CHECK(!mkdir("/proc", 0755) || errno == EEXIST);
-    CHECK(!mount("proc", "/proc", "proc", 0, NULL));
+    CHECK(!mount("proc", "/proc", "proc", 0, NULL) || errno == EBUSY);
     CHECK(!pipe(ack) && !pipe(payload));
     tid = syscall(SYS_gettid);
     CHECK(!sigaction(SIGUSR1, &action, NULL));

@@ -12,6 +12,7 @@ fn branches_addresses_and_traps_have_explicit_actions() {
     use Relative::*;
     for (w, kind, target) in [
         (0x17ff_fffe, Jump, 0x122c),
+        (0x5400_002e, Jump, 0x1238), // B.AL
         (0x9400_0003, Call, 0x1240),
         (0x54ff_f800, Condition, 0x1134),
         (0x35ff_fff2, Compare, 0x1230),
@@ -25,6 +26,7 @@ fn branches_addresses_and_traps_have_explicit_actions() {
         assert_eq!(at(w).op, Op::Relative(kind, target), "{w:#x}");
     }
     assert!(at(0x54ff_f800).reads_nzcv);
+    assert!(!at(0x5400_002e).reads_nzcv);
     assert_eq!(at(0x35ff_fff2).reads, 1 << 18);
     assert_eq!(at(0x9400_0003).writes, 1 << 30);
     assert_eq!(at(0x58ff_ff67).memory, Memory::Load(8));
@@ -105,6 +107,12 @@ fn reject_partial_unaligned_and_unknown_inputs() {
         0xf800_0c00, // load/store writeback overlapping Rt
         0xb9c0_0000,
         0xdc00_0000, // reserved SIMD literal
+        0x1901_0440, // unallocated MOPS (bit 26 clear for CPY)
+        0x1dc2_0420, // MTE SETGP (bit 26 set for SET)
+        0x19c2_c420, // unallocated MOPS SET op2[3:2] == 11
+        0x0c00_0c00, // undefined ST4 .1D (Q=0, size=3)
+        0x0d40_9400, // undefined LD1 single 64-bit with S=1
+        0x9e62_2000, // invalid 0x9e FCMP
     ] {
         assert_eq!(
             decode(0, &word.to_le_bytes()),
@@ -197,6 +205,8 @@ fn traps_publication_and_virtual_registers() {
         (0xd53b_e040, Op::Copy),
         (0xd503_3f5f, Op::ClearExclusive),
         (0xd503_3f9f, Op::Publish),
+        (0xd503_3fdf, Op::Publish),
+        (0xd503_30df, Op::Publish),
         (0xd50b_7530, Op::Publish),
         (0xc85f_7c00, Op::LoadExclusive),
         (0xc800_7c01, Op::StoreExclusive),
@@ -276,6 +286,8 @@ fn unavailable_extensions_fault_at_the_logical_instruction() {
         0x6900_2207,
         0xd91f_0e0a,
         0xd91f_1c50,
+        0xd503_419f, // MSR TCO, #1
+        0xd50b_7700, // GCSPUSHM X0
         0xd53b_2530, // guarded stacks
         0xd53b_d0b0,
         0xd51b_d0b0,

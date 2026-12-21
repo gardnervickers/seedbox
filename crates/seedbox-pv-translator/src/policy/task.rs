@@ -22,7 +22,6 @@ pub struct Task {
     pub compile: u8,
     pub private_return: u8,
     pub fixed: u8,
-    pub has_fixed: u8,
 }
 
 #[repr(C)]
@@ -46,8 +45,11 @@ impl Task {
         self.restart = 0;
         self.compile = 0;
         self.ready = 0;
+        self.private_return = 0;
+        self.fixed = 0;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn resume(
         &mut self,
         pc: u64,
@@ -56,17 +58,18 @@ impl Task {
         switches: u64,
         generation: u64,
         text_changed: bool,
+        has_fixed: &mut u8,
     ) -> Entry {
         if self.restart != 0 && self.restart == pc {
             self.remaining = 1;
         }
         self.restart = 0;
         let switched = switches != self.switches;
-        let revoke = text_changed && (self.has_fixed != 0 || self.fixed != 0);
-        let reset = revoke && self.has_fixed != 0;
+        let revoke = text_changed && (*has_fixed != 0 || self.fixed != 0);
+        let reset = revoke && *has_fixed != 0;
         if revoke {
             self.fixed = 0;
-            self.has_fixed = 0;
+            *has_fixed = 0;
         }
 
         // The regular Linux exit advances the epoch once. Carry exactly

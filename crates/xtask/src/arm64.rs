@@ -14,6 +14,16 @@ pub(super) fn check(root: &Path, args: &[OsString]) -> Result<()> {
     harness.arg("harness/check-arm64-boundary.sh");
     if args.is_empty() {
         harness.arg("all");
+    } else if args.first().is_some_and(|a| a == "verify") && args.len() >= 2 {
+        let reference = Path::new(&args[1]);
+        let resolved = if reference.is_absolute() {
+            args[1].clone()
+        } else {
+            env::current_dir()?.join(reference).into_os_string()
+        };
+        harness.arg(&args[0]);
+        harness.arg(resolved);
+        harness.args(&args[2..]);
     } else {
         harness.args(args);
     }

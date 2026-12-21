@@ -103,6 +103,8 @@ static void aliases(void)
     publish(rw + PAGE - 2, 7);
     CHECK(write(ch.resume[1], "W", 1) == 1);
     CHECK(!pthread_join(thread, NULL));
+    CHECK(!close(ch.notify[0]) && !close(ch.notify[1]));
+    CHECK(!close(ch.resume[0]) && !close(ch.resume[1]));
     CHECK(((code)entry)() == 7);
 
     CHECK(!mprotect(rx + PAGE, PAGE, PROT_READ));

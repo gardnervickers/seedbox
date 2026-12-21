@@ -109,6 +109,20 @@ fn translator_input_is_specific_to_one_architecture_and_one_entry() {
         Runtime::translator(&amd(&[], false), 62),
         Ok(Some(Translator::Amd64))
     ));
+    let empty_tar = tar::Builder::new(Vec::new()).into_inner().unwrap();
+    assert!(matches!(Runtime::translator(&empty_tar, 62), Ok(None)));
+    assert!(matches!(Runtime::translator(&empty_tar, 183), Ok(None)));
+    for (name, machine) in [("amd64-kernel", 62), ("arm64-compiler", 183)] {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_mode(0o755);
+        h.set_size(0);
+        h.set_cksum();
+        tar.append_data(&mut h, name, std::io::empty()).unwrap();
+        let bytes = tar.into_inner().unwrap();
+        assert!(Runtime::translator(&bytes, machine).is_err());
+    }
 }
 
 #[cfg(feature = "pv-translator")]
@@ -156,6 +170,12 @@ fn translated_launch_retains_image_and_period_without_a_filesystem_overlay() {
     assert_eq!(segments.runtime, native.runtime);
     let retained = segments.concat();
     fs::remove_dir_all(directory.path()).unwrap();
+    let plain = factory.create(&app).unwrap();
+    assert!(plain
+        .initrd
+        .bytes()
+        .windows(prefix.len())
+        .any(|v| v == prefix));
     assert_eq!(
         factory
             .create_configured(&app, &env)

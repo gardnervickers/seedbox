@@ -140,6 +140,9 @@ impl Map {
     fn recover(&self, base: u64, physical: u64, logical: u64, next: u64) -> Recovered {
         let off = physical.wrapping_sub(base);
         let mut result = Recovered { pc: 0, spill: 31 };
+        if off & 3 != 0 {
+            return result;
+        }
         if off == DISPATCH || off == DISPATCH + 4 {
             // X16 can be on either side of the dispatcher ADD.
             result.pc = logical;
@@ -159,14 +162,17 @@ impl Map {
             }
         } else if matches!(off.wrapping_sub(DISPATCH), 8 | 12 | 16) {
             // The syscall, payment and fetch gates haven't committed yet.
-            result.pc = next.wrapping_sub(4);
+            let rel = next.wrapping_sub(base);
+            if rel >= 4 && self.dispatch(rel - 4).is_some() {
+                result.pc = next.wrapping_sub(4);
+            }
         }
         result
     }
 }
 
 impl Probe {
-    /// The last instruction is the terminal BRK at BAD_PC. Linux must
+    /// The last instruction is the terminal SVC at BAD_PC. Linux must
     /// verify that this whole span lies in one executable mapping.
     pub fn image_span(entry: u64) -> Option<u32> {
         let length = BAD_PC + 4;
@@ -229,11 +235,12 @@ impl Probe {
         self.in_cache = 0;
     }
 
-    // Linux may rewind a syscall by four bytes. Its logical successor
-    // must name a valid application entry after the start of the page.
+    // Linux may rewind a syscall by four bytes. Both the logical successor
+    // and the rewound instruction must name valid application entries.
     fn complete(&mut self, frame: &mut Frame) -> bool {
         let next = frame.regs[17];
-        if next == self.base || self.map.dispatch(next.wrapping_sub(self.base)).is_none() {
+        let rel = next.wrapping_sub(self.base);
+        if rel < 4 || self.map.dispatch(rel).is_none() || self.map.dispatch(rel - 4).is_none() {
             return false;
         }
         self.leave(frame, next);

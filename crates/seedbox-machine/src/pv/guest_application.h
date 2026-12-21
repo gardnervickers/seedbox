@@ -1,8 +1,9 @@
 #ifndef SBX_GUEST_APPLICATION_H
 #define SBX_GUEST_APPLICATION_H
+#include <stdint.h>
 struct sbx_application {
 #ifdef SBX_PV_TRANSLATOR
-    unsigned int period, compiler_size;
+    uint32_t period, compiler_size;
     void *compiler;
 #endif
     char **arguments;

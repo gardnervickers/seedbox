@@ -1,17 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Freestanding adapter for the x86-64 Linux PV kernel.
 //!
-//! SAFETY: amd64.c is the sole caller of these symbols. It provides a
-//! zero-initialized, aligned State, the stopped task's pt_regs and a pinned
-//! control page. These ranges and the Linux descriptor are disjoint. No user
-//! pointer is dereferenced in Rust. The descriptor owns all slot loans.
+//! SAFETY: amd64.c is the sole caller of these symbols. It provides zero-
+//! initialized, aligned ThreadState and Shared objects, the stopped task's
+//! pt_regs and a pinned control page. These ranges and the Linux descriptor
+//! are disjoint. No user pointer is dereferenced in Rust. The descriptor owns
+//! all slot loans.
+//!
+//! The thread state, the frame and the descriptor belong to one task, but
+//! the cache, the control page and the pinned pages belong to the whole
+//! `mm_struct`. A sibling thread of the same address space runs whenever
+//! this one sleeps in page allocation, a source read, a mapping lookup or a
+//! progress charge, so the cache arrives as a pointer and is borrowed per
+//! span of policy, and the control page as a cell no thread borrows at all.
 #![no_std]
 pub mod amd64;
 pub mod text;
 
 use amd64::emit::Slot;
-use amd64::runtime::{Entry, Frame, Guest, Outcome, Stamp, State, Stats};
+use amd64::runtime::{Entry, Frame, Guest, Mm, Outcome, Shared, Stamp, Stats, ThreadState};
 use amd64::Control;
+use core::cell::Cell;
 use text::{Invalidation, Mapping};
 
 #[repr(C)]
@@ -27,7 +36,7 @@ unsafe extern "C" {
     safe fn sb_pinned(io: &Linux, id: u16) -> Option<&Slot>;
     safe fn sb_allocate(io: &mut Linux, id: u16) -> Option<&mut Slot>;
     safe fn sb_observe() -> Stamp;
-    safe fn sb_linux_mapping(pc: u64) -> Mapping;
+    safe fn sb_linux_mapping_range(pc: u64, start: &mut u64, end: &mut u64) -> Mapping;
     fn sb_read_code(pc: u64, out: *mut u8, n: usize) -> bool;
     safe fn sb_boundary_charge();
     safe fn seedbox_read() -> u64;
@@ -44,7 +53,12 @@ impl Guest for Linux {
         sb_observe()
     }
     fn mapping(&self, pc: u64) -> Mapping {
-        sb_linux_mapping(pc)
+        self.mapping_range(pc).0
+    }
+    fn mapping_range(&self, pc: u64) -> (Mapping, u64, u64) {
+        let (mut start, mut end) = (0, 0);
+        let m = sb_linux_mapping_range(pc, &mut start, &mut end);
+        (m, start, end)
     }
     fn read(&mut self, pc: u64, out: &mut [u8]) -> bool {
         // SAFETY: Linux copies at most the supplied slice length and does
@@ -70,47 +84,70 @@ pub extern "C" fn sb_invalidate(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_state_size() -> usize {
-    core::mem::size_of::<State>()
+pub extern "C" fn sb_shared_size() -> usize {
+    core::mem::size_of::<Shared>()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_init(
-    state: &mut State,
-    ctl: &mut Control,
-    base: u64,
-    period: u32,
-    capacity: u16,
-    seed: u64,
-) {
-    state.init(ctl, base, period, capacity, seed)
+pub extern "C" fn sb_thread_size() -> usize {
+    core::mem::size_of::<ThreadState>()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_snapshot(state: &mut State, ctl: &Control) -> *const Stats {
-    state.stats(ctl)
+pub extern "C" fn sb_shared_init(shared: &mut Shared, base: u64, capacity: u16) {
+    shared.init(base, capacity);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sb_transfer(state: &mut State) {
-    state.transfer();
+pub extern "C" fn sb_thread_init(thread: &mut ThreadState, period: u32, seed: u64) {
+    thread.init(period, seed);
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_snapshot(thread: &mut ThreadState, shared: &Shared) -> *const Stats {
+    thread.stats(shared)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sb_transfer(thread: &mut ThreadState) {
+    thread.transfer();
+}
+
+/// The process-wide cache behind this pointer, reached through one borrow
+/// per span of policy. Linux can run a sibling thread of the same `mm_struct`
+/// between those spans, and it takes its own borrow of the same cache then.
+#[repr(transparent)]
+struct SharedCache(*mut Shared);
+
+impl Mm for SharedCache {
+    fn with<R>(&mut self, act: impl FnOnce(&mut Shared) -> R) -> R {
+        // SAFETY: amd64.c passes the live, aligned, initialized cache of this
+        // task's mm_struct, which outlives the call, and `act` performs no
+        // Linux call that can sleep, so no sibling thread runs and no other
+        // borrow of the same cache exists for this span.
+        act(unsafe { &mut *self.0 })
+    }
+}
+
+/// Resolve the next userspace operation. Page allocation, reading source
+/// bytes and charging guest progress all sleep here.
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_dispatch(
-    state: &mut State,
+    thread: &mut ThreadState,
+    shared: *mut Shared,
     io: &mut Linux,
-    ctl: &mut Control,
+    ctl: &Cell<Control>,
     frame: &mut Frame,
 ) -> Outcome {
-    state.dispatch(io, ctl, frame)
+    thread.dispatch(&mut SharedCache(shared), io, ctl, frame)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_recover(
-    state: &mut State,
+    thread: &mut ThreadState,
+    shared: &Shared,
     io: &Linux,
-    ctl: &Control,
+    ctl: &Cell<Control>,
     frame: &mut Frame,
     kind: u32,
 ) -> i32 {
@@ -120,5 +157,5 @@ pub extern "C" fn sb_recover(
         2 => Entry::Syscall,
         _ => return -1,
     };
-    state.recover(io, ctl, frame, entry).map_or(-1, i32::from)
+    thread.recover(shared, io, ctl, frame, entry).map_or(-1, i32::from)
 }

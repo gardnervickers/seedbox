@@ -15,7 +15,10 @@ mod stats;
 mod variant;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 use variant::{Tier, Variant};
 
 #[derive(Parser)]
@@ -240,18 +243,27 @@ fn sanitize(name: &str) -> String {
 /// Other agents poll it, so a release yields for a few seconds before this
 /// process may take it again; otherwise back-to-back blocks starve them.
 struct Lock(Option<PathBuf>);
+
+/// The directory to create before the lock itself. A single-component path
+/// has an empty parent, which `create_dir_all` would reject.
+fn lock_parent(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
 impl Lock {
     fn take(path: &str, tier: Tier) -> Result<Lock, String> {
         if tier == Tier::C || path.is_empty() {
             return Ok(Lock(None));
         }
         let path = PathBuf::from(path);
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = lock_parent(&path) {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         let mut waited = false;
         while let Err(e) = std::fs::create_dir(&path) {
-            if e.kind() != std::io::ErrorKind::AlreadyExists || path.is_file() {
+            if e.kind() != std::io::ErrorKind::AlreadyExists
+                || path.symlink_metadata().is_ok_and(|m| !m.is_dir())
+            {
                 return Err(format!("{}: {e}", path.display()));
             }
             if !waited {
@@ -604,5 +616,36 @@ fn guard(name: &str, v: &Variant, inputs: &Inputs) -> Result<ExitCode, String> {
     {
         let _ = (v, inputs);
         Err("g1 needs a native PV host".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_handles_single_component_and_non_directory_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(Lock::take(file.to_str().unwrap(), Tier::P).is_err());
+
+        #[cfg(unix)]
+        {
+            let broken = dir.path().join("dangling");
+            std::os::unix::fs::symlink(dir.path().join("missing"), &broken).unwrap();
+            assert!(Lock::take(broken.to_str().unwrap(), Tier::P).is_err());
+        }
+
+        let rel = dir.path().join("ok.lock");
+        let lock = Lock::take(rel.to_str().unwrap(), Tier::P).unwrap();
+        assert!(rel.is_dir());
+        assert_eq!(lock_parent(&rel), Some(dir.path()));
+        drop(lock);
+        assert!(!rel.exists());
+
+        // A single component names the working directory, which exists.
+        assert_eq!(lock_parent(Path::new("ok.lock")), None);
+        assert_eq!(lock_parent(Path::new("")), None);
     }
 }

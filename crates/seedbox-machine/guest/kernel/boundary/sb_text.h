@@ -14,6 +14,6 @@ struct sb_invalidation {
 	bool revoke_text, advance_generation, revoke_library;
 };
 
-struct sb_mapping sb_linux_mapping(u64);
+struct sb_mapping sb_linux_mapping_range(u64, u64 *, u64 *);
 u64 sb_text_generation(void);
 #endif

@@ -1,0 +1,12 @@
+# Opt-in debug sanitizer fragment for ARM64 boundary kernel testing.
+# Exercises KASAN, UBSAN, lockdep, atomic-sleep and VM checks on boundary C glue.
+CONFIG_DEBUG_KERNEL=y
+CONFIG_DEBUG_ATOMIC_SLEEP=y
+CONFIG_PROVE_LOCKING=y
+CONFIG_DEBUG_VM=y
+CONFIG_UBSAN=y
+CONFIG_UBSAN_BOUNDS=y
+CONFIG_UBSAN_SHIFT=y
+CONFIG_KASAN=y
+CONFIG_KASAN_GENERIC=y
+CONFIG_KASAN_VMALLOC=y

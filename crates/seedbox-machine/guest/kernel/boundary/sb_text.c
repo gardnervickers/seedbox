@@ -7,7 +7,29 @@
 #include "sb_text.h"
 
 static_assert(sizeof(struct sb_mapping) == 40);
+static_assert(offsetof(struct sb_mapping, generation) == 0);
+static_assert(offsetof(struct sb_mapping, start_code) == 8);
+static_assert(offsetof(struct sb_mapping, end_code) == 16);
+static_assert(offsetof(struct sb_mapping, present) == 24);
+static_assert(offsetof(struct sb_mapping, executable) == 25);
+static_assert(offsetof(struct sb_mapping, readable) == 26);
+static_assert(offsetof(struct sb_mapping, writable) == 27);
+static_assert(offsetof(struct sb_mapping, shared) == 28);
+static_assert(offsetof(struct sb_mapping, special) == 29);
+static_assert(offsetof(struct sb_mapping, revoked) == 30);
+static_assert(offsetof(struct sb_mapping, vdso) == 31);
+static_assert(offsetof(struct sb_mapping, exec_file) == 32);
+static_assert(offsetof(struct sb_mapping, denied_writes) == 33);
+static_assert(offsetof(struct sb_mapping, hsm) == 34);
+static_assert(offsetof(struct sb_mapping, boot_file) == 35);
+static_assert(offsetof(struct sb_mapping, writer) == 36);
+static_assert(offsetof(struct sb_mapping, writable_alias) == 37);
+static_assert(offsetof(struct sb_mapping, private_copy) == 38);
+static_assert(offsetof(struct sb_mapping, fetched) == 39);
 static_assert(sizeof(struct sb_invalidation) == 3);
+static_assert(offsetof(struct sb_invalidation, revoke_text) == 0);
+static_assert(offsetof(struct sb_invalidation, advance_generation) == 1);
+static_assert(offsetof(struct sb_invalidation, revoke_library) == 2);
 extern struct sb_invalidation sb_invalidate(struct sb_mapping, u64, u64, bool);
 
 /* Only this opt-in, single-CPU kernel grants the boot-file proof. A new
@@ -51,7 +73,7 @@ void sb_vma_change(const struct vm_area_struct *vma, bool mapping_change)
 
 /* Only Linux interprets VMAs and file ownership. The policy checks the
  * supplied facts before any force-read, including execute-only pages. */
-struct sb_mapping sb_linux_mapping(u64 pc)
+struct sb_mapping sb_linux_mapping_range(u64 pc, u64 *start, u64 *end)
 {
 	struct mm_struct *mm = current->mm;
 	struct sb_mapping m = {};
@@ -62,6 +84,10 @@ struct sb_mapping sb_linux_mapping(u64 pc)
 	vma = vma_lookup(mm, pc);
 	if (!vma)
 		goto out;
+	if (start)
+		*start = vma->vm_start;
+	if (end)
+		*end = vma->vm_end;
 	m = text_info(vma);
 	m.present = 1;
 	m.generation = mm->sb_generation;

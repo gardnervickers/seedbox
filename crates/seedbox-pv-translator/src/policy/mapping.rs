@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
-//! Per-task virtual memory plan. Linux reserves the whole span with
-//! PROT_NONE, then places just these regions. The gaps stay inaccessible.
+//! Virtual memory plan for one address space, shared by its threads. Linux
+//! reserves the whole span with PROT_NONE, then places just these regions.
+//! The gaps stay inaccessible.
 use super::{
     arena::{PAGE, SLOT},
     cache::ARENA,
@@ -9,8 +10,8 @@ use crate::launch::{Launch, INDEX, RUNTIME};
 
 const PAGE_BYTES: u32 = PAGE as u32;
 const STACK: u32 = 2 * PAGE_BYTES;
-const MAX_BLOCKS: u32 = 65536;
-const CACHE_BYTES: u32 = 16 << 20;
+const MAX_BLOCKS: u32 = 262144;
+const CACHE_BYTES: u32 = 64 << 20;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 //! The kernel resolves a cold edge with the task stopped. Hot direct edges
 //! jump straight to a metered immutable entry. Both paths use the same
-//! remaining-instruction allowance and the same per-task counter.
+//! remaining-instruction allowance. Every thread of one `mm_struct` shares
+//! the translation cache and the control page; the credit counter in that
+//! page is saved and restored at each kernel entry, so it stays per thread.
+use core::cell::Cell;
+
 use super::decode::{decode, Error};
 use super::emit::{self, Row, Slot};
 use super::{Control, INSTRUCTIONS};
-use crate::text::Mapping;
+use crate::text::{Mapping, VmaCache};
 
 pub const PAGE: usize = 4096;
 pub const SLOTS: u16 = 8192;
@@ -29,6 +33,9 @@ pub trait Guest {
     fn writable(&mut self, id: u16) -> Option<&mut Slot>;
     fn observe(&self) -> Stamp;
     fn mapping(&self, pc: u64) -> Mapping;
+    fn mapping_range(&self, pc: u64) -> (Mapping, u64, u64) {
+        (self.mapping(pc), 0, 0)
+    }
     fn read(&mut self, pc: u64, out: &mut [u8]) -> bool;
     fn charge(&mut self);
     fn clock(&self) -> u64;
@@ -138,28 +145,64 @@ pub struct Stats {
     pub debits: u64,
 }
 
-// Linux allocates the zero-filled state outside its small kernel stack.
+// Linux allocates the zero-filled states outside its small kernel stack.
 // The index uses one-based slot numbers. A whole-cache reset discards all
-// links at once, only after the last physical PC has been recovered.
+// links at once; sibling threads track the reset counter so stale pending
+// edges never patch recycled slots.
 #[repr(C)]
-pub struct State {
-    stats: Stats,
+pub struct Shared {
+    pub compilations: u64,
+    pub hits: u64,
+    pub links: u64,
+    pub resets: u64,
     base: u64,
     text: u64,
+    pub capacity: u16,
+    used: u16,
+    vma: VmaCache,
+    buckets: [u16; BUCKETS],
+}
+
+#[repr(C)]
+pub struct ThreadState {
+    snapshot: Stats,
+    charges: u64,
+    pub draws: u64,
+    pieces: u64,
     seed: u64,
     restart: u64,
     original_count: u64,
     tail: u64,
     piece: u64,
+    pending_reset: u64,
     period: u32,
-    capacity: u16,
-    used: u16,
+    credits: u32,
     pending: u16,
     at: u8,
-    remaining: u8,
+    pub remaining: u8,
     restart_left: u8,
     extra: u8,
-    buckets: [u16; BUCKETS],
+}
+
+/// Access to the process-wide cache. Every thread of the same `mm_struct`
+/// reaches the very same object, and Linux runs a sibling thread whenever
+/// this one sleeps, so a borrow may never span a call that can sleep: page
+/// allocation, a source read, a mapping lookup or a progress charge. Each
+/// borrow below covers one span of policy with no such call in it.
+pub trait Mm {
+    fn with<R>(&mut self, act: impl FnOnce(&mut Shared) -> R) -> R;
+}
+
+/// A host test and the single-threaded wrapper own their state outright.
+impl Mm for Shared {
+    fn with<R>(&mut self, act: impl FnOnce(&mut Shared) -> R) -> R {
+        act(self)
+    }
+}
+
+pub struct State {
+    pub thread: ThreadState,
+    pub shared: Shared,
 }
 
 const _: () = {
@@ -167,81 +210,57 @@ const _: () = {
     assert!(core::mem::size_of::<Control>() == 24);
     assert!(core::mem::size_of::<Stats>() == 64);
     assert!(core::mem::size_of::<Outcome>() == 16);
-    assert!(core::mem::align_of::<State>() <= 8);
+    assert!(core::mem::align_of::<Shared>() <= 8);
+    assert!(core::mem::align_of::<ThreadState>() <= 8);
 };
 
-impl State {
-    pub fn init(&mut self, ctl: &mut Control, base: u64, period: u32, capacity: u16, seed: u64) {
+impl Shared {
+    pub fn init(&mut self, base: u64, capacity: u16) {
         self.base = base;
-        self.period = period;
         self.capacity = capacity;
-        self.seed = seed;
-        ctl.credits = period;
     }
 
-    pub fn stats(&mut self, ctl: &Control) -> &Stats {
-        self.stats.debits = self
-            .stats
-            .charges
-            .wrapping_mul(u64::from(self.period))
-            .wrapping_add(u64::from(self.period.wrapping_sub(ctl.credits)));
-        &self.stats
-    }
-
-    /// Signal delivery, sigreturn or rseq redirected execution explicitly.
-    pub fn transfer(&mut self) {
-        self.remaining = 0;
-        self.restart_left = 0;
-        self.pending = 0;
-        self.piece = 0;
-        self.tail = 0;
-        self.extra = 0;
-    }
-
-    fn address(&self, id: u16) -> u64 {
+    pub fn address(&self, id: u16) -> u64 {
         self.base + PAGE as u64 + u64::from(id) * emit::SIZE as u64
     }
 
     fn reset(&mut self, text: u64) {
         if self.used != 0 {
-            self.stats.resets += 1;
+            self.resets += 1;
             self.buckets.fill(0);
             self.used = 0;
-            self.pending = 0;
         }
         self.text = text;
     }
 
-    fn pay(&mut self, ctl: &mut Control, guest: &mut impl Guest) {
-        ctl.credits = self.period;
-        self.stats.charges += 1;
-        guest.charge();
-    }
-
-    /// Pay before any source access, including a faulting first fetch.
-    /// Charging can queue Linux work. Re-enter with the paid allowance so
-    /// neither an interrupted charge nor a fetch retry subtracts twice.
-    fn debit(&mut self, ctl: &mut Control, guest: &mut impl Guest) -> bool {
-        if ctl.credits != 0 && (self.remaining == 0 || self.extra != 0) {
-            if self.remaining == 0 {
-                self.remaining = INSTRUCTIONS;
+    /// Linux walks its own mapping structures under a lock it can sleep on,
+    /// so the lookup runs between borrows and its answer is cached after.
+    fn mapping(mm: &mut impl Mm, guest: &impl Guest, pc: u64) -> Mapping {
+        let before = guest.observe();
+        if let Some(m) = mm.with(|s| s.vma.lookup(pc, before.generation, before.text)) {
+            return m;
+        }
+        let (m, start, end) = guest.mapping_range(pc);
+        let stable = guest.observe().text == before.text;
+        mm.with(|s| {
+            if stable {
+                s.vma.insert(start, end, before.text, m);
             }
-            self.extra = 0;
-            ctl.credits -= 1;
-        }
-        if ctl.credits == 0 {
-            self.pay(ctl, guest);
-            return true;
-        }
-        false
+        });
+        m
     }
 
-    fn read(&self, guest: &mut impl Guest, pc: u64, bytes: &mut [u8]) -> Result<bool, Outcome> {
-        let mapping = guest.mapping(pc);
+    fn read(
+        mm: &mut impl Mm,
+        guest: &mut impl Guest,
+        pc: u64,
+        bytes: &mut [u8],
+    ) -> Result<bool, Outcome> {
+        let mapping = Self::mapping(mm, guest, pc);
         if mapping.present == 0 {
             return Err(Outcome::new(Reason::Unmapped, pc));
         }
-        if mapping.special != 0 || pc.wrapping_sub(self.base) < LENGTH as u64 {
+        if mapping.special != 0 || pc.wrapping_sub(mm.with(|s| s.base)) < LENGTH as u64 {
             return Err(Outcome::new(Reason::Denied, pc));
         }
         if mapping.executable == 0 {
@@ -264,31 +283,98 @@ impl State {
     }
 
     fn fetch(
-        &self,
+        mm: &mut impl Mm,
         guest: &mut impl Guest,
         pc: u64,
         buf: &mut [u8; emit::SOURCE],
     ) -> Result<(usize, bool), Outcome> {
         let n = emit::SOURCE.min(PAGE - pc as usize % PAGE);
         let (first, rest) = buf.split_at_mut(n);
-        let mut stable = self.read(guest, pc, first)?;
+        let mut stable = Self::read(mm, guest, pc, first)?;
         if n < 15 && decode(first) == Err(Error::Truncated) {
             // Request the second page only for a straddling instruction.
             // Keep that instruction alone so the next block is page-local.
             let tail = rest
                 .get_mut(..15 - n)
                 .ok_or(Outcome::new(Reason::Invalid, pc))?;
-            stable &= self.read(guest, pc.wrapping_add(n as u64), tail)?;
+            stable &= Self::read(mm, guest, pc.wrapping_add(n as u64), tail)?;
             let length = decode(buf).map_or(15, |i| i.bytes.len());
             return Ok((length, stable));
         }
         Ok((n, stable))
     }
+}
 
-    fn lookup(&mut self, pc: u64, guest: &mut impl Guest) -> Result<u16, Outcome> {
+impl ThreadState {
+    pub fn init(&mut self, period: u32, seed: u64) {
+        self.period = period;
+        self.credits = period;
+        self.seed = seed;
+    }
+
+    pub fn stats(&mut self, shared: &Shared) -> &Stats {
+        self.snapshot = Stats {
+            charges: self.charges,
+            compilations: shared.compilations,
+            hits: shared.hits,
+            links: shared.links,
+            resets: shared.resets,
+            draws: self.draws,
+            pieces: self.pieces,
+            debits: self
+                .charges
+                .wrapping_mul(u64::from(self.period))
+                .wrapping_add(u64::from(self.period.wrapping_sub(self.credits))),
+        };
+        &self.snapshot
+    }
+
+    /// Signal delivery, sigreturn or rseq redirected execution explicitly.
+    pub fn transfer(&mut self) {
+        self.remaining = 0;
+        self.restart_left = 0;
+        self.pending = 0;
+        self.piece = 0;
+        self.tail = 0;
+        self.extra = 0;
+    }
+
+    fn pay(&mut self, guest: &mut impl Guest) {
+        self.credits = self.period;
+        self.charges += 1;
+        guest.charge();
+    }
+
+    /// Pay before any source access, including a faulting first fetch.
+    /// Charging can queue Linux work. Re-enter with the paid allowance so
+    /// neither an interrupted charge nor a fetch retry subtracts twice.
+    fn debit(&mut self, guest: &mut impl Guest) -> bool {
+        if self.credits != 0 && (self.remaining == 0 || self.extra != 0) {
+            if self.remaining == 0 {
+                self.remaining = INSTRUCTIONS;
+            }
+            self.extra = 0;
+            self.credits -= 1;
+        }
+        if self.credits == 0 {
+            self.pay(guest);
+            return true;
+        }
+        false
+    }
+
+    fn lookup(
+        &mut self,
+        shared: &mut impl Mm,
+        pc: u64,
+        stamp: Stamp,
+        guest: &mut impl Guest,
+    ) -> Result<u16, Outcome> {
         let hash = (pc ^ (pc >> 12) ^ (pc >> 24)) as usize & (BUCKETS - 1);
         let invalid = Outcome::new(Reason::Invalid, pc);
-        let mut link = self.buckets[hash];
+        let mut link = shared
+            .with(|s| s.buckets.get(hash).copied())
+            .ok_or(invalid)?;
         let mut source = [0u8; emit::SOURCE];
         let mut fetched = None;
         for _ in 0..12 {
@@ -302,7 +388,10 @@ impl State {
                 // Permissions and the exact original bytes are both needed.
                 // A writable alias need not cause any syscall before a jump.
                 if fetched.is_none() {
-                    fetched = Some(self.fetch(guest, pc, &mut source)?);
+                    fetched = Some(Shared::fetch(shared, guest, pc, &mut source)?);
+                    if guest.observe() != stamp {
+                        return Err(Outcome::new(Reason::Retry, pc));
+                    }
                 }
                 let slot = guest.slot(id).ok_or(invalid)?;
                 let n = usize::from(slot.source_len);
@@ -310,22 +399,56 @@ impl State {
                     continue;
                 }
             }
-            self.stats.hits += 1;
+            shared.with(|s| s.hits += 1);
             return Ok(id);
         }
         let (n, stable) = match fetched {
             Some(f) => f,
-            None => self.fetch(guest, pc, &mut source)?,
+            None => {
+                let f = Shared::fetch(shared, guest, pc, &mut source)?;
+                if guest.observe() != stamp {
+                    return Err(Outcome::new(Reason::Retry, pc));
+                }
+                f
+            }
         };
-        if self.used == self.capacity {
-            self.reset(self.text);
+        // Pin the candidate slot's backing page before mutating shared state.
+        // If allocation sleeps, retry cleanly without wiping sibling entries.
+        let candidate = shared.with(|s| {
+            if s.capacity == 0 {
+                None
+            } else if s.used == s.capacity {
+                Some(0)
+            } else {
+                Some(s.used)
+            }
+        });
+        let allocation = Outcome::new(Reason::Allocation, pc);
+        if guest.writable(candidate.ok_or(allocation)?).is_none() {
+            return Err(allocation);
         }
-        let id = self.used;
-        let slot = guest
-            .writable(id)
-            .ok_or(Outcome::new(Reason::Allocation, pc))?;
+        if guest.observe() != stamp {
+            return Err(Outcome::new(Reason::Retry, pc));
+        }
+        // The slot taken next is exactly the pinned candidate, so writing it
+        // allocates nothing and no sibling thread runs while it is written.
+        let (id, chain, address, base) = shared.with(|s| {
+            if s.used == s.capacity {
+                s.reset(s.text);
+            }
+            (
+                s.used,
+                s.buckets.get(hash).copied().unwrap_or_default(),
+                s.address(s.used),
+                s.base,
+            )
+        });
+        if Some(id) != candidate {
+            return Err(invalid);
+        }
+        let slot = guest.writable(id).ok_or(allocation)?;
         let input = source.get(..n).ok_or(invalid)?;
-        slot.compile(pc, self.remaining, self.address(id), self.base, input)
+        slot.compile(pc, self.remaining, address, base, input)
             .map_err(|e| Outcome {
                 reason: match e {
                     Error::Unsupported => Reason::Unsupported,
@@ -336,15 +459,28 @@ impl State {
                 bytes: u32::from_le_bytes([source[0], source[1], source[2], source[3]]),
             })?;
         slot.stable = u8::from(stable);
-        slot.chain = self.buckets[hash];
-        self.used += 1;
-        self.buckets[hash] = id + 1;
-        self.stats.compilations += 1;
+        slot.chain = chain;
+        shared.with(|s| {
+            if let Some(head) = s.buckets.get_mut(hash) {
+                s.used += 1;
+                *head = id + 1;
+                s.compilations += 1;
+            }
+        });
         Ok(id)
     }
 
-    fn connect(&mut self, guest: &mut impl Guest, entry: u64, pc: u64) -> Option<()> {
+    fn connect(
+        &mut self,
+        shared: &mut impl Mm,
+        guest: &mut impl Guest,
+        entry: u64,
+        pc: u64,
+    ) -> Option<()> {
         let id = self.pending.checked_sub(1)?;
+        if id >= shared.with(|s| s.used) {
+            return None;
+        }
         let slot = guest.writable(id)?;
         let row = slot.row(self.at)?;
         if slot.destinations[usize::from(row.how == emit::SECOND)] != pc
@@ -352,20 +488,21 @@ impl State {
         {
             return None;
         }
-        let after = self.address(id) + emit::ENTRY as u64 + u64::from(self.at) + 5;
+        let after = shared.with(|s| s.address(id)) + emit::ENTRY as u64 + u64::from(self.at) + 5;
         slot.link(
             self.at,
             i32::try_from(entry.wrapping_sub(after) as i64).ok()?,
         )?;
-        self.stats.links += 1;
+        shared.with(|s| s.links += 1);
         Some(())
     }
 
     /// Only the final, IRQ-masked return commits the candidate frame.
     pub fn dispatch(
         &mut self,
+        shared: &mut impl Mm,
         guest: &mut impl Guest,
-        ctl: &mut Control,
+        ctl: &Cell<Control>,
         frame: &mut Frame,
     ) -> Outcome {
         let pc = frame.ip;
@@ -375,18 +512,27 @@ impl State {
             }
             self.restart_left = 0;
         }
-        if self.debit(ctl, guest) {
+        // A charge accounts for guest progress and can yield the CPU to a
+        // sibling thread, so nothing is borrowed across it.
+        if self.debit(guest) {
             return Outcome::new(Reason::Retry, pc);
         }
         let stamp = guest.observe();
-        if stamp.text != self.text {
-            self.reset(stamp.text);
-        }
-        let found = self.lookup(pc, guest);
-        if guest.observe() != stamp {
+        shared.with(|s| {
+            if stamp.text != s.text {
+                s.reset(stamp.text);
+            }
+        });
+        let found = self.lookup(shared, pc, stamp, guest);
+        let now = guest.observe();
+        if now != stamp {
             // A page allocation or source read slept. Recheck both mappings
             // and bytes before exposing a new edge, even on a failed fetch.
-            self.reset(guest.observe().text);
+            shared.with(|s| {
+                if now.text != s.text {
+                    s.reset(now.text);
+                }
+            });
             return Outcome::new(Reason::Retry, pc);
         }
         let id = match found {
@@ -396,10 +542,12 @@ impl State {
         let Some(slot) = guest.slot(id) else {
             return Outcome::new(Reason::Invalid, pc);
         };
-        let address = self.address(id) + emit::ENTRY as u64;
+        let address = shared.with(|s| s.address(id)) + emit::ENTRY as u64;
         frame.ip = address + u64::from(slot.body);
-        if slot.repeat != 0 {
-            let count = count(frame.cx, slot.repeat);
+        let repeat = slot.repeat;
+        let stable = slot.stable;
+        if repeat != 0 {
+            let count = count(frame.cx, repeat);
             let limit = if self.piece == 0 { PIECE } else { self.piece };
             self.original_count = frame.cx;
             self.piece = count.min(limit);
@@ -409,11 +557,15 @@ impl State {
             }
         } else {
             self.piece = 0;
-            if self.pending != 0 && slot.stable != 0 {
-                self.connect(guest, address, pc);
+            if self.pending != 0 && self.pending_reset == shared.with(|s| s.resets) && stable != 0 {
+                self.connect(shared, guest, address, pc);
             }
         }
         self.pending = 0;
+        ctl.set(Control {
+            credits: self.credits,
+            ..ctl.get()
+        });
         Outcome::new(Reason::Ready, pc)
     }
 
@@ -433,7 +585,7 @@ impl State {
             self.piece = left;
         } else {
             self.piece = 0;
-            self.stats.pieces += 1;
+            self.pieces += 1;
             let more = slot.repeat & emit::COMPARE == 0
                 || (frame.flags & ZF != 0) == (slot.repeat & emit::EQUAL != 0);
             if left == 0 && self.tail != 0 && more {
@@ -452,8 +604,7 @@ impl State {
         // only the destination merge. There is one draw per committed trap.
         let reg = frame.register(slot.register)?;
         let mut value = self.seed.wrapping_add(
-            self.stats
-                .draws
+            self.draws
                 .wrapping_add(1)
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15),
         );
@@ -467,7 +618,7 @@ impl State {
             _ => return None,
         };
         frame.flags = (frame.flags & !0x8d5) | 1;
-        self.stats.draws = self.stats.draws.wrapping_add(1);
+        self.draws = self.draws.wrapping_add(1);
         Some(())
     }
 
@@ -476,24 +627,29 @@ impl State {
     /// same byte precedes the instruction. Returns false for application INT3.
     pub fn recover(
         &mut self,
+        shared: &Shared,
         guest: &impl Guest,
-        ctl: &Control,
+        control: &Cell<Control>,
         frame: &mut Frame,
         entry: Entry,
     ) -> Option<bool> {
+        // Ring 3 wrote this page while it ran, and no sibling thread runs
+        // during recovery, which makes no call that can sleep.
+        let ctl = control.get();
         let back = match entry {
             Entry::Interrupt => 0,
             Entry::Break => 1,
             Entry::Syscall => 2,
         };
-        let offset = frame.ip.checked_sub(self.address(0) + back)?;
+        let offset = frame.ip.checked_sub(shared.address(0) + back)?;
         let id = u16::try_from(offset / emit::SIZE as u64).ok()?;
-        if id >= self.used {
+        if id >= shared.used {
             return None;
         }
         let at = u8::try_from((offset as usize % emit::SIZE).checked_sub(emit::ENTRY)?).ok()?;
         let slot = guest.slot(id)?;
         let row = slot.row(at)?;
+        self.credits = ctl.credits;
         let end = slot.pc.wrapping_add(u64::from(slot.source_len));
         frame.ip = slot.pc.wrapping_add(u64::from(row.offset));
         self.remaining = row.left;
@@ -518,6 +674,7 @@ impl State {
                 if trap && slot.stable != 0 {
                     self.pending = id + 1;
                     self.at = row.at;
+                    self.pending_reset = shared.resets;
                 }
             }
             emit::INDIRECT => frame.ip = ctl.target,
@@ -553,6 +710,44 @@ impl State {
             _ => return None,
         }
         Some(true)
+    }
+}
+
+impl State {
+    pub fn init(&mut self, ctl: &Cell<Control>, base: u64, period: u32, capacity: u16, seed: u64) {
+        self.shared.init(base, capacity);
+        self.thread.init(period, seed);
+        ctl.set(Control {
+            credits: period,
+            ..ctl.get()
+        });
+    }
+
+    pub fn stats(&mut self) -> &Stats {
+        self.thread.stats(&self.shared)
+    }
+
+    pub fn transfer(&mut self) {
+        self.thread.transfer();
+    }
+
+    pub fn dispatch(
+        &mut self,
+        guest: &mut impl Guest,
+        ctl: &Cell<Control>,
+        frame: &mut Frame,
+    ) -> Outcome {
+        self.thread.dispatch(&mut self.shared, guest, ctl, frame)
+    }
+
+    pub fn recover(
+        &mut self,
+        guest: &impl Guest,
+        ctl: &Cell<Control>,
+        frame: &mut Frame,
+        entry: Entry,
+    ) -> Option<bool> {
+        self.thread.recover(&self.shared, guest, ctl, frame, entry)
     }
 }
 

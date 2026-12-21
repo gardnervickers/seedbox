@@ -245,17 +245,20 @@ fn store_success_is_never_reissued_and_failed_status_is_not_success() {
                     failed.results,
                     failed.clear_epoch
                 ),
-                (PC, 64, 0, 0)
+                (PC, 64, Results::None, 0)
             );
             let done = at(&b, l, i, 3, 0);
             assert_eq!(
                 (done.pc, done.remaining, done.results, done.clear_epoch),
-                (PC + 4, 63, 3, 1)
+                (PC + 4, 63, Results::ZeroStatus, 1)
             );
             assert_eq!(done.restore, ANCHOR_MASK | 255);
         } else if step.restore == STORED {
             let r = at(&b, l, i, 3, 1);
-            assert_eq!((r.pc, r.results, r.clear_epoch), (PC + 4, 1, 1));
+            assert_eq!(
+                (r.pc, r.results, r.clear_epoch),
+                (PC + 4, Results::Store, 1)
+            );
         }
     }
 }
@@ -306,7 +309,7 @@ fn dispatcher_covers_every_spill_and_the_fast_clock_successor() {
             let left = if ip >= 0x1f8 { 64 } else { 0 };
             assert_eq!((r.pc, r.remaining), (TO, left));
             assert_eq!(r.restore & (3 << 14) != 0, ip > ENTER);
-        } else if ip == SYSCALL || ip == 0x154 {
+        } else if ip == SYSCALL {
             assert_eq!((r.pc, r.remaining), (TO - 4, 1));
         } else {
             let saved = (16..64).contains(&ip) || ip >= 80;
@@ -460,12 +463,17 @@ fn private_return_advances_exactly_one_uninterrupted_reservation_epoch() {
                         private_return,
                         ..Task::default()
                     };
-                    let first = task.resume(PC, saved, current, switches, 0, false);
+                    let mut has_fixed = 0;
+                    let first = task.resume(PC, saved, current, switches, 0, false, &mut has_fixed);
                     let keep =
                         saved != 0 && saved == current && private_return == 1 && switches == 9;
                     assert_eq!(first.epoch, if keep { saved.wrapping_add(1) } else { 0 });
                     assert_eq!(task.switches, switches);
-                    assert_eq!(task.resume(PC, 5, 5, switches, 0, false).epoch, 0);
+                    assert_eq!(
+                        task.resume(PC, 5, 5, switches, 0, false, &mut has_fixed)
+                            .epoch,
+                        0
+                    );
                 }
             }
         }
@@ -478,19 +486,27 @@ fn switches_mapping_changes_and_revocation_cancel_pending_work_once() {
         let bit = |i| ((bits >> i) & 1i32) != 0;
         let (switched, stale, changed) = (bit(0), bit(1), bit(2));
         let (fixed, cached, paid, compile) = (bit(3), bit(4), bit(5), bit(6));
+        let mut has_fixed = u8::from(cached);
         let mut task = Task {
             compile: compile.into(),
             ready: if compile { 0 } else { 0x60_100 },
             fixed: fixed.into(),
-            has_fixed: cached.into(),
             remaining: if paid { 23 } else { 0 },
             ..Task::default()
         };
-        let r = task.resume(PC, 0, 0, switched.into(), stale.into(), changed);
+        let r = task.resume(
+            PC,
+            0,
+            0,
+            switched.into(),
+            stale.into(),
+            changed,
+            &mut has_fixed,
+        );
         let fallback = 0x6000 + if paid { RESUME } else { ENTER } as u32;
         let cancelled = switched || stale || changed && (fixed || cached);
         assert_eq!(r.reset != 0, changed && cached);
-        assert_eq!(task.has_fixed != 0, cached && !changed);
+        assert_eq!(has_fixed != 0, cached && !changed);
         assert_eq!(task.fixed != 0, fixed && !changed);
         assert_eq!(
             r.offset,
@@ -502,7 +518,15 @@ fn switches_mapping_changes_and_revocation_cancel_pending_work_once() {
                 0x60_100 + CODE
             }
         );
-        let again = task.resume(PC, 0, 0, switched.into(), stale.into(), changed);
+        let again = task.resume(
+            PC,
+            0,
+            0,
+            switched.into(),
+            stale.into(),
+            changed,
+            &mut has_fixed,
+        );
         assert_eq!((again.offset, again.reset), (fallback, 0));
     }
 }
@@ -514,7 +538,8 @@ fn syscall_restart_and_explicit_same_pc_transfers_have_distinct_credit() {
             restart: PC,
             ..Task::default()
         };
-        let r = task.resume(pc, 0, 0, 0, 0, false);
+        let mut has_fixed = 0;
+        let r = task.resume(pc, 0, 0, 0, 0, false, &mut has_fixed);
         assert_eq!(task.remaining, u32::from(pc == PC));
         assert_eq!(
             r.offset,
@@ -523,13 +548,195 @@ fn syscall_restart_and_explicit_same_pc_transfers_have_distinct_credit() {
         assert_eq!(task.restart, 0);
         task.restart = PC;
         task.ready = 0x60_100;
+        task.private_return = 1;
+        task.fixed = 1;
         task.transfer();
+        assert_eq!((task.private_return, task.fixed), (0, 0));
+        let transferred = task.resume(PC, 5, 5, 0, 0, false, &mut has_fixed);
         assert_eq!(
-            task.resume(PC, 0, 0, 0, 0, false).offset,
-            0x6000 + ENTER as u32
+            (transferred.offset, transferred.epoch),
+            (0x6000 + ENTER as u32, 0)
         );
         assert_eq!(task.remaining, 0);
     }
+}
+
+#[test]
+fn misaligned_arena_and_dispatch_offsets_fail_closed() {
+    let mut regs = [0u64; 31];
+    let control = arena::Control {
+        pc: PC,
+        remaining: 7,
+        ..arena::Control::default()
+    };
+    for bad in [1, 2, 3, PAY_GATE as u32 + 1, SYSCALL as u32 + 2, 0x200] {
+        assert_eq!(
+            arena::restore(None, bad, &control, &mut regs),
+            arena::Restored::default()
+        );
+    }
+}
+
+#[test]
+fn c_headers_match_rust_abi_constants() {
+    extern crate std;
+    use std::borrow::ToOwned;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::string::String;
+    use std::vec::Vec;
+
+    // Every SB_* define is accounted for: a plain integer joins the map and
+    // is compared below, an expression is reported separately, and anything
+    // else fails rather than silently leaving a hole in the comparison.
+    let parse = |rel: &str| -> (BTreeMap<String, u64>, Vec<String>) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let (mut map, mut derived) = (BTreeMap::new(), Vec::new());
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed
+                .strip_prefix("#define")
+                .filter(|rest| rest.starts_with([' ', '\t']))
+            else {
+                continue;
+            };
+            let mut parts = rest.split_whitespace();
+            let (Some(name), value) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            // Function-like macros are not ABI constants.
+            if !name.starts_with("SB_") || name.contains('(') {
+                continue;
+            }
+            let Some(value) = value else {
+                assert!(name.ends_with("_H"), "{path:?}: {name} has no value");
+                continue;
+            };
+            match value
+                .strip_prefix("0x")
+                .map_or_else(|| value.parse::<u64>(), |hex| u64::from_str_radix(hex, 16))
+            {
+                Ok(parsed) => {
+                    map.insert(name.to_owned(), parsed);
+                }
+                Err(_) => {
+                    assert!(
+                        value.starts_with('('),
+                        "{path:?}: {name} = {value} is neither an integer nor an expression"
+                    );
+                    derived.push(name.to_owned());
+                }
+            }
+        }
+        (map, derived)
+    };
+
+    let (dyn_h, dyn_derived) = parse("../seedbox-machine/guest/kernel/boundary/dynamic.h");
+    // The two prctl numbers and the dispatcher's own lookup entry have no
+    // Rust definition; everything else compares against the value Rust uses.
+    let dyn_expected = [
+        ("SB_ARM_DYNAMIC", 0x5342_0100),
+        ("SB_STATS", 0x5342_0101),
+        ("SB_INDEX", u64::from(cache::INDEX)),
+        ("SB_TARGETS", u64::from(cache::TARGETS)),
+        ("SB_BUCKETS", u64::from(cache::BUCKETS)),
+        ("SB_FAST_SLOTS", u64::from(cache::FAST_SLOTS)),
+        ("SB_CHAIN", cache::CHAIN as u64),
+        ("SB_CODE", u64::from(CODE)),
+        ("SB_WORDS", WORDS as u64),
+        ("SB_PAID", PAID),
+        ("SB_RESUME", RESUME),
+        ("SB_LOOKUP", 0x60),
+        ("SB_PAY_GATE", PAY_GATE),
+        ("SB_FAST", ENTER),
+        ("SB_RETRY", RETRY),
+        ("SB_SLOW", SLOW),
+        ("SB_VERIFY", VERIFY),
+        ("SB_VERIFIED_PAID", VERIFIED_PAID),
+        ("SB_COMPILE", u64::from(COMPILER - crate::launch::RUNTIME)),
+        ("SB_PC", core::mem::offset_of!(arena::Control, pc) as u64),
+        (
+            "SB_GENERATION",
+            core::mem::offset_of!(arena::Control, generation) as u64,
+        ),
+        (
+            "SB_REMAINING",
+            core::mem::offset_of!(arena::Control, remaining) as u64,
+        ),
+        (
+            "SB_RESUMES",
+            core::mem::offset_of!(arena::Control, resumes) as u64,
+        ),
+        ("SB_NEXT", u64::from(cache::NEXT)),
+        (
+            "SB_SOURCE",
+            20 + core::mem::offset_of!(Layout, source) as u64,
+        ),
+        ("SB_COUNT", 20 + core::mem::offset_of!(Layout, count) as u64),
+        (
+            "SB_ALLOWANCE",
+            20 + core::mem::offset_of!(Layout, allowance) as u64,
+        ),
+        ("SB_FLAGS", 20 + core::mem::offset_of!(Layout, flags) as u64),
+        (
+            "SB_GUARD_ENTRY",
+            20 + core::mem::offset_of!(Layout, entry) as u64,
+        ),
+        (
+            "SB_STATS_BYTES",
+            core::mem::size_of::<cache::Stats>() as u64,
+        ),
+        ("SB_PAY", u64::from(PAY_IMM)),
+        ("SB_MISS", u64::from(MISS_IMM)),
+        ("SB_PUBLISH", u64::from(PUBLISH_IMM)),
+    ];
+    for (name, expected) in dyn_expected {
+        assert_eq!(dyn_h.get(name).copied(), Some(expected), "dynamic.h {name}");
+    }
+    assert_eq!(
+        dyn_h.len(),
+        dyn_expected.len(),
+        "uncovered SB_* #define in dynamic.h"
+    );
+    assert!(dyn_derived.is_empty(), "{dyn_derived:?}");
+
+    use crate::amd64::{emit, runtime};
+    let (amd64_h, amd64_derived) = parse("../seedbox-machine/guest/kernel/boundary/amd64.h");
+    let amd64_expected = [
+        ("SB_ARM_AMD64", 0x5342_0200),
+        ("SB_AMD64_STATS", 0x5342_0201),
+        (
+            "SB_AMD64_STATS_BYTES",
+            core::mem::size_of::<runtime::Stats>() as u64,
+        ),
+    ];
+    for (name, expected) in amd64_expected {
+        assert_eq!(amd64_h.get(name).copied(), Some(expected), "amd64.h {name}");
+    }
+    assert_eq!(
+        amd64_h.len(),
+        amd64_expected.len(),
+        "uncovered SB_* #define in amd64.h"
+    );
+    assert!(amd64_derived.is_empty(), "{amd64_derived:?}");
+
+    // amd64.c carries the slot geometry instead of a header.
+    let (amd64_c, amd64_c_derived) = parse("../seedbox-machine/guest/kernel/boundary/amd64.c");
+    for (name, expected) in [
+        ("SB_SLOTS", u64::from(runtime::SLOTS)),
+        ("SB_SLOT_SIZE", emit::SIZE as u64),
+    ] {
+        assert_eq!(amd64_c.get(name).copied(), Some(expected), "amd64.c {name}");
+    }
+    assert_eq!(amd64_c.len(), 2, "uncovered SB_* #define in amd64.c");
+    // The page count and total length follow from the two sizes above.
+    assert_eq!(amd64_c_derived, ["SB_PAGES", "SB_LENGTH"]);
+    assert_eq!(
+        u64::from(runtime::SLOTS) * emit::SIZE as u64 % 4096,
+        0,
+        "the AMD64 arena must be a whole number of pages"
+    );
 }
 
 mod pages;

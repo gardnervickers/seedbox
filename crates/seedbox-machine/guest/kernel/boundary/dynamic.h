@@ -9,7 +9,7 @@
 #define SB_INDEX        0x10000
 #define SB_TARGETS      0x50000
 #define SB_BUCKETS      65536
-#define SB_FAST_SLOTS   16384
+#define SB_FAST_SLOTS   65536
 #define SB_CHAIN        12
 #define SB_CODE         32
 #define SB_WORDS        64
@@ -20,7 +20,10 @@
 #define SB_LOOKUP       0x60
 #define SB_PAY_GATE     0x140
 #define SB_FAST         0x160
+#define SB_RETRY        0x184
 #define SB_SLOW         0x1a0
+#define SB_VERIFY       0x1dc
+#define SB_VERIFIED_PAID 0x1f8
 #define SB_COMPILE      0x200
 
 #define SB_PC           256
@@ -38,12 +41,13 @@
 #define SB_PAY          0x520
 #define SB_MISS         0x521
 #define SB_PUBLISH      0x522
-#define SB_SPECIAL      0x523
 
 #ifdef __KERNEL__
 #ifndef __ASSEMBLY__
 struct task_struct;
+struct mm_struct;
 struct pt_regs;
+struct sb_mm_cache;
 struct sb_dynamic;
 struct sb_boundary;
 
@@ -51,10 +55,10 @@ long sb_arm_dynamic(unsigned long period, unsigned long text,
 		    unsigned long size, unsigned long capacity);
 long sb_dynamic_stats(unsigned long out, unsigned long size);
 void sb_dynamic_drop(struct task_struct *tsk);
-void sb_dynamic_release(void);
+void sb_dynamic_release(struct mm_struct *mm);
 void sb_dynamic_prepare(void);
 void sb_dynamic_transfer(void);
-void sb_dynamic_fault(unsigned long address);
+void sb_dynamic_abort(struct pt_regs *regs, unsigned long address);
 bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr);
 #endif
 #endif

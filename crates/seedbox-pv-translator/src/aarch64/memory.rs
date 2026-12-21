@@ -72,7 +72,11 @@ pub(super) fn decode(i: &mut Instruction) -> bool {
             return false;
         }
         if w & 0x0100_0000 == 0 {
-            if w & 0x20_0000 != 0 || !matches!((w >> 12) & 15, 0 | 2 | 4 | 6 | 7 | 8 | 10) {
+            let opcode = (w >> 12) & 15;
+            if w & 0x20_0000 != 0
+                || !matches!(opcode, 0 | 2 | 4 | 6 | 7 | 8 | 10)
+                || (w & 0x4000_0c00 == 0x0c00 && matches!(opcode, 0 | 4 | 8))
+            {
                 return false;
             }
             width = 8 << (w >> 30);
@@ -80,7 +84,7 @@ pub(super) fn decode(i: &mut Instruction) -> bool {
             width = match (w >> 14) & 3 {
                 0 => 1,
                 1 if w & 0x400 == 0 => 2,
-                2 if w & 0x800 == 0 => 4 << (w >> 10 & 1),
+                2 if w & 0x800 == 0 && w & 0x1400 != 0x1400 => 4 << (w >> 10 & 1),
                 3 if load && w & 0x1000 == 0 => 1 << (w >> 10 & 3),
                 _ => return false,
             };
@@ -89,6 +93,9 @@ pub(super) fn decode(i: &mut Instruction) -> bool {
         // MOPS copy/set. Preserve the original data instruction and the
         // live NZCV between the prologue, main operation and epilogue.
         let set = op == 3;
+        if vector == set || (set && w & 0xc000 == 0xc000) {
+            return false;
+        }
         i.reads = gpr(rt) | gpr(rn) | gpr(rm);
         i.writes = gpr(rt) | gpr(rn) | if set { 0 } else { gpr(rm) };
         i.reads_nzcv = if set { w & 0xc000 != 0 } else { op != 0 };

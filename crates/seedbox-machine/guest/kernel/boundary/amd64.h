@@ -8,10 +8,11 @@
 #define SB_AMD64_STATS_BYTES 64
 
 #if defined(__KERNEL__) && !defined(__ASSEMBLY__)
+struct mm_struct;
 struct pt_regs;
-struct sb_cache;
+struct sb_dynamic;
 struct sb_task {
-	struct sb_cache *cache;
+	struct sb_dynamic *cache;
 	unsigned int period;
 	unsigned short capacity;
 	bool active;
@@ -19,7 +20,7 @@ struct sb_task {
 
 long sb_arm_amd64(unsigned long period, unsigned long capacity, unsigned long reserved);
 long sb_amd64_stats(unsigned long out, unsigned long size);
-void sb_amd64_release(void);
+void sb_amd64_release(struct mm_struct *mm);
 void sb_amd64_transfer(void);
 bool sb_user_enter(struct pt_regs *regs, unsigned int kind);
 bool sb_user_return(struct pt_regs *regs);

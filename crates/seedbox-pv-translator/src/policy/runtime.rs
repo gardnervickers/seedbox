@@ -3,10 +3,12 @@
 //! address of a kernel object or user-space reference survives a call.
 use super::{
     arena::{self, Control, Registers, Restored, PAGE},
-    cache::{Cache, Fetch, Location, Mapping, Pages, Pinned, Stats},
+    cache::{self, Cache, Fetch, Location, Mapping, Pages, Pinned, Stats},
     mapping::Config,
     Block, Task, COMPILER, SYSCALL, WORDS,
 };
+
+use crate::text::VmaCache;
 
 const RUNTIME: u64 = crate::launch::RUNTIME as u64;
 /// Byte offset of the compiler scratch block within the pinned control page.
@@ -40,16 +42,24 @@ pub struct Return {
 /// No allocation, publication or scheduling.
 pub trait Stopped: Pinned {
     fn observe(&self) -> Return;
-    fn control(&self) -> Control;
+    fn control(&self) -> &Control;
     fn clear_epoch(&mut self);
 }
 
 /// Private traps may allocate, read executable memory and charge time.
 pub trait Guest: Stopped + Pages {
-    fn mapping(&self, pc: u64) -> Mapping;
+    fn mapping(&mut self, pc: u64) -> Mapping;
+    fn mapping_range(&mut self, pc: u64) -> (Mapping, u64, u64) {
+        (self.mapping(pc), 0, 0)
+    }
     fn read(&mut self, pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
     fn stage(&mut self, block: &Block);
     fn compiled(&self) -> Block;
+    /// Optional in-kernel compilation fast path. Returning `Some(error)`
+    /// avoids the EL0 compiler round-trip while publishing the exact same block.
+    fn compile(&mut self, _block: &mut Block, _address: u64, _runtime: u64) -> Option<u32> {
+        None
+    }
     fn charge(&mut self, frame: &Frame);
 }
 
@@ -83,32 +93,71 @@ pub(super) enum Trap {
     Miss,
     Publish,
     Pay,
-    Linked,
+    /// A learned return at this arena offset, filling the second probe slot
+    /// when set. The patch itself waits until the frame is recovered.
+    Linked(u32, bool),
 }
 
-// Always valid in zeroed kernel storage. The state has no pointers and
-// the stopped task is its only writer.
+/// Process-wide (`mm_struct`) translation cache and text-revocation state,
+/// shared by all threads in the same address space on the sole guest vCPU.
 #[repr(C)]
 #[derive(Default)]
-pub struct Runtime {
+pub struct Shared {
+    // File writes can invalidate fixed links across address spaces.
+    // Sample both kinds of revocation on the last return to userspace.
+    text_generation: u64,
+    vma: VmaCache,
+    pub cache: Cache,
+}
+
+/// Per-thread translator execution state (`task_struct`).
+/// Always valid in zeroed kernel storage. No pointers persist across calls.
+#[repr(C)]
+#[derive(Default)]
+pub struct ThreadState {
     pub task: Task,
     // W18 owns the credit during translated execution. Linux and the
     // compiler leave its recovered value in private task storage.
     credits: u32,
     period: u32,
     mode: u32,
-    // File writes can invalidate fixed links across address spaces.
-    // Sample both kinds of revocation on the last return to userspace.
-    text_generation: u64,
-    pub cache: Cache,
+    // Linux copies the statistics out of this private storage. That copy can
+    // fault and schedule, so the reported numbers never stay in the shared
+    // cache where a sibling thread would change them mid-copy.
+    stats: Stats,
     saved: Frame,
+    scratch: Block,
+}
+
+/// Access to the process-wide state. Every thread of the same `mm_struct`
+/// reaches the very same object, and Linux runs a sibling thread whenever
+/// this one sleeps, so a borrow may never span a call that can sleep:
+/// allocation, a user read, a mapping lookup or a progress charge. Each
+/// borrow below covers one span of policy with no such call in it.
+pub trait Mm {
+    fn with<R>(&mut self, act: impl FnOnce(&mut Shared) -> R) -> R;
+}
+
+/// A host test and the single-threaded wrapper own their state outright.
+impl Mm for Shared {
+    fn with<R>(&mut self, act: impl FnOnce(&mut Shared) -> R) -> R {
+        act(self)
+    }
+}
+
+/// Single-thread convenience pairing for host unit tests.
+#[derive(Default)]
+pub struct Runtime {
+    pub thread: ThreadState,
+    pub shared: Shared,
 }
 
 const LOGICAL: u32 = 0;
 const DISPATCH: u32 = 1;
 const COMPILING: u32 = 2;
 const _: () = {
-    assert!(core::mem::align_of::<Runtime>() <= 8);
+    assert!(core::mem::align_of::<Shared>() <= 8);
+    assert!(core::mem::align_of::<ThreadState>() <= 8);
     assert!(core::mem::size_of::<Frame>() == 272);
     assert!(core::mem::offset_of!(Frame, pc) == 256);
     assert!(core::mem::size_of::<Return>() == 32);
@@ -125,19 +174,37 @@ fn copy_borrowed(dst: &mut Registers, src: &Registers) {
     dst[17] = src[17];
 }
 
-impl Runtime {
+impl Shared {
     pub fn init(&mut self, base: u64, config: Config, ctr: u64, control: &mut Control) {
         self.cache.init(base, config.length, config.capacity);
-        self.period = config.period;
-        self.credits = config.period;
         // Require explicit instruction-cache publication even on a CPU
         // that advertises automatic instruction coherence (CTR_EL0.DIC).
         control.ctr = ctr & !(1 << 29);
     }
 
-    pub fn snapshot(&mut self, pages: u32, resumes: u64) -> &Stats {
-        self.cache
-            .snapshot(pages, self.period, self.credits, resumes)
+    /// Executable mapping facts already proved for this text generation.
+    /// Asking Linux for a fresh one takes the mapping lock and can sleep,
+    /// so the caller does that between borrows and reports the answer back.
+    fn cached_mapping(&self, info: Return, pc: u64) -> Option<Mapping> {
+        self.vma.lookup(pc, info.generation, info.text_generation)
+    }
+
+    fn cache_mapping(&mut self, start: u64, end: u64, generation: u64, m: Mapping) {
+        self.vma.insert(start, end, generation, m);
+    }
+}
+
+impl ThreadState {
+    pub fn init(&mut self, config: Config) {
+        self.period = config.period;
+        self.credits = config.period;
+    }
+
+    pub fn snapshot(&mut self, shared: &Shared, pages: u32, resumes: u64) -> &Stats {
+        self.stats = shared
+            .cache
+            .snapshot(pages, self.period, self.credits, resumes);
+        &self.stats
     }
 
     /// Final IRQ-masked return. A completed syscall has no pending fetch
@@ -145,44 +212,47 @@ impl Runtime {
     /// its fixed successor can use the normal linked entry with X17 live.
     pub fn resume(
         &mut self,
+        shared: &mut Shared,
         pages: &mut impl Pinned,
         frame: &mut Frame,
         control: &mut Control,
         info: Return,
     ) {
         let restart = self.task.restart;
-        if restart != 0 && restart != frame.pc && info.text_generation == self.text_generation {
-            if let Some(debit) = self.cache.continuation(frame.pc) {
+        if restart != 0 && restart != frame.pc && info.text_generation == shared.text_generation {
+            if let Some(debit) = shared.cache.continuation(pages, frame.pc) {
                 self.task.restart = 0;
                 self.task.switches = info.switches;
                 control.epoch = 0;
                 control.generation = info.generation;
                 control.regs[16] = frame.regs[16];
                 control.regs[18] = frame.regs[18];
-                self.enter(frame, debit);
+                self.enter(shared, frame, debit);
                 return;
             }
         }
-        self.recover_and_resume(pages, frame, control, info);
+        self.recover_and_resume(shared, pages, frame, control, info);
     }
 
     #[inline(never)]
     fn recover_and_resume(
         &mut self,
+        shared: &mut Shared,
         pages: &mut impl Pinned,
         frame: &mut Frame,
         control: &mut Control,
         info: Return,
     ) {
-        if self.interrupted(frame) && self.recover(pages, frame, control).clear_epoch != 0 {
+        if self.interrupted(frame) && self.recover(shared, pages, frame, control).clear_epoch != 0 {
             control.epoch = 0;
         }
-        self.resume_logical(pages, frame, control, info);
+        self.resume_logical(shared, pages, frame, control, info);
     }
 
     // The input frame now belongs to the application.
     pub(super) fn resume_logical(
         &mut self,
+        shared: &mut Shared,
         pages: &mut impl Pinned,
         frame: &mut Frame,
         control: &mut Control,
@@ -194,20 +264,21 @@ impl Runtime {
             info.epoch,
             info.switches,
             info.generation,
-            self.text_generation != info.text_generation,
+            shared.text_generation != info.text_generation,
+            &mut shared.cache.has_fixed,
         );
-        self.text_generation = info.text_generation;
+        shared.text_generation = info.text_generation;
         if entry.reset != 0 {
-            self.cache.reset(pages);
+            shared.cache.reset(pages);
         }
-        let base = self.cache.base;
+        let base = shared.cache.base;
         control.generation = info.generation;
         control.epoch = entry.epoch;
         if entry.offset == COMPILER {
             self.saved = *frame;
             self.mode = COMPILING;
             frame.regs[0] = base + OUTPUT as u64;
-            frame.regs[1] = base + u64::from(self.cache.destination() + super::CODE);
+            frame.regs[1] = base + u64::from(shared.cache.destination() + super::CODE);
             frame.regs[2] = base + RUNTIME;
             frame.sp = base + RUNTIME;
             frame.pc = base + u64::from(COMPILER);
@@ -216,12 +287,12 @@ impl Runtime {
             control.remaining = self.task.remaining;
             copy_borrowed(&mut control.regs, &frame.regs);
             frame.regs[17] = frame.pc;
-            self.enter(frame, entry.offset);
+            self.enter(shared, frame, entry.offset);
         }
     }
 
-    fn enter(&mut self, frame: &mut Frame, offset: u32) {
-        let base = self.cache.base;
+    fn enter(&mut self, shared: &Shared, frame: &mut Frame, offset: u32) {
+        let base = shared.cache.base;
         frame.regs[16] = base;
         frame.regs[18] = self.credits.into();
         self.mode = DISPATCH;
@@ -238,9 +309,15 @@ impl Runtime {
         self.mode == DISPATCH
     }
 
-    pub fn recover(&mut self, pages: &impl Pinned, frame: &mut Frame, c: &Control) -> Restored {
-        let off = frame.pc.wrapping_sub(self.cache.base);
-        let r = if self.cache.contains(off) {
+    pub fn recover(
+        &mut self,
+        shared: &Shared,
+        pages: &impl Pinned,
+        frame: &mut Frame,
+        c: &Control,
+    ) -> Restored {
+        let off = frame.pc.wrapping_sub(shared.cache.base);
+        let r = if shared.cache.contains(off) {
             Location::new(off as u32, pages.length())
                 .and_then(|at| pages.pinned(at))
                 .map(|p| arena::restore(Some(p), off as u32 % PAGE as u32, c, &mut frame.regs))
@@ -268,10 +345,10 @@ impl Runtime {
         r
     }
 
-    pub fn syscall(&mut self, frame: &mut Frame, control: &Control) -> bool {
+    pub fn syscall(&mut self, shared: &Shared, frame: &mut Frame, control: &Control) -> bool {
         let credits = frame.regs[18] as u32;
         if self.mode != DISPATCH
-            || frame.pc != self.cache.base + RUNTIME + SYSCALL + 4
+            || frame.pc != shared.cache.base + RUNTIME + SYSCALL + 4
             || !(1..=self.period).contains(&credits)
         {
             return false;
@@ -293,18 +370,20 @@ impl Runtime {
     // A first touch of a translator page is private, just like a miss.
     // Use the fault address, not the translated PC. A fault on application
     // data must still break the reservation. Signal delivery clears it too.
-    pub fn memory_fault(&mut self, address: u64) {
-        if self.mode != LOGICAL && self.cache.private_address(address) {
+    pub fn memory_fault(&mut self, shared: &Shared, address: u64) {
+        if self.mode != LOGICAL && shared.cache.private_address(address) {
             self.task.private_return = 1;
         }
     }
 
-    pub fn interrupt(&mut self, guest: &mut impl Stopped, frame: &mut Frame) {
-        if self.interrupted(frame) {
-            let saved = guest.control();
-            if self.recover(guest, frame, &saved).clear_epoch != 0 {
-                guest.clear_epoch();
-            }
+    pub fn interrupt(&mut self, shared: &Shared, guest: &mut impl Stopped, frame: &mut Frame) {
+        if self.interrupted(frame)
+            && self
+                .recover(shared, guest, frame, guest.control())
+                .clear_epoch
+                != 0
+        {
+            guest.clear_epoch();
         }
     }
 
@@ -312,15 +391,16 @@ impl Runtime {
     /// A real application BRK stays on Linux's normal exception path.
     pub fn breakpoint(
         &mut self,
+        shared: &mut impl Mm,
         guest: &mut impl Guest,
         frame: &mut Frame,
         immediate: u32,
     ) -> Outcome {
-        let Some(trap) = self.trap(guest, frame, immediate) else {
+        let Some(trap) = shared.with(|s| self.trap(s, guest, frame, immediate)) else {
             if self.mode == COMPILING {
                 // A private compiler panic must never turn into SIGTRAP at
                 // the application's saved PC.
-                self.interrupt(guest, frame);
+                shared.with(|s| self.interrupt(s, guest, frame));
                 return Outcome {
                     pc: frame.pc,
                     word: immediate,
@@ -333,44 +413,91 @@ impl Runtime {
             };
         };
         let error = frame.regs[0] as u32;
-        self.interrupt(guest, frame);
+        // X17 holds the dispatcher's return target until recovery restores
+        // the application's own value.
+        let returning = frame.regs[17];
+        shared.with(|s| self.interrupt(s, guest, frame));
+        let pc = frame.pc;
         match trap {
-            Trap::Miss => return self.miss(guest, frame.pc),
+            Trap::Miss => return self.miss(shared, guest, pc),
             Trap::Publish => {
                 let block = guest.compiled();
-                let now = guest.observe();
-                return self.publish(guest, frame.pc, error, &block, now.generation, now.switches);
+                return self.publish(shared, guest, pc, error, &block);
             }
             Trap::Pay => {
+                // A charge accounts for guest progress and can yield the CPU
+                // to a sibling thread, so nothing is borrowed across it.
                 guest.charge(frame);
-                self.paid();
-                let _ = self.cache.refresh_target(guest, frame.pc);
+                shared.with(|s| {
+                    self.paid(s);
+                    let _ = s.cache.refresh_target(guest, pc);
+                });
             }
-            Trap::Linked => {}
+            // Patch the inline probe only now that this thread no longer
+            // depends on the shared control page.
+            Trap::Linked(off, second) => {
+                shared.with(|s| {
+                    let _ = s.cache.learn(guest, off, returning, second);
+                });
+            }
         }
         Outcome::default()
     }
 
-    fn miss(&mut self, guest: &mut impl Guest, pc: u64) -> Outcome {
-        let mut block = Block::default();
-        let mut fetch = self
-            .cache
-            .fetch(&mut self.task, &mut block, pc, guest.mapping(pc));
+    fn miss(&mut self, shared: &mut impl Mm, guest: &mut impl Guest, pc: u64) -> Outcome {
+        let before = guest.observe();
+        let mapping = match shared.with(|s| s.cached_mapping(before, pc)) {
+            Some(m) => m,
+            None => {
+                // Linux walks its own structures under the mapping lock.
+                let (m, start, end) = guest.mapping_range(pc);
+                let stable = guest.observe().text_generation == before.text_generation;
+                shared.with(|s| {
+                    if stable {
+                        s.cache_mapping(start, end, before.text_generation, m);
+                    }
+                });
+                m
+            }
+        };
+        let mut fetch = shared.with(|s| {
+            s.cache
+                .fetch(&mut self.task, &mut self.scratch, pc, mapping)
+        });
         if fetch == Fetch::Read {
-            let copied = guest.read(pc, &mut block.source, block.count);
+            // Reading application text can fault and schedule.
+            let copied = guest.read(pc, &mut self.scratch.source, self.scratch.count);
             let now = guest.observe();
-            fetch = self.cache.fetched(
-                guest,
-                &mut self.task,
-                &block,
-                copied,
-                now.generation,
-                now.switches,
-            );
+            fetch = shared.with(|s| {
+                s.cache.fetched(
+                    guest,
+                    &mut self.task,
+                    &self.scratch,
+                    copied,
+                    now.generation,
+                    now.switches,
+                )
+            });
         }
         let reason = match fetch {
             Fetch::Compile => {
-                guest.stage(&block);
+                let (base, destination) = shared.with(|s| (s.cache.base, s.cache.destination()));
+                if let Some(error) = guest.compile(
+                    &mut self.scratch,
+                    base + u64::from(destination + super::CODE),
+                    base + RUNTIME,
+                ) {
+                    self.task.compile = 0;
+                    return Self::publish_block(
+                        shared,
+                        &mut self.task,
+                        guest,
+                        pc,
+                        error,
+                        &self.scratch,
+                    );
+                }
+                guest.stage(&self.scratch);
                 return Outcome::default();
             }
             Fetch::Hit | Fetch::Retry => return Outcome::default(),
@@ -387,27 +514,33 @@ impl Runtime {
         }
     }
 
+    /// Classify a private trap. This runs with the thread still in dispatch
+    /// mode, its live registers in the shared control page, so it only reads
+    /// resident storage and mutates nothing.
     pub(super) fn trap(
         &mut self,
-        pages: &mut impl Pages,
+        shared: &Shared,
+        pages: &impl Pinned,
         frame: &Frame,
         immediate: u32,
     ) -> Option<Trap> {
-        let off = frame.pc.wrapping_sub(self.cache.base);
+        let off = frame.pc.wrapping_sub(shared.cache.base);
         let ip = off.wrapping_sub(RUNTIME);
+        let second = immediate == super::RETURN_TRAP2;
         let trap = match (self.mode, ip, immediate) {
-            (COMPILING, 0x150, 0x522) => Trap::Publish,
-            (DISPATCH, 0x144, 0x521) => Trap::Miss,
-            (DISPATCH, 0x140, 0x520) => Trap::Pay,
-            (DISPATCH, _, 0x524) if frame.regs[18] == 0 && self.cache.contains(off) => Trap::Pay,
-            (DISPATCH, _, super::RETURN_TRAP)
-                if self.cache.contains(off)
-                    && self
-                        .cache
-                        .learn(pages, off as u32, frame.regs[17])
-                        .is_some() =>
+            (COMPILING, super::PUBLISH_GATE, super::PUBLISH_IMM) => Trap::Publish,
+            (DISPATCH, super::MISS_GATE, super::MISS_IMM) => Trap::Miss,
+            (DISPATCH, super::PAY_GATE, super::PAY_IMM) => Trap::Pay,
+            (DISPATCH, _, super::UNPAID_IMM)
+                if frame.regs[18] == 0 && shared.cache.contains(off) =>
             {
-                Trap::Linked
+                Trap::Pay
+            }
+            (DISPATCH, _, super::RETURN_TRAP | super::RETURN_TRAP2)
+                if shared.cache.contains(off)
+                    && Cache::probe_site(pages, off as u32, second).is_some() =>
+            {
+                Trap::Linked(off as u32, second)
             }
             _ => return None,
         };
@@ -415,36 +548,164 @@ impl Runtime {
         Some(trap)
     }
 
-    pub(super) fn paid(&mut self) {
+    pub(super) fn paid(&mut self, shared: &mut Shared) {
         self.task.remaining = WORDS as u32;
-        self.cache.stats.charges += 1;
+        shared.cache.stats.charges += 1;
         self.credits = self.period;
     }
 
-    pub(super) fn publish(
-        &mut self,
-        pages: &mut impl Pages,
+    fn publish_block(
+        shared: &mut impl Mm,
+        task: &mut Task,
+        guest: &mut impl Guest,
         pc: u64,
         error: u32,
         b: &Block,
-        generation: u64,
-        switches: u64,
     ) -> Outcome {
-        if self.task.switches != switches || self.task.fetched_generation != generation {
-            self.cache.stats.abandoned += 1;
-        } else if error != 0 {
+        let now = guest.observe();
+        let stale = |task: &Task, info: Return| {
+            task.switches != info.switches || task.fetched_generation != info.generation
+        };
+        if stale(task, now) {
+            shared.with(|s| s.cache.stats.abandoned += 1);
+            return Outcome::default();
+        }
+        if error != 0 {
             return Outcome {
                 pc: pc.wrapping_add(4 * u64::from(b.count.min(WORDS as u32))),
                 word: b.error,
                 reason: Reason::Unsupported,
             };
-        } else if self.cache.publish(pages, &mut self.task, pc, b).is_none() {
-            return Outcome {
-                pc,
-                word: b.count,
-                reason: Reason::InvalidBlock,
-            };
+        }
+        let invalid = Outcome {
+            pc,
+            word: b.count,
+            reason: Reason::InvalidBlock,
+        };
+        // Pin the arena and index pages before mutating any shared cache
+        // field; shmem allocation may sleep and schedule a sibling thread.
+        let pages = shared.with(|s| s.cache.publication_pages(pc));
+        if cache::pin_pages(guest, &pages).is_none() {
+            return invalid;
+        }
+        let after = guest.observe();
+        if stale(task, after) {
+            shared.with(|s| s.cache.stats.abandoned += 1);
+            return Outcome::default();
+        }
+        // Nothing below allocates, so the publication cannot be interrupted.
+        if shared
+            .with(|s| s.cache.publish(guest, task, pc, b))
+            .is_none()
+        {
+            return invalid;
         }
         Outcome::default()
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        shared: &mut impl Mm,
+        guest: &mut impl Guest,
+        pc: u64,
+        error: u32,
+        b: &Block,
+    ) -> Outcome {
+        Self::publish_block(shared, &mut self.task, guest, pc, error, b)
+    }
+}
+
+impl Runtime {
+    pub fn init(&mut self, base: u64, config: Config, ctr: u64, control: &mut Control) {
+        self.shared.init(base, config, ctr, control);
+        self.thread.init(config);
+    }
+
+    pub fn snapshot(&mut self, pages: u32, resumes: u64) -> &Stats {
+        self.thread.snapshot(&self.shared, pages, resumes)
+    }
+
+    pub fn resume(
+        &mut self,
+        pages: &mut impl Pinned,
+        frame: &mut Frame,
+        control: &mut Control,
+        info: Return,
+    ) {
+        self.thread
+            .resume(&mut self.shared, pages, frame, control, info);
+    }
+
+    #[cfg(test)]
+    pub(super) fn resume_logical(
+        &mut self,
+        pages: &mut impl Pinned,
+        frame: &mut Frame,
+        control: &mut Control,
+        info: Return,
+    ) {
+        self.thread
+            .resume_logical(&mut self.shared, pages, frame, control, info);
+    }
+
+    #[cfg(test)]
+    pub(super) fn interrupted(&mut self, frame: &mut Frame) -> bool {
+        self.thread.interrupted(frame)
+    }
+
+    pub fn recover(&mut self, pages: &impl Pinned, frame: &mut Frame, c: &Control) -> Restored {
+        self.thread.recover(&self.shared, pages, frame, c)
+    }
+
+    pub fn syscall(&mut self, frame: &mut Frame, control: &Control) -> bool {
+        self.thread.syscall(&self.shared, frame, control)
+    }
+
+    pub fn transfer(&mut self, guest: &mut impl Stopped) {
+        self.thread.transfer(guest);
+    }
+
+    pub fn memory_fault(&mut self, address: u64) {
+        self.thread.memory_fault(&self.shared, address);
+    }
+
+    pub fn interrupt(&mut self, guest: &mut impl Stopped, frame: &mut Frame) {
+        self.thread.interrupt(&self.shared, guest, frame);
+    }
+
+    pub fn breakpoint(
+        &mut self,
+        guest: &mut impl Guest,
+        frame: &mut Frame,
+        immediate: u32,
+    ) -> Outcome {
+        self.thread
+            .breakpoint(&mut self.shared, guest, frame, immediate)
+    }
+
+    #[cfg(test)]
+    pub(super) fn trap(
+        &mut self,
+        pages: &impl Pinned,
+        frame: &Frame,
+        immediate: u32,
+    ) -> Option<Trap> {
+        self.thread.trap(&self.shared, pages, frame, immediate)
+    }
+
+    #[cfg(test)]
+    pub(super) fn paid(&mut self) {
+        self.thread.paid(&mut self.shared);
+    }
+
+    #[cfg(test)]
+    pub(super) fn publish(
+        &mut self,
+        guest: &mut impl Guest,
+        pc: u64,
+        error: u32,
+        b: &Block,
+    ) -> Outcome {
+        self.thread.publish(&mut self.shared, guest, pc, error, b)
     }
 }

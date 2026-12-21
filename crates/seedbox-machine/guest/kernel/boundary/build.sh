@@ -18,9 +18,12 @@ if [[ $1 == objects ]]; then
   cp "$4"/* inputs/
   python3 inputs/apply.py source
   kernel_make allnoconfig
-  source/scripts/kconfig/merge_config.sh -m -O "$build" "$build/.config" inputs/config.fragment
+  fragments=(inputs/config.fragment ${5:+"$5"})
+  source/scripts/kconfig/merge_config.sh -m -O "$build" "$build/.config" "${fragments[@]}"
   kernel_make olddefconfig
-  python3 inputs/check-config.py source inputs/config.fragment "$build/.config"
+  # Check the base fragment as well as any opt-in one, in merge order, so a
+  # sanitizer or Kconfig change cannot silently drop a required PV setting.
+  python3 inputs/check-config.py source "$build/.config" "${fragments[@]}"
   # Kbuild's aggregate target builds the tree without the final link.
   kernel_make -j"${NIX_BUILD_CORES:-4}" vmlinux_o
   tar --sort=name --mtime=@1 --owner=0 --group=0 -cf - source | zstd -q -1 -T2 > "$out"
@@ -32,7 +35,7 @@ tar --zstd -xf "$2"
 kernel=source/arch/arm64/kernel
 cp "$3"/{boundary,dynamic,sb_text}.c "$3/sb_text.h" "$kernel/"
 cp "$3/policy.o" "$kernel/sb_policy.o_shipped"
-printf '\nobj-y += boundary.o dynamic.o sb_text.o sb_policy.o\n' >> "$kernel/Makefile"
+printf '\nCFLAGS_boundary.o += -Wall -Wextra -Werror -Wshadow\nCFLAGS_dynamic.o += -Wall -Wextra -Werror -Wshadow\nCFLAGS_sb_text.o += -Wall -Wextra -Werror -Wshadow\nobj-y += boundary.o dynamic.o sb_text.o sb_policy.o\n' >> "$kernel/Makefile"
 kernel_make -j"${NIX_BUILD_CORES:-4}" Image
 mkdir -p "$out/licenses"
 python3 "$4/audit.py" --objdump "$TARGET_OBJDUMP" source/build/vmlinux \

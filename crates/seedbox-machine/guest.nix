@@ -34,7 +34,10 @@ let
         # llvm-objcopy reads both guest architectures on either build host.
         nativeBuildInputs = [ pkgs.zig pkgs.binutils pkgs.llvmPackages.llvm ]
           ++ lib.optional pvTranslator (if target == "x86_64" && pkgs.stdenv.hostPlatform.isAarch64
-            then pkgs.pkgsCross.gnu64.rustc else pkgs.rustc);
+            then pkgs.pkgsCross.gnu64.rustc
+            else if target == "aarch64" && pkgs.stdenv.hostPlatform.isx86_64
+            then pkgs.pkgsCross.aarch64-multiplatform.rustc
+            else pkgs.rustc);
         dontConfigure = true;
         dontStrip = true;
         buildPhase = ''

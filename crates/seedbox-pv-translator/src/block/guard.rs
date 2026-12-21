@@ -3,14 +3,13 @@
 //! the dispatcher's comparison loop without repeating its hash lookup.
 //! No instruction changes NZCV. Linux needs just the entry and commit offsets.
 use super::{slot, Emitter, ANCHOR, TARGET, WORDS};
-use crate::policy::{RETRY, SHARED_GUARD, VERIFY};
+use crate::policy::{RETRY, SAVE_PAIR, SHARED_GUARD, VERIFY};
 
 const CODE: i32 = 32;
 const GENERATION: u8 = 33;
 const A: u8 = 14;
 const B: u8 = 15;
-const SAVE_PAIR: u32 = 0xa900_0000 | (15 << 10) | (16 << 5) | 14;
-const LOAD_PAIR: u32 = SAVE_PAIR | 1 << 22;
+const LOAD_PAIR: u32 = SAVE_PAIR | (1 << 22);
 
 impl Emitter<'_> {
     pub(super) fn guard(&mut self) {
@@ -30,10 +29,13 @@ impl Emitter<'_> {
             if i + usize::from(SHARED_GUARD) <= self.pool
                 && (-(1 << 27)..(1 << 27)).contains(&delta)
             {
-                b.code[i] = SAVE_PAIR | (14 << 15);
-                b.code[i + 1] = 0x1000_000e | imm19(-CODE / 4 - start - 1); // adr x14, header
-                b.code[i + 2] = branch((delta >> 2) as i32);
-                b.guard = SHARED_GUARD;
+                if let Some([a, c, d]) = b.code.get_mut(i..).and_then(<[u32]>::first_chunk_mut::<3>)
+                {
+                    *a = SAVE_PAIR;
+                    *c = 0x1000_000e | imm19(-CODE / 4 - start - 1); // adr x14, header
+                    *d = branch((delta >> 2) as i32);
+                    b.guard = SHARED_GUARD;
+                }
             }
             return;
         }
@@ -48,11 +50,13 @@ impl Emitter<'_> {
         }
         let mut pos = start;
         let mut put = |word| {
-            b.code[pos as usize] = word;
+            if let Some(dst) = b.code.get_mut(pos as usize) {
+                *dst = word;
+            }
             pos += 1;
         };
         // Hashed entries have saved X14/X15 already.
-        put(SAVE_PAIR | (14 << 15));
+        put(SAVE_PAIR);
         // Debit before any source load can fault. A mismatch retries the
         // lookup with this credit, including when the generation changed.
         put(0x5100_0652); // sub w18,w18,#1
@@ -83,9 +87,9 @@ impl Emitter<'_> {
             put(0xca0f_01ce); // eor x14,x14,x15
             put(0xb500_000e | imm19(fail - pc - 3)); // cbnz x14, fail
         }
-        put(LOAD_PAIR | 14 << 15);
+        put(LOAD_PAIR);
         put(branch(1 - fail)); // body starts at word zero
-        put(LOAD_PAIR | 14 << 15);
+        put(LOAD_PAIR);
         put(branch((fallback >> 2) as i32));
         debug_assert_eq!(pos, end as i32);
         b.guard = size as u8;

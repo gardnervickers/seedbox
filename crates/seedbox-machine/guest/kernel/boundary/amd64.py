@@ -45,9 +45,9 @@ edit(process, "\tp->thread.sp = (unsigned long) fork_frame;",
      "\tif (args->fn)\n\t\tp->thread.sb = (struct sb_task){};\n"
      "\tp->thread.sp = (unsigned long) fork_frame;")
 edit("kernel/exit.c", "\texit_mm_release(current, mm);",
-     "\tsb_amd64_release();\n\texit_mm_release(current, mm);")
+     "\tsb_amd64_release(mm);\n\texit_mm_release(current, mm);")
 edit("fs/exec.c", "\texec_mm_release(tsk, old_mm);",
-     "\tsb_amd64_release();\n\texec_mm_release(tsk, old_mm);")
+     "\tsb_amd64_release(old_mm);\n\texec_mm_release(tsk, old_mm);")
 edit("kernel/rseq.c", "\tinstruction_pointer_set(regs, (unsigned long)rseq_cs.abort_ip);",
      "\tsb_amd64_transfer();\n\tinstruction_pointer_set(regs, (unsigned long)rseq_cs.abort_ip);")
 edit("arch/x86/kernel/signal.c", "\t\thandle_signal(&ksig, regs);",
@@ -114,7 +114,11 @@ void sb_boundary_charge(void)
 }
 """
 kernel = "arch/x86/kernel/"
-files[kernel + "Makefile"] += "\nobj-y += amd64.o sb_text.o sb_amd64.o\n"
+files[kernel + "Makefile"] += (
+    "\nCFLAGS_amd64.o += -Wall -Wextra -Werror -Wshadow\n"
+    "CFLAGS_sb_text.o += -Wall -Wextra -Werror -Wshadow\n"
+    "obj-y += amd64.o sb_text.o sb_amd64.o\n"
+)
 for name in ("amd64.c", "sb_text.c", "sb_text.h", "sb_amd64.o_shipped"):
     shutil.copyfile(here / name, root / kernel / name)
 for path, content in files.items():
