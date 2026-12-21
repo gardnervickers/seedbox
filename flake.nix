@@ -186,6 +186,11 @@
               name=''${file##*_}
               build "$file" "''${name%.c}"
             done
+            # The process fixture also needs itself as a static PIE, which
+            # applies its own relocations before any library code runs.
+            zig cc -target x86_64-linux-musl -O2 -static-pie -fPIE -s -pthread \
+              -mno-red-zone -Wall -Wextra -Werror -I${boundaryHeaders} \
+              "$src/guest_translator_processes.c" -o "$out/processes-pie"
             # The public Driver test compiles its freestanding application
             # on the host before giving it to the guest.
             ln -s ${pkgs.llvmPackages.clang-unwrapped}/bin/clang "$out/clang"
@@ -291,6 +296,15 @@
               cc -O2 -Wall -Wextra -Werror -pthread -static -L${pkgs.glibc.static}/lib \
                 -I${boundaryHeaders} \
                 ${./crates/seedbox-machine/src/pv/guest_translator_registers.c} -o "$out/registers"
+              cc -O2 -Wall -Wextra -Werror -pthread -static -L${pkgs.glibc.static}/lib \
+                -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/src/pv/guest_translator_processes.c} -o "$out/processes"
+              # The same source as a static PIE, which applies its own
+              # relocations before any library code runs.
+              cc -O2 -Wall -Wextra -Werror -pthread -static-pie -fPIE \
+                -L${pkgs.glibc.static}/lib -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/src/pv/guest_translator_processes.c} \
+                -o "$out/processes-pie"
               cc -O2 -static -pthread -L${pkgs.glibc.static}/lib \
                 "$exclusives/jit-pages.c" -o "$out/jit-pages"
               # Drop local symbols, including the assembler's temporary filename.

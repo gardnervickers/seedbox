@@ -136,6 +136,12 @@ fn dynamic(app: &str, period: u32, capacity: u32) -> Vec<u8> {
     let dir = guest::input("SEEDBOX_DYNAMIC_ASSETS");
     let settings = [period.to_le_bytes(), capacity.to_le_bytes()].concat();
     let program = fs::read(dir.join(app)).unwrap();
+    // The process fixture execs a static PIE built from its own source.
+    let pie = if app == "processes" {
+        fs::read(dir.join("processes-pie")).unwrap()
+    } else {
+        Vec::new()
+    };
     let mut files = vec![
         ("app", 0o755, program.as_slice()),
         ("settings", 0o644, settings.as_slice()),
@@ -149,6 +155,8 @@ fn dynamic(app: &str, period: u32, capacity: u32) -> Vec<u8> {
         }
     } else if app == "transitions" {
         files.push(("execute-only", 0o111, program.as_slice()));
+    } else if app == "processes" {
+        files.push(("pie", 0o755, pie.as_slice()));
     }
     guest::initrd_program(&fs::read(dir.join("supervisor")).unwrap(), &files)
 }
@@ -232,6 +240,44 @@ fn dynamic_reserved_registers() {
     // Period one charges every logical block, so the metered loops span stop
     // intervals. Compare a restored checkpoint and another fresh boot.
     assert_eq!(replay(dynamic("registers", 1, 0), 60_000).output, expected);
+}
+
+/// The process fixture's own report. The first line names every facility it
+/// asks this guest's kernel for, so one the kernel stops offering becomes a
+/// named skip here instead of a silently passing case; `signalfd_old` and
+/// `vfork_call` are x86-only system calls. The second gives the errno the
+/// kernel returns for each clone3 argument set that must be rejected, in the
+/// fixture's order -- I for EINVAL, F for EFAULT -- and the kernel ABI is the
+/// same on both architectures, so a letter that differs there is a finding.
+const PROCESS_FACILITIES: &str = "clone3=1 pidfd=1 memfd=1 wipeonfork=1 \
+     close_range=1 seccomp=1 script=1 staticpie=1";
+#[cfg(target_arch = "aarch64")]
+const PROCESS_ARCHITECTURE: &str = "signalfd_old=0 vfork_call=0";
+#[cfg(target_arch = "x86_64")]
+const PROCESS_ARCHITECTURE: &str = "signalfd_old=1 vfork_call=1";
+const PROCESS_CHECKS: u32 = 60;
+
+#[test]
+#[ignore = "requires a translator kernel, process fixtures and native PV worker"]
+fn dynamic_process_lifecycle() {
+    let expected = format!(
+        "DYNAMIC PROCESSES FACILITIES {PROCESS_FACILITIES} {PROCESS_ARCHITECTURE}\n\
+         DYNAMIC PROCESSES CLONE3 IIIIIIIIIIF\n\
+         DYNAMIC PROCESSES {PROCESS_CHECKS} checks\nDYNAMIC PASS"
+    );
+    let processes = |period| {
+        eprintln!("processes period={period}");
+        let vm = boot(dynamic("processes", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // every clone shape, exec and ownership move comes from Linux alone.
+    assert_eq!(processes(0), expected);
+    assert_eq!(processes(97), expected);
+    // Period one charges every logical block, so a fork, an exec and a
+    // child's first return to user mode fall on either side of a metering
+    // barrier. Compare a restored checkpoint and another fresh boot.
+    assert_eq!(replay(dynamic("processes", 1, 0), 20_000).output, expected);
 }
 
 #[cfg(target_arch = "aarch64")]
