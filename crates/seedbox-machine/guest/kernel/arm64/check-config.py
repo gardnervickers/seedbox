@@ -81,10 +81,15 @@ def fast_path_errors(actual, defined):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("fragment", type=Path)
     parser.add_argument("config", type=Path)
+    # Several fragments merge in order, exactly as merge_config.sh applies
+    # them, so an opt-in fragment may override a base setting on purpose and
+    # every base setting it leaves alone is still checked.
+    parser.add_argument("fragments", type=Path, nargs="+")
     args = parser.parse_args()
-    requested = settings(args.fragment.read_text())
+    requested = {}
+    for fragment in args.fragments:
+        requested.update(settings(fragment.read_text()))
     actual = settings(args.config.read_text())
     defined = defined_symbols(args.source)
     failures = errors(requested, actual, defined)
