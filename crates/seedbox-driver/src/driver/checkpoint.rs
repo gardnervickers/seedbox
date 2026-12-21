@@ -120,6 +120,8 @@ impl<T> Entry<T> {
             staged: self.staged.clone(),
             last_ended_published: self.last_ended_published,
             powered_on_at: self.powered_on_at,
+            active_cpu_ns: self.active_cpu_ns,
+            boundary_hits: self.boundary_hits,
         }
     }
 }
