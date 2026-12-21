@@ -28,6 +28,28 @@ enum Event {
     Clear,
 }
 
+/// What a sibling thread of the same `mm_struct` does while this thread
+/// sleeps in a cold page allocation: it can reset the shared index, as its
+/// own publication does when the arena wraps, and publish its own block at
+/// the destination this thread has not advanced yet.
+#[derive(Clone, Copy)]
+struct Sibling {
+    reset: bool,
+    publish_at: u32,
+    pc: u64,
+}
+
+impl Sibling {
+    fn run(self, h: &mut Host) {
+        if self.reset {
+            h.clear_index(INDEX_PAGES);
+        }
+        if self.publish_at != 0 {
+            write64(h, self.publish_at, self.pc).unwrap();
+        }
+    }
+}
+
 // Only storage and Linux operations are substituted. Fetch,
 // compilation, packing, linking and recovery all run the production code.
 #[derive(Default)]
@@ -40,6 +62,7 @@ struct Host {
     now: Return,
     unavailable: bool,
     switch_on_alloc: bool,
+    sibling: Option<Sibling>,
     source: Vec<u32>,
     reads: Vec<(u64, u32)>,
     scratch: Option<Block>,
@@ -105,21 +128,32 @@ impl Pinned for Host {
 }
 
 impl Pages for Host {
-    fn page(&mut self, at: Location) -> Option<&mut Page> {
+    fn pin(&mut self, at: Location) -> Option<&mut Page> {
         assert!((INDEX..self.length).contains(&at.offset()));
         if self.unavailable && !self.pages.contains_key(&at.slot) {
             return None;
         }
-        let fresh = !self.pages.contains_key(&at.slot);
-        if fresh && self.switch_on_alloc {
-            self.now.switches += 1;
-            self.switch_on_alloc = false;
+        if !self.pages.contains_key(&at.slot) {
+            // Linux can sleep in shmem_read_mapping_page and run a sibling
+            // thread of the same address space before the page is pinned.
+            if self.switch_on_alloc {
+                self.now.switches += 1;
+                self.switch_on_alloc = false;
+            }
+            if let Some(action) = self.sibling.take() {
+                self.now.switches += 1;
+                action.run(self);
+            }
         }
         Some(
             self.pages
                 .entry(at.slot)
                 .or_insert_with(|| Box::new([0; PAGE])),
         )
+    }
+    fn writable(&mut self, at: Location) -> Option<&mut Page> {
+        assert!((INDEX..self.length).contains(&at.offset()));
+        self.pages.get_mut(&at.slot).map(Box::as_mut)
     }
     fn sync(&mut self, at: Location, len: u32) -> Option<()> {
         assert!(self.pinned(at).is_some());
@@ -275,6 +309,9 @@ fn cache_addresses_exclude_control_and_never_cross_a_page_on_sync() {
         assert_eq!(sync(&mut h, off, size), None);
     }
     assert!(h.events.is_empty() && h.pages.is_empty());
+    // Only an explicit pin allocates; every other access needs a live page.
+    assert_eq!(write32(&mut h, last, 0x1234), None);
+    pin(&mut h, last).unwrap();
     write32(&mut h, last, 0x1234).unwrap();
     sync(&mut h, last, 4).unwrap();
     assert_eq!(h.events, [Event::Sync(last, 4)]);
@@ -1627,7 +1664,7 @@ fn missing_storage_fails_before_publication() {
     );
     assert_eq!(rt.thread.task.ready, 0);
     assert!(h.events.is_empty());
-    assert_eq!(read32(&mut h, bucket(PC)), Some(0));
+    assert_eq!(head(&h, bucket(PC)), 0);
 }
 
 #[test]
@@ -1801,6 +1838,60 @@ fn shared_cache_reused_across_threads_and_revoked_once() {
     t1.resume(&mut shared, &mut h, &mut r1_again, &mut c, revoked);
     h.control = c;
     assert_eq!(shared.cache.stats.resets, 1);
+}
+
+// A cold index page proves nothing is published in its buckets, so reads
+// below take the resident path. Pinning one sleeps, and a sibling thread
+// of the same address space would then run on a half-written cache.
+#[test]
+fn a_return_trap_links_a_target_whose_bucket_page_is_cold() {
+    use crate::policy::{RETURN_PROBE, RETURN_TRAP};
+    let (mut rt, mut h) = system(16);
+    let target = PC + (1 << 12);
+    assert_ne!(
+        Location::new(bucket(target), h.length).unwrap().slot(),
+        Location::new(bucket(PC), h.length).unwrap().slot()
+    );
+    let (at, b) = compile(&mut rt, &mut h, PC, &[0x9100_0400, RET], text(2));
+    let i = b
+        .code
+        .windows(RETURN_PROBE.len())
+        .position(|a| a == RETURN_PROBE)
+        .unwrap();
+    let trap = at + CODE + i as u32 * 4 + 28;
+    let mut regs = frame(BASE + u64::from(trap));
+    regs.regs[17] = target;
+    regs.regs[18] = 17;
+    // No further page may be pinned: the learned return must not allocate.
+    h.unavailable = true;
+    assert_eq!(rt.trap(&mut h, &regs, RETURN_TRAP), Some(Trap::Linked));
+    assert_eq!(rt.shared.cache.pending(target)[0].pc, target);
+}
+
+#[test]
+fn publication_links_a_cold_target_without_pinning_an_index_page() {
+    let (mut rt, mut h) = system(16);
+    let target = PC + 4 + (1 << 12);
+    let (first, _) = compile(&mut rt, &mut h, PC, &[RET], text(1));
+    let (mut block, action) = fetch(&mut rt, &mut h, PC + 4, &[0x1400_0400], text(1));
+    assert_eq!(action, Fetch::Compile);
+    let dest = rt.shared.cache.destination();
+    translate(&mut block, BASE + u64::from(dest + CODE), IMAGE).unwrap();
+    h.now = entry(1);
+    // A sibling publishing its own block at the same unadvanced destination
+    // runs only if this publication pins a page after mutating the cache.
+    h.sibling = Some(Sibling {
+        reset: true,
+        publish_at: dest,
+        pc: 0xdead_beef,
+    });
+    assert_eq!(rt.publish(&mut h, PC + 4, 0, &block), Outcome::default());
+    assert!(h.sibling.is_some(), "publication pinned a cold index page");
+    assert_eq!(h.now.switches, 0);
+    assert_eq!(read32(&mut h, dest), Some((PC + 4) as u32));
+    assert_eq!(read32(&mut h, bucket(PC + 4)), Some(dest));
+    assert_eq!(read32(&mut h, bucket(PC)), Some(first));
+    assert_eq!(rt.shared.cache.pending(target)[0].pc, target);
 }
 
 #[test]

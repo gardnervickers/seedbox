@@ -68,8 +68,11 @@ impl Pinned for LinuxGuest {
 }
 
 impl Pages for LinuxGuest {
-    fn page(&mut self, at: Location) -> Option<&mut Page> {
+    fn pin(&mut self, at: Location) -> Option<&mut Page> {
         sb_linux_page(self, at, true)
+    }
+    fn writable(&mut self, at: Location) -> Option<&mut Page> {
+        sb_linux_page(self, at, false)
     }
     fn sync(&mut self, at: Location, len: u32) -> Option<()> {
         let page = self.pinned(at)?;
