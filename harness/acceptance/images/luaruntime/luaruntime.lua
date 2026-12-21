@@ -3,7 +3,7 @@
 -- the hot thresholds lowered so traces form, exit and link constantly;
 -- jit.flush() discarding every trace while loops keep running; a machine-code
 -- area of a few kilobytes that fills, is flushed and refills over freed code;
--- and the FFI -- typed arrays, 64-bit integers, structs, C calls and a
+-- and the FFI's typed arrays, 64-bit integers, structs, C calls and the
 -- machine-code callback slot that libc's qsort calls back into Lua through.
 --
 -- There is no untranslated control run on the application path, so the image
@@ -19,7 +19,7 @@
 local bit = require("bit")
 local ffi = require("ffi")
 local jutil = require("jit.util")
-local band, bxor, lshift, tobit = bit.band, bit.bxor, bit.lshift, bit.tobit
+local bxor, lshift, tobit = bit.bxor, bit.lshift, bit.tobit
 
 -- One fixed seed keeps every expected value a property of this source.
 local SEED = 1588635010
