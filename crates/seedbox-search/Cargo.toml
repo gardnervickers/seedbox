@@ -22,6 +22,12 @@ tempfile.workspace = true
 
 [features]
 pv-translator = ["seedbox-machine/pv-translator"]
+test-support = []
+
+[dev-dependencies]
+# Integration tests drive this crate's own evaluation plumbing.
+seedbox-search = { workspace = true, features = ["test-support"] }
+seedbox-driver = { workspace = true, features = ["test-support"] }
 
 [[bin]]
 name = "seedbox-search"

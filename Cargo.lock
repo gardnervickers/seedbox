@@ -2156,6 +2156,7 @@ dependencies = [
  "seedbox-driver-execution",
  "seedbox-engine-protocol",
  "seedbox-machine",
+ "seedbox-search",
  "seedbox-spec",
  "serde",
  "serde_json",
