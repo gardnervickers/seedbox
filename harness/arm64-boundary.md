@@ -346,11 +346,16 @@ A word no sub-decoder recognizes gets one of two answers. An encoding that
 is architecturally unallocated, UNDEFINED at EL0, or part of an extension
 this kernel does not offer becomes the permanently undefined word, so the
 application takes its own SIGILL; the translator counts every such word in
-its statistics and emits a rate-limited `pv-undefined:` warning naming the
-task, PC and word, so a decoder gap cannot hide as an application bug. The
-counter is the complete record: printk's limiter is per call site, and a
-published block can hold an undefined word that never executes. An encoding the processor would execute, or
-whose behavior is IMPLEMENTATION DEFINED, stays fatal: the thread group
+its statistics, so a decoder gap cannot hide as an application bug, and the
+guest kernel also logs a rate-limited `pv-undefined:` line naming the task,
+PC and word. The counter is the record a test or the host asserts: that line
+is a debugging aid, kept off the console by the default `loglevel=4` and not
+among the `pv-translator:` diagnostics the supervisor forwards, printk's
+limiter is per call site rather than per task, and a published block can hold
+an undefined word that never executes.
+
+An encoding the processor would execute, or whose behavior is
+IMPLEMENTATION DEFINED, stays fatal: the thread group
 exits with status 125 after a `pv-translator:` line naming the family
 (unpredictable, system, atomic, load/store, or unmodelled), the application
 PC and the word. That covers the reserved register fields and writeback
