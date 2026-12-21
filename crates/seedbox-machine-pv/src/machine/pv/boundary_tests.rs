@@ -232,6 +232,20 @@ const REGISTER_CHECKS: u32 = 197;
 #[cfg(target_arch = "x86_64")]
 const REGISTER_CHECKS: u32 = 10;
 
+/// A floor on the charges the fixture's metered work takes at period one,
+/// read off the fixture's own loop sizes rather than measured: the restore
+/// checkpoint has to land before nearly all of them. Each ARM64 reserved
+/// register has two 20000-iteration loops of its own. The AMD64 half has no
+/// loop that long: its two shape threads each run 64 rounds of an indirect
+/// jump and call through all fifteen general registers, four blocks apiece,
+/// and of a red-zone fill and compare over sixteen words, one and two blocks
+/// an iteration, which is 13824 logical blocks before the rounds' remaining
+/// transfers, the main thread's own shapes and libc.
+#[cfg(target_arch = "aarch64")]
+const REGISTER_CHARGES: u64 = 60_000;
+#[cfg(target_arch = "x86_64")]
+const REGISTER_CHARGES: u64 = 10_000;
+
 #[test]
 #[ignore = "requires a translator kernel, register fixtures and native PV worker"]
 fn dynamic_reserved_registers() {
@@ -246,9 +260,12 @@ fn dynamic_reserved_registers() {
     // own counter oracle refuses a translated run that was never armed.
     assert_eq!(registers(0), expected);
     assert_eq!(registers(97), expected);
-    // Period one charges every logical block, so the metered loops span stop
+    // Period one charges every logical block, so the metered work spans stop
     // intervals. Compare a restored checkpoint and another fresh boot.
-    assert_eq!(replay(dynamic("registers", 1, 0), 60_000).output, expected);
+    assert_eq!(
+        replay(dynamic("registers", 1, 0), REGISTER_CHARGES).output,
+        expected
+    );
 }
 
 #[cfg(target_arch = "aarch64")]
