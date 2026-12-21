@@ -50,16 +50,16 @@
  * must refuse an untranslated run and report growing compiled blocks and
  * debits in a translated one.
  *
- * No timing is involved. A sender keeps one signal in flight and waits for
- * the handler's acknowledgement before the next, and the interrupted loop
- * yields so that one guest CPU runs both. Nothing depends on where a
- * delivery lands: a sender is released before the loop holds its pattern,
- * so a delivery outside the loop says nothing about a frame and is
- * acknowledged without being judged, and an asynchronous frame is only
- * required to name an address inside the application's own loop, which a
- * translated address never is. The rewrite case needs its one signal to
- * land in the loop, so there the handler's own record is the
- * acknowledgement and an ignored delivery is sent again. */
+ * No timing is involved. The loop publishes its own readiness from its
+ * first instruction and a sender waits for that before its first signal,
+ * keeps one signal in flight and waits for the handler's acknowledgement
+ * before the next; the loop yields, so one guest CPU runs both. Every
+ * delivery is therefore the loop's, and an asynchronous frame is required
+ * to name an address inside the loop -- which a translated address never
+ * is -- so a cache address is a failure rather than an early signal. The
+ * rewrite case sends one signal and waits for the handler's own record,
+ * because that handler leaves through the landing pad instead of
+ * returning to the loop. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -216,8 +216,13 @@ enum {
     F_ALL = (1u << 15) - 1,
 };
 
-/* The loop the asynchronous cases spin in reads a flag through this. */
+/* The loop the asynchronous cases spin in reads a flag through this, and
+ * publishes its own readiness through pv_spin_live from inside the range
+ * every delivery is then judged against. A repaired load leaves what it
+ * finally read in pv_loaded. */
 volatile int pv_spin_flag;
+volatile int pv_spin_live;
+volatile uint64_t pv_loaded;
 
 #if defined(__aarch64__)
 
@@ -268,6 +273,8 @@ __asm__(".text\n"
         " stp d12, d13, [sp, #128]\n"
         " stp d14, d15, [sp, #144]\n"
         " stp x0, x1, [sp, #160]\n"
+        " mrs x9, fpcr\n str x9, [sp, #176]\n"
+        " mrs x9, fpsr\n str x9, [sp, #184]\n"
         " mov x9, sp\n"
         " str x9, [x0, #" STR(PAT_SP) "]\n"
         " add x9, x0, #" STR(PAT_V) "\n"
@@ -301,6 +308,8 @@ __asm__(".text\n"
         " ldr x30, [x30, #240]\n"
         ".endm\n"
         ".macro sb_leave\n"
+        " ldr x9, [sp, #176]\n msr fpcr, x9\n"
+        " ldr x9, [sp, #184]\n msr fpsr, x9\n"
         " ldr x0, [sp, #160]\n"
         " ldp x19, x20, [sp, #16]\n"
         " ldp x21, x22, [sp, #32]\n"
@@ -322,6 +331,8 @@ __asm__(".text\n"
         ".globl pv_load_site, pv_load_at\n"
         "pv_load_site:\n sb_enter\n"
         "pv_load_at: ldr x9, [x0]\n"
+        /* After the fault; X10 is nobody's witness from here on. */
+        " adrp x10, pv_loaded\n add x10, x10, #:lo12:pv_loaded\n str x9, [x10]\n"
         " sb_leave\n"
         ".globl pv_break_site, pv_break_at\n"
         "pv_break_site:\n sb_enter\n"
@@ -331,14 +342,17 @@ __asm__(".text\n"
         "pv_undefined_site:\n sb_enter\n"
         "pv_undefined_at: .inst 0x00000000\n"
         " sb_leave\n"
-        /* The loop yields, so one CPU runs the sender too, and reloads the
-         * flag address from the stack because a system call returns in X0.
-         * The padding gives an interrupt many addresses to land on inside a
-         * single logical block. */
+        /* The loop publishes its readiness from its own first instruction,
+         * so every delivery after that belongs to it. It yields, so one CPU
+         * runs the sender too, and reloads the flag address from the stack
+         * because a system call returns in X0. The padding gives an
+         * interrupt many addresses to land on inside one logical block. */
         ".globl pv_spin_site, pv_spin_loop, pv_spin_end\n"
         "pv_spin_site:\n sb_enter\n"
-        " mov x8, #124\n"
         "pv_spin_loop:\n"
+        " adrp x0, pv_spin_live\n add x0, x0, #:lo12:pv_spin_live\n"
+        " mov x8, #1\n stlr w8, [x0]\n"
+        " mov x8, #124\n"
         "1: svc #0\n"
         " ldr x0, [sp, #168]\n"
         " .rept 48\n nop\n .endr\n"
@@ -571,6 +585,7 @@ __asm__(".text\n"
         " sub $32,%rsp\n"
         " mov %rdi,8(%rsp)\n mov %rsi,16(%rsp)\n"
         " mov " STR(PAT_FLAGS) "(%rdi),%rax\n mov %rax,0(%rsp)\n"
+        " stmxcsr 24(%rsp)\n"
         " lea 8(%rsp),%rax\n mov %rax," STR(PAT_SP) "(%rdi)\n"
         " movdqu " STR(PAT_V) "+0(%rdi),%xmm0\n movdqu " STR(PAT_V) "+16(%rdi),%xmm1\n"
         " movdqu " STR(PAT_V) "+32(%rdi),%xmm2\n movdqu " STR(PAT_V) "+48(%rdi),%xmm3\n"
@@ -590,6 +605,7 @@ __asm__(".text\n"
         " mov 0(%rdi),%rax\n mov 40(%rdi),%rdi\n"
         ".endm\n"
         ".macro sb_leave\n"
+        " ldmxcsr 16(%rsp)\n"
         " mov 0(%rsp),%rdi\n"
         " add $24,%rsp\n"
         " pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbp\n pop %rbx\n"
@@ -602,6 +618,8 @@ __asm__(".text\n"
         ".globl pv_load_site, pv_load_at\n"
         "pv_load_site:\n sb_enter\n"
         "pv_load_at: mov (%rax),%rbx\n"
+        /* After the fault; RBX is nobody's witness from here on. */
+        " mov %rbx,pv_loaded(%rip)\n"
         " sb_leave\n"
         ".globl pv_break_site, pv_break_at\n"
         "pv_break_site:\n sb_enter\n"
@@ -611,11 +629,14 @@ __asm__(".text\n"
         "pv_undefined_site:\n sb_enter\n"
         "pv_undefined_at: ud2\n"
         " sb_leave\n"
-        /* JRCXZ leaves the flags alone, so the loop keeps the pattern's own
-         * flags live while it waits. */
+        /* The loop publishes its readiness from its own first instruction,
+         * so every delivery after that belongs to it. JRCXZ leaves the
+         * flags alone, so the pattern's own flags stay live while it
+         * waits. */
         ".globl pv_spin_site, pv_spin_loop, pv_spin_end\n"
         "pv_spin_site:\n sb_enter\n"
         "pv_spin_loop:\n"
+        " movl $1,pv_spin_live(%rip)\n"
         "1: mov $24,%eax\n"
         " syscall\n"
         " mov pv_spin_flag(%rip),%ecx\n"
@@ -840,7 +861,7 @@ static struct {
 } shape;
 
 static int request_pipe[2], acknowledge_pipe[2];
-static volatile uint32_t storm_ready, storm_acked;
+static volatile uint32_t storm_acked;
 static pid_t spin_target;
 
 static uint32_t frame_signature(int sig, const siginfo_t *info, const ucontext_t *uc,
@@ -900,15 +921,12 @@ static void frame_handler(int sig, siginfo_t *info, void *context)
     struct frame f;
     capture(uc, &f);
     if (shape.kind >= KIND_SIBLING) {
-        /* The sender was released before the loop loaded its pattern, so a
-         * delivery outside the loop says nothing about a frame. It is still
-         * acknowledged, because the sender has exactly one signal in flight
-         * and waits for every one of them. */
-        if (f.pc >= (uint64_t)(uintptr_t)pv_spin_loop &&
-            f.pc < (uint64_t)(uintptr_t)pv_spin_end) {
-            shape.deliveries++;
-            shape.signature &= frame_signature(sig, info, uc, &f, (uintptr_t)&here);
-        }
+        /* The loop published its readiness before the sender's first send,
+         * and the sender keeps one signal in flight until the loop is told
+         * to stop, so every delivery here belongs to the loop and a PC that
+         * is not the loop's is a translated address, not an early one. */
+        shape.deliveries++;
+        shape.signature &= frame_signature(sig, info, uc, &f, (uintptr_t)&here);
         if (shape.kind == KIND_PIPE) {
             const char byte = 1;
             if (write(acknowledge_pipe[1], &byte, 1) != 1)
@@ -946,10 +964,18 @@ static void frame_handler(int sig, siginfo_t *info, void *context)
  * acknowledged it. Nothing waits on time, nothing is resent -- a standard
  * signal would merge with a pending one -- and the loop under test yields,
  * so one CPU runs both threads. */
+static void await_loop(void)
+{
+    /* Positive readiness: the loop stores it from its own first
+     * instruction, and yielding hands the one CPU over until it does. */
+    while (!__atomic_load_n(&pv_spin_live, __ATOMIC_ACQUIRE))
+        sched_yield();
+}
+
 static void *tgkill_sender(void *argument)
 {
     const long wanted = (long)(intptr_t)argument;
-    futex_wait_while(&storm_ready, 0);
+    await_loop();
     for (long sent = 0; sent < wanted; sent++) {
         require(!syscall(SYS_tgkill, getpid(), spin_target, SIGUSR1));
         futex_wait_while(&storm_acked, (uint32_t)sent);
@@ -963,6 +989,7 @@ static void *tgkill_sender(void *argument)
 static void *pipe_sender(void *argument)
 {
     const long wanted = (long)(intptr_t)argument;
+    await_loop();
     for (long sent = 0; sent < wanted; sent++) {
         char byte;
         require(read(request_pipe[0], &byte, 1) == 1);
@@ -973,20 +1000,18 @@ static void *pipe_sender(void *argument)
     return NULL;
 }
 
-/* The rewrite case needs its one signal to land inside the loop, so here
- * the handler's own record is the acknowledgement and an ignored delivery
- * is sent again. */
+/* The rewrite case sends one signal into the ready loop and waits for the
+ * handler's own record, because the handler leaves through the landing pad
+ * rather than back into the loop. */
 static volatile uint32_t rewrite_captured;
 
 static void *rewrite_tgkill_sender(void *argument)
 {
     (void)argument;
-    futex_wait_while(&storm_ready, 0);
-    while (!__atomic_load_n(&rewrite_captured, __ATOMIC_ACQUIRE)) {
-        require(!syscall(SYS_tgkill, getpid(), spin_target, SIGUSR1));
+    await_loop();
+    require(!syscall(SYS_tgkill, getpid(), spin_target, SIGUSR1));
+    while (!__atomic_load_n(&rewrite_captured, __ATOMIC_ACQUIRE))
         sched_yield();
-    }
-    __atomic_store_n(&pv_spin_flag, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -1094,8 +1119,10 @@ static void frames(void)
                     break;
                 case KIND_LOAD:
                     target[0] = 0x100d100d100d100dull;
+                    pv_loaded = 0;
                     pv_load_site(&shape.pattern, NULL);
-                    shape.signature |= F_RESUMED;
+                    if (pv_loaded == target[0])
+                        shape.signature |= F_RESUMED;
                     break;
                 case KIND_BREAK:
                     pv_break_site(&shape.pattern, NULL);
@@ -1109,15 +1136,13 @@ static void frames(void)
                     pthread_t sender;
                     shape.pattern.x[0] = (uint64_t)(uintptr_t)&pv_spin_flag;
                     pv_spin_flag = 0;
-                    storm_ready = 0;
+                    pv_spin_live = 0;
                     storm_acked = 0;
                     require(!pthread_create(&sender, NULL, tgkill_sender,
                                             (void *)(intptr_t)STORM_SIGNALS));
-                    __atomic_store_n(&storm_ready, 1, __ATOMIC_RELEASE);
-                    futex_wake(&storm_ready);
                     pv_spin_site(&shape.pattern, (void *)&pv_spin_flag);
                     require(!pthread_join(sender, NULL));
-                    if (storm_acked == STORM_SIGNALS && shape.deliveries > 0)
+                    if (storm_acked == STORM_SIGNALS)
                         shape.signature |= F_RESUMED;
                     break;
                 }
@@ -1125,6 +1150,7 @@ static void frames(void)
                     pthread_t sender;
                     shape.pattern.x[0] = (uint64_t)(uintptr_t)&pv_spin_flag;
                     pv_spin_flag = 0;
+                    pv_spin_live = 0;
                     require(!pipe2(request_pipe, 0) && !pipe2(acknowledge_pipe, 0));
                     require(!pthread_create(&sender, NULL, pipe_sender,
                                             (void *)(intptr_t)PIPE_SIGNALS));
@@ -1134,16 +1160,18 @@ static void frames(void)
                     }
                     pv_spin_site(&shape.pattern, (void *)&pv_spin_flag);
                     require(!pthread_join(sender, NULL));
-                    if (shape.deliveries > 0)
-                        shape.signature |= F_RESUMED;
+                    shape.signature |= F_RESUMED;
                     for (int i = 0; i < 2; i++)
                         require(!close(request_pipe[i]) && !close(acknowledge_pipe[i]));
                     break;
                 }
                 }
                 require(!sigprocmask(SIG_SETMASK, &previous, NULL));
-                passes += shape.signature == F_ALL && shape.deliveries > 0;
-                if (shape.signature != F_ALL)
+                const int wanted = kind == KIND_SIBLING  ? STORM_SIGNALS
+                    : kind == KIND_PIPE                              ? PIPE_SIGNALS
+                                                                     : 1;
+                passes += shape.signature == F_ALL && shape.deliveries == wanted;
+                if (shape.signature != F_ALL || shape.deliveries != wanted)
                     fprintf(stderr, "signals frame %s%s signature %#x deliveries %d\n",
                             kind_name[kind], armed ? " on an alternate stack" : "",
                             shape.signature, shape.deliveries);
@@ -1265,12 +1293,10 @@ static void rewrites(void)
                 if (mode == 2) {
                     rewriting.from.x[0] = (uint64_t)(uintptr_t)&pv_spin_flag;
                     pv_spin_flag = 0;
-                    storm_ready = 0;
+                    pv_spin_live = 0;
                     rewrite_captured = 0;
                     require(!pthread_create(&rewrite_sender, NULL, rewrite_tgkill_sender,
                                             NULL));
-                    __atomic_store_n(&storm_ready, 1, __ATOMIC_RELEASE);
-                    futex_wake(&storm_ready);
                     pv_spin_site(&rewriting.from, (void *)&pv_spin_flag);
                 } else {
                     pv_break_site(&rewriting.from, NULL);
@@ -1340,7 +1366,10 @@ static void nest_raise(int level, int sig)
 {
     const struct pattern *canaries =
         &nest_canaries[level % (int)(sizeof(nest_canaries) / sizeof(nest_canaries[0]))];
-    nest_canary += pv_canary_kill(canaries, getpid(), nest_thread, sig);
+    /* One statement each: `+=` across the call may read the accumulator
+     * before a nested level writes it. */
+    const long bad = pv_canary_kill(canaries, getpid(), nest_thread, sig);
+    nest_canary += bad;
 }
 
 static void nest_frame(int sig, const siginfo_t *info, const ucontext_t *uc)
@@ -1565,13 +1594,7 @@ static void auto_disarm(void)
     const stack_t wanted = {.ss_sp = disarm_memory,
                             .ss_flags = (int)SS_AUTODISARM,
                             .ss_size = sizeof(disarm_memory)};
-    if (sigaltstack(&wanted, NULL)) {
-        const int skipped = errno == EINVAL;
-        check("the kernel has no SS_AUTODISARM (skipped)", skipped);
-        check("the kernel has no SS_AUTODISARM (skipped)", skipped);
-        check("the kernel has no SS_AUTODISARM (skipped)", skipped);
-        return;
-    }
+    require(!sigaltstack(&wanted, NULL));
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_sigaction = autodisarm_handler;
