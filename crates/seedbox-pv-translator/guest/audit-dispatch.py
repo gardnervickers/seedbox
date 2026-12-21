@@ -3,29 +3,45 @@
 
 Verifies directly against objdump disassembly of runtime.elf that the hand-written
 dispatcher obeys every invariant required by policy/recovery.rs::dispatch():
-  1. Zero NZCV flag modifications anywhere in 0..SB_COMPILE.
-  2. Zero writes to SP, X0..X8, X16, X19..X30, and zero BL/BLR calls.
+  1. Every mnemonic is on an explicit allowlist, which excludes every
+     flag-setting and flag-reading instruction, so NZCV never changes here.
+  2. Zero writes to SP, X0..X8, X16, X19..X30, and zero BL/BLR calls,
+     including pre-index and post-index writeback on loads and stores.
   3. Every store writes strictly into the control page ([x16, ...]).
   4. Every register write is covered by recovery::dispatch(ip + 4)'s restore mask
      (or is an idempotent restore from [x16, #reg*8] covered by ip's mask, or is
      one of the two exact debit commits to w18 at SB_PAID-4 / SB_VERIFIED_PAID-4).
   5. Exact gate locations: `svc #0` only at SB_SYSCALL; `brk` only at SB_PAY_GATE,
      SB_MISS_GATE, and SB_PUBLISH_GATE with their exact immediates.
+  6. Zero words only fill a run up to the next .org boundary, never code.
+
+restore_mask below mirrors policy/recovery.rs::dispatch. A host test compares
+the two over the whole audited range, so the mirror cannot drift silently.
 """
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-FLAG_SETTERS = {
-    "adds", "subs", "ands", "bics", "adcs", "sbcs", "ngcs",
-    "cmp", "cmn", "tst", "ccmp", "ccmn", "rmif", "setf8", "setf16",
-    "fcmp", "fcmpe", "fccmp", "fccmpe",
+# The whole dispatcher uses these and nothing else. Every flag setter
+# (adds, subs, cmp, ccmp, ...), every flag reader (b.cond, csel, adc, ...)
+# and every call is absent, which is what keeps NZCV untouched.
+ALLOWED_MNEMONICS = {
+    "add", "and", "b", "br", "brk", "cbnz", "cbz", "eor", "ldar", "ldp",
+    "ldr", "ldrb", "ldrh", "mov", "orr", "stp", "str", "sub", "svc",
+    "tbnz", "tbz",
 }
 NO_DEST_MNEMONICS = {
     "b", "br", "cbz", "cbnz", "tbz", "tbnz", "nop", "svc", "brk", "str", "stp",
 }
 LOAD_MNEMONICS = {"ldr", "ldrb", "ldrh", "ldp", "ldar", "ldarb", "ldarh"}
+# Every spelling of a store, so an unexpected one is still checked against
+# the control page instead of being treated as a plain register write.
+STORE_MNEMONICS = {
+    "str", "strb", "strh", "stp", "stur", "sturb", "sturh", "stlr", "stlrb",
+    "stlrh", "stnp", "stxr", "stlxr", "stxrb", "stlxrb", "stxrh", "stlxrh",
+    "staddl", "stadd", "stset", "stclr", "steor", "stsmax", "stumax",
+}
 
 
 def parse_defines(header: Path) -> dict[str, int]:
@@ -64,27 +80,27 @@ def restore_mask(ip: int, d: dict[str, int]) -> int:
     return base
 
 
+def writeback_reg(ops: str) -> int | None:
+    """Pre-index `[xN, #off]!` or post-index `[xN], #off` writes xN."""
+    m = re.search(r"\[([xw][0-9]+|sp)(?:,[^]]*)?\]\s*(!|,)", ops)
+    return parse_reg(m.group(1)) if m else None
+
+
 def written_regs(mnem: str, ops: str) -> tuple[list[int], bool]:
     """Return (written GPR indices, is_self_restore_from_control_page)."""
     parts = [p.strip() for p in ops.split(",")] if ops.strip() else []
     if mnem in ("bl", "blr"):
         return ([30], False)
-    if mnem in NO_DEST_MNEMONICS:
-        # Check for writeback on str/stp (not expected, but catch it).
-        if mnem in ("str", "stp") and "]!" in ops:
-            m = re.search(r"\[([xw][0-9]+|sp)", ops)
-            if m:
-                r = parse_reg(m.group(1))
-                return ([r] if r is not None else [], False)
-        return ([], False)
+    if mnem in NO_DEST_MNEMONICS or mnem in STORE_MNEMONICS:
+        # A store writes no register unless it indexes with writeback.
+        wb = writeback_reg(ops)
+        return ([wb] if wb is not None else [], False)
     if mnem == "ldp":
         regs = [r for r in (parse_reg(parts[0]), parse_reg(parts[1])) if r is not None]
-        # Post-index writeback: ldp x13, x14, [x17], #16
-        m_wb = re.search(r"\[([xw][0-9]+|sp)\]\s*,", ops)
-        if m_wb:
-            wb = parse_reg(m_wb.group(1))
-            if wb is not None and wb not in regs:
-                regs.append(wb)
+        # Pre-index or post-index writeback: ldp x13, x14, [x17], #16
+        wb = writeback_reg(ops)
+        if wb is not None and wb not in regs:
+            regs.append(wb)
         m_ctl = re.search(r"\[x16,\s*#(0x[0-9a-f]+|\d+)\]$", ops)
         if m_ctl and len(regs) == 2 and regs[1] == regs[0] + 1:
             off = int(m_ctl.group(1), 0)
@@ -96,11 +112,9 @@ def written_regs(mnem: str, ops: str) -> tuple[list[int], bool]:
         r0 = parse_reg(parts[0])
         if r0 is not None:
             regs.append(r0)
-        m_wb = re.search(r"\[([xw][0-9]+|sp)\]\s*,", ops)
-        if m_wb:
-            wb = parse_reg(m_wb.group(1))
-            if wb is not None and wb not in regs:
-                regs.append(wb)
+        wb = writeback_reg(ops)
+        if wb is not None and wb not in regs:
+            regs.append(wb)
         m_ctl = re.search(r"\[x16,\s*#(0x[0-9a-f]+|\d+)\]$", ops)
         if m_ctl and len(regs) == 1 and mnem == "ldr":
             off = int(m_ctl.group(1), 0)
@@ -142,24 +156,38 @@ def main() -> int:
     errors: list[str] = []
     seen_gates: dict[int, tuple[str, str]] = {}
     checked = 0
+    # The dispatcher is laid out with .org, so the assembler fills the space
+    # before each boundary with zero words. Nothing else may be zero.
+    boundaries = sorted(
+        defs[name] for name in
+        ("SB_RESUME", "SB_LOOKUP", "SB_PAY_GATE", "SB_FAST", "SB_RETRY",
+         "SB_SLOW", "SB_VERIFY", "SB_COMPILE")
+    )
+    listing = []
     for line in out.splitlines():
         m = re.match(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+(\S+)(?:\s+(.*))?$", line)
         if not m:
             continue
         ip = int(m.group(1), 16)
-        word = int(m.group(2), 16)
-        mnem = m.group(3).lower()
-        ops = (m.group(4) or "").split("//")[0].strip()
         if ip >= stop:
             continue
-        # Zero-word padding between .org sections is unreachable filler.
+        listing.append((ip, int(m.group(2), 16), m.group(3).lower(),
+                        (m.group(4) or "").split("//")[0].strip()))
+    words = {ip: word for ip, word, _, _ in listing}
+    for ip, word, mnem, ops in listing:
         if word == 0:
+            # A zero word is filler only when the run reaches a boundary.
+            following = [b for b in boundaries if b > ip]
+            gap = following[0] if following else stop
+            if all(words.get(at, 0) == 0 for at in range(ip, gap, 4)):
+                continue
+            errors.append(f"{ip:#x}: zero word inside code")
             continue
         checked += 1
 
-        # 1. Zero NZCV modifications (mnemonic + raw S-bit check on add/sub/logical).
-        if mnem in FLAG_SETTERS or (mnem in ("mrs", "msr") and "nzcv" in ops.lower()):
-            errors.append(f"{ip:#x}: NZCV-modifying instruction: {mnem} {ops}")
+        # 1. Only the allowlist, which has no flag setter and no flag reader.
+        if mnem not in ALLOWED_MNEMONICS:
+            errors.append(f"{ip:#x}: mnemonic outside the dispatcher set: {mnem} {ops}")
         if mnem.startswith("b."):
             errors.append(f"{ip:#x}: conditional branch reads NZCV: {mnem} {ops}")
 
@@ -179,7 +207,7 @@ def main() -> int:
                 errors.append(f"{ip:#x}: unexpected brk: {mnem} {ops}")
 
         # 3. Every store must target the control page [x16, ...].
-        if mnem in ("str", "strb", "strh", "stp"):
+        if mnem in STORE_MNEMONICS:
             if "[x16" not in ops.lower():
                 errors.append(f"{ip:#x}: store outside control page: {mnem} {ops}")
 

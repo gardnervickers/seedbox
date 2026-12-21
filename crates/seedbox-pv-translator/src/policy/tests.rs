@@ -739,4 +739,58 @@ fn c_headers_match_rust_abi_constants() {
     );
 }
 
+/// The build-time dispatcher audit mirrors recovery::dispatch to decide
+/// which register writes each offset may make. Compare the two directly so
+/// the mirror cannot drift from the policy it checks.
+#[test]
+fn the_dispatcher_audit_mirrors_recovery_dispatch() {
+    extern crate std;
+    use std::path::Path;
+    use std::process::Command;
+    use std::string::String;
+    use std::vec::Vec;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = root.join("guest/audit-dispatch.py");
+    let header = root.join("../seedbox-machine/guest/kernel/boundary/dynamic.h");
+    let program = std::format!(
+        "import importlib.util\n\
+         from pathlib import Path\n\
+         spec = importlib.util.spec_from_file_location('audit', {script:?})\n\
+         audit = importlib.util.module_from_spec(spec)\n\
+         spec.loader.exec_module(audit)\n\
+         defines = audit.parse_defines(Path({header:?}))\n\
+         masks = (audit.restore_mask(ip, defines)\n\
+                  for ip in range(0, defines['SB_COMPILE'], 4))\n\
+         print(' '.join(str(mask) for mask in masks))\n",
+    );
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a unit-test process writes no executable, so this fork cannot copy a descriptor to one"
+    )]
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(program)
+        .output()
+        .expect("python3 is required for the dispatcher audit check");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let masks: Vec<u32> = stdout
+        .split_whitespace()
+        .map(|field| field.parse().unwrap())
+        .collect();
+    assert_eq!(
+        masks.len(),
+        (COMPILER - crate::launch::RUNTIME) as usize / 4
+    );
+    for (step, &mask) in masks.iter().enumerate() {
+        let ip = 4 * step as u64;
+        assert_eq!(dispatch(ip, 0, 0, 1).restore, mask, "ip {ip:#x}");
+    }
+}
+
 mod pages;
