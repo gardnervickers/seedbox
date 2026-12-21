@@ -207,6 +207,55 @@ fn dynamic_transitions() {
     }
 }
 
+/// Shapes the register fixture checks: 65 per ARM64 reserved register plus
+/// its thread and signal cases, and the AMD64 analogue's own set. A shape set
+/// that silently stops running changes this line.
+#[cfg(target_arch = "aarch64")]
+const REGISTER_CHECKS: u32 = 197;
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code, reason = "the AMD64 lane is enabled separately")]
+const REGISTER_CHECKS: u32 = 10;
+
+/// A floor on the charges the fixture's metered work takes at period one,
+/// read off the fixture's own loop sizes rather than measured: the restore
+/// checkpoint has to land before nearly all of them. Each ARM64 reserved
+/// register has two 20000-iteration loops of its own. The AMD64 half has no
+/// loop that long: its two shape threads each run 64 rounds of an indirect
+/// jump and call through all fifteen general registers, four blocks apiece,
+/// and of a red-zone fill and compare over sixteen words, one and two blocks
+/// an iteration, which is 13824 logical blocks before the rounds' remaining
+/// transfers, the main thread's own shapes and libc.
+#[cfg(target_arch = "aarch64")]
+const REGISTER_CHARGES: u64 = 60_000;
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code, reason = "the AMD64 lane is enabled separately")]
+const REGISTER_CHARGES: u64 = 10_000;
+
+// The AMD64 half of this fixture compiles in the AMD64 boundary build but has
+// never run; that lane is enabled separately.
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "requires a translator kernel, register fixtures and native PV worker"]
+fn dynamic_reserved_registers() {
+    let expected = format!("DYNAMIC REGISTERS {REGISTER_CHECKS} checks\nDYNAMIC PASS");
+    let registers = |period| {
+        eprintln!("registers period={period}");
+        let vm = boot(dynamic("registers", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest: the
+    // differential oracle for every shape the fixture checks. The fixture's
+    // own counter oracle refuses a translated run that was never armed.
+    assert_eq!(registers(0), expected);
+    assert_eq!(registers(97), expected);
+    // Period one charges every logical block, so the metered work spans stop
+    // intervals. Compare a restored checkpoint and another fresh boot.
+    assert_eq!(
+        replay(dynamic("registers", 1, 0), REGISTER_CHARGES).output,
+        expected
+    );
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
