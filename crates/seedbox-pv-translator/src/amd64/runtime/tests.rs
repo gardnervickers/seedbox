@@ -667,6 +667,44 @@ fn sibling_reset_prevents_stale_pending_link() {
 }
 
 #[test]
+fn a_full_cache_survives_a_sibling_lookup_that_sleeps() {
+    // One slot, so the next compilation must recycle it: PC+0 and PC+2 both
+    // jmp to themselves (eb fe).
+    let mut proc = Process::new(&[0xeb, 0xfe, 0xeb, 0xfe], 1);
+    let mut t1 = zero_thread();
+    let mut t2 = zero_thread();
+    t1.init(5, 1);
+    t2.init(5, 2);
+    let mut f1 = Frame {
+        ip: PC,
+        ..Frame::default()
+    };
+    let mut f2 = Frame {
+        ip: PC + 2,
+        ..Frame::default()
+    };
+
+    // Thread 1 fills the only slot.
+    assert_eq!(proc.enter(&mut t1, &mut f1), 0);
+    assert_eq!(proc.shared.used, 1);
+    assert_eq!(proc.shared.capacity, 1);
+
+    // Thread 2 sleeps reading the source of a cold PC. The full cache must
+    // still hold thread 1's block when it retries.
+    proc.linux.switch_on_read = true;
+    let out = t2.dispatch(&mut proc.shared, &mut proc.linux, &proc.ctl, &mut f2);
+    assert_eq!(out.reason, Reason::Retry);
+    assert_eq!(proc.shared.resets, 0);
+    assert_eq!(proc.shared.used, 1);
+    assert_eq!(proc.linux.slots[0].pc, PC);
+
+    // The retry then recycles the slot, exactly once.
+    assert_eq!(proc.enter(&mut t2, &mut f2), 0);
+    assert_eq!(proc.shared.resets, 1);
+    assert_eq!(proc.linux.slots[0].pc, PC + 2);
+}
+
+#[test]
 fn sleeping_alloc_or_read_retries_without_wiping_sibling_cache() {
     let mut proc = Process::new(&[0xeb, 0xfe, 0xeb, 0xfe, 0xeb, 0xfe], 4);
     let mut t1 = zero_thread();

@@ -1798,15 +1798,21 @@ fn alternating_syscall_sites_keep_direct_continuations() {
         rt.shared.cache.continuation(&h, PC + 16),
         Some(off_b + CODE + 16)
     );
-    // Subsequent lookups hit the direct-mapped cache without clearing each other.
+    // Both entries answer from the direct-mapped cache alone: storage with
+    // no resident page can satisfy neither lookup through the index.
+    let cold = Host {
+        length: h.length,
+        ..Host::default()
+    };
     assert_eq!(
-        rt.shared.cache.continuation(&h, PC),
+        rt.shared.cache.continuation(&cold, PC),
         Some(off_a + CODE + 16)
     );
     assert_eq!(
-        rt.shared.cache.continuation(&h, PC + 16),
+        rt.shared.cache.continuation(&cold, PC + 16),
         Some(off_b + CODE + 16)
     );
+    assert_eq!(rt.shared.cache.continuation(&cold, PC + 32), None);
 }
 
 #[test]
