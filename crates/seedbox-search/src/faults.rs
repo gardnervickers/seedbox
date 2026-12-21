@@ -6,7 +6,7 @@ use seedbox_driver::{
         Action, Connection, FaultHandle, HealTarget, InputKey, MachineId, MachineState,
         NetworkFaults, NetworkPolicy, Target, WorldView,
     },
-    pv::DeviceFault,
+    pv::{CrashDiskMode, DeviceFault},
 };
 use seedbox_engine_protocol::control::{DiskEffect, DiskOp, DiskScope, PROCESS_EFFECT_TIMEOUT_NS};
 use seedbox_machine::{clock::ClockRate, execution::ExecutionConfig, machine::Timestamp};
@@ -19,6 +19,14 @@ pub enum FaultKind {
     Crash,
     /// Double crash: crashes target, reboots it, then crashes again mid-boot/recovery.
     CrashRecovery,
+    /// Crash keeping only an ascending prefix of unflushed sectors (ordered writeback cutoff).
+    CrashPrefix,
+    /// Crash keeping only the tail of unflushed sectors (reordered tail-before-head writeback).
+    CrashSuffix,
+    /// Crash dropping a middle contiguous window of unflushed sectors (out-of-order dropped write).
+    CrashDropWindow,
+    /// Crash tearing every dirty 4 KiB page at its 2 KiB midpoint.
+    CrashTear4k,
     Pause,
     Partition,
     /// Split cluster into two halves (minority vs majority on >=3 nodes).
@@ -55,6 +63,10 @@ impl FaultKind {
         vec![
             Self::Crash,
             Self::CrashRecovery,
+            Self::CrashPrefix,
+            Self::CrashSuffix,
+            Self::CrashDropWindow,
+            Self::CrashTear4k,
             Self::Pause,
             Self::Partition,
             Self::QuorumSplit,
@@ -78,6 +90,10 @@ impl FaultKind {
         vec![
             Self::Crash,
             Self::CrashRecovery,
+            Self::CrashPrefix,
+            Self::CrashSuffix,
+            Self::CrashDropWindow,
+            Self::CrashTear4k,
             Self::Pause,
             Self::Partition,
             Self::QuorumSplit,
@@ -102,6 +118,8 @@ impl FaultKind {
 
     /// Zero-EIO database fault menu (no disk corruption or IOERR): curated to
     /// ~13 orthogonal fault families so bandit arms stay dense and high-signal.
+    /// Structured crash-disk modes (`crash-prefix`, `crash-tear4k`, etc.) are
+    /// swept exhaustively via `seedbox-search crash-sweep` or `--faults all`.
     pub fn clean_db() -> Vec<Self> {
         vec![
             Self::Crash,
@@ -141,6 +159,12 @@ impl FaultKind {
             let kind = match token.as_str() {
                 "crash" => Self::Crash,
                 "crash-recovery" | "crash_recovery" | "double-crash" => Self::CrashRecovery,
+                "crash-prefix" | "crash_prefix" => Self::CrashPrefix,
+                "crash-suffix" | "crash_suffix" => Self::CrashSuffix,
+                "crash-drop-window" | "crash_drop_window" | "crash-reorder" => {
+                    Self::CrashDropWindow
+                }
+                "crash-tear4k" | "crash_tear4k" | "tear4k" => Self::CrashTear4k,
                 "pause" => Self::Pause,
                 "partition" => Self::Partition,
                 "quorum-split" | "quorum_split" | "split" => Self::QuorumSplit,
@@ -288,6 +312,50 @@ pub fn build_fault_with_connections(
                     Action::Reboot(target_ref),
                 )),
             })
+        }
+        FaultKind::CrashPrefix => {
+            let permille = [250u16, 500, 750][rng.range_usize(3)];
+            build_crash_disk_span(
+                target,
+                CrashDiskMode::PrefixPermille { permille },
+                at,
+                duration,
+                id,
+            )
+        }
+        FaultKind::CrashSuffix => {
+            let permille = [250u16, 500, 750][rng.range_usize(3)];
+            build_crash_disk_span(
+                target,
+                CrashDiskMode::SuffixPermille { permille },
+                at,
+                duration,
+                id,
+            )
+        }
+        FaultKind::CrashDropWindow => {
+            let start_permille = [0u16, 250, 500][rng.range_usize(3)];
+            let drop_permille = 250u16;
+            build_crash_disk_span(
+                target,
+                CrashDiskMode::DropWindowPermille {
+                    start_permille,
+                    drop_permille,
+                },
+                at,
+                duration,
+                id,
+            )
+        }
+        FaultKind::CrashTear4k => {
+            let keep_upper = rng.range_usize(2) == 1;
+            build_crash_disk_span(
+                target,
+                CrashDiskMode::Tear4k { keep_upper },
+                at,
+                duration,
+                id,
+            )
         }
         FaultKind::Pause => Some(FaultSpan::pair(
             format!("pause(m{})", target.index()),
@@ -931,6 +999,100 @@ pub fn build_fault_with_connections(
             })
         }
     }
+}
+
+/// Build a structured crash-disk [`FaultSpan`]: installs `DeviceFault::CrashDisk { mode }`
+/// at `at`, crashes `target` 1 ns later, reboots at `at + duration`, and heals the mode.
+pub fn build_crash_disk_span(
+    target: MachineId,
+    mode: CrashDiskMode,
+    at: Timestamp,
+    duration: Duration,
+    id: &str,
+) -> Option<FaultSpan> {
+    let target_ref = Target::Machine(target);
+    let handle = FaultHandle::named(format!("h-{id}")).ok()?;
+    let k_mode = InputKey::new(format!("{id}-start")).ok()?;
+    let k_crash = InputKey::new(format!("{id}-m1")).ok()?;
+    let k_reboot = InputKey::new(format!("{id}-m2")).ok()?;
+    let k_heal = InputKey::new(format!("{id}-end")).ok()?;
+    let t_crash = add_duration(at, Duration::from_nanos(1));
+    let t_reboot = add_duration(at, duration).max(add_duration(t_crash, Duration::from_millis(1)));
+    let t_heal = add_duration(t_reboot, Duration::from_nanos(1));
+    Some(FaultSpan {
+        label: format!("crash-disk(m{},{mode:?})", target.index()),
+        start: Input {
+            at,
+            key: k_mode,
+            what: What::Action {
+                action: Action::DeviceFault {
+                    target: target_ref.clone(),
+                    fault: DeviceFault::CrashDisk { mode },
+                },
+                handle: Some(handle.clone()),
+            },
+        },
+        middle: vec![
+            Input::action(t_crash, k_crash, Action::Crash(target_ref.clone())),
+            Input::action(t_reboot, k_reboot, Action::Reboot(target_ref)),
+        ],
+        end: Some(Input::action(
+            t_heal,
+            k_heal,
+            Action::Heal(HealTarget::Handle(handle)),
+        )),
+    })
+}
+
+/// Build a crash-during-recovery structured crash-disk [`FaultSpan`]: crashes with `mode`,
+/// reboots, then crashes a second time `boot_window` later (mid WAL/journal replay)
+/// before rebooting cleanly and healing the mode handle.
+pub fn build_crash_recovery_disk_span(
+    target: MachineId,
+    mode: CrashDiskMode,
+    at: Timestamp,
+    down_duration: Duration,
+    boot_window: Duration,
+    id: &str,
+) -> Option<FaultSpan> {
+    let target_ref = Target::Machine(target);
+    let handle = FaultHandle::named(format!("h-{id}")).ok()?;
+    let k_mode = InputKey::new(format!("{id}-start")).ok()?;
+    let k_c1 = InputKey::new(format!("{id}-m1")).ok()?;
+    let k_r1 = InputKey::new(format!("{id}-m2")).ok()?;
+    let k_c2 = InputKey::new(format!("{id}-m3")).ok()?;
+    let k_r2 = InputKey::new(format!("{id}-m4")).ok()?;
+    let k_heal = InputKey::new(format!("{id}-end")).ok()?;
+    let t_c1 = add_duration(at, Duration::from_nanos(1));
+    let t_r1 = add_duration(t_c1, down_duration.max(Duration::from_millis(10)));
+    let t_c2 = add_duration(t_r1, boot_window.max(Duration::from_millis(5)));
+    let t_r2 = add_duration(t_c2, down_duration.max(Duration::from_millis(10)));
+    let t_heal = add_duration(t_r2, Duration::from_nanos(1));
+    Some(FaultSpan {
+        label: format!("crash-disk-recovery(m{},{mode:?})", target.index()),
+        start: Input {
+            at,
+            key: k_mode,
+            what: What::Action {
+                action: Action::DeviceFault {
+                    target: target_ref.clone(),
+                    fault: DeviceFault::CrashDisk { mode },
+                },
+                handle: Some(handle.clone()),
+            },
+        },
+        middle: vec![
+            Input::action(t_c1, k_c1, Action::Crash(target_ref.clone())),
+            Input::action(t_r1, k_r1, Action::Reboot(target_ref.clone())),
+            Input::action(t_c2, k_c2, Action::Crash(target_ref.clone())),
+            Input::action(t_r2, k_r2, Action::Reboot(target_ref)),
+        ],
+        end: Some(Input::action(
+            t_heal,
+            k_heal,
+            Action::Heal(HealTarget::Handle(handle)),
+        )),
+    })
 }
 
 /// Return all non-oracle running machines in `view` eligible for fault injection.

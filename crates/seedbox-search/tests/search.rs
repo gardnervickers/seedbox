@@ -96,6 +96,9 @@ enum BugMode {
     /// `m1` panics in its log after any crash+reboot while the oracle still
     /// exits 0, so only the service-health runtime oracle sees the failure.
     SilentServiceCrash,
+    /// `m1` violates a property once it comes back from any crash, and the
+    /// oracle runs long enough for a crash-disk span's reboot to land.
+    CrashDiskRecovery,
     /// `m1` exits 143: on request if it was asked to shut down, otherwise on
     /// its own at t=300.
     ExitOnShutdown,
@@ -334,6 +337,12 @@ impl Machine for BuggyNode {
             ) if upto.as_nanos() >= 1000 => {
                 emit(1000u64.max(now), Response::ApplicationOutcome { code: 0 });
             }
+            (Role::Oracle, BugMode::CrashDiskRecovery) if upto.as_nanos() >= 5_000_000 => {
+                emit(
+                    5_000_000u64.max(now),
+                    Response::ApplicationOutcome { code: 0 },
+                );
+            }
             (Role::Service(1), BugMode::ExitOnShutdown) => {
                 // Exit 143 when asked to shut down, or unprompted at t=300.
                 if !self.emitted_rare && (self.shutdown_seen || upto.as_nanos() >= 300) {
@@ -423,6 +432,26 @@ impl Machine for BuggyNode {
                         seq: 1,
                         payload:
                             br#"{"assert":{"id":"late_panic_bug","kind":"never","condition":true}}"#
+                                .to_vec(),
+                    },
+                },
+            );
+        }
+
+        if self.role == Role::Service(1)
+            && mode == BugMode::CrashDiskRecovery
+            && self.boot >= 1
+            && !self.emitted_rare
+        {
+            self.emitted_rare = true;
+            emit(
+                now,
+                Response::Property {
+                    frame: seedbox_engine_protocol::property::Frame {
+                        session: 1,
+                        seq: 1,
+                        payload:
+                            br#"{"assert":{"id":"crash_disk_bug","kind":"never","condition":true}}"#
                                 .to_vec(),
                     },
                 },
@@ -1057,6 +1086,62 @@ fn bisect_isolates_exact_point_of_no_return_window() {
     m1.insert("replica_lag".to_owned(), 25);
     let s3 = nov.observe_with_metrics(&empty, &m1);
     assert_eq!(s3.brand_new, 1);
+}
+
+#[test]
+fn crash_disk_modes_parse_and_roundtrip_reproducer() {
+    use seedbox_driver::pv::{CrashDiskMode, DeviceFault};
+    use seedbox_search::faults::{build_crash_disk_span, FaultKind};
+    use seedbox_search::repro::SavedInput;
+
+    let kinds =
+        FaultKind::parse_list("crash-prefix,crash-suffix,crash-drop-window,crash-tear4k").unwrap();
+    assert_eq!(
+        kinds,
+        vec![
+            FaultKind::CrashPrefix,
+            FaultKind::CrashSuffix,
+            FaultKind::CrashDropWindow,
+            FaultKind::CrashTear4k,
+        ]
+    );
+
+    let mut driver = make_driver(BugMode::CrashDuringElection, None);
+    let view = driver.with_barrier(|b| b.view()).unwrap();
+    let svc_id = view.machines[1].id;
+    let span = build_crash_disk_span(
+        svc_id,
+        CrashDiskMode::Tear4k { keep_upper: false },
+        Timestamp::from_nanos(1_000_000),
+        Duration::from_millis(50),
+        "cd1",
+    )
+    .unwrap();
+    let inputs = span.into_inputs();
+    assert_eq!(inputs.len(), 4);
+    let services = vec!["n1".to_owned(), "n2".to_owned()];
+    let saved: Vec<SavedInput> = inputs
+        .iter()
+        .map(|i| SavedInput::from_input(i, &services).unwrap())
+        .collect();
+    let json = serde_json::to_string(&saved).unwrap();
+    let decoded: Vec<SavedInput> = serde_json::from_str(&json).unwrap();
+    let restored: Vec<Input> = decoded
+        .iter()
+        .map(|s| s.into_input(&services).unwrap())
+        .collect();
+    assert_eq!(restored.len(), 4);
+    match &restored[0].what {
+        seedbox_branch::What::Action {
+            action:
+                Action::DeviceFault {
+                    fault: DeviceFault::CrashDisk { mode },
+                    ..
+                },
+            ..
+        } => assert_eq!(*mode, CrashDiskMode::Tear4k { keep_upper: false }),
+        other => panic!("unexpected restored input: {other:?}"),
+    }
 }
 
 #[test]
@@ -1867,6 +1952,109 @@ fn bisect_reports_an_undecided_window_instead_of_a_fabricated_one() {
         "the recovery checks here neither fail nor finish"
     );
     assert!(report.steps.iter().all(|s| !s.recoverable));
+}
+
+/// The crash-disk sweep must fork every configured mode at every sampled
+/// timestamp, rotate the target across timestamps, and report a failing world
+/// with the mode that produced it.
+#[test]
+fn crash_sweep_forks_every_mode_at_every_sampled_point() {
+    use seedbox_driver::pv::CrashDiskMode;
+    use seedbox_search::crash_sweep::{crash_sweep, CrashSweepConfig};
+
+    let modes = vec![
+        CrashDiskMode::AllLost,
+        CrashDiskMode::Tear4k { keep_upper: false },
+    ];
+    // A crash-disk span reboots at least a millisecond after it crashes, so this
+    // scenario spans milliseconds and uses a 10us slice to stay cheap.
+    let run = Run::new(
+        make_driver_with_slice(BugMode::CrashDiskRecovery, None, Duration::from_micros(10)),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = CrashSweepConfig {
+        ready_timeout: Duration::from_micros(50),
+        horizon: Duration::from_micros(400),
+        probe_window: Duration::from_millis(2),
+        checkpoint_interval: Duration::from_micros(40),
+        crash_points: 5,
+        crash_duration: Duration::from_micros(20),
+        double_crash: false,
+        modes: modes.clone(),
+        ..CrashSweepConfig::default()
+    };
+
+    let report = crash_sweep(run, &mut restore_driver, &cfg).unwrap();
+    assert!(report.checkpoints_taken >= 2);
+    assert_eq!(
+        report.probes_run,
+        cfg.crash_points * modes.len(),
+        "every mode must be forked at every sampled timestamp"
+    );
+    // Every mode at every sampled timestamp, with the target rotating between
+    // timestamps: the sequence itself, not a total that repeating one mode
+    // could satisfy.
+    let points = seedbox_search::crash_sweep::sample_crash_points(
+        report.probes[0].at,
+        report.probes[report.probes.len() - 1].at,
+        1,
+    );
+    assert_eq!(
+        points.len(),
+        1,
+        "the sampler is the one under test elsewhere"
+    );
+    let sequence: Vec<(u64, usize, CrashDiskMode)> = report
+        .probes
+        .iter()
+        .map(|p| (p.at.as_nanos(), p.target.index(), p.mode))
+        .collect();
+    let timestamps: Vec<u64> = {
+        let mut seen: Vec<u64> = sequence.iter().map(|(at, _, _)| *at).collect();
+        seen.dedup();
+        seen
+    };
+    assert_eq!(timestamps.len(), cfg.crash_points);
+    let mut expected = Vec::new();
+    for (idx, at) in timestamps.iter().enumerate() {
+        for mode in &modes {
+            // Two services, rotating by timestamp index.
+            expected.push((*at, 1 + idx % 2, *mode));
+        }
+    }
+    assert_eq!(
+        sequence, expected,
+        "every mode at every point, target rotating"
+    );
+    // Only `m1` carries the recovery bug, so only the points that target it
+    // fail, each in both modes.
+    assert_eq!(
+        report.hits_by_mode,
+        [("all-lost".to_owned(), 3), ("tear4k-lower".to_owned(), 3)]
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    );
+    assert!(report
+        .probes
+        .iter()
+        .all(|p| p.failed == (p.target.index() == 1)));
+    assert!(
+        !report.unique_hits.is_empty(),
+        "crashing m1 inside the election window must be found (probes={}, decided={})",
+        report.probes_run,
+        report.decided
+    );
+    for hit in &report.unique_hits {
+        assert_eq!(
+            hit.failure.kind,
+            FailureKind::PropertyViolated {
+                property: "crash_disk_bug".into()
+            }
+        );
+        assert!(modes.contains(&hit.mode));
+        assert!(!hit.double_crash);
+    }
 }
 
 /// The service-health oracle must not call a requested shutdown a failure. A

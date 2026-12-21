@@ -2,6 +2,7 @@ use clap::{Args, Parser, Subcommand};
 use seedbox_search::{
     bisect::Window,
     chain::ChainConfig,
+    crash_sweep::{mode_label, CrashSweepConfig},
     explore::ExploreConfig,
     faults::FaultKind,
     general_oracles::{
@@ -12,10 +13,10 @@ use seedbox_search::{
     oracles::{elle, linearizability},
     repro::SweepParam,
     runner::{
-        bench_rewind, bisect_project_reproducer, check_project_oracles, replay_project_reproducer,
-        run_project_chain, run_project_explore, run_project_plain, run_project_scout,
-        shrink_project_reproducer, sweep_project_reproducer, verify_fix_reproducer,
-        ColdReplayResult, FixVerdict, ProjectInputs, SweepPoint,
+        bench_rewind, bisect_project_reproducer, check_project_oracles, crash_sweep_project,
+        replay_project_reproducer, run_project_chain, run_project_explore, run_project_plain,
+        run_project_scout, shrink_project_reproducer, sweep_project_reproducer,
+        verify_fix_reproducer, ColdReplayResult, FixVerdict, ProjectInputs, SweepPoint,
     },
     scout::{ScoutConfig, ScoutReport},
     shrink::ShrinkReport,
@@ -639,6 +640,41 @@ enum Command {
         /// that the saved finding was still reproducible before the candidate.
         #[arg(long)]
         skip_baseline: bool,
+    },
+    /// Systematic CoW crash-disk fork sweep across structured power-loss modes (Prefix/Suffix/DropWindow/Tear4k/Double-Crash).
+    CrashSweep {
+        #[command(flatten)]
+        common: CommonArgs,
+        #[arg(long, default_value_t = 15)]
+        ready_timeout_s: u64,
+        #[arg(long, default_value_t = 12)]
+        horizon_s: u64,
+        #[arg(long, default_value_t = 20_000)]
+        probe_window_ms: u64,
+        #[arg(long, default_value_t = 500)]
+        checkpoint_interval_ms: u64,
+        /// Number of crash timestamps to sample across the active write window.
+        #[arg(long, default_value_t = 4)]
+        crash_points: usize,
+        /// Crash downtime in ms before reboot.
+        #[arg(long, default_value_t = 40)]
+        crash_duration_ms: u64,
+        /// Disable crash-during-recovery double-crash variants.
+        #[arg(long)]
+        no_double_crash: bool,
+        #[arg(long)]
+        finish_break: Option<String>,
+        /// Simulated settle time given to the --finish-break judge.
+        #[arg(long, default_value_t = 200)]
+        judge_settle_ms: u64,
+        /// Simulated time the --finish-break judge waits for a verdict.
+        #[arg(long, default_value_t = 5_000)]
+        judge_patience_ms: u64,
+        /// Optional directory to write replayable crash-sweep-*.json reproducers.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[command(flatten)]
+        oracles: OracleArgs,
     },
     /// Run a clean workload pass + quiet-window probe to evaluate general-purpose runtime oracles and inspect per-service busy time and packet counts.
     CheckOracles {
@@ -1443,6 +1479,76 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             }
                 Ok(())
             }),
+        Command::CrashSweep {
+            common,
+            ready_timeout_s,
+            horizon_s,
+            probe_window_ms,
+            checkpoint_interval_ms,
+            crash_points,
+            crash_duration_ms,
+            no_double_crash,
+            finish_break,
+            judge_settle_ms,
+            judge_patience_ms,
+            out_dir,
+            oracles,
+        } => oracles.config_without_baseline("crash-sweep").and_then(|general_oracles| {
+            let cfg = CrashSweepConfig {
+                ready_timeout: Duration::from_secs(ready_timeout_s),
+                horizon: Duration::from_secs(horizon_s),
+                probe_window: Duration::from_millis(probe_window_ms),
+                checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
+                crash_points,
+                crash_duration: Duration::from_millis(crash_duration_ms),
+                double_crash: !no_double_crash,
+                finish_break,
+                judge_settle: Duration::from_millis(judge_settle_ms),
+                judge_patience: Duration::from_millis(judge_patience_ms),
+                general_oracles,
+                ..CrashSweepConfig::default()
+            };
+            crash_sweep_project(&common.inputs()?, &cfg, out_dir.as_deref())
+                .and_then(|(r, saved, prep)| {
+                    out!(
+                        "crash-sweep prepare={:.1}ms scout={:.1}ms total_wall={:.1}ms checkpoints={} probes={} decided={} unique_hits={}",
+                        prep.as_secs_f64() * 1e3,
+                        r.scout_wall.as_secs_f64() * 1e3,
+                        r.total_wall.as_secs_f64() * 1e3,
+                        r.checkpoints_taken,
+                        r.probes_run,
+                        r.decided,
+                        r.unique_hits.len(),
+                    );
+                    if !r.hits_by_mode.is_empty() {
+                        out!("  hits_by_mode:");
+                        for (mode, count) in &r.hits_by_mode {
+                            out!("    {mode:<24} : {count}");
+                        }
+                    }
+                    for (i, hit) in r.unique_hits.iter().enumerate() {
+                        let m = if hit.double_crash {
+                            format!("{}+double", mode_label(hit.mode))
+                        } else {
+                            mode_label(hit.mode)
+                        };
+                        out!(
+                            "  hit {:02}: target=m{} at={:.3}s mode={} class={:?} sig={} wall={:.1}ms",
+                            i + 1,
+                            hit.target.index(),
+                            hit.at.as_nanos() as f64 / 1e9,
+                            m,
+                            hit.triage.class,
+                            hit.triage.signature,
+                            hit.wall.as_secs_f64() * 1e3,
+                        );
+                        if let Some(p) = saved.get(i) {
+                            out!("    saved: {}", p.display());
+                        }
+                    }
+                    Ok(())
+                })
+        }),
         Command::CheckOracles {
             common,
             oracles,
