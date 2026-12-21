@@ -13,6 +13,13 @@ pub(super) fn decode(i: &mut Instruction) -> bool {
             i.reads = (1 << 16) | (1 << 17);
             i.writes = 1 << 17;
         }
+        0xd503_251f => {
+            // CHKFEAT names no operand: X16 carries the query and the answer.
+            // The remaining hint space really has none, so this is the one
+            // encoding there that depends on the application's X16.
+            i.reads = 1 << 16;
+            i.writes = 1 << 16;
+        }
         0xd503_231f | 0xd503_235f | 0xd503_239f | 0xd503_23df | 0xd503_20ff => {
             i.reads = 1 << 30;
             i.writes = 1 << 30;

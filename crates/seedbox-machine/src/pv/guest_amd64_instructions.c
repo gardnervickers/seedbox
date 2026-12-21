@@ -245,16 +245,25 @@ static void refused(uint32_t period)
      * answering their encodings with #UD. */
     unsigned ecx = leaf(0x80000001, 0, 0), ebx = leaf(7, 0, 1);
     printf("DYNAMIC ABSENT %x %x\n", ecx & ABSENT_ECX, ebx & ABSENT_EBX);
-    for (unsigned i = 0; i < sizeof(absent) / sizeof(absent[0]); ++i) {
+    /* Only a translated run owns these encodings. Without translation they
+     * are whatever this processor does with them, which no guest CPUID
+     * changes: a processor with neither XOP nor RTM refuses all five, while
+     * one that still enumerates RTM in its own CPUID executes XABORT and
+     * XTEST, takes XBEGIN's fallback path, and raises #GP (SIGSEGV) on an
+     * XEND with no transaction to end. Probing them untranslated would
+     * assert that processor's choices, and would start a real hardware
+     * transaction whose abort rolls back the probe's own bookkeeping. */
+    for (unsigned i = 0; period && i < sizeof(absent) / sizeof(absent[0]); ++i) {
         probe_signal = 0;
         probe_code = 0;
         absent[i].run();
         probe_ip = NULL;
-        /* Under translation the feature is absent and the encoding must
-         * raise #UD. Without translation the host processor may still
-         * implement it, so require only that it faults no other way. */
-        CHECK(probe_signal == SIGILL || (!period && !probe_signal));
-        CHECK(probe_signal != SIGILL || probe_code == ILL_ILLOPN);
+        /* The feature is absent under translation, so the encoding takes
+         * #UD at the original instruction. Name it: nothing else does. */
+        if (probe_signal != SIGILL || probe_code != ILL_ILLOPN)
+            fprintf(stderr, "refused %s raised signal %d code %d\n", absent[i].name,
+                    (int)probe_signal, (int)probe_code);
+        CHECK(probe_signal == SIGILL && probe_code == ILL_ILLOPN);
     }
     /* These fault natively too: no gate for vector 0x80, an invalid
      * SYSENTER_CS and a ring-0 pair. Report the signal and code rather than
