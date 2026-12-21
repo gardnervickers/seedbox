@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[dev-dependencies]
+decoderant-a64.workspace = true
+
 [[example]]
 name = "boundary"
 test = true

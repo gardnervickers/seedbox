@@ -490,6 +490,7 @@ fn anchor_spills_follow_the_input_and_output_of_the_original_word() {
         (0xf900_0211, true, false), // STR X17,[X16]
         (0xeb30_63ff, true, false), // CMP SP,X16
         (0xd503_211f, true, false), // PACIA1716
+        (0xd503_251f, true, true),  // CHKFEAT X16
         (0xf940_0210, true, true),  // LDR X16,[X16]
         (0xf280_0010, true, true),  // MOVK X16,#0
         (0xf800_8612, true, true),  // STR X18,[X16],#8

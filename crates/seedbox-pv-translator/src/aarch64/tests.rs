@@ -31,6 +31,18 @@ fn branches_addresses_and_traps_have_explicit_actions() {
     assert_eq!(at(0x9400_0003).writes, 1 << 30);
     assert_eq!(at(0x58ff_ff67).memory, Memory::Load(8));
     assert_eq!(at(0x9800_0046).memory, Memory::Load(4));
+    // A literal form has no base register: bits 9:5 carry its immediate, so
+    // the rejected memory shape's base must not survive into the dependency.
+    for (word, writes) in [
+        (0x187f_ffffu32, 0), // LDR WZR, .-4; bits 9:5 are 31, not SP
+        (0x1808_1041, 1 << 1),
+        (0x1c08_1041, 0), // LDR S1, .+0x10208
+        (0x9808_1041, 1 << 1),
+        (0xd808_1041, 0), // literal PRFM
+    ] {
+        let i = at(word);
+        assert_eq!((i.reads, i.writes), (0, writes), "{word:#x}");
+    }
     assert_eq!(at(0xd61f_0000).op, Op::Indirect(Indirect::Jump, 0));
     let call = at(0xd63f_03c0); // BLR X30 reads the old link before overwriting it
     assert_eq!(call.op, Op::Indirect(Indirect::Call, 30));
@@ -293,9 +305,20 @@ fn scalar_vector_and_memory_register_banks() {
         (0x1e27_0210, anchor, 0, None),          // fmov s16,w16
         (0x9e66_0030, 0, anchor, None),          // fmov x16,d1
         (0x9e78_0210, 0, anchor, None),          // fcvtzs x16,d16
-        (0x4e18_1e10, anchor, 0, None),          // ins v16.d[1],x16
-        (0x4e18_3e10, 0, anchor, None),          // umov x16,v16.d[1]
-        (0x4e04_0e0b, anchor, 0, None),          // dup v11.4s,w16
+        (0x9eae_0010, 0, anchor, None),          // fmov x16,v0.d[1]
+        (0x9eaf_0200, anchor, 0, None),          // fmov v0.d[1],x16
+        (0x1e7e_0010, 0, anchor, None),          // fjcvtzs w16,d0
+        (0x1e42_8200, anchor, 0, None),          // scvtf d0,w16,#32
+        // FEAT_FPRCVT filled the rounding-mode rows the conversions to and
+        // from a general register left free. Both operands are SIMD&FP
+        // registers, so no register field names one the translator can borrow.
+        (0x1e72_0000, 0, 0, None),      // fcvtps s0,d0
+        (0x1e72_0210, 0, 0, None),      // fcvtps s16,d16
+        (0x1e7d_0000, 0, 0, None),      // ucvtf d0,s0
+        (0x9e34_0215, 0, 0, None),      // fcvtms d21,s16
+        (0x4e18_1e10, anchor, 0, None), // ins v16.d[1],x16
+        (0x4e18_3e10, 0, anchor, None), // umov x16,v16.d[1]
+        (0x4e04_0e0b, anchor, 0, None), // dup v11.4s,w16
         (0xf940_9200, anchor, 1, Load(8)),
         (0xa914_0a01, anchor | 6, 0, Store(8)),
         (0xa954_1203, anchor, 24, Load(8)),
@@ -318,6 +341,7 @@ fn scalar_vector_and_memory_register_banks() {
     }
     let q = at(0x9c00_0010);
     assert_eq!((q.memory, q.writes), (Load(16), 0));
+    assert!(at(0x1e7e_0010).writes_nzcv); // FJCVTZS reports an inexact result
     assert!(at(0x1e62_cc20).reads_nzcv);
     assert!(at(0x1e63_2210).writes_nzcv);
     assert!(at(0x7a51_8200).reads_nzcv);
@@ -349,6 +373,17 @@ fn traps_publication_and_virtual_registers() {
     }
     assert_eq!(at(0xd50b_7530).reads, 1 << 16);
     assert_eq!(at(0xd503_215f).reads, 3 << 16);
+    // CHKFEAT names no operand: X16 carries the query and the answer, and it
+    // is the one hint-space encoding depending on the application's X16.
+    let chkfeat = at(0xd503_251f);
+    assert_eq!(
+        (chkfeat.op, chkfeat.reads, chkfeat.writes),
+        (Op::Copy, 1 << 16, 1 << 16)
+    );
+    for word in [0xd503_241f, 0xd503_24ff, 0xd503_253f] {
+        let i = at(word); // BTI, PACM and the hint above CHKFEAT
+        assert_eq!((i.op, i.reads | i.writes), (Op::Copy, 0), "{word:#x}");
+    }
 }
 
 #[test]
