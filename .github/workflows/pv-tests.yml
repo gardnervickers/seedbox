@@ -52,7 +52,10 @@ jobs:
     # Run conservatively if change detection fails rather than skipping tests.
     if: always() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true')
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    # This job also runs the AMD64 translator guest fixtures, which share its
+    # rooted guest assets and release artifacts. The longest run observed
+    # without them was about 75 minutes.
+    timeout-minutes: 115
     env:
       # Use the Docker engine checked below, even when Podman's socket exists.
       DOCKER_HOST: unix:///var/run/docker.sock
@@ -137,7 +140,7 @@ jobs:
       - name: Build and root guest assets from the checkout
         run: |
           seedbox_flake="$(bash tools/dev-flake.sh)?submodules=1"
-          nix build "$seedbox_flake#machinePvAssets" "$seedbox_flake#machineTcgAssets" "$seedbox_flake#machineGuestFormatter" "$seedbox_flake#machineGuestFormatterX86" "$seedbox_flake#machineTcgTestFixtures" "$seedbox_flake#machinePvTestFixtures" --out-link "$RUNNER_TEMP/pv-assets"
+          nix build "$seedbox_flake#machinePvAssets" "$seedbox_flake#machineTcgAssets" "$seedbox_flake#machineGuestFormatter" "$seedbox_flake#machineGuestFormatterX86" "$seedbox_flake#machineTcgTestFixtures" "$seedbox_flake#machinePvTestFixtures" "$seedbox_flake#machinePvBoundary" --out-link "$RUNNER_TEMP/pv-assets"
       # Save expensive dependencies before tests, so a test failure does not
       # force the next run to rebuild the kernel or download the toolchain.
       - uses: nix-community/cache-nix-action/save@v7
@@ -175,6 +178,12 @@ jobs:
             --ignored --test-threads 1 pv_device_faults pv_block_request_breakpoint
           nix develop --command cargo test --locked -p seedbox-machine-pv --lib -- \
             --ignored faults_and_holds_outlive
+      # The only host with x86-64 KVM: the AMD64 translator's guest fixtures run
+      # nowhere else. The runner prepares its inputs from the assets rooted
+      # above and reuses this job's release artifacts for the native worker.
+      - name: Native AMD64 translator guest fixtures
+        if: env.SUITE == 'pv'
+        run: nix develop --command bash harness/check-amd64-boundary.sh
       - name: Native TCG machine and public-service acceptance
         if: env.SUITE == 'tcg'
         run: nix develop --command bash harness/check-machine-tcg.sh --skip-portable
