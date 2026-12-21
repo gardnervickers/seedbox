@@ -239,6 +239,28 @@ static void block_signal(int signal, int blocked)
     require(!syscall(SYS_rt_sigprocmask, blocked ? SIG_BLOCK : SIG_UNBLOCK, &one, NULL, 8));
 }
 
+/* Every signal this fixture uses, for masking a thread that must not take
+ * one. The C library's own reserved signals are deliberately left alone and
+ * the mask goes in through the raw system call: musl drives its SIGEV_THREAD
+ * timers with a reserved realtime signal of its own, and blocking that in one
+ * of its notification threads stops the timer it belongs to from being
+ * deleted. */
+static uint64_t fixture_signals(void)
+{
+    uint64_t mask = mask_of(SIGALRM) | mask_of(SIGVTALRM) | mask_of(SIGPROF);
+    for (int signal = SIGRTMIN; signal <= SIGRTMIN + 15; signal++)
+        mask |= mask_of(signal);
+    return mask;
+}
+
+/* The C libraries disagree about how timer_delete reports a refusal: glibc
+ * returns -1 with errno set, musl hands back the kernel's negative errno. Both
+ * are the kernel refusing the call. */
+static int refused(long result, int expected)
+{
+    return result == -expected || (result == -1 && errno == expected);
+}
+
 static int pending_signal(int signal)
 {
     uint64_t pending = 0;
@@ -556,13 +578,14 @@ static void population(void)
     install(SIGPROF, pop_handler, SA_RESTART);
     pthread_t helper;
     uint32_t issued = 0;
-    /* The helper inherits an all-blocked mask, so every process-directed
-     * itimer signal this group raises belongs to the main thread. */
-    sigset_t all, previous;
-    sigfillset(&all);
-    require(!pthread_sigmask(SIG_BLOCK, &all, &previous));
+    /* The helper inherits this fixture's signals blocked, so every
+     * process-directed itimer signal the group raises belongs to the main
+     * thread. */
+    const uint64_t ours = fixture_signals();
+    uint64_t previous = 0;
+    require(!syscall(SYS_rt_sigprocmask, SIG_BLOCK, &ours, &previous, 8));
     require(!pthread_create(&helper, NULL, pop_helper, NULL));
-    require(!pthread_sigmask(SIG_SETMASK, &previous, NULL));
+    require(!syscall(SYS_rt_sigprocmask, SIG_SETMASK, &previous, NULL, 8));
     long operations = 0, intervals = 0, remainders = 0, alarms = 0;
     const size_t total = sizeof(pop_program) / sizeof(pop_program[0]);
     size_t index = 0;
@@ -713,13 +736,13 @@ static void posix_state(void)
     memset(&event, 0, sizeof(event));
     event.sigev_notify = SIGEV_SIGNAL;
     event.sigev_signo = STATE_SIGNAL;
-    timer_t refused;
+    timer_t unmade;
     /* A negative clock id encodes a process or thread CPU clock, so the
      * unknown id has to be a large positive one. */
-    rejected += timer_create((clockid_t)1000, &event, &refused) == -1 && errno == EINVAL;
+    rejected += timer_create((clockid_t)1000, &event, &unmade) == -1 && errno == EINVAL;
     errno = 0;
     event.sigev_signo = 4096;
-    rejected += timer_create(CLOCK_MONOTONIC, &event, &refused) == -1 && errno == EINVAL;
+    rejected += timer_create(CLOCK_MONOTONIC, &event, &unmade) == -1 && errno == EINVAL;
     check("a POSIX timer refuses out-of-range arguments", rejected == 5);
 
     /* An absolute deadline already in the past expires at once; its delivery
@@ -741,11 +764,11 @@ static void posix_state(void)
 
     require(!timer_delete(timer));
     errno = 0;
-    long gone = timer_delete(timer) == -1 && errno == EINVAL;
+    long gone = refused(timer_delete(timer), EINVAL);
     errno = 0;
-    gone += timer_getoverrun(timer) == -1 && errno == EINVAL;
+    gone += refused(timer_getoverrun(timer), EINVAL);
     errno = 0;
-    gone += timer_gettime(timer, &old) == -1 && errno == EINVAL;
+    gone += refused(timer_gettime(timer, &old), EINVAL);
     check("a deleted timer is refused by every interface", gone == 3);
     restore_default(STATE_SIGNAL);
     seen_expiries++;
@@ -813,11 +836,10 @@ static void target_handler(int signal, siginfo_t *info, void *context)
 
 static void target_notify(union sigval value)
 {
-    /* Mask everything before recording: a notification thread that is on its
-     * way out must not take a signal belonging to a later group. */
-    sigset_t all;
-    sigfillset(&all);
-    pthread_sigmask(SIG_SETMASK, &all, NULL);
+    /* Mask this fixture's signals before recording: a notification thread on
+     * its way out must not take one belonging to a later group. */
+    const uint64_t ours = fixture_signals();
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, &ours, NULL, 8);
     target_record(value.sival_int, 1);
 }
 
@@ -919,9 +941,9 @@ static void posix_targets(void)
             event.sigev_notify = SIGEV_THREAD_ID;
             event.sigev_signo = TARGET_DIRECTED;
             event.sigev_notify_thread_id = old;
-            timer_t refused;
+            timer_t unmade;
             errno = 0;
-            dead_einval += timer_create(CLOCK_MONOTONIC, &event, &refused) == -1 &&
+            dead_einval += timer_create(CLOCK_MONOTONIC, &event, &unmade) == -1 &&
                 errno == EINVAL;
         }
     }

@@ -308,7 +308,7 @@ const TIMER_CHECKS: u32 = 47;
 /// table rather than measured: the restore checkpoint has to land before
 /// nearly all of it. The 42 operations of the generated itimer program wait
 /// 2,927,542 us between them before the fixture's divisor of eight, so
-/// 365,942 us of deadline follow the readiness marker in that group alone,
+/// 365,925 us of deadline follow the readiness marker in that group alone,
 /// and the other nine groups add their own timerfd windows, overrun windows
 /// and priced CPU-time loops. Both architectures run the same table, so
 /// unlike the register fixture -- whose loops differ per architecture -- this
