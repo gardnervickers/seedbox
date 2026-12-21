@@ -392,6 +392,15 @@ SIGILL there would hide an incomplete decoder. The remaining fatal reasons
 name themselves too: an invalid compiler window, an arena out of branch
 range, a logical address overflow, an invalid block and a compiler trap.
 
+Which answer each word gets, where each control transfer goes and which
+registers each decoded word reports are checked on the host against 52,250
+A64 disassembly vectors vendored from the retired DynamoRIO corpus; see
+`crates/seedbox-pv-translator/tests/decoder_vectors.rs`, with the data and
+its provenance beside it. Two populations from that corpus are not
+recovered: its generated regress, template, mutant and random words, and
+its saved decoder fuzzer inputs. Both need a fuzz target over
+`src/aarch64.rs` and `src/amd64/decode.rs` that this crate does not have.
+
 The guest kernel can advance a live reservation across a private trap or a
 resolved fault on a translator page only if the epoch is unchanged and no
 task switch intervened. Rust checks the fault address because translated
