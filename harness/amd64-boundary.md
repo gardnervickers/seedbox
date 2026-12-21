@@ -97,8 +97,23 @@ starting PC and the fault address on the failing page separately. An
 inaccessible page and a present, nonexecutable page both raise SEGV_ACCERR
 with distinct x86 page-fault error codes.
 
-The target is ordinary 64-bit Linux user code. The decoder rejects
-unsupported transitions such as far control transfers, compatibility-mode
-syscalls, XOP and transactional branches with an application PC and an
-instruction diagnostic. Hardware single-stepping through generated code
-is outside the supported workload model.
+The target is ordinary 64-bit Linux user code. An instruction belonging to a
+feature the guest is not offered is replaced by the faulting form, so the
+application takes `#UD` at the original instruction exactly as it would on a
+processor without the feature: the XOP escape, which carries XOP, LWP and
+TBM, and the four transactional instructions `XBEGIN`, `XABORT`, `XEND` and
+`XTEST`. Guest CPUID clears XOP, LWP, FMA4 and TBM in leaf 0x8000_0001 and
+RTM and HLE in leaf 7, which is what stops a program selecting those paths;
+hiding a feature never disables its instructions, and FMA4 is VEX-encoded,
+so FMA4 encodings are still copied and the processor decides. Only the XOP
+escape byte and its map selector are decoded, because the faulting form ends
+the slot.
+A transition that faults on the kernel the guest actually has is copied
+instead, so Linux reports that fault at the original PC: `int $0x80` has no
+gate without `CONFIG_IA32_EMULATION`, `SYSENTER` finds an invalid
+`SYSENTER_CS`, and `SYSEXIT` and `SYSRET` are ring-0 instructions. Far
+control transfers, unknown VEX and EVEX maps, a cache page that cannot be
+allocated and an internal invariant stay fatal: a far destination selector
+needs a second code segment this guest cannot have, and an unknown map can
+change both the length and the control-flow rules. Hardware single-stepping
+through generated code is outside the supported workload model.
