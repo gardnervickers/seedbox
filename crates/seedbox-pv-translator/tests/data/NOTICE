@@ -1,0 +1,71 @@
+A64 decoder test vectors, third-party material
+==============================================
+
+The dis-a64*.txt files in this directory are test data for an AArch64
+decoder, copied byte for byte out of the maintained DynamoRIO fork that
+Seedbox vendored at vendor/dynamorio. They are data, not code: each line
+holds an instruction word and the disassembly DynamoRIO's own decoder is
+expected to produce for it. No DynamoRIO source was ported with them.
+
+Upstream path  vendor/dynamorio/seedbox-tests/dynamorio/translator/vectors/
+Fork commit    94f88f4bdae50becce9b7903ad277351d3eeea58
+DynamoRIO path suite/tests/api/<same file name>
+DynamoRIO commit 356c1821045a4b5678d0813e132074324623df6e
+
+    ff43ebb008a0414079d5d85b82cb675b50051772cffcd8c821a38ca583b9921f  dis-a64.txt
+    5029bf108aecb3d484d7f8ecd9eb143863147ec562c6b5c7aed70defae1f4431  dis-a64-v82.txt
+    9c9d475ea5fbdcfc33066fe79c957c5ef4974a7177fdf9b8d3a40cf4c9e0b6d5  dis-a64-v83.txt
+    ad212d05f3d78486bb78f2a9e4d8fda712c92a9c05e0ea40f10a1e6af7dcab29  dis-a64-v84.txt
+    fe8006b517ce3609a015fb6af9a67136b333f629d5f7b0d7a2547131d55a9dbc  dis-a64-v85.txt
+    25e618e22ac817f7fcf47e7b3eb9a1485937b20e8ac4f8adb7b0642b747584e3  dis-a64-v87.txt
+
+dis-a64-v84.txt and dis-a64-v85.txt no longer match the ported_sha256 the
+fork's translator/origins.json records for them; the fork changed both
+after that record was written (its commit 6b69a260e, "aarch64: fix FlagM
+decode and signal instrumentation bounds"). The hashes above are of the
+bytes in this directory.
+
+Not copied: dis-a64-sve.txt and dis-a64-sve2.txt, 37,055 further words of
+SVE and SVE2. Every one of them is an encoding the pinned PV guest kernel
+does not offer, so all 37,055 exercise the same two disabled-extension
+masks; crates/seedbox-pv-translator/src/aarch64.rs tests those directly.
+
+Each file carries ARM Limited's copyright notice, condition list and
+disclaimer in its own header; those headers are part of the copied bytes
+and must stay there. The files reach Seedbox through DynamoRIO, whose
+primary licence is reproduced below in full, as its first condition
+requires.
+
+---------------------------------------------------------------------------
+
+Copyright (c) 2010-2024 Google, Inc. licensed under the terms of the BSD.
+All other rights reserved.
+
+Copyright (c) 2000-2009 VMware, Inc. licensed under the terms of the BSD.
+All other rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice,
+  this list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of VMware, Inc. nor the names of its contributors may be
+  used to endorse or promote products derived from this software without
+  specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL VMWARE, INC. OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+DAMAGE.
