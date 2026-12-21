@@ -88,12 +88,17 @@
  * after the read completes.
  *
  * Adaptations from the original populations: the signal counts of the
- * interrupted-read and shared-number phases are reduced by two orders of
- * magnitude, and the stop and continue cycles from two hundred to
+ * interrupted-read and shared-number phases are reduced by more than an
+ * order of magnitude, and the stop and continue cycles from two hundred to
  * thirty-two, because each run here is a guest boot rather than a host
- * process. The original's four timed waiters under stop and continue are
- * not repeated: interrupted waits, their restarts and stop and continue
- * while blocked belong to the restart fixture.
+ * process. The between-blocks phase is cut hardest, from four hundred
+ * thousand signals to two hundred, and can afford to be: the original
+ * needed that many because a signal rarely found its thread between two
+ * blocks, while here the stretch of blocks before each read means every
+ * one of the two hundred does. The original's four timed waiters under
+ * stop and continue are not repeated: interrupted waits, their restarts
+ * and stop and continue while blocked belong to the restart fixture, which
+ * also owns a wait held open while a peer compiles fresh blocks.
  *
  * Left out: the realtime queue under a lowered limit with a slow handler,
  * whose accepted count is a property of the host rather than of the
