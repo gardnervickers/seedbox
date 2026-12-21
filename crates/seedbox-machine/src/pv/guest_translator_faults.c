@@ -11,17 +11,20 @@
  * handler repairs a register and resumes, and a seccomp-trapped system call,
  * whose SIGSYS must name the application's own call site in si_call_addr.
  *
- * Scenarios ported from the DynamoRIO fork's
- * seedbox-tests/dynamorio/unix/fault_context.c and sigsys.c application legs
- * (`fault_context_release_preserves_original_application_pc`,
+ * Scenarios ported from the application legs of the DynamoRIO fork's
+ * seedbox-tests/dynamorio/unix/fault_context/fault.c and
+ * unix/sigsys_call_addr.c -- the cases
+ * `fault_context_release_preserves_original_application_pc`,
  * `public_observer_retains_raw_fault_without_changing_delivery` and
- * `sigsys_call_addr`), written fresh against the Linux ABI. The x86 half is
- * the application side of a real DR mangling bug: a copied indirect control
- * transfer that read its target through a null pointer reported the code
- * cache's address. The protection matrix for a fetch fault at a direct entry,
- * and the instruction that straddles a page, stay with
- * `guest_amd64_memory.c`; the original PC on an FP trap and a misaligned
- * indirect target stay with `guest_translator_transitions.c`.
+ * `sigsys_call_addr`, all Seedbox-authored -- written fresh against the
+ * Linux ABI. The x86 half is the application side of a real DR mangling bug
+ * in `core/arch/x86/mangle.c`: a copied indirect control transfer that read
+ * its target through a null pointer reported the code cache's address.
+ *
+ * The protection matrix for a fetch fault at a direct entry, and the
+ * instruction that straddles a page, stay with `guest_amd64_memory.c`; the
+ * original PC on an FP trap and a misaligned indirect target stay with
+ * `guest_translator_transitions.c`.
  *
  * Every case is checked in one process: the handler either repairs the
  * faulting register and returns, or skips out of the shape, and the fixture
