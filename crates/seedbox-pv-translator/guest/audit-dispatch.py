@@ -15,8 +15,8 @@ dispatcher obeys every invariant required by policy/recovery.rs::dispatch():
      SB_MISS_GATE, and SB_PUBLISH_GATE with their exact immediates.
   6. Zero words only fill a run up to the next .org boundary, never code.
 
-restore_mask below mirrors policy/recovery.rs::dispatch. A host test compares
-the two over the whole audited range, so the mirror cannot drift silently.
+restore_mask below is a hand-kept mirror of policy/recovery.rs::dispatch.
+Nothing compares the two, so change them together.
 """
 import re
 import subprocess
