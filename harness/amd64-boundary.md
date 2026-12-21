@@ -43,15 +43,28 @@ the `machinePvTranslator` assets together. The single `amd64-kernel` file
 in `progress.tar` selects a launch record carrying the period and no
 compiler image. Init arms the application child before exec. The kernel
 starts translation at the first successful ELF entry, including the
-dynamic loader. The supervisor runs normally. Children inherit the policy
-and acquire their own cache on first return to userspace.
+dynamic loader. The supervisor runs normally. Children inherit the policy, and a child
+with its own address space acquires its own cache on first return to
+userspace, while a `clone(CLONE_VM)` thread shares the one its address
+space already has.
 
 The [compiler](../crates/seedbox-pv-translator/src/amd64/emit.rs) emits
 native code into executable, read-only slots. Each slot retains its source
-bytes and a recovery row for each distinct architectural state. One
-separate writable page holds temporary registers, a branch target and the
-credit counter. Calls push application addresses. Rewriting a RIP-relative
+bytes and a recovery row for each distinct architectural state. Every
+thread of the address space shares those slots, the index over them and the
+one separate writable page, which holds temporary registers, a branch target
+and the credit counter. Each thread keeps its own credit, entropy, recovery
+state and statistics; kernel entry saves the shared credit counter into the
+thread's own state and dispatch restores it, so the count stays per thread. Calls push application addresses. Rewriting a RIP-relative
 access or testing credits uses neither application TLS nor the red zone.
+
+Pinning a cold slot page is the only storage call that can sleep, and
+Linux then runs a sibling thread. Dispatch therefore pins the candidate slot
+before it mutates the index, re-checks the task switch count and the text
+generation, and borrows the shared cache one span at a time with every
+sleeping call between spans. A stale pending edge cannot patch a recycled
+slot, because each thread records the reset count it saw, and an exit is
+linked only while it is still a trap.
 
 On kernel entry, recovery reconstructs the application PC and registers
 before Linux handles a syscall, signal, restart or fault. A private INT3

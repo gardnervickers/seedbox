@@ -66,8 +66,14 @@ __asm__(".pushsection .text.hardening,\"ax\"\n"
         ".global x16_run_fault, x16_fault_first, x16_fault_mid\n"
         ".global x18_run_add, adrp_ldrb_cbz_x16, fused_llsc_inc\n"
         ".balign 4\n"
+        /* The branch ends the logical block, so the faulting load is the
+         * first step of the coalesced X16 run: X16 holds the application's
+         * own value, not a committed one, when it faults there. */
         "x16_run_fault:\n"
         "mov x16, #0x1234\n"
+        "b x16_run_body\n"
+        ".balign 4\n"
+        "x16_run_body:\n"
         "x16_fault_first: ldr x16, [x0]\n"
         "x16_fault_mid: ldr x1, [x1]\n"
         "add x0, x16, x1\n"

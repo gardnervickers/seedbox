@@ -18,15 +18,12 @@ if [[ $1 == objects ]]; then
   cp "$4"/* inputs/
   python3 inputs/apply.py source
   kernel_make allnoconfig
-  if [[ -n ${5:-} ]]; then
-    source/scripts/kconfig/merge_config.sh -m -O "$build" "$build/.config" inputs/config.fragment "$5"
-    kernel_make olddefconfig
-    python3 inputs/check-config.py source "$5" "$build/.config"
-  else
-    source/scripts/kconfig/merge_config.sh -m -O "$build" "$build/.config" inputs/config.fragment
-    kernel_make olddefconfig
-    python3 inputs/check-config.py source inputs/config.fragment "$build/.config"
-  fi
+  fragments=(inputs/config.fragment ${5:+"$5"})
+  source/scripts/kconfig/merge_config.sh -m -O "$build" "$build/.config" "${fragments[@]}"
+  kernel_make olddefconfig
+  # Check the base fragment as well as any opt-in one, in merge order, so a
+  # sanitizer or Kconfig change cannot silently drop a required PV setting.
+  python3 inputs/check-config.py source "$build/.config" "${fragments[@]}"
   # Kbuild's aggregate target builds the tree without the final link.
   kernel_make -j"${NIX_BUILD_CORES:-4}" vmlinux_o
   tar --sort=name --mtime=@1 --owner=0 --group=0 -cf - source | zstd -q -1 -T2 > "$out"

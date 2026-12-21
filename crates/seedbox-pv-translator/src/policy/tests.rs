@@ -584,42 +584,65 @@ fn c_headers_match_rust_abi_constants() {
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::string::String;
+    use std::vec::Vec;
 
-    let parse = |rel: &str| -> BTreeMap<String, u64> {
+    // Every SB_* define is accounted for: a plain integer joins the map and
+    // is compared below, an expression is reported separately, and anything
+    // else fails rather than silently leaving a hole in the comparison.
+    let parse = |rel: &str| -> (BTreeMap<String, u64>, Vec<String>) {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
-        let mut map = BTreeMap::new();
+        let (mut map, mut derived) = (BTreeMap::new(), Vec::new());
         for line in text.lines() {
             let trimmed = line.trim();
-            let Some(rest) = trimmed.strip_prefix("#define ") else {
+            let Some(rest) = trimmed
+                .strip_prefix("#define")
+                .filter(|rest| rest.starts_with([' ', '\t']))
+            else {
                 continue;
             };
             let mut parts = rest.split_whitespace();
-            let (Some(name), Some(val)) = (parts.next(), parts.next()) else {
+            let (Some(name), value) = (parts.next(), parts.next()) else {
                 continue;
             };
-            if let Ok(n) = val
+            // Function-like macros are not ABI constants.
+            if !name.starts_with("SB_") || name.contains('(') {
+                continue;
+            }
+            let Some(value) = value else {
+                assert!(name.ends_with("_H"), "{path:?}: {name} has no value");
+                continue;
+            };
+            match value
                 .strip_prefix("0x")
-                .map_or_else(|| val.parse::<u64>(), |hex| u64::from_str_radix(hex, 16))
+                .map_or_else(|| value.parse::<u64>(), |hex| u64::from_str_radix(hex, 16))
             {
-                map.insert(name.to_owned(), n);
+                Ok(parsed) => {
+                    map.insert(name.to_owned(), parsed);
+                }
+                Err(_) => {
+                    assert!(
+                        value.starts_with('('),
+                        "{path:?}: {name} = {value} is neither an integer nor an expression"
+                    );
+                    derived.push(name.to_owned());
+                }
             }
         }
-        map
+        (map, derived)
     };
 
-    let dyn_h = parse("../seedbox-machine/guest/kernel/boundary/dynamic.h");
+    let (dyn_h, dyn_derived) = parse("../seedbox-machine/guest/kernel/boundary/dynamic.h");
+    // The two prctl numbers and the dispatcher's own lookup entry have no
+    // Rust definition; everything else compares against the value Rust uses.
     let dyn_expected = [
         ("SB_ARM_DYNAMIC", 0x5342_0100),
         ("SB_STATS", 0x5342_0101),
         ("SB_INDEX", u64::from(cache::INDEX)),
         ("SB_TARGETS", u64::from(cache::TARGETS)),
-        ("SB_BUCKETS", 65536),
-        (
-            "SB_FAST_SLOTS",
-            u64::from((cache::ARENA - cache::TARGETS) / 16),
-        ),
-        ("SB_CHAIN", 12),
+        ("SB_BUCKETS", u64::from(cache::BUCKETS)),
+        ("SB_FAST_SLOTS", u64::from(cache::FAST_SLOTS)),
+        ("SB_CHAIN", cache::CHAIN as u64),
         ("SB_CODE", u64::from(CODE)),
         ("SB_WORDS", WORDS as u64),
         ("SB_PAID", PAID),
@@ -645,7 +668,7 @@ fn c_headers_match_rust_abi_constants() {
             "SB_RESUMES",
             core::mem::offset_of!(arena::Control, resumes) as u64,
         ),
-        ("SB_NEXT", 16),
+        ("SB_NEXT", u64::from(cache::NEXT)),
         (
             "SB_SOURCE",
             20 + core::mem::offset_of!(Layout, source) as u64,
@@ -664,9 +687,9 @@ fn c_headers_match_rust_abi_constants() {
             "SB_STATS_BYTES",
             core::mem::size_of::<cache::Stats>() as u64,
         ),
-        ("SB_PAY", 0x520),
-        ("SB_MISS", 0x521),
-        ("SB_PUBLISH", 0x522),
+        ("SB_PAY", u64::from(PAY_IMM)),
+        ("SB_MISS", u64::from(MISS_IMM)),
+        ("SB_PUBLISH", u64::from(PUBLISH_IMM)),
     ];
     for (name, expected) in dyn_expected {
         assert_eq!(dyn_h.get(name).copied(), Some(expected), "dynamic.h {name}");
@@ -674,13 +697,45 @@ fn c_headers_match_rust_abi_constants() {
     assert_eq!(
         dyn_h.len(),
         dyn_expected.len(),
-        "uncovered numeric #define in dynamic.h"
+        "uncovered SB_* #define in dynamic.h"
     );
+    assert!(dyn_derived.is_empty(), "{dyn_derived:?}");
 
-    let amd64_h = parse("../seedbox-machine/guest/kernel/boundary/amd64.h");
+    use crate::amd64::{emit, runtime};
+    let (amd64_h, amd64_derived) = parse("../seedbox-machine/guest/kernel/boundary/amd64.h");
+    let amd64_expected = [
+        ("SB_ARM_AMD64", 0x5342_0200),
+        ("SB_AMD64_STATS", 0x5342_0201),
+        (
+            "SB_AMD64_STATS_BYTES",
+            core::mem::size_of::<runtime::Stats>() as u64,
+        ),
+    ];
+    for (name, expected) in amd64_expected {
+        assert_eq!(amd64_h.get(name).copied(), Some(expected), "amd64.h {name}");
+    }
     assert_eq!(
-        amd64_h.get("SB_AMD64_STATS_BYTES").copied(),
-        Some(core::mem::size_of::<crate::amd64::runtime::Stats>() as u64)
+        amd64_h.len(),
+        amd64_expected.len(),
+        "uncovered SB_* #define in amd64.h"
+    );
+    assert!(amd64_derived.is_empty(), "{amd64_derived:?}");
+
+    // amd64.c carries the slot geometry instead of a header.
+    let (amd64_c, amd64_c_derived) = parse("../seedbox-machine/guest/kernel/boundary/amd64.c");
+    for (name, expected) in [
+        ("SB_SLOTS", u64::from(runtime::SLOTS)),
+        ("SB_SLOT_SIZE", emit::SIZE as u64),
+    ] {
+        assert_eq!(amd64_c.get(name).copied(), Some(expected), "amd64.c {name}");
+    }
+    assert_eq!(amd64_c.len(), 2, "uncovered SB_* #define in amd64.c");
+    // The page count and total length follow from the two sizes above.
+    assert_eq!(amd64_c_derived, ["SB_PAGES", "SB_LENGTH"]);
+    assert_eq!(
+        u64::from(runtime::SLOTS) * emit::SIZE as u64 % 4096,
+        0,
+        "the AMD64 arena must be a whole number of pages"
     );
 }
 
