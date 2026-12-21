@@ -556,6 +556,7 @@ const SCENARIOS = [
 function judge(scenario, out) {
   const emitted = new Map();
   for (const line of out.split('\n')) {
+    if (line === '') continue;
     const at = line.indexOf(' ');
     if (at > 0) emitted.set(line.slice(0, at), line.slice(at + 1));
     console.log(`js.${scenario.name} ${line}`);
@@ -579,8 +580,10 @@ function drive() {
     const child = spawnSync(process.execPath,
       ['--allow-natives-syntax', ...scenario.flags, __filename, 'scenario', scenario.name],
       { encoding: 'utf8', maxBuffer: 1 << 24 });
-    const bad = judge(scenario, (child.stdout || '').replace(/\n+$/, ''));
-    if (child.status !== 0) bad.push(`child: status ${child.status}, ${child.stderr || ''}`.trim());
+    const bad = judge(scenario, child.stdout || '');
+    if (child.status !== 0) {
+      bad.push(`child: status ${child.status} signal ${child.signal}, ${(child.stderr || '').trim()}`);
+    }
     total += scenario.checks.length;
     if (bad.length === 0) {
       passed++;

@@ -1008,8 +1008,10 @@ var scenarios = []struct {
 func judge(name string, checks []check, out string) []string {
 	emitted := map[string]string{}
 	for _, line := range strings.Split(out, "\n") {
-		key, value, ok := strings.Cut(strings.TrimSuffix(line, "\r"), " ")
-		if ok {
+		if line == "" {
+			continue
+		}
+		if key, value, ok := strings.Cut(line, " "); ok {
 			emitted[key] = value
 		}
 		fmt.Printf("go.%s %s\n", name, line)
@@ -1038,10 +1040,14 @@ func drive() int {
 	var failed []string
 	for _, s := range scenarios {
 		out, err := exec.Command(self(), "scenario", s.name).Output()
-		text := strings.TrimRight(string(out), "\n")
-		bad := judge(s.name, s.checks, text)
+		bad := judge(s.name, s.checks, string(out))
 		if err != nil {
-			bad = append(bad, fmt.Sprintf("child: %v", err))
+			stderr := ""
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				stderr = strings.TrimSpace(string(ee.Stderr))
+			}
+			bad = append(bad, fmt.Sprintf("child: %v %s", err, stderr))
 		}
 		total += len(s.checks)
 		if len(bad) == 0 {
