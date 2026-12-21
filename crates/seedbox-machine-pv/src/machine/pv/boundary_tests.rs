@@ -376,9 +376,9 @@ fn amd64_architectural_state_at_transfers_and_partial_string_faults() {
 #[ignore = "requires the AMD64 translator kernel, fixtures and KVM worker"]
 fn amd64_rseq_and_interrupted_syscall_frames() {
     for period in [0, 1, 97] {
-        eprintln!("signals period={period}");
-        let vm = boot(dynamic("signals", period, 0));
+        eprintln!("rseq period={period}");
+        let vm = boot(dynamic("rseq", period, 0));
         let (result, _) = run(vm, 0, SeededRng::new(17), false);
-        assert_eq!(result.output, "DYNAMIC SIGNALS\nDYNAMIC PASS");
+        assert_eq!(result.output, "DYNAMIC RSEQ\nDYNAMIC PASS");
     }
 }
