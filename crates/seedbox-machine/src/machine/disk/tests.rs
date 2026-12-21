@@ -293,7 +293,7 @@ impl Model for Mutant {
         let store = &mut self.store;
         match (op, self.kind) {
             (Op::Write(sector, 0), Broken::ZeroAsHole) => {
-                store.unflushed.remove(&sector);
+                store.unflushed.remove(sector);
             }
             (Op::Write(sector, _), _) => {
                 self.latest = Some(sector);
@@ -303,7 +303,7 @@ impl Model for Mutant {
             (Op::Flush, Broken::FlushLatestOnly) => {
                 let latest = self
                     .latest
-                    .and_then(|s| store.unflushed.remove(&s).map(|d| (s, d)));
+                    .and_then(|s| store.unflushed.remove(s).map(|d| (s, d)));
                 if let Some((sector, data)) = latest {
                     store.durable.insert(sector, data);
                 }
@@ -336,7 +336,7 @@ impl Model for Mutant {
             Broken::DiscardKeepsLatest => {
                 let keep = self
                     .latest
-                    .and_then(|s| self.store.unflushed.remove(&s).map(|d| (s, d)));
+                    .and_then(|s| self.store.unflushed.remove(s).map(|d| (s, d)));
                 self.store.discard_unflushed();
                 if let Some((sector, data)) = keep {
                     self.store.durable.insert(sector, data);
@@ -472,4 +472,68 @@ fn crash_selection_distinguishes_equal_overwrites_and_zero_survival_matches_defa
     let (next, lost) = source.crashed_keeping(|_, _| true);
     assert_eq!(lost, 0);
     assert_eq!(all(&next), all(&source));
+}
+
+#[test]
+fn cow_overlay_shares_untouched_subtrees_and_handles_sparse_high_sectors() {
+    let mut store = Store::zeroed(u64::MAX).unwrap();
+    // Write across three distinct 2 MiB mid chunks (0, 1, and top of u64 range).
+    store.write(0, &fill(1, 3)).unwrap();
+    store.write(4096 + 70, &fill(2, 2)).unwrap();
+    store.write(u64::MAX - 2, &fill(3, 2)).unwrap();
+    store.flush();
+    assert_eq!(store.overlay_sectors(), 7);
+
+    let snapshot = store.clone();
+    // Untouched mid nodes are shared by pointer across snapshot clones.
+    assert!(Arc::ptr_eq(
+        store.durable.mids.get(&0).unwrap(),
+        snapshot.durable.mids.get(&0).unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        store.durable.mids.get(&1).unwrap(),
+        snapshot.durable.mids.get(&1).unwrap()
+    ));
+
+    // Overwriting one sector in mid 1 splits only mid 1, leaving mid 0 and top shared.
+    store.write(4096 + 70, &fill(9, 1)).unwrap();
+    store.flush();
+    assert!(Arc::ptr_eq(
+        store.durable.mids.get(&0).unwrap(),
+        snapshot.durable.mids.get(&0).unwrap()
+    ));
+    assert!(!Arc::ptr_eq(
+        store.durable.mids.get(&1).unwrap(),
+        snapshot.durable.mids.get(&1).unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        store
+            .durable
+            .mids
+            .get(&((u64::MAX - 2) >> MID_SHIFT))
+            .unwrap(),
+        snapshot
+            .durable
+            .mids
+            .get(&((u64::MAX - 2) >> MID_SHIFT))
+            .unwrap()
+    ));
+    assert_eq!(at(&store, 4096 + 70), 9);
+    assert_eq!(at(&snapshot, 4096 + 70), 2);
+    assert_eq!(at(&store, u64::MAX - 1), 3);
+
+    // Range scan across chunk boundaries and round-trip codec match exactly.
+    let ranged: Vec<u64> = store
+        .durable
+        .range(4096 + 70, 4096 + 72)
+        .map(|(s, _)| s)
+        .collect();
+    assert_eq!(ranged, [4096 + 70, 4096 + 71]);
+    let encoded = store.encode_overlays();
+    let mut restored = Store::zeroed(u64::MAX).unwrap();
+    restored.replace_overlays(&encoded).unwrap();
+    assert_eq!(restored.overlay_sectors(), store.overlay_sectors());
+    assert_eq!(at(&restored, 0), 1);
+    assert_eq!(at(&restored, 4096 + 70), 9);
+    assert_eq!(at(&restored, u64::MAX - 1), 3);
 }

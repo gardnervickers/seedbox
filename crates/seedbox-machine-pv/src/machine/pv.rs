@@ -275,7 +275,10 @@ pub enum Restored {
     Deferred,
 }
 /// Whether this backend records guest writes, which retained snapshots need.
-const RETAINS: bool = cfg!(all(target_arch = "aarch64", target_os = "macos"));
+const RETAINS: bool = cfg!(any(
+    all(target_arch = "aarch64", target_os = "macos"),
+    all(target_arch = "x86_64", target_os = "linux")
+));
 /// The machine's disk: its immutable base and, between boots, its store.
 // Exactly one owner at a time (the worker during a boot, this machine between
 // boots) keeps boot-end loss a single client decision.
@@ -1012,12 +1015,14 @@ impl PVMachine {
         };
         let mut lost = 0;
         let mut surviving = None;
+        let crash_mode = self.aux.faults.crash_disk_mode();
         if undecoded {
             let disk = self.disk.as_mut().expect("export has disk");
             let unflushed = fs::File::open(&export)
                 .and_then(|mut file| disk.empty.unflushed_layer(&mut file))
                 .map_err(|e| format!("PV disk export: {e}"))?;
-            let (_, n, survivors) = evidence::lose(&unflushed, self.aux.policy.as_ref(), boot)?;
+            let (_, n, survivors) =
+                evidence::lose(&unflushed, self.aux.policy.as_ref(), crash_mode, boot)?;
             lost = n;
             let decode = survivors.len() > HANDOFF_SURVIVORS;
             discard(disk.forget_handoff());
@@ -1032,7 +1037,8 @@ impl PVMachine {
                 disk.store = disk.forget_handoff();
             }
         } else if let Some(store) = store {
-            let (next, n, survivors) = evidence::lose(&store, self.aux.policy.as_ref(), boot)?;
+            let (next, n, survivors) =
+                evidence::lose(&store, self.aux.policy.as_ref(), crash_mode, boot)?;
             lost = n;
             let handoff = (exported && survivors.len() <= HANDOFF_SURVIVORS).then_some(Handoff {
                 export,
@@ -1202,13 +1208,14 @@ impl PVMachine {
         match *request {
             R::InstallFault { id, seed, fault } => {
                 self.aux.faults.install(id, seed, fault)?;
-                if live {
+                if live && !faults::Faults::is_host_only(fault) {
                     let installed = self.aux.faults.installed(id).expect("just installed");
                     self.fault_call(FaultChange::Install(installed))?;
                 }
             }
             R::HealFault { id } => {
-                let live = if live {
+                let host_only = self.aux.faults.is_installed_host_only(id);
+                let live = if live && !host_only {
                     self.fault_call(FaultChange::Heal(id))?
                         .healed
                         .ok_or("PV worker heal without counts")?

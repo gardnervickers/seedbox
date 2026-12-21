@@ -97,13 +97,14 @@ pub(super) fn disk_digest(store: &Store, torn: bool) -> Result<String, String> {
 pub(super) fn lose(
     store: &Store,
     p: Option<&policy::Named>,
+    crash_mode: Option<seedbox_machine::pv::CrashDiskMode>,
     boot: u64,
 ) -> Result<(Store, u64, Vec<u64>), String> {
     let torn = p
         .filter(|p| p.settings.torn_writes)
         .map(|p| (p.settings.seed, p.name.as_str()));
     store
-        .crash_survivors(torn, boot)
+        .crash_survivors_with_mode(torn, crash_mode, boot)
         .map_err(|e| format!("PV {e}"))
 }
 pub(super) fn policy_digest(
