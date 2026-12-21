@@ -83,8 +83,13 @@ fn a_linux_guest_continues_exactly_once_from_retained_snapshots() {
         guest_service_snapshot_tests::check, prepared_application as prepared, prepared_fixture,
     };
     const MEMORY: u64 = 128 << 20;
-    // Tracked pages are 16 KiB where a backend retains.
-    const PAGES: u64 = MEMORY / 16384;
+    // Tracked pages are 16 KiB on ARM64 and 4 KiB on x86-64.
+    const GRANULE: u64 = if cfg!(target_arch = "aarch64") {
+        16384
+    } else {
+        4096
+    };
+    const PAGES: u64 = MEMORY / GRANULE;
     let input =
         |name: &str| PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("set {name}")));
     let retention = Retention {

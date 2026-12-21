@@ -196,6 +196,9 @@ impl DiskFaults {
             DeviceFault::DiskError { .. } => "disk-error",
             DeviceFault::DiskLatency { .. } => "disk-latency",
             DeviceFault::Preempt { .. } => return Err("preempt is not a disk fault".into()),
+            DeviceFault::CrashDisk { .. } => {
+                return Err("crash_disk is not a worker disk fault".into())
+            }
         };
         if self.installed.iter().any(|f| f.id >= id) {
             return Err("disk fault identity reused or out of order".into());
@@ -447,11 +450,39 @@ impl crate::snapshot::Record for DeviceFault {
                 w.u8(2)?;
                 w.u32(ppm)
             }
+            Self::CrashDisk { mode } => {
+                use crate::pv::CrashDiskMode;
+                w.u8(3)?;
+                match mode {
+                    CrashDiskMode::AllLost => w.u8(0),
+                    CrashDiskMode::PrefixPermille { permille } => {
+                        w.u8(1)?;
+                        w.u16(permille)
+                    }
+                    CrashDiskMode::SuffixPermille { permille } => {
+                        w.u8(2)?;
+                        w.u16(permille)
+                    }
+                    CrashDiskMode::DropWindowPermille {
+                        start_permille,
+                        drop_permille,
+                    } => {
+                        w.u8(3)?;
+                        w.u16(start_permille)?;
+                        w.u16(drop_permille)
+                    }
+                    CrashDiskMode::Tear4k { keep_upper } => {
+                        w.u8(4)?;
+                        w.u8(u8::from(keep_upper))
+                    }
+                }
+            }
         }
     }
     fn decode<R: std::io::Read>(
         r: &mut crate::snapshot::Reader<'_, R>,
     ) -> crate::snapshot::Result<Self> {
+        use crate::pv::CrashDiskMode;
         use crate::snapshot::CodecError;
         let flag = |r: &mut crate::snapshot::Reader<'_, R>| match r.u8()? {
             0 => Ok(false),
@@ -479,6 +510,21 @@ impl crate::snapshot::Record for DeviceFault {
                 jitter_ns: r.u64()?,
             },
             2 => Self::Preempt { ppm: r.u32()? },
+            3 => Self::CrashDisk {
+                mode: match r.u8()? {
+                    0 => CrashDiskMode::AllLost,
+                    1 => CrashDiskMode::PrefixPermille { permille: r.u16()? },
+                    2 => CrashDiskMode::SuffixPermille { permille: r.u16()? },
+                    3 => CrashDiskMode::DropWindowPermille {
+                        start_permille: r.u16()?,
+                        drop_permille: r.u16()?,
+                    },
+                    4 => CrashDiskMode::Tear4k {
+                        keep_upper: flag(r)?,
+                    },
+                    _ => return Err(CodecError::Invalid("crash disk mode tag")),
+                },
+            },
             _ => return Err(CodecError::Invalid("device fault tag")),
         })
     }
@@ -531,7 +577,9 @@ impl DiskFaults {
             let name = match fault.fault {
                 DeviceFault::DiskError { .. } => "disk-error",
                 DeviceFault::DiskLatency { .. } => "disk-latency",
-                DeviceFault::Preempt { .. } => return Err("PV snapshot disk fault kind".into()),
+                DeviceFault::Preempt { .. } | DeviceFault::CrashDisk { .. } => {
+                    return Err("PV snapshot disk fault kind".into())
+                }
             };
             if previous.is_some_and(|p| p >= fault.id)
                 || fault.stream.key != Stream::new(fault.seed, name, self.boot).key

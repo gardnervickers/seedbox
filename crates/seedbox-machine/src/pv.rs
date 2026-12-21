@@ -188,6 +188,31 @@ pub enum Request {
 
 pub use seedbox_engine_protocol::control::{DiskEffect, DiskOp, DiskScope, FaultCounts};
 
+/// Structured power-loss survival policy applied to unflushed disk sectors
+/// when a machine crashes. Overrides the default `torn_writes` coin-flip rule
+/// for that machine while installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CrashDiskMode {
+    /// Lose every unflushed sector (clean unbuffered power loss).
+    AllLost,
+    /// Keep the first `permille` (0..=1000) of unflushed sectors in ascending
+    /// sector order, losing the tail (in-order writeback cutoff).
+    PrefixPermille { permille: u16 },
+    /// Keep the last `permille` (0..=1000) of unflushed sectors and drop the
+    /// prefix (reordered tail-before-head writeback).
+    SuffixPermille { permille: u16 },
+    /// Drop the contiguous slice `[start_permille, start_permille + drop_permille)`
+    /// of unflushed sectors while keeping the rest (out-of-order dropped write).
+    DropWindowPermille {
+        start_permille: u16,
+        drop_permille: u16,
+    },
+    /// Tear every 4 KiB (8-sector) page at its 2 KiB midpoint: keep the low
+    /// 4 sectors (`sector % 8 < 4`) when `keep_upper == false`, or the upper
+    /// 4 sectors (`sector % 8 >= 4`) when `keep_upper == true`.
+    Tear4k { keep_upper: bool },
+}
+
 /// A fault a machine carries out in its own devices or guest kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DeviceFault {
@@ -208,6 +233,9 @@ pub enum DeviceFault {
     },
     /// Yield the guest CPU at `ppm` per million syscalls and progress charges.
     Preempt { ppm: u32 },
+    /// Structured crash-disk survival rule applied on boot-end crash instead
+    /// of the default `torn_writes` policy. Handled host-side on boot end.
+    CrashDisk { mode: CrashDiskMode },
 }
 
 /// Longest breakpoint name in bytes.

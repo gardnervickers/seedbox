@@ -360,6 +360,7 @@ impl Service {
             Change::Fault(crate::pv::DeviceFault::DiskError { .. }) => "disk_error",
             Change::Fault(crate::pv::DeviceFault::DiskLatency { .. }) => "disk_latency",
             Change::Fault(crate::pv::DeviceFault::Preempt { .. }) => "preempt",
+            Change::Fault(crate::pv::DeviceFault::CrashDisk { .. }) => "crash_disk",
             _ => "handle",
         };
         let result = if let Some(name) = name {
