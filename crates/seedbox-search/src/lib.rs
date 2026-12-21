@@ -6,6 +6,13 @@
 //!   from [`seedbox_branch::Trace`] and [`seedbox_driver::driver::WorldView`].
 //! - [`faults`]: paired fault span generation with unique keys and handles.
 //!
+//! Search arms, each of which judges the worlds it builds:
+//!
+//! - [`scout`]: Scout-and-Rewind and its informed-plain and reallocating
+//!   variants — run a baseline with sparse checkpoints, rewind to just before
+//!   interesting events, inject targeted faults, and judge.
+//! - `bandit` (crate-private): the UCB1 bookkeeping the look-back arms share.
+//!
 //! Judging a world and re-judging a saved one:
 //!
 //! - [`general_oracles`]: the opt-in runtime oracles — service health, busy
@@ -20,12 +27,14 @@
 //! - [`runner`]: host runner connecting real prepared `seedbox.yaml` projects
 //!   to in-place PV snapshot rewind, and every reproducer tool.
 
+pub(crate) mod bandit;
 pub mod bisect;
 pub mod faults;
 pub mod general_oracles;
 pub mod oracles;
 pub mod repro;
 pub mod runner;
+pub mod scout;
 pub mod shrink;
 pub mod signals;
 
