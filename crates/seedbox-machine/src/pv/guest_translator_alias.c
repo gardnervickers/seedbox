@@ -334,10 +334,12 @@ static void case_closed(void)
 static void case_late(void)
 {
     struct alias a = open_alias();
-    set("late: primed", a.w, a.x, PRIMED);
+    /* Compile and warm the entry while no writable alias of the file exists
+     * at all, so the first call after one appears is the interesting one. */
+    emit(a.w, PRIMED, PLAIN);
+    publish(a.w, a.x, SEQUENCE);
     require(!munmap(a.w, page_size));
-    /* Warm the entry again while no writable alias of the file exists at all,
-     * so the first call after one appears is the interesting one. */
+    check("late: compiled with no writable alias", invoke(a.x) == PRIMED);
     check("late: warm with no writable alias", invoke(a.x) == PRIMED);
     a.w = mapping(a.fd, RW, MAP_SHARED, 0);
     oracle("late", a.w, a.x, PLAIN);
@@ -440,6 +442,8 @@ static void case_private(void)
     set("private: primed", a.w, a.x, PRIMED);
     unsigned char *cow = mapping(a.fd, RW | PROT_EXEC, MAP_PRIVATE, 0);
     set("private: the copy answers", cow, cow, 19);
+    /* Copy-on-write isolation in both directions. */
+    check("private: the shared mapping is unchanged", invoke(a.x) == PRIMED);
     oracle("private", a.w, a.x, PLAIN);
     check("private: the copy is unchanged", invoke(cow) == 19);
     require(!munmap(cow, page_size));
