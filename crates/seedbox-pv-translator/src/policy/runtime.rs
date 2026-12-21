@@ -93,7 +93,9 @@ pub(super) enum Trap {
     Miss,
     Publish,
     Pay,
-    Linked,
+    /// A learned return at this arena offset, filling the second probe slot
+    /// when set. The patch itself waits until the frame is recovered.
+    Linked(u32, bool),
 }
 
 /// Process-wide (`mm_struct`) translation cache and text-revocation state,
@@ -394,6 +396,9 @@ impl ThreadState {
             };
         };
         let error = frame.regs[0] as u32;
+        // X17 holds the dispatcher's return target until recovery restores
+        // the application's own value.
+        let returning = frame.regs[17];
         self.interrupt(shared, guest, frame);
         match trap {
             Trap::Miss => return self.miss(shared, guest, frame.pc),
@@ -406,7 +411,11 @@ impl ThreadState {
                 self.paid(shared);
                 let _ = shared.cache.refresh_target(guest, frame.pc);
             }
-            Trap::Linked => {}
+            // Patch the inline probe only now that this thread no longer
+            // depends on the shared control page.
+            Trap::Linked(off, second) => {
+                let _ = shared.cache.learn(guest, off, returning, second);
+            }
         }
         Outcome::default()
     }
@@ -462,15 +471,19 @@ impl ThreadState {
         }
     }
 
+    /// Classify a private trap. This runs with the thread still in dispatch
+    /// mode, its live registers in the shared control page, so it only reads
+    /// resident storage and mutates nothing.
     pub(super) fn trap(
         &mut self,
-        shared: &mut Shared,
-        pages: &mut impl Pages,
+        shared: &Shared,
+        pages: &impl Pinned,
         frame: &Frame,
         immediate: u32,
     ) -> Option<Trap> {
         let off = frame.pc.wrapping_sub(shared.cache.base);
         let ip = off.wrapping_sub(RUNTIME);
+        let second = immediate == super::RETURN_TRAP2;
         let trap = match (self.mode, ip, immediate) {
             (COMPILING, super::PUBLISH_GATE, 0x522) => Trap::Publish,
             (DISPATCH, super::MISS_GATE, 0x521) => Trap::Miss,
@@ -478,17 +491,9 @@ impl ThreadState {
             (DISPATCH, _, 0x524) if frame.regs[18] == 0 && shared.cache.contains(off) => Trap::Pay,
             (DISPATCH, _, super::RETURN_TRAP | super::RETURN_TRAP2)
                 if shared.cache.contains(off)
-                    && shared
-                        .cache
-                        .learn(
-                            pages,
-                            off as u32,
-                            frame.regs[17],
-                            immediate == super::RETURN_TRAP2,
-                        )
-                        .is_some() =>
+                    && Cache::probe_site(pages, off as u32, second).is_some() =>
             {
-                Trap::Linked
+                Trap::Linked(off as u32, second)
             }
             _ => return None,
         };
@@ -629,11 +634,11 @@ impl Runtime {
     #[cfg(test)]
     pub(super) fn trap(
         &mut self,
-        pages: &mut impl Pages,
+        pages: &impl Pinned,
         frame: &Frame,
         immediate: u32,
     ) -> Option<Trap> {
-        self.thread.trap(&mut self.shared, pages, frame, immediate)
+        self.thread.trap(&self.shared, pages, frame, immediate)
     }
 
     #[cfg(test)]

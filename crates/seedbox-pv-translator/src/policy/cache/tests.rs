@@ -352,7 +352,7 @@ fn check_links(far: bool) {
         (patch, second),
         (second + CODE + 4 * u32::from(back.links[0].site - 2), first),
     ] {
-        let word = read32(&mut h, at).unwrap();
+        let word = resident32(&h, at).unwrap();
         let op = decode(at.into(), &word.to_le_bytes()).unwrap().op;
         assert_eq!(op, Op::Relative(Relative::Jump, u64::from(to + CODE + 16)));
     }
@@ -373,15 +373,15 @@ fn restoring_a_jit_version_refreshes_its_proof_and_promotes_the_old_slot() {
     let (old, _) = compile(&mut rt, &mut h, PC, &[0x5280_0020, RET], m);
     m.generation = 2;
     let (new, _) = compile(&mut rt, &mut h, PC, &[0x5280_0040, RET], m);
-    assert_eq!(read32(&mut h, bucket(PC)), Some(new));
+    assert_eq!(resident32(&h, bucket(PC)), Some(new));
     m.generation = 3;
     let (_, result) = fetch(&mut rt, &mut h, PC, &[0x5280_0020, RET], m);
     assert_eq!(result, Fetch::Hit);
     assert_eq!(rt.thread.task.ready, old);
-    assert_eq!(read32(&mut h, bucket(PC)), Some(old));
-    assert_eq!(read32(&mut h, old + NEXT), Some(new));
-    assert_eq!(read32(&mut h, new + NEXT), Some(0));
-    assert_eq!(read32(&mut h, old + 8), Some(3));
+    assert_eq!(resident32(&h, bucket(PC)), Some(old));
+    assert_eq!(resident32(&h, old + NEXT), Some(new));
+    assert_eq!(resident32(&h, new + NEXT), Some(0));
+    assert_eq!(resident32(&h, old + 8), Some(3));
     assert_eq!(
         (
             rt.shared.cache.stats.compilations,
@@ -407,19 +407,19 @@ fn miss_payment_signal_and_syscall_paths_only_change_their_own_frame() {
     let mut original = regs;
     assert!(!rt.syscall(&mut regs, &c));
     assert_eq!(regs, original);
-    assert_eq!(rt.trap(&mut h, &regs, 0x521), None);
+    assert_eq!(rt.trap(&h, &regs, 0x521), None);
     regs.pc = IMAGE + 0x144;
     regs.regs[9..15].fill(0);
-    assert_eq!(rt.trap(&mut h, &regs, 0x521), Some(Trap::Miss));
+    assert_eq!(rt.trap(&h, &regs, 0x521), Some(Trap::Miss));
     assert!(rt.interrupted(&mut regs));
     rt.recover(&h, &mut regs, &c);
     assert_eq!(regs, frame(PC));
     let (base, b) = compile(&mut rt, &mut h, PC, &[0xd400_0001], text(1));
     regs = frame(BASE + u64::from(base + CODE + (b.emitted - 1) * 4));
     regs.regs[18] = 1;
-    assert_eq!(rt.trap(&mut h, &regs, 0x524), None);
+    assert_eq!(rt.trap(&h, &regs, 0x524), None);
     regs.regs[18] = 0;
-    assert_eq!(rt.trap(&mut h, &regs, 0x524), Some(Trap::Pay));
+    assert_eq!(rt.trap(&h, &regs, 0x524), Some(Trap::Pay));
     assert!(rt.interrupted(&mut regs));
     let r = rt.recover(&h, &mut regs, &c);
     assert_eq!((regs.pc, r.remaining, r.credits), (PC, 0, 1));
@@ -1126,7 +1126,7 @@ fn a_file_write_retires_each_threads_links_once_even_without_a_vma_change() {
         assert_eq!(regs.pc, IMAGE + RESUME);
         assert_eq!(c.remaining, WORDS as u32);
         assert_eq!(rt.shared.cache.stats.resets, 1);
-        assert_eq!(read32(&mut h, bucket(PC)), Some(0));
+        assert_eq!(resident32(&h, bucket(PC)), Some(0));
         assert_eq!((rt.shared.cache.has_fixed, rt.thread.task.ready), (0, 0));
         let mut regs = frame(PC);
         h.resume(&mut rt, &mut regs, now);
@@ -1189,8 +1189,8 @@ fn payment_recovers_a_displaced_target_without_changing_the_charge() {
     let (second, _) = compile(&mut rt, &mut h, alias, &[RET], text(1));
     let collision = PC + 0x4_0010;
     let (head, _) = compile(&mut rt, &mut h, collision, &[RET], text(1));
-    assert_eq!(read32(&mut h, TARGETS), Some(alias as u32));
-    assert_eq!(read32(&mut h, bucket(PC)), Some(head));
+    assert_eq!(resident32(&h, TARGETS), Some(alias as u32));
+    assert_eq!(resident32(&h, bucket(PC)), Some(head));
     let before = h.pages.len();
     h.unavailable = true;
     h.events.clear();
@@ -1220,8 +1220,8 @@ fn payment_recovers_a_displaced_target_without_changing_the_charge() {
         assert_eq!((regs.pc, c.remaining), (IMAGE + RESUME, 64));
         rt.interrupt(&mut h, &mut regs);
     }
-    assert_eq!(read32(&mut h, bucket(PC)), Some(head));
-    assert_eq!(read32(&mut h, bucket(alias)), Some(second));
+    assert_eq!(resident32(&h, bucket(PC)), Some(head));
+    assert_eq!(resident32(&h, bucket(alias)), Some(second));
     assert_eq!(h.pages.len(), before);
     assert!(h.events.is_empty());
 }
@@ -1244,7 +1244,7 @@ fn refresh_only_reuses_resident_targets_and_preserves_their_guard() {
     let page = h.pages.remove(&at.slot).unwrap();
     assert_eq!(rt.shared.cache.refresh_target(&mut h, PC), None);
     assert!(!h.pages.contains_key(&at.slot));
-    assert_eq!(read32(&mut h, TARGETS), Some(alias as u32));
+    assert_eq!(resident32(&h, TARGETS), Some(alias as u32));
     h.pages.insert(at.slot, page);
     rt.shared.cache.refresh_target(&mut h, PC).unwrap();
     assert_eq!(resident(&h, TARGETS).unwrap()[..16], saved);
@@ -1279,8 +1279,8 @@ fn the_inline_indirect_probe_reaches_the_last_fast_slot_after_an_alias() {
     let b = a + 0x4_0000;
     let (old, _) = compile(&mut rt, &mut h, a, &[RET], text(1));
     let (new, target) = compile(&mut rt, &mut h, b, &[RET], text(1));
-    assert_eq!(read32(&mut h, bucket(a)), Some(old));
-    assert_eq!(read32(&mut h, bucket(b)), Some(new));
+    assert_eq!(resident32(&h, bucket(a)), Some(old));
+    assert_eq!(resident32(&h, bucket(b)), Some(new));
     assert_eq!(a & mask, b & mask);
     let slot = start + 4 * (b & mask) as u32;
     assert_eq!(slot + 16, ARENA);
@@ -1309,9 +1309,9 @@ fn capacity_reset_erases_pending_links_and_restarts_publication_at_the_first_slo
             Event::Release(bucket(PC + 64), off)
         ]
     );
-    assert_eq!(read32(&mut h, bucket(PC)), Some(0));
+    assert_eq!(resident32(&h, bucket(PC)), Some(0));
     assert_eq!(
-        read32(&mut h, TARGETS + 16 * ((PC as u32 >> 2) & (FAST_SLOTS - 1))),
+        resident32(&h, TARGETS + 16 * ((PC as u32 >> 2) & (FAST_SLOTS - 1))),
         Some(0)
     );
     assert_eq!(rt.shared.cache.stats.resets, 1);
@@ -1319,7 +1319,7 @@ fn capacity_reset_erases_pending_links_and_restarts_publication_at_the_first_slo
     info.text_generation = 1;
     let mut regs = frame(PC);
     h.resume(&mut rt, &mut regs, info);
-    assert_eq!(read32(&mut h, bucket(PC + 64)), Some(0));
+    assert_eq!(resident32(&h, bucket(PC + 64)), Some(0));
     assert_eq!(rt.shared.cache.stats.resets, 2);
     h.resume(&mut rt, &mut regs, info);
     assert_eq!(rt.shared.cache.stats.resets, 2);
@@ -1358,7 +1358,7 @@ fn a_full_arena_can_refresh_a_version_until_a_new_publication_needs_space() {
     let (new, _) = compile(&mut rt, &mut h, PC, &[0x9100_0400, RET], mutable(2));
     assert_eq!(new, ARENA);
     assert_eq!(rt.shared.cache.stats.resets, 1);
-    assert_eq!(read32(&mut h, new + NEXT), Some(0));
+    assert_eq!(resident32(&h, new + NEXT), Some(0));
     assert_eq!(rt.shared.cache.stats.charges, 0);
 }
 
@@ -1411,9 +1411,9 @@ fn colliding_pcs_keep_distinct_versions_and_a_bounded_search() {
     let (_, result) = fetch(&mut rt, &mut h, pc(1), &[RET], text(1));
     assert_eq!(result, Fetch::Hit);
     assert_eq!(rt.thread.task.ready, offsets[1]);
-    assert_eq!(read32(&mut h, bucket(PC)), Some(offsets[1]));
-    assert_eq!(read32(&mut h, offsets[1] + NEXT), Some(offsets[CHAIN]));
-    assert_eq!(read32(&mut h, offsets[2] + NEXT), Some(offsets[0]));
+    assert_eq!(resident32(&h, bucket(PC)), Some(offsets[1]));
+    assert_eq!(resident32(&h, offsets[1] + NEXT), Some(offsets[CHAIN]));
+    assert_eq!(resident32(&h, offsets[2] + NEXT), Some(offsets[0]));
     let before = rt.shared.cache.stats.collisions;
     let (_, result) = fetch(&mut rt, &mut h, PC, &[RET], text(1));
     assert_eq!(result, Fetch::Compile);
@@ -1429,25 +1429,25 @@ fn late_forward_edges_link_only_their_matching_logical_targets() {
         let from = PC + i * PENDING as u64;
         let (off, b) = compile(&mut rt, &mut h, from, &[0x1400_4000], text(1));
         let site = off + CODE + 4 * (u32::from(b.links[0].site) - 2);
-        sites.push((from + 65536, site, read32(&mut h, site).unwrap()));
+        sites.push((from + 65536, site, resident32(&h, site).unwrap()));
     }
     let (lost, cold, original) = sites.remove(0);
     let younger = lost + (PENDING * CALLERS * 4) as u64;
     let (new_off, newer) = compile(&mut rt, &mut h, younger - 4, &[0x1400_0001], text(1));
     let new_site = new_off + CODE + 4 * (u32::from(newer.links[0].site) - 2);
     compile(&mut rt, &mut h, lost, &[RET], text(1));
-    assert_eq!(read32(&mut h, cold), Some(original));
-    sites.push((younger, new_site, read32(&mut h, new_site).unwrap()));
+    assert_eq!(resident32(&h, cold), Some(original));
+    sites.push((younger, new_site, resident32(&h, new_site).unwrap()));
     for (pc, site, before) in sites.into_iter().rev() {
-        assert_eq!(read32(&mut h, site), Some(before));
+        assert_eq!(resident32(&h, site), Some(before));
         let (dest, _) = compile(&mut rt, &mut h, pc, &[RET], text(1));
-        let jump = read32(&mut h, site).unwrap();
+        let jump = resident32(&h, site).unwrap();
         assert_eq!(
             decode(u64::from(site), &jump.to_le_bytes()).unwrap().op,
             Op::Relative(Relative::Jump, u64::from(dest + CODE + 16))
         );
     }
-    assert_eq!(read32(&mut h, cold), Some(original));
+    assert_eq!(resident32(&h, cold), Some(original));
 }
 
 #[test]
@@ -1463,11 +1463,11 @@ fn publication_links_multiple_callers_to_one_target() {
             text(1),
         );
         let site = off + CODE + 4 * (u32::from(b.links[0].site) - 2);
-        sites.push((site, read32(&mut h, site).unwrap()));
+        sites.push((site, resident32(&h, site).unwrap()));
     }
     let (dest, _) = compile(&mut rt, &mut h, PC, &[RET], text(1));
     for (site, before) in sites {
-        let jump = read32(&mut h, site).unwrap();
+        let jump = resident32(&h, site).unwrap();
         assert_ne!(jump, before);
         assert_eq!(
             decode(u64::from(site), &jump.to_le_bytes()).unwrap().op,
@@ -1507,7 +1507,7 @@ fn invalid_output_cannot_reset_the_arena_or_publish_a_deferred_patch() {
         assert_eq!(rt.publish(&mut h, to, 0, &b).reason, Reason::InvalidBlock);
         assert!(h.events.is_empty(), "change {i}");
         assert_eq!(rt.shared.cache.stats.resets, 0);
-        assert_eq!(read32(&mut h, bucket(PC)), Some(first));
+        assert_eq!(resident32(&h, bucket(PC)), Some(first));
         assert_eq!(rt.shared.cache.pending(to)[0].pc, to);
     }
 }
@@ -1537,7 +1537,7 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
         let first = at + CODE + i as u32 * 4;
         let second = first + 12;
         let trap = first + 28;
-        assert_eq!(read32(&mut h, trap), Some(0xd420_0000 | (RETURN_TRAP << 5)));
+        assert_eq!(resident32(&h, trap), Some(0xd420_0000 | (RETURN_TRAP << 5)));
         let control = Control {
             regs: frame(PC).regs,
             ..Control::default()
@@ -1546,9 +1546,13 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
         regs.regs[17] = target;
         regs.regs[18] = 17;
         regs.regs[30] = target;
-        assert_eq!(rt.trap(&mut h, &regs, RETURN_TRAP), Some(Trap::Linked));
         assert_eq!(
-            read32(&mut h, trap),
+            rt.trap(&h, &regs, RETURN_TRAP),
+            Some(Trap::Linked(trap, false))
+        );
+        rt.shared.cache.learn(&mut h, trap, target, false).unwrap();
+        assert_eq!(
+            resident32(&h, trap),
             Some(0xd420_0000 | (RETURN_TRAP2 << 5))
         );
         // Second distinct caller populates the second slot and restores SAVE_PAIR.
@@ -1556,9 +1560,13 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
         regs2.regs[17] = target2;
         regs2.regs[18] = 17;
         regs2.regs[30] = target2;
-        assert_eq!(rt.trap(&mut h, &regs2, RETURN_TRAP2), Some(Trap::Linked));
-        assert_eq!(read32(&mut h, trap), Some(SAVE_PAIR));
-        let branch = read32(&mut h, trap + 4).unwrap();
+        assert_eq!(
+            rt.trap(&h, &regs2, RETURN_TRAP2),
+            Some(Trap::Linked(trap, true))
+        );
+        rt.shared.cache.learn(&mut h, trap, target2, true).unwrap();
+        assert_eq!(resident32(&h, trap), Some(SAVE_PAIR));
+        let branch = resident32(&h, trap + 4).unwrap();
         let from = BASE + u64::from(trap + 4);
         assert_eq!(
             decode(from, &branch.to_le_bytes()).unwrap().op,
@@ -1587,8 +1595,8 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
             assert_eq!(regs.regs[30], target + 4);
         }
         if !fixed {
-            assert_eq!(read32(&mut h, first), Some(RETURN_PROBE[0]));
-            assert_eq!(read32(&mut h, second), Some(RETURN_PROBE[3]));
+            assert_eq!(resident32(&h, first), Some(RETURN_PROBE[0]));
+            assert_eq!(resident32(&h, second), Some(RETURN_PROBE[3]));
             continue;
         }
         for (site, op, addr) in [
@@ -1597,7 +1605,7 @@ fn returns_remember_both_known_and_future_targets_only_in_fixed_text() {
             (second, Relative::Literal, dest2),
             (second + 8, Relative::Compare, dest2 + CODE + 12),
         ] {
-            let w = read32(&mut h, site).unwrap();
+            let w = resident32(&h, site).unwrap();
             assert_eq!(
                 decode(site.into(), &w.to_le_bytes()).unwrap().op,
                 Op::Relative(op, addr.into())
@@ -1816,7 +1824,7 @@ fn shared_cache_reused_across_threads_and_revoked_once() {
     assert_ne!(off, 0);
 
     // Thread 2 immediately sees the compiled block in the shared index and continuation cache.
-    assert_eq!(read32(&mut h, bucket(PC)), Some(off));
+    assert_eq!(resident32(&h, bucket(PC)), Some(off));
     assert_eq!(shared.cache.continuation(&h, PC), Some(off + CODE + 16));
 
     // A text revocation observed by Thread 2 resets the shared cache once;
@@ -1831,7 +1839,7 @@ fn shared_cache_reused_across_threads_and_revoked_once() {
     h.control = c;
     assert_eq!(shared.cache.stats.resets, 1);
     assert_eq!(shared.cache.has_fixed, 0);
-    assert_eq!(read32(&mut h, bucket(PC)), Some(0));
+    assert_eq!(resident32(&h, bucket(PC)), Some(0));
 
     let mut r1_again = frame(PC);
     c = h.control;
@@ -1843,6 +1851,42 @@ fn shared_cache_reused_across_threads_and_revoked_once() {
 // A cold index page proves nothing is published in its buckets, so reads
 // below take the resident path. Pinning one sleeps, and a sibling thread
 // of the same address space would then run on a half-written cache.
+#[test]
+fn a_learned_return_is_patched_only_after_leaving_dispatch_mode() {
+    use crate::policy::{RETURN_PROBE, RETURN_TRAP, RETURN_TRAP2};
+    let (mut rt, mut h) = system(16);
+    let target = PC + 64;
+    let (at, b) = compile(&mut rt, &mut h, PC, &[0x9100_0400, RET], text(2));
+    let i = b
+        .code
+        .windows(RETURN_PROBE.len())
+        .position(|a| a == RETURN_PROBE)
+        .unwrap();
+    let trap = at + CODE + i as u32 * 4 + 28;
+    let mut regs = frame(BASE + u64::from(trap));
+    regs.regs[17] = target;
+    regs.regs[18] = 17;
+    // Classification leaves the cache and the executing block untouched.
+    assert_eq!(
+        rt.trap(&h, &regs, RETURN_TRAP),
+        Some(Trap::Linked(trap, false))
+    );
+    assert_eq!(resident32(&h, trap), Some(0xd420_0000 | (RETURN_TRAP << 5)));
+    assert_eq!(rt.shared.cache.pending(target)[0].pc, 0);
+    // The full trap recovers out of dispatch mode and patches afterwards.
+    assert_eq!(
+        rt.breakpoint(&mut h, &mut regs, RETURN_TRAP),
+        Outcome::default()
+    );
+    assert_eq!(regs.pc, target);
+    assert_eq!(regs.regs[17], h.control.regs[17]);
+    assert_eq!(
+        resident32(&h, trap),
+        Some(0xd420_0000 | (RETURN_TRAP2 << 5))
+    );
+    assert_eq!(rt.shared.cache.pending(target)[0].pc, target);
+}
+
 #[test]
 fn a_return_trap_links_a_target_whose_bucket_page_is_cold() {
     use crate::policy::{RETURN_PROBE, RETURN_TRAP};
@@ -1864,7 +1908,11 @@ fn a_return_trap_links_a_target_whose_bucket_page_is_cold() {
     regs.regs[18] = 17;
     // No further page may be pinned: the learned return must not allocate.
     h.unavailable = true;
-    assert_eq!(rt.trap(&mut h, &regs, RETURN_TRAP), Some(Trap::Linked));
+    assert_eq!(
+        rt.trap(&h, &regs, RETURN_TRAP),
+        Some(Trap::Linked(trap, false))
+    );
+    rt.shared.cache.learn(&mut h, trap, target, false).unwrap();
     assert_eq!(rt.shared.cache.pending(target)[0].pc, target);
 }
 
@@ -1888,9 +1936,9 @@ fn publication_links_a_cold_target_without_pinning_an_index_page() {
     assert_eq!(rt.publish(&mut h, PC + 4, 0, &block), Outcome::default());
     assert!(h.sibling.is_some(), "publication pinned a cold index page");
     assert_eq!(h.now.switches, 0);
-    assert_eq!(read32(&mut h, dest), Some((PC + 4) as u32));
-    assert_eq!(read32(&mut h, bucket(PC + 4)), Some(dest));
-    assert_eq!(read32(&mut h, bucket(PC)), Some(first));
+    assert_eq!(resident32(&h, dest), Some((PC + 4) as u32));
+    assert_eq!(resident32(&h, bucket(PC + 4)), Some(dest));
+    assert_eq!(resident32(&h, bucket(PC)), Some(first));
     assert_eq!(rt.shared.cache.pending(target)[0].pc, target);
 }
 
@@ -1906,5 +1954,5 @@ fn shared_cache_abandons_publish_if_page_alloc_switches_threads() {
     assert_eq!(rt.shared.cache.stats.abandoned, 1);
     assert_eq!(rt.shared.cache.stats.compilations, 0);
     assert_eq!(rt.shared.cache.destination(), ARENA);
-    assert_eq!(read32(&mut h, bucket(PC)), Some(0));
+    assert_eq!(resident32(&h, bucket(PC)), Some(0));
 }

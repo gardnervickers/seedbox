@@ -110,17 +110,15 @@ fn sync(pages: &mut impl Pages, off: u32, len: u32) -> Option<()> {
     pages.sync(at, len)
 }
 
-fn read32(pages: &mut impl Pages, off: u32) -> Option<u32> {
-    Some(u32::from_le_bytes(*bytes(pages, off)?.first_chunk()?))
+fn resident32(pages: &impl Pinned, off: u32) -> Option<u32> {
+    Some(u32::from_le_bytes(*resident(pages, off)?.first_chunk()?))
 }
 
 /// Read a chain head without pinning anything. Publication pins an index
 /// page before it installs the first entry on it, so an unpinned bucket
 /// page cannot hold a head and reads as empty.
 fn head(pages: &impl Pinned, off: u32) -> u32 {
-    resident(pages, off)
-        .and_then(|b| b.first_chunk::<4>().copied())
-        .map_or(0, u32::from_le_bytes)
+    resident32(pages, off).unwrap_or(0)
 }
 
 fn write32(pages: &mut impl Pages, off: u32, value: u32) -> Option<()> {
@@ -480,6 +478,28 @@ impl Cache {
         self.connect(pages, pc, source, exit, dest)
     }
 
+    /// Validate a return trap site without touching the cache. The words
+    /// below sit in the block that is executing, so they are resident, and
+    /// classification must not mutate anything: the patch runs only after
+    /// the thread has recovered out of dispatch mode.
+    pub(super) fn probe_site(pages: &impl Pinned, off: u32, second: bool) -> Option<u32> {
+        let (back, words) = if second {
+            (16, &super::RETURN_PROBE[3..])
+        } else {
+            (28, &super::RETURN_PROBE[..])
+        };
+        if off as usize % PAGE < CODE as usize + back as usize {
+            return None;
+        }
+        let probe = off - back;
+        for (i, &word) in words.iter().enumerate() {
+            if resident32(pages, probe + 4 * i as u32)? != word {
+                return None;
+            }
+        }
+        Some(probe)
+    }
+
     // The first two distinct returns capture X30 in X17 and populate up to
     // two inline target probes. The second trap restores SAVE_PAIR permanently.
     pub(super) fn learn(
@@ -489,31 +509,13 @@ impl Cache {
         pc: u64,
         second: bool,
     ) -> Option<()> {
-        let probe = if second {
-            if off as usize % PAGE < CODE as usize + 16 {
-                return None;
-            }
-            let p = off - 16;
-            for (i, &word) in super::RETURN_PROBE[3..].iter().enumerate() {
-                if read32(pages, p + 4 * i as u32)? != word {
-                    return None;
-                }
-            }
-            write32(pages, off, super::SAVE_PAIR)?;
-            p
+        let probe = Self::probe_site(pages, off, second)?;
+        let word = if second {
+            super::SAVE_PAIR
         } else {
-            if off as usize % PAGE < CODE as usize + 28 {
-                return None;
-            }
-            let p = off - 28;
-            for (i, word) in super::RETURN_PROBE.into_iter().enumerate() {
-                if read32(pages, p + 4 * i as u32)? != word {
-                    return None;
-                }
-            }
-            write32(pages, off, 0xd420_0000 | (super::RETURN_TRAP2 << 5))?;
-            p
+            0xd420_0000 | (super::RETURN_TRAP2 << 5)
         };
+        write32(pages, off, word)?;
         sync(pages, off, 4)?;
         let dest = head(pages, bucket(pc));
         self.connect(pages, pc, probe, Exit::default(), dest)
