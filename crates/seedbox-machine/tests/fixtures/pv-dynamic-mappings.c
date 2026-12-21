@@ -239,12 +239,12 @@ static void undefined_words(uint32_t *page)
         0xffffffff, /* unallocated Advanced SIMD row */
         0x3e000000, /* floating-point row with S set */
         0x55000010, /* conditional branch with o1 set */
-        0x74000000, /* unallocated branch group row */
+        0x56000000, /* conditional branch with the high op1 bit set */
         0xd4000002, /* HVC at EL0 */
         0xd69f03e0, /* ERET at EL0 */
         0xd61f0001, /* BR with a nonzero op4 */
         0xb9c00000, /* LDR with a reserved size and opc */
-        0xed400000, /* load/store pair with opc 11 */
+        0x68400000, /* LDPSW with no non-temporal form */
         0x0c000c00, /* ST4 .1D with Q clear */
         0xdc000000, /* literal load with opc 11 for the vector bank */
         0x12400400, /* 32-bit logical immediate with N set */
@@ -264,8 +264,9 @@ static void undefined_words(uint32_t *page)
         expect_fault(page, SIGILL, ILL_ILLOPC, 90);
         step_over = 0;
     }
-    /* Each word is compiled at least once. Earlier UDF and DCPS entries
-     * on this page are counted the same way. */
+    /* Each word is compiled at least once; the counter is a per-publication
+     * total, so this is a lower bound, not a per-word count. Earlier UDF and
+     * DCPS entries on this page are counted the same way. */
     if (period)
         check(counter(UNDEFINED) >= before + sizeof(words) / sizeof(words[0]));
 }

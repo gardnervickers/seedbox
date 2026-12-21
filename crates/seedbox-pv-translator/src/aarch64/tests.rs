@@ -94,20 +94,26 @@ fn reject_partial_unaligned_and_unknown_inputs() {
 #[test]
 fn allocated_encodings_without_a_model_stay_fatal_and_name_their_family() {
     for (word, family) in [
-        (0xc840_7c00u32, Family::Atomic),     // LDXR with a status field
-        (0xc800_0001, Family::Atomic),        // STXR with two data registers
-        (0x0821_7c00, Family::Atomic),        // CASP with an odd pair
-        (0xf820_d001, Family::Atomic),        // LS64 with an odd transfer base
-        (0x3820_9000, Family::Atomic),        // atomic opcode above the modelled set
-        (0xf840_8400, Family::Memory),        // LDR X0,[X0],#8 overwrites its base
-        (0xf800_0c00, Family::Memory),        // STR writeback overlapping Rt
-        (0xa8c1_0400, Family::Memory),        // LDP X0,X1,[X0],#16
-        (0x1901_0440, Family::Memory),        // unallocated MOPS (bit 26 clear for CPY)
-        (0x1dc2_0420, Family::Memory),        // MTE SETGP (bit 26 set for SET)
-        (0x19c2_c420, Family::Memory),        // unallocated MOPS SET op2[3:2] == 11
-        (0xd518_0000, Family::System),        // MSR to a register Linux may emulate
-        (0xd538_1000, Family::System),        // MRS outside the EL0 identification page
-        (0xd50b_7020, Family::System),        // cache maintenance outside the EL0 set
+        (0xc840_7c00u32, Family::Atomic), // LDXR with a status field
+        (0xc800_0001, Family::Atomic),    // STXR with two data registers
+        (0x0821_7c00, Family::Atomic),    // CASP with an odd pair
+        (0xf820_d001, Family::Atomic),    // LS64 with an odd transfer base
+        (0x3820_9000, Family::Atomic),    // atomic opcode above the modelled set
+        (0xf840_8400, Family::Memory),    // LDR X0,[X0],#8 overwrites its base
+        (0xf800_0c00, Family::Memory),    // STR writeback overlapping Rt
+        (0xa8c1_0400, Family::Memory),    // LDP X0,X1,[X0],#16
+        (0x0d41_8440, Family::Memory),    // FEAT_LRCPC3 LDAP1 reuses Rm here
+        (0xed40_0000, Family::Memory),    // FEAT_LSUI puts LDTP at pair opc 11
+        (0x7400_0000, Family::Unknown),   // FEAT_CMPBR holds this branch row
+        (0xf400_0000, Family::Unknown),
+        (0x9a02_2020, Family::Unknown), // FEAT_CPA ADDPT, in the carry row
+        (0xda16_338d, Family::Unknown), // FEAT_CPA SUBPT
+        (0x1901_0440, Family::Memory),  // CPYFP with no model for its prologue
+        (0x1dc2_0420, Family::Memory),  // MTE SETGP (bit 26 set for SET)
+        (0x19c2_c420, Family::Memory),  // unallocated MOPS SET op2[3:2] == 11
+        (0xd518_0000, Family::System),  // MSR to a register Linux may emulate
+        (0xd538_1000, Family::System),  // MRS outside the EL0 identification page
+        (0xd50b_7020, Family::System),  // cache maintenance outside the EL0 set
         (0x9b40_0400, Family::Unpredictable), // SMULH with Ra not 31
         (0x9180_4010, Family::Unpredictable), // ADDG with a nonzero reserved field
         (0x11e0_0000, Family::Unpredictable), // minimum/maximum immediate opc
@@ -149,8 +155,6 @@ fn unallocated_encodings_become_the_undefined_word() {
         0x1a80_0800, // conditional select with op2 bit 1 set
         0x5500_0010, // conditional branch with o1 set
         0x5600_0000, // conditional branch with the high op1 bit set
-        0x7400_0000, // unallocated branch group row
-        0xf400_0000,
         0xd400_0002, // HVC at EL0
         0xd400_0003, // SMC at EL0
         0xd460_0000, // TCANCEL without FEAT_TME
@@ -162,10 +166,9 @@ fn unallocated_encodings_become_the_undefined_word() {
         0xd700_0000, // unallocated branch-register opc
         0x8c00_0000, // SIMD structures with bit 31 set
         0x0c00_0c00, // undefined ST4 .1D (Q=0, size=3)
-        0x0c20_0000, // SIMD structures with a nonzero Rm and no writeback
+        0x0c20_0000, // SIMD structures with bit 21 set
         0x0d40_9400, // undefined LD1 single 64-bit with S=1
         0xdc00_0000, // reserved SIMD literal
-        0xed40_0000, // load/store pair with opc 11
         0x6840_0000, // LDPSW has no non-temporal form
         0xb9c0_0000, // LDR unsigned offset with size 10 and opc 11
         0xf8c0_0000, // LDUR with size 11 and opc 11

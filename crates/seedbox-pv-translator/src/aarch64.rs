@@ -294,8 +294,10 @@ fn verdict(w: u32) -> Verdict {
         // unallocated, and its tagged forms need absent FEAT_MTE.
         8 | 9 => (w >> 23) & 7 != 3,
         // Data processing -- register, for the same reasons, except the
-        // three-source group: Ra is should-be-ones in SMULH and UMULH.
-        5 | 13 => w & 0x7f00_0000 != 0x1b00_0000,
+        // three-source group, where Ra is should-be-ones in SMULH and UMULH,
+        // and the add/subtract-with-carry row, which FEAT_CPA extends with
+        // ADDPT and SUBPT.
+        5 | 13 => w & 0x7f00_0000 != 0x1b00_0000 && w & 0x3fe0_0000 != 0x1a00_0000,
         // Loads and stores, the one group too large to exhaust: only the
         // spaces whose every rejection is unallocated.
         4 | 6 | 12 | 14 => memory_undefined(w),
@@ -327,23 +329,24 @@ fn reserved_width(w: u32) -> bool {
 
 fn memory_undefined(w: u32) -> bool {
     // Advanced SIMD load/store structures. Bit 31 set is unallocated, and
-    // within the allocated half a nonzero Rm without post-index, a set bit
-    // 21, a reserved opcode and a reserved size with Q clear all are too.
+    // within the allocated half a set bit 21, a reserved opcode and a
+    // reserved size with Q clear are too. A nonzero Rm without post-index
+    // is not: FEAT_LRCPC3 encodes LDAP1 and STL1 in that field.
     if w & 0x3e00_0000 == 0x0c00_0000 {
-        return true;
+        return w >> 31 != 0 || w & 0x0080_0000 != 0 || (w >> 16) & 31 == 0;
     }
     // Load register (literal): opc 11 is PRFM for V 0, unallocated for V 1.
     if w & 0x3b00_0000 == 0x1800_0000 {
         return w >> 30 == 3 && w & 0x0400_0000 != 0;
     }
-    // Load/store pair: opc 11 is unallocated for both banks, and integer
-    // opc 01 is LDPSW, which has no store and no non-temporal form. The
-    // remaining shape there is STGP, which needs absent FEAT_MTE.
+    // Load/store pair: integer opc 01 is LDPSW, which has no store and no
+    // non-temporal form, and the remaining shape there is STGP, which needs
+    // absent FEAT_MTE. opc 11 is not unallocated: FEAT_LSUI puts the
+    // unprivileged pairs there.
     if w & 0x3a00_0000 == 0x2800_0000 {
-        return w >> 30 == 3
-            || (w >> 30 == 1
-                && w & 0x0400_0000 == 0
-                && (w & 0x0040_0000 == 0 || (w >> 23) & 3 == 0));
+        return w >> 30 == 1
+            && w & 0x0400_0000 == 0
+            && (w & 0x0040_0000 == 0 || (w >> 23) & 3 == 0);
     }
     // Load/store register, immediate and unprivileged forms, and the
     // LDAPUR/STLUR row, which shares the same size and opc table.
@@ -362,8 +365,6 @@ fn memory_undefined(w: u32) -> bool {
 
 fn branch_undefined(w: u32) -> bool {
     match (w >> 29) & 7 {
-        // Unallocated rows of the branch and system group.
-        3 | 7 => true,
         // Conditional branch (immediate) with the high op1 bit or o1 set.
         2 => w & 0x0300_0000 != 0,
         // Exception generation and unconditional branch (register): HVC,
@@ -371,7 +372,8 @@ fn branch_undefined(w: u32) -> bool {
         // other opc, op2, op3 and op4 combination is unallocated. The
         // system space, 0xd5, can be emulated by Linux for EL0 instead.
         6 => w >> 24 != 0xd5,
-        // B, BL, CBZ, CBNZ, TBZ and TBNZ cover their rows completely.
+        // B, BL, CBZ, CBNZ, TBZ and TBNZ cover their rows completely, and
+        // the rows below them hold FEAT_CMPBR's compare-and-branch forms.
         _ => false,
     }
 }
@@ -388,8 +390,11 @@ fn family(w: u32) -> Family {
         4 | 6 | 12 | 14 => Family::Memory,
         10 | 11 if w >> 24 == 0xd5 => Family::System,
         // A three-source Ra or a tagged add/subtract with a nonzero
-        // should-be-zero field: the only reserved-field refusals left.
-        5 | 8 | 9 | 13 => Family::Unpredictable,
+        // should-be-zero field: the reserved-field refusals. The rest of
+        // data-processing register, such as the FEAT_CPA carry row, has no
+        // model rather than a reserved field.
+        5 | 13 if w & 0x7f00_0000 == 0x1b00_0000 => Family::Unpredictable,
+        8 | 9 => Family::Unpredictable,
         _ => Family::Unknown,
     }
 }

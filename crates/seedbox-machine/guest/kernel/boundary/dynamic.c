@@ -512,7 +512,10 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 	case SB_UNDEFINED_WORD:
 		/* Not a refusal: the guest reproduces the undefined instruction and
 		 * the application takes its own SIGILL. Warn so a decoder that
-		 * mistakes a live encoding for an undefined one leaves a trail. */
+		 * mistakes a live encoding for an undefined one leaves a trail.
+		 * printk's limiter is per call site, so a task that publishes many
+		 * such blocks can silence another task's first one; the statistics
+		 * counter, not this line, is the complete record. */
 		pr_warn_ratelimited("pv-undefined: task %d (%s) at %#lx: %#x\n",
 				    current->pid, current->comm, (unsigned long)r.pc,
 				    r.word);
