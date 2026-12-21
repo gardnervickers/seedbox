@@ -91,7 +91,7 @@ extern size_t sb_shared_size(void);
 extern size_t sb_thread_size(void);
 extern void sb_shared_init(struct sb_shared *, u64, struct sb_config, u64, struct sb_guest *);
 extern void sb_thread_init(struct sb_thread *, struct sb_config);
-extern const struct sb_stats *sb_snapshot(const struct sb_thread *, struct sb_shared *,
+extern const struct sb_stats *sb_snapshot(struct sb_thread *, const struct sb_shared *,
 					  const struct sb_guest *, u32);
 extern void sb_fault(struct sb_thread *, const struct sb_shared *, u64);
 extern void sb_transfer(struct sb_thread *, struct sb_guest *);

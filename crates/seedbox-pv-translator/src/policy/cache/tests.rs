@@ -1943,6 +1943,29 @@ fn publication_links_a_cold_target_without_pinning_an_index_page() {
 }
 
 #[test]
+fn a_fresh_sibling_reports_shared_counters_without_wrapping_or_writing_them() {
+    let cfg = configure(PERIOD.into(), 4096, 32).unwrap();
+    let mut shared = Shared::default();
+    let mut thread = ThreadState::default();
+    let mut control = Control::default();
+    shared.init(BASE, cfg, u64::MAX, &mut control);
+    thread.init(cfg);
+    // Another thread of the same address space took every cold lookup so far.
+    shared.cache.stats.misses = 40;
+    let reported = *thread.snapshot(&shared, 7, 0);
+    assert_eq!(
+        (reported.misses, reported.debits, reported.hits),
+        (40, 0, 0)
+    );
+    assert_eq!(reported.pages, 7);
+    // Reporting leaves the shared counters alone: Linux copies the private
+    // result out and a fault there must not expose shared, changing storage.
+    assert_eq!(shared.cache.stats.pages, 0);
+    assert_eq!(shared.cache.stats.debits, 0);
+    assert_eq!(shared.cache.stats.hits, 0);
+}
+
+#[test]
 fn shared_cache_abandons_publish_if_page_alloc_switches_threads() {
     let (mut rt, mut h) = system(16);
     let (mut block, action) = fetch(&mut rt, &mut h, PC, &[RET], text(1));

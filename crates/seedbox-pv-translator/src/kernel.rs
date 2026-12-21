@@ -213,10 +213,12 @@ pub extern "C" fn sb_thread_init(thread: &mut ThreadState, config: Config) {
     thread.init(config);
 }
 
+/// The returned pointer is private to this thread, so Linux can copy it to
+/// userspace across a fault without a sibling thread changing it.
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_snapshot<'a>(
-    thread: &ThreadState,
-    shared: &'a mut Shared,
+    thread: &'a mut ThreadState,
+    shared: &Shared,
     guest: &LinuxGuest,
     pages: u32,
 ) -> &'a Stats {

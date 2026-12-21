@@ -728,20 +728,28 @@ impl Cache {
         }
     }
 
-    pub fn snapshot(&mut self, pages: u32, period: u32, credits: u32, resumes: u64) -> &Stats {
-        let s = &mut self.stats;
+    /// Copy the process-wide counters and derive the two totals that have
+    /// no counter of their own. The caller owns the result: nothing here
+    /// mutates state a sibling thread of the same address space shares, and
+    /// the copy stays still while Linux copies it out to userspace.
+    pub fn snapshot(&self, pages: u32, period: u32, credits: u32, resumes: u64) -> Stats {
+        let mut s = self.stats;
         s.pages = u64::from(pages);
-        // Include partial periods so two paths can be compared even
-        // when they start with different numbers of available credits.
+        // Whole periods are process-wide; the partial period belongs to the
+        // calling thread. Include it so two paths can be compared even when
+        // they start with different numbers of available credits.
         s.debits = s
             .charges
-            .wrapping_mul(u64::from(period))
-            .wrapping_add(u64::from(period.wrapping_sub(credits)));
+            .saturating_mul(u64::from(period))
+            .saturating_add(u64::from(period.saturating_sub(credits)));
         // Each paid entry resumes a lookup. All other entries decrement
         // W18 directly, without writing a statistics counter on hot edges.
+        // A sibling thread's misses can exceed this thread's entries, so
+        // the difference saturates instead of wrapping.
         s.hits = resumes
-            .wrapping_add(s.debits.wrapping_sub(s.charges))
-            .wrapping_sub(s.misses);
+            .saturating_add(s.debits)
+            .saturating_sub(s.charges)
+            .saturating_sub(s.misses);
         s
     }
 }

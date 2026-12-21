@@ -121,6 +121,10 @@ pub struct ThreadState {
     credits: u32,
     period: u32,
     mode: u32,
+    // Linux copies the statistics out of this private storage. That copy can
+    // fault and schedule, so the reported numbers never stay in the shared
+    // cache where a sibling thread would change them mid-copy.
+    stats: Stats,
     saved: Frame,
     scratch: Block,
 }
@@ -184,10 +188,11 @@ impl ThreadState {
         self.credits = config.period;
     }
 
-    pub fn snapshot<'a>(&self, shared: &'a mut Shared, pages: u32, resumes: u64) -> &'a Stats {
-        shared
+    pub fn snapshot(&mut self, shared: &Shared, pages: u32, resumes: u64) -> &Stats {
+        self.stats = shared
             .cache
-            .snapshot(pages, self.period, self.credits, resumes)
+            .snapshot(pages, self.period, self.credits, resumes);
+        &self.stats
     }
 
     /// Final IRQ-masked return. A completed syscall has no pending fetch
@@ -570,7 +575,7 @@ impl Runtime {
     }
 
     pub fn snapshot(&mut self, pages: u32, resumes: u64) -> &Stats {
-        self.thread.snapshot(&mut self.shared, pages, resumes)
+        self.thread.snapshot(&self.shared, pages, resumes)
     }
 
     pub fn resume(
