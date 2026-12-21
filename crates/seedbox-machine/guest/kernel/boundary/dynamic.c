@@ -136,10 +136,7 @@ static_assert(offsetof(struct sb_dynamic, shared) == 8);
 static_assert(offsetof(struct sb_dynamic, io) == 16);
 static_assert(sizeof(struct sb_dynamic) == 40);
 
-/* Not `owner`: CONFIG_DEBUG_SPINLOCK gives raw_spinlock_t a member of
- * that name, so a rate-limited printk below would expand this macro
- * inside its initializer and the sanitizer kernel would not build. */
-#define sb_owner (current->thread.boundary)
+#define owner (current->thread.boundary)
 extern u64 *seedbox_exclusive_epoch;
 
 long sb_arm_dynamic(unsigned long period, unsigned long text,
@@ -152,7 +149,7 @@ long sb_arm_dynamic(unsigned long period, unsigned long text,
 
 	if (!config.capacity || !access_ok((void __user *)text, size))
 		return -EINVAL;
-	if (sb_owner.runtime || sb_owner.probe.map.count)
+	if (owner.runtime || owner.probe.map.count)
 		return -EBUSY;
 	file = shmem_file_setup("pv-translator", config.image_span, VM_NORESERVE);
 	if (IS_ERR(file))
@@ -178,8 +175,8 @@ long sb_arm_dynamic(unsigned long period, unsigned long text,
 		fput(file);
 		return err;
 	}
-	sb_owner.runtime = file;
-	sb_owner.config = config;
+	owner.runtime = file;
+	owner.config = config;
 	return 0;
 }
 
@@ -219,9 +216,9 @@ static void destroy(struct sb_mm_cache *mc)
 
 void sb_dynamic_release(struct mm_struct *mm)
 {
-	struct sb_dynamic *d = sb_owner.dynamic;
+	struct sb_dynamic *d = owner.dynamic;
 
-	sb_owner.dynamic = NULL;
+	owner.dynamic = NULL;
 	if (!d)
 		return;
 	if (d->shared) {
@@ -246,7 +243,7 @@ static int setup(struct sb_mm_cache *mc)
 	unsigned int i;
 	int err = 0;
 
-	mc->runtime = get_file(sb_owner.runtime);
+	mc->runtime = get_file(owner.runtime);
 	file = shmem_file_setup("pv-cache", mc->io.length, VM_NORESERVE);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
@@ -270,7 +267,7 @@ static int setup(struct sb_mm_cache *mc)
 	}
 	mc->base = base;
 	for (i = 0; ; i++) {
-		struct sb_region r = sb_region(sb_owner.config, i);
+		struct sb_region r = sb_region(owner.config, i);
 		unsigned long addr;
 
 		if (!r.length)
@@ -410,7 +407,7 @@ void sb_dynamic_prepare(void)
 	struct mm_struct *mm = current->mm;
 	struct sb_mm_cache *mc;
 	struct sb_dynamic *d;
-	unsigned int n = sb_owner.config.pages;
+	unsigned int n = owner.config.pages;
 	int err;
 
 	/* Pending work runs immediately after setup. Let Linux finish a
@@ -431,7 +428,7 @@ void sb_dynamic_prepare(void)
 			failed(0, "cache allocation", ENOMEM);
 		}
 		mc->mm = mm;
-		mc->io = (struct sb_guest) { mc, sb_owner.config.length, n };
+		mc->io = (struct sb_guest) { mc, owner.config.length, n };
 		err = setup(mc);
 		if (err) {
 			destroy(mc);
@@ -442,7 +439,7 @@ void sb_dynamic_prepare(void)
 		}
 		/* The opaque shared state follows the naturally aligned page pointer array. */
 		mc->shared = (void *)(mc->pages + n);
-		sb_shared_init(mc->shared, mc->base, sb_owner.config,
+		sb_shared_init(mc->shared, mc->base, owner.config,
 			       arm64_ftr_reg_user_value(&arm64_ftr_reg_ctrel0), &mc->io);
 		/* A sibling thread may have installed mm->sb_cache while setup() slept. */
 		if (mm->sb_cache) {
@@ -460,13 +457,13 @@ void sb_dynamic_prepare(void)
 	}
 	d->shared = mc;
 	d->io = mc->io;
-	sb_thread_init(d->thread, sb_owner.config);
-	sb_owner.dynamic = d;
+	sb_thread_init(d->thread, owner.config);
+	owner.dynamic = d;
 }
 
 long sb_dynamic_stats(unsigned long out, unsigned long size)
 {
-	struct sb_dynamic *d = sb_owner.dynamic;
+	struct sb_dynamic *d = owner.dynamic;
 	const struct sb_stats *stats;
 
 	if (!d || size != sizeof(*stats))
@@ -477,7 +474,7 @@ long sb_dynamic_stats(unsigned long out, unsigned long size)
 
 void sb_dynamic_transfer(void)
 {
-	struct sb_dynamic *d = sb_owner.dynamic;
+	struct sb_dynamic *d = owner.dynamic;
 
 	if (d)
 		sb_transfer(d->thread, &d->io);
@@ -485,27 +482,27 @@ void sb_dynamic_transfer(void)
 
 void sb_dynamic_abort(struct pt_regs *regs, unsigned long address)
 {
-	struct sb_dynamic *d = sb_owner.dynamic;
+	struct sb_dynamic *d = owner.dynamic;
 	unsigned long flags;
 
 	if (!d)
 		return;
 	local_irq_save(flags);
 	sb_fault(d->thread, d->shared->shared, address);
-	sb_boundary_recover(d, &sb_owner.probe, &regs->user_regs);
+	sb_boundary_recover(d, &owner.probe, &regs->user_regs);
 	local_irq_restore(flags);
 }
 
 void sb_bad_syscall(unsigned long pc)
 {
-	if (sb_owner.dynamic)
+	if (owner.dynamic)
 		failed(pc, "invalid syscall gate", 0);
 	do_exit(125 << 8);
 }
 
 bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 {
-	struct sb_dynamic *d = sb_owner.dynamic;
+	struct sb_dynamic *d = owner.dynamic;
 	struct sb_mm_cache *mc = d->shared;
 	struct sb_outcome r = sb_break(d->thread, mc->shared, &d->io,
 				       &regs->user_regs, esr_brk_comment(esr));
