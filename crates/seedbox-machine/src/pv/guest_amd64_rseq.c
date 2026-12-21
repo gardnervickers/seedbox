@@ -1,4 +1,6 @@
-/* Observe logical x86 syscall and rseq PCs in real Linux signal frames. */
+/* Observe logical x86 syscall and rseq PCs in real Linux signal frames.
+ * Named for what it pins down, so that the signal family owns the
+ * `signals` fixture name on both architectures. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -14,7 +16,7 @@
 #include <unistd.h>
 
 #define CHECK(test) do { if (!(test)) { \
-    fprintf(stderr, "signal check at line %d failed, errno=%d\n", __LINE__, errno); \
+    fprintf(stderr, "rseq check at line %d failed, errno=%d\n", __LINE__, errno); \
     _exit(1); \
 } } while (0)
 
@@ -137,6 +139,6 @@ int main(void)
     CHECK(write(ack[1], "a", 1) == 1);
     CHECK(receive(payload[0], &byte) == 1 && byte == 'p' && handled == 4);
     CHECK(!pthread_join(thread, NULL));
-    puts("DYNAMIC SIGNALS");
+    puts("DYNAMIC RSEQ");
     return 0;
 }
