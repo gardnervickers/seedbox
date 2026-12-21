@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Per-task mappings and publication for the AArch64 PV experiment.
- * A task enters Linux with exactly one live set of rows. It cannot replace
- * them until its own dispatcher has left the entire arena. */
+/* Per-mm_struct mappings and publication for the AArch64 PV experiment.
+ * Every thread of one address space shares the cache, its arena and its
+ * control page; each keeps its own execution state and page descriptor.
+ * A thread enters Linux with exactly one live set of rows. It cannot
+ * replace them until its own dispatcher has left the entire arena. */
 #include <linux/file.h>
 #include <linux/irqflags.h>
 #include <linux/mm.h>

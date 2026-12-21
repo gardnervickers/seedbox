@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 //! The kernel resolves a cold edge with the task stopped. Hot direct edges
 //! jump straight to a metered immutable entry. Both paths use the same
-//! remaining-instruction allowance and the same per-task counter.
+//! remaining-instruction allowance. Every thread of one `mm_struct` shares
+//! the translation cache and the control page; the credit counter in that
+//! page is saved and restored at each kernel entry, so it stays per thread.
 use core::cell::Cell;
 
 use super::decode::{decode, Error};
