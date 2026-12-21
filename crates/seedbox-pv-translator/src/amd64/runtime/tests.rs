@@ -599,6 +599,40 @@ fn sibling_threads_share_cache_and_isolate_credits_and_entropy() {
 }
 
 #[test]
+fn a_sibling_that_links_an_exit_first_is_not_counted_twice() {
+    // PC+0: jmp PC+0 (eb fe)
+    let mut proc = Process::new(&[0xeb, 0xfe], 4);
+    let mut t1 = zero_thread();
+    let mut t2 = zero_thread();
+    t1.init(5, 1);
+    t2.init(5, 2);
+    let mut f1 = Frame {
+        ip: PC,
+        ..Frame::default()
+    };
+    let mut f2 = Frame {
+        ip: PC,
+        ..Frame::default()
+    };
+
+    // Thread 1 traps on the unlinked exit of slot 0 and is preempted.
+    let id = proc.enter(&mut t1, &mut f1);
+    proc.stop(&mut t1, &mut f1, id, emit::FIRST, Entry::Break);
+
+    // Thread 2 runs the same slot and links that exit to its own entry.
+    let id2 = proc.enter(&mut t2, &mut f2);
+    proc.stop(&mut t2, &mut f2, id2, emit::FIRST, Entry::Break);
+    proc.enter(&mut t2, &mut f2);
+    assert_eq!(proc.shared.links, 1);
+    let code = proc.linux.slots[id].code;
+
+    // Thread 1 resumes and must not rewrite or recount the same edge.
+    proc.enter(&mut t1, &mut f1);
+    assert_eq!(proc.shared.links, 1);
+    assert_eq!(proc.linux.slots[id].code, code);
+}
+
+#[test]
 fn sibling_reset_prevents_stale_pending_link() {
     // PC+0: jmp PC+0 (eb fe); PC+2: jmp PC+2 (eb fe)
     let mut proc = Process::new(&[0xeb, 0xfe, 0xeb, 0xfe], 1);
