@@ -273,6 +273,41 @@ fn dynamic_reserved_registers() {
     );
 }
 
+/// The restart fixture's own report. Each letter is one selector of the
+/// matrix, in the order the fixture names them: E where Linux reports EINTR
+/// and R where it restarts the call. The kernel ABI is the same on both
+/// architectures, so a letter that differs there is a finding and not a
+/// configuration difference.
+#[cfg(target_arch = "aarch64")]
+const RESTART_REPORT: &str = "DYNAMIC RESTART EINTR EEEEEEEE
+DYNAMIC RESTART RESTART RREEREEE
+DYNAMIC RESTART NESTED RREEREEE
+DYNAMIC RESTART 136 checks";
+
+// The AMD64 half of this fixture compiles in the AMD64 boundary build but has
+// never run; that lane is enabled separately.
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "requires a translator kernel, restart fixtures and native PV worker"]
+fn dynamic_syscall_restart() {
+    let expected = format!("{RESTART_REPORT}\nDYNAMIC PASS");
+    let restart = |period| {
+        eprintln!("restart period={period}");
+        let vm = boot(dynamic("restart", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // every frame, every result and the whole table come from Linux alone.
+    assert_eq!(restart(0), expected);
+    assert_eq!(restart(97), expected);
+    // Period one charges every logical block, so an interrupted call and its
+    // restart can fall on either side of a metering barrier. Compare a
+    // restored checkpoint and another fresh boot. The floor is read off the
+    // fixture's structure: twenty-four matrix cells and four stopped waits,
+    // each of which polls the blocked entry and compiles fresh blocks.
+    assert_eq!(replay(dynamic("restart", 1, 0), 40_000).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
