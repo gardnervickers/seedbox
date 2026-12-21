@@ -167,10 +167,10 @@
             src = pkgs.lib.fileset.toSource {
               root = ./crates/seedbox-machine/src/pv;
               fileset = pkgs.lib.fileset.unions [
-                ./crates/seedbox-machine/src/pv/guest_translator_transitions.c
                 ./crates/seedbox-machine/src/pv/guest_amd64_stats.h
                 (pkgs.lib.fileset.fileFilter
-                  (f: f.hasExt "c" && pkgs.lib.hasPrefix "guest_amd64_" f.name)
+                  (f: f.hasExt "c" && (pkgs.lib.hasPrefix "guest_amd64_" f.name
+                                       || pkgs.lib.hasPrefix "guest_translator_" f.name))
                   ./crates/seedbox-machine/src/pv)
               ];
             };
@@ -182,11 +182,10 @@
               zig cc -target x86_64-linux-musl -O2 -static -s -pthread -mno-red-zone \
                 -Wall -Wextra -Werror -I${boundaryHeaders} "$1" -o "$out/$2"
             }
-            for file in "$src"/guest_amd64_*.c; do
-              name=''${file##*amd64_}
+            for file in "$src"/guest_amd64_*.c "$src"/guest_translator_*.c; do
+              name=''${file##*_}
               build "$file" "''${name%.c}"
             done
-            build "$src/guest_translator_transitions.c" transitions
             # The public Driver test compiles its freestanding application
             # on the host before giving it to the guest.
             ln -s ${pkgs.llvmPackages.clang-unwrapped}/bin/clang "$out/clang"
@@ -289,6 +288,9 @@
               cc -O2 -Wall -Wextra -Werror -pthread -static -L${pkgs.glibc.static}/lib \
                 -I${boundaryHeaders} \
                 ${./crates/seedbox-machine/src/pv/guest_translator_transitions.c} -o "$out/transitions"
+              cc -O2 -Wall -Wextra -Werror -pthread -static -L${pkgs.glibc.static}/lib \
+                -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/src/pv/guest_translator_registers.c} -o "$out/registers"
               cc -O2 -static -pthread -L${pkgs.glibc.static}/lib \
                 "$exclusives/jit-pages.c" -o "$out/jit-pages"
               # Drop local symbols, including the assembler's temporary filename.

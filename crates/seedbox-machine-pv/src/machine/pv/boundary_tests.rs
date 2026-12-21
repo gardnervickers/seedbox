@@ -207,6 +207,33 @@ fn dynamic_transitions() {
     }
 }
 
+/// Shapes the register fixture checks: 65 per ARM64 reserved register plus
+/// its thread and signal cases, and the AMD64 analogue's own set. A shape set
+/// that silently stops running changes this line.
+#[cfg(target_arch = "aarch64")]
+const REGISTER_CHECKS: u32 = 197;
+#[cfg(target_arch = "x86_64")]
+const REGISTER_CHECKS: u32 = 10;
+
+#[test]
+#[ignore = "requires a translator kernel, register fixtures and native PV worker"]
+fn dynamic_reserved_registers() {
+    let expected = format!("DYNAMIC REGISTERS {REGISTER_CHECKS}\nDYNAMIC PASS");
+    let registers = |period| {
+        eprintln!("registers period={period}");
+        let vm = boot(dynamic("registers", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest: the
+    // differential oracle for every shape the fixture checks. The fixture's
+    // own counter oracle refuses a translated run that was never armed.
+    assert_eq!(registers(0), expected);
+    assert_eq!(registers(97), expected);
+    // Period one charges every logical block, so the metered loops span stop
+    // intervals. Compare a restored checkpoint and another fresh boot.
+    assert_eq!(replay(dynamic("registers", 1, 0), 60_000).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
