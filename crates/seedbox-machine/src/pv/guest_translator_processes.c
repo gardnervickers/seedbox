@@ -130,6 +130,9 @@
 #define SELF "/app"
 #define PIE "/pie"
 #define SCRIPT "/script"
+/* The guest root is a flat initramfs with no device nodes, so descriptors
+ * the cases open and inherit come from an ordinary file of their own. */
+#define SCRATCH "/scratch"
 
 static int failures, checks;
 static void check(const char *what, int ok)
@@ -1251,7 +1254,7 @@ static void *exec_thread(void *argument)
 
 static int exec_shape_child(void)
 {
-    int null = open("/dev/null", O_RDONLY);
+    int null = open(SCRATCH, O_RDONLY);
     require(null >= 0 && dup2(null, EXEC_KEEP) == EXEC_KEEP &&
             dup3(null, EXEC_CLOSED, O_CLOEXEC) == EXEC_CLOSED && !close(null));
     /* A sibling the exec must destroy, in every variant. */
@@ -1315,7 +1318,7 @@ static int close_range_cloexec;
 
 static int close_range_case(void)
 {
-    int first = open("/dev/null", O_RDONLY), spare = -1;
+    int first = open(SCRATCH, O_RDONLY), spare = -1;
     require(first >= 0);
     spare = dup2(first, 30);
     require(spare == 30);
@@ -1326,7 +1329,7 @@ static int close_range_case(void)
     if (!close_range_cloexec) {
         if (fcntl(first, F_GETFD) >= 0 || errno != EBADF)
             return 51;
-        int opened = open("/dev/null", O_RDONLY);
+        int opened = open(SCRATCH, O_RDONLY);
         if (opened != 3)
             return 52;
         require(!close(opened));
@@ -2340,10 +2343,10 @@ static int spawn_attributes(void)
             !posix_spawnattr_setflags(&attributes,
                                       POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF |
                                           POSIX_SPAWN_SETSID));
-    null = open("/dev/null", O_RDONLY);
+    null = open(SCRATCH, O_RDONLY);
     require(null >= 0 && dup2(null, SPAWN_CLOSE) == SPAWN_CLOSE && !close(null));
     require(!posix_spawn_file_actions_addclose(&actions, SPAWN_CLOSE) &&
-            !posix_spawn_file_actions_addopen(&actions, SPAWN_OPEN, "/dev/null",
+            !posix_spawn_file_actions_addopen(&actions, SPAWN_OPEN, SCRATCH,
                                               O_RDONLY, 0));
     char fdtext[16];
     snprintf(fdtext, sizeof(fdtext), "%d", pipes[1]);
@@ -2724,11 +2727,13 @@ static void descriptors(void)
           !in_child(sio_case));
 }
 
-/* The script interpreter line the exec shapes use. */
-static void prepare_script(void)
+/* The scratch file and the script interpreter line the cases need. */
+static void prepare_files(void)
 {
     static const char line[] = "#!" SELF " execscript\n";
-    int fd = open(SCRIPT, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    int fd = open(SCRATCH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    require(fd >= 0 && write_exact(fd, "scratch\n", 8) && !close(fd));
+    fd = open(SCRIPT, O_WRONLY | O_CREAT | O_TRUNC, 0755);
     if (fd < 0) {
         offered.script = 0;
         return;
@@ -2790,7 +2795,7 @@ int main(int argc, char **argv)
     require(!active || (compiled && debits));
     require(!sem_init(&park_started, 0, 0));
     detect_facilities();
-    prepare_script();
+    prepare_files();
     puts("DYNAMIC READY");
 
     clones();
