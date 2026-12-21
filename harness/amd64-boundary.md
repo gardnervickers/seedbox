@@ -14,8 +14,11 @@ export CARGO_TARGET_DIR="$PWD/target"
 nix develop "$(bash tools/dev-flake.sh)" --command bash harness/check-amd64-boundary.sh
 ```
 
-This builds the guest and worker and runs the host, boundary, factory
-progress and public Driver instruction tests. The tests compare independent
+This builds the guest and worker, runs the translator's host tests, and then
+hands its prepared inputs to the `pv-translator-x86` suite, which selects the
+boundary, factory progress and public Driver instruction tests. Ordinary CI
+runs this same runner on its x86-64 KVM runner, because no development host
+here has one. The tests compare independent
 boots and a checkpoint restore with different stop intervals. They check
 execution witnesses, full machine state, output and simulated finish time.
 The cache tests measure logical debits directly, including a failed fetch,
@@ -31,8 +34,8 @@ bash harness/check-amd64-boundary.sh determinism
 bash harness/check-amd64-boundary.sh all
 ```
 
-`all` includes the long application tests. Suite logs and the SDK stay in
-the printed directory under the Cargo target. Compare replay and fresh
+`all` includes the long application tests. Application suite logs and the SDK
+stay in the printed directory under the Cargo target. Compare replay and fresh
 runs within a single build. A change in the guest's kernel or accounting
 implementation can change simulated time and the contents of guest RAM.
 
