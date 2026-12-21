@@ -314,6 +314,54 @@ fn dynamic_process_lifecycle() {
     assert_eq!(replay(dynamic("processes", 1, 0), 20_000).output, expected);
 }
 
+/// The pid-1 fixture's own report. The facilities line names every kernel
+/// facility it asks for, so one this guest stops offering becomes a named
+/// skip instead of a silently passing case. `cgroups=0` is the one meant to
+/// be absent: it records why the fixture reaches EAGAIN through
+/// `RLIMIT_NPROC` under a non-root uid rather than through a `pids.max` of
+/// its own, as the original did. The namespace line is the first round's own
+/// numbers -- PID 1 and its parent as that namespace numbers them, the
+/// status of the child its init reaped, the parent Linux gave the orphan,
+/// how many processes the init reaped and the sum of their statuses, the
+/// init's own exit, and the errno a fork into the dying namespace returns.
+const PID1_FACILITIES: &str = "pidns=1 userns=1 cgroups=0 clone3=1 nproc=1";
+const PID1_NAMESPACE: &str = "init 1 0 child 7 orphanParent 1 reaped 2 14 \
+     initExit 3 forkAfterInit ENOMEM rounds 3/3";
+const PID1_CHECKS: u32 = 35;
+/// A floor on the charges the fixture's metered work takes at period one,
+/// read off its own loop rather than measured: before any row runs it calls
+/// a function the compiler may not inline twenty thousand times, and at
+/// period one every logical block is charged, so the call, the callee's
+/// return and the loop's own branch are three charges an iteration on either
+/// architecture. Claim one of the three, and the restore checkpoint still
+/// lands well before the rows themselves.
+const PID1_CHARGES: u64 = 20_000;
+
+#[test]
+#[ignore = "requires a translator kernel, the pid-1 fixture and native PV worker"]
+fn dynamic_namespace_init_and_creation_rollback() {
+    let expected = format!(
+        "DYNAMIC PID1 FACILITIES {PID1_FACILITIES}\n\
+         DYNAMIC PID1 NAMESPACE {PID1_NAMESPACE}\n\
+         DYNAMIC PID1 {PID1_CHECKS} checks\nDYNAMIC PASS"
+    );
+    let pid1 = |period| {
+        eprintln!("pid1 period={period}");
+        let vm = boot(dynamic("pid1", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // every signal a namespace init discards, every fault that is fatal to
+    // it and every refused creation comes from Linux alone.
+    assert_eq!(pid1(0), expected);
+    assert_eq!(pid1(97), expected);
+    // Period one charges every logical block, so a namespace init's first
+    // return to user mode, the faults that end it and the rollback of a
+    // refused creation fall on either side of a metering barrier. Compare a
+    // restored checkpoint and another fresh boot.
+    assert_eq!(replay(dynamic("pid1", 1, 0), PID1_CHARGES).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]

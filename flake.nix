@@ -305,6 +305,9 @@
               cc -O2 -Wall -Wextra -Werror -pthread -static -L${pkgs.glibc.static}/lib \
                 -I${boundaryHeaders} \
                 ${./crates/seedbox-machine/src/pv/guest_translator_processes.c} -o "$out/processes"
+              cc -O2 -Wall -Wextra -Werror -pthread -static -L${pkgs.glibc.static}/lib \
+                -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/src/pv/guest_translator_pid1.c} -o "$out/pid1"
               # The same source as a static PIE, which applies its own
               # relocations before any library code runs.
               cc -O2 -Wall -Wextra -Werror -pthread -static-pie -fPIE \
