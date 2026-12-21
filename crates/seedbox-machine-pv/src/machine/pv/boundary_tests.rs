@@ -1,8 +1,10 @@
 //! Boot opt-in PV kernels directly and compare witnesses after restore and fresh boots.
 use super::*;
 use seedbox_machine::{
-    clock::SimulationClock, machine::ExecutionEvidence, rng::SeededRng,
-    test_support::test_environment::Environment,
+    clock::SimulationClock,
+    machine::{ExecutionEvidence, StateEvidence},
+    rng::SeededRng,
+    test_support::{stop_scenario, test_environment::Environment},
 };
 use seedbox_test_time::HangGuard;
 use std::time::Duration;
@@ -39,12 +41,27 @@ fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
     vm
 }
 
-#[derive(Debug, PartialEq)]
+/// What one run of a fixture ended with. Deliberately neither `Debug` nor
+/// `PartialEq`: a whole state's page hashes are hundreds of kilobytes, so a
+/// comparison names the fields it compares and reports the rest through
+/// [`look`].
 struct Outcome {
     reached: Timestamp,
     execution: ExecutionEvidence,
-    state: String,
+    state: StateEvidence,
     output: String,
+}
+
+/// One capture as the shared stop scenario's difference report reads it, so a
+/// full-state mismatch names the evidence parts and the guest physical pages
+/// that differ instead of two combined digests.
+fn look(outcome: &Outcome) -> stop_scenario::Look {
+    stop_scenario::Look {
+        at: outcome.reached.as_nanos(),
+        console: outcome.output.clone().into_bytes(),
+        witness: Some(outcome.execution.clone()),
+        state: Some(outcome.state.clone()),
+    }
 }
 
 type Checkpoint = (Snapshot, u64, SeededRng);
@@ -101,7 +118,7 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
         .collect::<Vec<_>>()
         .join("\n");
     let execution = PVMachine::execution_evidence(&mut env).unwrap().unwrap();
-    let state = PVMachine::state_evidence(&mut env).unwrap().unwrap().digest;
+    let state = PVMachine::state_evidence(&mut env).unwrap().unwrap();
     (
         Outcome {
             reached,
@@ -252,16 +269,21 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
     // At most one stop interval of the metered work can have completed.
     assert!(reference.reached.as_nanos() - now >= charges * priced_syscall_ns(1000) - 500_000);
     let check = |other: Outcome| {
-        if std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_some() {
-            // KASAN/lockdep debug kernels can record different kernel-internal
-            // timestamps in RAM across different BoundaryReached intervals; check
-            // exact architectural determinism (reached, witness, output).
-            assert_eq!(
-                (reference.reached, &reference.execution, &reference.output),
-                (other.reached, &other.execution, &other.output)
+        // Exact architectural determinism: reached, witness and output.
+        assert_eq!(
+            (reference.reached, &reference.execution, &reference.output),
+            (other.reached, &other.execution, &other.output)
+        );
+        // KASAN/lockdep debug kernels can record different kernel-internal
+        // timestamps in RAM across different BoundaryReached intervals, so
+        // only the comparison above applies to them.
+        if std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_none() && reference.state != other.state {
+            panic!(
+                "full state {} differs from {}:\n{}",
+                reference.state.digest,
+                other.state.digest,
+                stop_scenario::differences(&look(&reference), &look(&other))
             );
-        } else {
-            assert_eq!(reference, other);
         }
     };
     let branch = PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
@@ -285,7 +307,7 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
         "boundary reached={}ns witness={} full_state={}",
         reference.reached.as_nanos(),
         reference.execution.witness,
-        reference.state
+        reference.state.digest
     );
     reference
 }
