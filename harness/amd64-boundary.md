@@ -68,6 +68,20 @@ sleeping call between spans. A stale pending edge cannot patch a recycled
 slot, because each thread records the reset count it saw, and an exit is
 linked only while it is still a trap.
 
+The [register fixture](../crates/seedbox-machine/src/pv/guest_translator_registers.c)
+is the analogue of the ARM64 reserved-register cases: nothing the translator
+does may reach the application's general registers or the red zone it owns
+below RSP. It keeps a sentinel in every general register across direct and
+indirect calls, returns, direct and conditional jumps and a syscall, keeps a
+pattern in the red zone across a syscall, a rewritten RIP-relative access and
+an indirect jump, jumps and calls indirectly through each register in turn,
+reads and writes its datum through every RIP-relative form including one that
+faults, and repeats the whole set in two threads that share the writable
+page. A sender thread then interrupts a loop holding both the sentinels and
+the red-zone pattern, one acknowledged signal at a time. The fixture prints
+only the number of shapes it checked, so the untranslated run at period 0 and
+the translated runs must print the same line.
+
 On kernel entry, recovery reconstructs the application PC and registers
 before Linux handles a syscall, signal, restart or fault. A private INT3
 is consumed only at its recorded exit. An application's own INT3 reaches

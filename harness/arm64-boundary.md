@@ -331,6 +331,21 @@ the fixture enters the middle or final instruction with the wrong operand
 format and checks that Linux restarts at the original prologue. The guest
 reports a skip for each unavailable CPU feature.
 
+The [register fixture](../crates/seedbox-machine/src/pv/guest_translator_registers.c)
+keeps application values in X16, X17 and X18 through every shape that
+distinguishes their handling: loads and stores based on each register, loads
+into and stores of it, moves, arithmetic, address formation, branches on and
+through it, exclusives and atomics naming it, pair and writeback forms, cache
+maintenance, and faults whose handler reads the saved register and rewrites
+the one the retried instruction needs. Every shape also carries the other two
+reserved registers, so a borrowed register or a spilled credit that escapes
+shows up as a changed witness. A raw clone and four threads repeat the
+shapes, and a sender thread interrupts a loop holding all three live, one
+acknowledged signal at a time. The fixture prints the number of shapes it
+checked and nothing else, so the untranslated run at period 0 and the
+translated runs must print the same line; its own statistics prctl rejects a
+translated run whose compiled blocks and debits did not grow.
+
 X16 points at the control page and W18 counts remaining credits. Instructions
 using application X16 temporarily borrow an unused register. Application
 X18 accesses spill the credit to the control page while X18 is live. On a slow
