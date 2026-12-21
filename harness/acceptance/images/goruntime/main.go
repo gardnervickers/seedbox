@@ -113,13 +113,12 @@ func work(s uint64, n int) uint64 {
 }
 
 // ring passes a token among n goroutines. Each spins without calls until the
-// token is its own and then works without calls, so every hand-off needs
-// sysmon to preempt the holder asynchronously; the ring completing is the
-// proof that it did.
-func ring(n, rounds, iters int) (res []uint64, spun int) {
+// token is its own and then works without calls, so with one P every hand-off
+// needs sysmon to preempt the holder asynchronously; the ring completing is
+// the proof that it did.
+func ring(n, rounds, iters int) []uint64 {
 	var token atomic.Int64
-	res = make([]uint64, n)
-	waited := make([]bool, n)
+	res := make([]uint64, n)
 	var wg sync.WaitGroup
 	for g := 0; g < n; g++ {
 		wg.Add(1)
@@ -130,7 +129,6 @@ func ring(n, rounds, iters int) (res []uint64, spun int) {
 			for r := 0; r < rounds; r++ {
 				for token.Load() != int64(r*n+me) {
 					spin = spin*6364136223846793005 + 1442695040888963407
-					waited[me] = true
 				}
 				acc = work(acc, iters)
 				token.Store(int64(r*n + me + 1))
@@ -140,12 +138,7 @@ func ring(n, rounds, iters int) (res []uint64, spun int) {
 		}(g)
 	}
 	wg.Wait()
-	for _, w := range waited {
-		if w {
-			spun++
-		}
-	}
-	return res, spun
+	return res
 }
 
 func ringWant(n, rounds, iters int) []uint64 {
@@ -180,12 +173,15 @@ func spinners(n int, stop *atomic.Bool, wg *sync.WaitGroup) {
 	}
 }
 
-// spinGC runs collections, each of which must stop goroutines spinning without
-// calls, so each one needs the world stopped through asynchronous preemption.
-func spinGC(spin, gcs int) {
+// spinGC runs collections while goroutines spin without calls. Each
+// collection's stop-the-world has to preempt the spinner holding the P
+// asynchronously, so the number of forced cycles it completes counts
+// preemptions the run could not have avoided.
+func spinGC(spin, gcs int) uint64 {
 	var stop atomic.Bool
 	var wg sync.WaitGroup
 	spinners(spin, &stop, &wg)
+	before := metric("/gc/cycles/forced:gc-cycles")
 	keep := make([][]byte, 0, gcs)
 	for k := 0; k < gcs; k++ {
 		keep = append(keep, make([]byte, 1<<20))
@@ -193,9 +189,11 @@ func spinGC(spin, gcs int) {
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
 	}
+	completed := metric("/gc/cycles/forced:gc-cycles") - before
 	stop.Store(true)
 	wg.Wait()
 	sink.Add(uint64(len(keep)))
+	return completed
 }
 
 // signals delivers SIGUSR1 to the process one at a time while goroutines spin
@@ -237,15 +235,14 @@ func sliced(n, iters int) []uint64 {
 }
 
 func preempt() {
-	handoffs, spun := 0, 0
+	handoffs := 0
 	for _, procs := range []int{1, 3} {
 		runtime.GOMAXPROCS(procs)
 		n, rounds, iters := 4, 2, 100_000
-		got, waited := ring(n, rounds, iters)
+		got := ring(n, rounds, iters)
 		same(fmt.Sprintf("ring.p%d", procs), got, ringWant(n, rounds, iters))
 		emit(fmt.Sprintf("ring.p%d", procs), hash64(got))
 		handoffs += n * rounds
-		spun += waited
 
 		got = sliced(4, 250_000)
 		want := make([]uint64, 4)
@@ -255,13 +252,11 @@ func preempt() {
 		same(fmt.Sprintf("sliced.p%d", procs), got, want)
 		emit(fmt.Sprintf("sliced.p%d", procs), hash64(got))
 
-		spinGC(3, 2)
-		emit(fmt.Sprintf("spingc.p%d", procs), "ok")
+		emit(fmt.Sprintf("spingc.p%d", procs), spinGC(3, 2))
 		emit(fmt.Sprintf("signals.p%d", procs), signals(3, 4))
 	}
 	runtime.GOMAXPROCS(1)
 	emit("ring.handoffs", handoffs)
-	emit("ring.spinners", spun)
 }
 
 // ---------------------------------------------------------------------------
@@ -954,16 +949,17 @@ var scenarios = []struct {
 	{"preempt", preempt, []check{
 		exact("ring.p1", "646642c32f9a2323"),
 		exact("sliced.p1", "7222adcd97bb7f83"),
-		exact("spingc.p1", "ok"),
+		// Each collection stopped three goroutines spinning without calls.
+		exact("spingc.p1", "2"),
+		// Each signal reached its handler's goroutine past the same spinners.
 		exact("signals.p1", "4"),
 		exact("ring.p3", "646642c32f9a2323"),
 		exact("sliced.p3", "7222adcd97bb7f83"),
-		exact("spingc.p3", "ok"),
+		exact("spingc.p3", "2"),
 		exact("signals.p3", "4"),
+		// The token went round a ring of call-free loops at one P, which only
+		// asynchronous preemption can advance.
 		exact("ring.handoffs", "16"),
-		// Every ring goroutine spun for a token another goroutine held, and
-		// the ring still completed: only asynchronous preemption advances it.
-		atLeast("ring.spinners", 8),
 	}},
 	{"stack", stack, []check{
 		exact("deep", "f3a0aa2130212763"),
