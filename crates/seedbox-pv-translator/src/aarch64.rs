@@ -173,6 +173,10 @@ pub(crate) fn classify(pc: u64, insn: &mut Instruction) -> Result<(), Error> {
             if memory::decode(insn) {
                 true
             } else if w & 0x3b00_0000 == 0x1800_0000 {
+                // memory::decode records a base register before it rejects a
+                // word. A literal form has no base: bits 9:5 are part of its
+                // immediate, so start again rather than inherit that read.
+                *insn = Instruction::new(w);
                 let size = w >> 30;
                 let vector = w & 0x0400_0000 != 0;
                 if size == 3 {

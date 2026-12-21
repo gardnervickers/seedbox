@@ -25,7 +25,7 @@ use support::failure_capture;
 // the compared results, and the managed runtimes, whose schedulers,
 // collectors and just-in-time compilers are the most demanding thing the
 // comparisons have to reproduce.
-const REPEAT_WORKLOADS: [&str; 10] = [
+const REPEAT_WORKLOADS: [&str; 11] = [
     "dns",
     "network-faults",
     "volume-crash",
@@ -35,6 +35,7 @@ const REPEAT_WORKLOADS: [&str; 10] = [
     "profile",
     "goruntime",
     "jsruntime",
+    "luaruntime",
     "erlruntime",
 ];
 
@@ -59,6 +60,7 @@ applications! {
     goruntime => "goruntime",
     jsruntime => "jsruntime",
     key_value => "key-value",
+    luaruntime => "luaruntime",
     mac_capabilities => "mac-capabilities",
     network_faults => "network-faults",
     pause_kinds => "pause-kinds",
