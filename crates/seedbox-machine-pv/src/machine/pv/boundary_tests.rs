@@ -348,10 +348,11 @@ fn amd64_architectural_state_at_transfers_and_partial_string_faults() {
     };
     let native = instructions(0);
     assert!(native.starts_with("DYNAMIC INSTRUCTIONS ") && native.ends_with("\nDYNAMIC PASS"));
-    // The guest is offered no XOP, LWP, FMA4, TBM or RTM, and the fixture
-    // has checked that the encodings the translator refuses fault under
-    // translation. VEX-encoded FMA4 is copied, so its line is only compared
-    // between runs.
+    // The guest is offered no XOP, LWP, FMA4, TBM or RTM, whichever processor
+    // runs it. Only the translated legs below hold those encodings to #UD:
+    // untranslated they are whatever this processor does with them, which a
+    // guest CPUID cannot change. VEX-encoded FMA4 is copied, so its line is
+    // only compared between runs.
     assert!(native.contains("\nDYNAMIC ABSENT 0 0\n"), "{native}");
     assert!(native.contains("\nDYNAMIC VEX fma4 "), "{native}");
     // A compatibility-mode or fast system call is copied, so it must fault
