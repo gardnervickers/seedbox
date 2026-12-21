@@ -127,6 +127,11 @@ static char *volatile probe_resume;
 REFUSED(xop, ".byte 0x8f, 0xe9, 0x78, 0xc1, 0xc0") /* VPHADDBW %xmm0,%xmm0 */
 REFUSED(xabort, ".byte 0xc6, 0xf8, 0x00")
 REFUSED(xbegin, ".byte 0xc7, 0xf8, 0x00, 0x00, 0x00, 0x00")
+REFUSED(xend, ".byte 0x0f, 0x01, 0xd5")
+REFUSED(xtest, ".byte 0x0f, 0x01, 0xd6")
+/* FMA4 is VEX-encoded, so the decoder copies it and the processor decides.
+ * Guest CPUID hides the feature, which stops a program selecting it. */
+REFUSED(fma4, ".byte 0xc4, 0xe3, 0x79, 0x68, 0xc0, 0x00")
 REFUSED(int80, "int $0x80")
 REFUSED(sysenter, "sysenter")
 REFUSED(sysexit, "sysexit")
@@ -225,7 +230,11 @@ static void refused(uint32_t period)
     static const struct {
         const char *name;
         void (*run)(void);
-    } absent[] = {{"xop", xop}, {"xabort", xabort}, {"xbegin", xbegin}},
+    } absent[] = {{"xop", xop},
+                  {"xabort", xabort},
+                  {"xbegin", xbegin},
+                  {"xend", xend},
+                  {"xtest", xtest}},
       copied[] = {{"int80", int80},
                   {"sysenter", sysenter},
                   {"sysexit", sysexit},
@@ -259,6 +268,13 @@ static void refused(uint32_t period)
         printf("DYNAMIC COPIED %s %d %d\n", copied[i].name, (int)probe_signal,
                (int)probe_code);
     }
+    /* VEX-encoded FMA4 is copied, so both runs see whatever this processor
+     * does with it. Nothing is assumed; the untranslated run is the oracle. */
+    probe_signal = 0;
+    probe_code = 0;
+    fma4();
+    probe_ip = NULL;
+    printf("DYNAMIC VEX fma4 %d %d\n", (int)probe_signal, (int)probe_code);
 }
 
 int main(void)

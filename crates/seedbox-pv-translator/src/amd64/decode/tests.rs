@@ -120,10 +120,15 @@ fn absent_feature_encodings_take_the_faulting_form() {
     check(&[0x8f, 0xc0], Op::Copy);
     check(&[0x8f, 0x45, 0x08], Op::Copy);
     check(&[0x8f, 0x04, 0x25, 1, 2, 3, 4], Op::Copy);
-    // Transactional memory, including the 16-bit fallback displacement.
+    // Transactional memory: all four forms, including the 16-bit fallback
+    // displacement and the REX.W override of the operand-size prefix.
     check(&[0xc6, 0xf8, 0x11], Op::Invalid);
     check(&[0xc7, 0xf8, 1, 2, 3, 4], Op::Invalid);
     check(&[0x66, 0xc7, 0xf8, 1, 2], Op::Invalid);
+    check(&[0x66, 0x48, 0xc7, 0xf8, 1, 2, 3, 4], Op::Invalid);
+    check(&[0x48, 0xc7, 0xf8, 1, 2, 3, 4], Op::Invalid);
+    check(&[0x0f, 0x01, 0xd5], Op::Invalid);
+    check(&[0x0f, 0x01, 0xd6], Op::Invalid);
     // The same opcodes with any other ModRM are ordinary stores.
     check(&[0xc6, 0x00, 0x11], Op::Copy);
     check(&[0xc7, 0x00, 1, 2, 3, 4], Op::Copy);

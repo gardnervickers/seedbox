@@ -307,8 +307,11 @@ pub fn decode(input: &[u8]) -> Result<Instruction<'_>, Error> {
         // User-mode MONITORX/MWAITX complete without waiting on the host clock.
         // Privileged MONITOR/MWAIT stay Op::Copy so they raise #GP in user mode.
         (1, 0x01) if matches!(m, 0xfa | 0xfb) => Op::MonitorHint,
-        // UD2, RDPRU and the WAITPKG instructions are unavailable.
+        // UD2, RDPRU, the WAITPKG instructions and the remaining
+        // transactional pair are unavailable. A processor without RTM
+        // raises #UD for all four transactional forms.
         (1, 0x0b) => Op::Invalid,
+        (1, 0x01) if matches!(m, 0xd5 | 0xd6) => Op::Invalid,
         (1, 0x01) if m == 0xfd => Op::Invalid,
         (1, 0xae) if m & 0xf8 == 0xf0 && (short || rep != 0) => Op::Invalid,
         // XABORT and XBEGIN need RTM, which guest CPUID does not advertise
@@ -318,7 +321,9 @@ pub fn decode(input: &[u8]) -> Result<Instruction<'_>, Error> {
             Op::Invalid
         }
         (0, 0xc7) if m == 0xf8 => {
-            cursor.skip(if short { 2 } else { 4 })?;
+            // REX.W overrides the operand-size prefix: the displacement is
+            // 16-bit only for the operand size the prefixes actually select.
+            cursor.skip(if operand == 2 { 2 } else { 4 })?;
             Op::Invalid
         }
         (0, 0xa4..=0xa7 | 0xaa..=0xaf) if rep != 0 => Op::Repeat {
