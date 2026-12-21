@@ -1,257 +1,236 @@
 # Branching fault search
 
-`seedbox-search` is a standalone binary that looks for faults that break a
-prepared Seedbox project, and a library of the pieces it is built from. It is
-not part of `seedbox`: it drives [`seedbox-branch`](../crates/seedbox-branch)
-directly, because a search rewinds and forks worlds, which a server session does
-not.
+`seedbox-search` looks for fault schedules that break a prepared Seedbox
+project and can save each one as a file that reproduces it from boot. It is a
+separate binary from `seedbox` because a search forks and rewinds a running
+world many times, which a server session cannot do; it drives
+[`seedbox-branch`](../crates/seedbox-branch) directly. It needs a host that can
+run PV (Linux x86-64 or macOS on Apple Silicon), and every subcommand that runs
+a world takes `--engine`, `--runtime` and a cache directory.
 
-## Prepared worlds and lanes
+The code is in [`crates/seedbox-search`](../crates/seedbox-search/src):
+`scout`, `chain`, `explore` and `crash_sweep` are the search arms, `hunt` the
+campaign runner, `repro` judging and the reproducer format, `runner` the
+reproducer tools, `general_oracles` the runtime oracles, and `oracles` the
+history checkers.
 
-A *prepared world* is one project's OCI preparation, done once: images exported
-into a content store, runtime files selected for the host's PV backend, and the
-guest inputs retained. From it, each lane materializes its own session in its own
-temporary directory and boots its own cluster, so lanes share only read-only
-preparation. `--cache` (or `SEEDBOX_SEARCH_CACHE`, else an absolute
-`XDG_CACHE_HOME` or `HOME`) names the content store that survives between runs;
-everything else a run writes is temporary except what `--out-dir`,
-`--reproducer` or `--out` ask for.
+## Worlds, checkpoints and rewinding
 
-PV branching needs a Driver host. `bench-rewind` measures boot, snapshot and
-rewind on a prepared world without searching.
+A project is prepared once. Each lane then boots its own cluster in its own
+temporary directory, so lanes share only read-only preparation and run in
+parallel.
 
-## Scouting and rewinding
+Two properties of `seedbox-branch` make a search cheap and its findings
+reproducible:
 
-A rewind restores the whole world: guest RAM and CPU state through the parked PV
-worker, the disks' copy-on-write layers, the network, and the Driver's own
-bookkeeping. The run being rewound is dropped first so the worker rewinds in
-place rather than booting again. What is *not* rewound is the host: wall-clock
-timings in a report describe the host that produced them and nothing else.
+- **Inputs live outside the world.** A fault schedule is a program of
+  timestamped inputs that the search holds and delivers only when each is due.
+  A checkpoint therefore contains no future inputs, and the inputs scheduled on
+  the way to a failure are enough to reproduce it from a cold boot, however
+  many checkpoints deep it was found.
+- **A checkpoint restores the whole world**: guest RAM and CPU state, the
+  disks' copy-on-write layers, the network and the Driver's bookkeeping. When
+  no live run occupies the PV workers they rewind in place, which is the fast
+  path; otherwise the state is copied into fresh workers. Searches therefore
+  drop a run before restoring.
 
-`scout`, `reallocate`, `chain` and `crash-sweep` start from a *scout*: boot the
-cluster, wait for each service to report ready, and advance a clean run, taking
-a checkpoint every `--checkpoint-interval-ms` of simulated time. For the
-look-back arms a detector then reads the scout's trace for interesting moments —
-breakpoint hits, lifecycle transitions, exits and log lines matching
-`--keywords` — and each probe restores the nearest earlier checkpoint, rewinds to
-`--lead-ms` before one of those moments, schedules a fault, advances
-`--probe-window-ms`, and judges the result.
+To put a world at simulated time T, a search restores the nearest checkpoint at
+or before T and replays the recorded inputs forward, checking that the trace
+agrees. This document calls that *rewinding to T*.
 
-`scout`, `plain` and `chain` judge their clean walk as they go, count it as one
-of their attempts, and report what it finds once however many checkpoints
-re-detect it. `crash-sweep`'s scout only looks for write activity to sample: it
-is not judged and is not an attempt. A campaign counts attempts, how many of
-them failed, and how many distinct findings came out, because one evaluated
-world can produce more than one finding.
+Every decision a search makes comes from its seed and from simulated time. No
+host clock enters a decision; host durations appear only in reports.
 
-The arms differ in where they aim:
+## Search arms
 
-- `plain` takes a single post-boot checkpoint and places one fault uniformly in
-  the horizon; it has no detector and no look-back.
-- `scout` walks the detected moments in order.
-- `reallocate` shuffles the `(moment, fault)` cells, samples each once, then
-  selects by UCB1 and narrows the look-back offset around cells that paid off.
-- `chain` injects fault #1 and screens the branch with an empty suffix, so a
-  depth-1 root that has already failed is never inherited. A root is promoted
-  when it did not fail *and* it left both a post-fault checkpoint and a recovery
-  event to look back into — including a root whose screen reached no verdict,
-  because the screen's job is to reject a broken root, and demanding a decided
-  screen would stop promotion for any workload whose oracle does not conclude
-  inside the screen window. Stage 2 looks for recovery events from the moment
-  fault #1 actually healed and then rewinds `--lead-ms` before one of them, so
-  fault #2 can land while that recovery is still in progress.
-- `explore` keeps a bounded frontier of branches scored by novelty, visit count
-  and a seeded jitter, extending the most promising one by `--step-ms` of
-  simulated time and evicting cold branches when the snapshot store fills. It
-  has no scout, no checkpoint interval and no detector; a step is judged every
-  `--judge-every` steps and whenever it reaches `--max-depth`.
-- `crash-sweep` forks every structured crash-disk mode at each sampled
-  timestamp, optionally crashing again during recovery.
-- `hunt` runs a portfolio: preflight, then `(arm, seed)` tasks across `--lanes`
-  threads, then deduplication and verification of what they found.
+A fault is always scheduled as a *span*: a start input paired with its recovery
+(partition and heal, pause and resume, crash and reboot). Without the pairing a
+search would leave clusters permanently broken and report every recovery bug as
+a plain outage; with it, the shrinker can drop or shorten a fault as one unit.
 
-`hunt`'s preflight runs a clean control that must reach a clean exit — a control
-that failed, exited nonzero or never concluded stops the campaign rather than
-calibrating it — and, with `--damaged-project`, a damaged control that must
-fail. Both go through one evaluation: its own readiness, its own `ready` mark,
-its window, and the finish-break judge wherever one is configured, so an oracle
-that only reaches its verdict at that breakpoint is not mistaken for a blind one.
-The damaged control is judged against the clean control's measurements. Where a
-check that measures from readiness is enabled, the clean control has to have
-reached it, and a requested quiet window has to have been measured for as long
-as it asked for over at least one running service; otherwise the campaign stops
-rather than calibrating from a measurement nobody took. The clean control also
-measures the workload's duration, which sizes `--horizon-s` and
-`--probe-window-ms` when they are omitted, and the baseline the runtime oracles
-compare against.
+Most arms begin with a *scout*: boot, wait for every service to report ready,
+then advance a clean run for `--horizon-s`, taking a checkpoint every
+`--checkpoint-interval-ms`. A detector reads the scout's trace for *moments*
+worth aiming at (breakpoint hits, lifecycle transitions, exits, log lines
+matching `--keywords`) without perturbing the run. A *probe* rewinds to shortly
+before one moment, schedules one fault span, advances `--probe-window-ms` and
+looks for a failure. Run on its own, every arm but `crash-sweep` stops at its
+first failure unless given `--keep-going`.
 
-## Reproducers
+| Arm | Where it aims |
+| --- | --- |
+| `plain` | No scout. From one checkpoint after boot, each probe places one fault at a uniformly random time. It is the baseline the others have to beat. |
+| `scout` | Each `(moment, fault kind)` pair in order, `--lead-ms` before the moment, up to `--max-probes`. With many fault kinds it may not get past the first moments. |
+| `reallocate` | The same pairs, shuffled. After a warm-up of a third of the budget a UCB1 bandit takes over: it tries untried pairs first, then returns to those that produced failures or [new behaviour](../crates/seedbox-search/src/signals.rs) and narrows the lead-time window around what worked. |
+| `chain` | Two faults. Stage 1 injects the first, watches its recovery for moments, and screens the branch for `--probe-window-ms` with no further faults. Stage 2 aims a second fault into the recoveries it promoted, with the same bandit. |
+| `explore` | No scout. It keeps a frontier of checkpoints scored by novelty and visits, injects faults into the best one and extends it by `--step-ms`, and evicts cold ones at `--max-frontier` or when the snapshot store fills. |
+| `crash-sweep` | No detector and no randomness. At evenly spaced times it crashes one machine, in rotation, under each disk-loss mode (what a power cut may leave of unsynced writes). For three of the modes it also crashes the machine again during recovery, unless `--no-double-crash`. |
 
-A finding is saved as one JSON file: `bucket-NN.json` per deduplicated bucket
-under `hunt --out-dir`, `crash-sweep-NN.json` per unique crash-sweep hit, or
-wherever `--reproducer` points. The file carries everything needed to ask the
-same question again — the seed, `--torn-writes`, the typed inputs with their
-simulated timestamps, the horizon the finding was observed at and whether the
-finish-break judge was invoked there, that judge's settle and patience, how long
-to wait for the services to report ready, the runtime oracle configuration, the
-clean control those oracles compared against, and the failure, its oracle class
-and its triage. Its `version` is read before the
-rest of the document and a file from another version is refused; there is no
-migration. What it cannot pin is the project itself: `seedbox.yaml` is loaded
-with the current environment substituted, as the CLI does, so replaying under a
-different environment can load a different project.
+`chain` promotes up to `--max-stage1-roots` stage-1 branches that did not fail
+and left a recovery to aim into, even if their screen reached no verdict. The
+screen exists to reject a branch that is already broken; demanding a verdict
+would stop promotion for any workload whose oracle does not finish inside it.
 
-Every tool that consumes a reproducer boots a fresh cluster from time zero,
-replays those inputs, stops where the search stopped, judges only where the
-search judged, and compares what fails against the saved finding — the same kind
-and the same oracle class. An evaluation that already stands past the horizon it
-has to be judged at is refused rather than run on, so:
+`hunt` runs a campaign: a preflight, then `(arm, seed)` tasks across `--lanes`
+threads, then deduplication. Its default arms are `reallocate`, `chain`,
+`explore` and `plain`.
 
-- `replay` answers whether the finding reproduces, and `--dump-logs` prints one
-  machine's output (or `all`). `--until-ms` overrides the horizon.
-- `shrink` minimizes the program with pair-aware delta debugging and duration
-  tightening, keeping each fault paired with its recovery so minimizing cannot
-  turn a recovery bug into an unhealed outage, and writes the result to `--out`.
-  It refuses to start if the first replay produces a different failure.
-- `bisect` searches backward for the point of no return: it replays to the saved
-  observation point, confirms the saved finding is what fails there, and then at
-  each cut heals every active fault, drops every later one, and runs on. A cut is
-  safe only if that healed run reaches a clean exit; any failure makes it broken,
-  because a cluster that fails some other way has not recovered either, and each
-  cut records whether what failed there is the saved finding. A cut that neither
-  fails nor finishes is undecided and bounds nothing. A window bounded by one is
-  reported as indeterminate, and a window whose earliest cut was already broken
-  is reported as having no safe lower bound — the finding does not depend on
-  anything the search could move. A recovery check asks for a verdict, so it
-  judges wherever a breakpoint is configured, whether or not the saved finding
-  needed the judge.
-- `sweep` moves one parameter (`offset`, `duration` or `latency`) across a range
-  by rewinding from a single anchor, which maps how wide the trigger window is.
-- `verify-fix` replays the reproducer against `--candidate` at the saved timing
-  first and then across an offset neighbourhood around it, so a patch that merely
-  shifts the race by a few milliseconds does not read as a fix. A reproducer
-  whose failure needed no faults is checked at the saved timing alone.
-
-Those tools anchor just before the earliest input they are going to deliver, and
-never past the saved horizon. A run-wide runtime oracle measures each run from
-that run's own `ready` mark, and there is one way to obtain such a mark: the
-readiness routine, running from a boot of the world being measured. A tool boots
-once, takes the mark there, and may then share a checkpoint taken at or after it
-with every evaluation. If the world is still starting up at the anchor — one
-service ready, another not — there is no checkpoint to share, and every
-evaluation runs from boot instead, through the same routine, so they all measure
-the same window. A mark is never taken, retaken or completed after a restore.
-`bisect` takes its mark in the same way during its checkpoint walk, and starts
-cutting at readiness when the first fault falls inside startup.
-
-No reproducer carries a `ready` mark: a candidate project can start up
-differently, and measuring it against the baseline's boot is how a storm or a
-spin disappears.
-
-A measurement that was required but could not be made is never a pass. If the
-world never reported every service ready, or the control has no counterpart for
-a service that has to be compared, or a quiet window did not complete, the
-evaluation is undecided, and the tool says what was missing: `sweep` and
-`verify-fix` print `UNMEASURED` for such a point, `bisect` marks such a cut
-`UNMEASURED` and never treats it as safe, `shrink` refuses to minimize against a
-finding it cannot measure, and an arm whose boot never came up, and that nothing
-else decided, fails rather than checking nothing. Positive failure evidence
-always decides first: a boot whose oracle already failed is a finding however
-little could be measured around it, and a candidate that failed is not fixed
-whether or not everything else could be measured.
-
-`replay`, `shrink`, the baseline confirmation and a `bisect` target
-confirmation use the saved horizon exactly. A candidate point and a healed cut
-get one bounded extension of it: if such an evaluation is still running with
-nothing decided at the horizon, it may run on for the judge's patience, and no
-further faults are delivered. That extension is part of the execution the
-candidate is certified by, so it ends in the same detection as everything else:
-a property broken there, an oracle that exits non-zero, a service that panics on
-its way to the exit all count, and the point is decided clean only if the
-workload completes cleanly with every required measurement in hand. The extended
-horizon is reported as the point's `ran_to`, and a failure first seen there is
-recorded where it happened. The saved-horizon evaluation stands whatever the
-extension shows — it can only add a finding — so a busy or storm comparison is
-never diluted by a longer window.
+- **Preflight.** It runs the project without faults as a *clean control*,
+  which must exit cleanly. The control's duration sizes the scout and the
+  probes when those flags are omitted, and its figures are what the runtime
+  oracles compare against. With `--damaged-project` it also runs a control that
+  must fail, which shows the oracle can see a failure at all.
+- **Deduplication.** A lane shrinks its first probe failure (`explore` shrinks
+  every one). Findings are then bucketed, and each bucket's representative is
+  chosen by a fixed order (shrunk before unshrunk, fewest inputs, then arm,
+  seed and failure time), so lane completion order never changes the output.
+  The representative is verified from a cold boot.
 
 ## How a failure is decided
 
-In order: a violated guest property or an unmet requirement, then the oracle's
-exit status (nonzero, except 3, which means incomplete), then the opt-in runtime
-oracles. A probe is *decided* when it either failed or reached a clean exit;
-anything else is undecided and reported as such — `sweep` and `verify-fix` print
-`UNDECIDED` for such a point rather than `PASS`, and `FAIL_OTHER` for a point
-that failed with something other than the saved finding.
+The first of these that applies:
 
-The runtime oracles are off unless asked for, and apply to any project:
+1. a violated guest property or, once the run has finished, an unmet
+   requirement ([scenarios](scenarios.md));
+2. the guest oracle crashed or exited non-zero, except 3, which means
+   incomplete;
+3. an enabled runtime oracle (below).
 
-- `--check-service-health`: a non-oracle service exited nonzero without a
-  requested shutdown, or logged a panic, assertion or sanitizer marker. This one
-  needs no control run.
-- `--check-idle`: a service stayed busy when it should have parked. "Busy" is the
-  Driver's machine time advanced together with the execution slices it saturated
-  — not CPU utilization. Measured two ways: over a quiet window with the oracle
-  paused and drained, and run-wide against the clean control, where a service
-  that was quiet in the control has to reach both `--idle-threshold` and five
-  times its clean busy fraction. A control already busy for a fifth of its own
-  window has no headroom for that factor, so the run-wide half does not apply to
-  it; its idle behaviour is the quiet window's business.
-- `--check-storms`: run-wide, packets sent since ready above `--storm-multiplier`
-  times what the clean control sent — never below a floor of 100 packets per
-  service and 200 for the cluster, and scaled for a window up to twice the
-  control's — and, during a quiet window, a packet rate above the absolute
-  `--quiet-max-pps` ceiling, which is what the quiet branch checks.
+An evaluation is *decided* when it found a failure or the workload exited
+cleanly. Anything else is undecided, and undecided is never a pass.
 
-Both run-wide halves measure each run from its own `ready` mark and compare each
-service against the control's own figures for the service of that name; a service
-the control never ran is reported as uncompared rather than compared against
-whichever service shared its position.
+Many oracles only reach a verdict when asked to finish. With
+`--finish-break NAME`, a run that is still going is given the *finish-break
+judge*: heal outstanding faults, let the cluster settle, fire the host
+breakpoint `NAME`, and wait up to the judge's patience for the oracle to exit.
 
-The run-wide halves need a clean control run, which only `hunt` (via its
-preflight) and `check-oracles` measure, so a subcommand that measures none
-refuses those flags, as does `hunt --skip-preflight`. Tuning that no enabled
-check would read is refused too — the quiet packet ceiling belongs to the storm
-check, not to the busy one — and a threshold outside its domain is an error
-rather than a quietly disabled check. The quiet-window probe forks a branch,
-pauses the oracle so client load stops, waits `--quiet-drain-ms`, and measures
-`--quiet-window-ms`; the run-wide variants need no extra simulation.
-`check-oracles` runs one clean pass plus that probe, enables every check when
-none was asked for, and reports the per-service figures; since it is itself the
-control, it applies the quiet ceilings and not the run-wide comparisons.
+A guest oracle can name what it saw by printing `RESULT fail <CLASS>`.
+Findings are bucketed by failure kind, that class and the service's normalized
+alert line; the reproducer tools match on kind and class. A service that stops
+with an I/O error after an injected disk error is behaving correctly: it is
+triaged as an expected fail-stop and earns the bandit no failure reward.
+
+### Runtime oracles
+
+These are off unless asked for, except in `check-oracles`, which enables all
+three. They catch what a guest oracle that exits 0 can miss.
+
+| Flag | Fails when | Clean control |
+| --- | --- | --- |
+| `--check-service-health` | a service other than the oracle exits non-zero without being asked to stop, or logs a panic, assertion or sanitizer report | not needed |
+| `--check-idle` | a service stays busy when it should have parked | needed |
+| `--check-storms` | the cluster or one service sends far more packets than in the clean control, or a service exceeds `--quiet-max-pps` when idle | needed |
+
+*Busy* is the simulated machine time a service advanced, counted only together
+with the execution slices it used up completely. It is not CPU utilisation.
+
+Only `hunt`'s preflight and `check-oracles` measure a clean control, so the
+other subcommands, and `hunt --skip-preflight`, refuse the two checks that need
+one. Those checks come in two forms:
+
+- **Run-wide**, on every probe and every reproducer evaluation, at no extra
+  simulation cost. A service fails the idle check when it has been busy for at
+  least half a second since ready and its busy fraction reaches both
+  `--idle-threshold` and five times its fraction in the control. A service
+  already busy for a fifth of the control has no headroom for that factor and
+  is exempt. The storm check fails when the cluster's packets since ready, or
+  one service's, exceed `--storm-multiplier` times the control's count. That
+  count is floored at 200 for the cluster and 100 per service, and scaled up by
+  at most two for a longer run. Services are matched by name.
+- **Quiet window**, on the clean control only. It forks the control, pauses the
+  guest oracle so client load stops, waits `--quiet-drain-ms` and measures
+  `--quiet-window-ms` against absolute ceilings (`--idle-threshold`,
+  `--quiet-max-pps`). It shows whether the unfaulted project parks when idle.
+  It never runs on a faulted probe or a reproducer.
+
+**Ready marks.** Run-wide figures count from the moment every service reported
+ready, so boot cost is excluded. Each run subtracts its own *ready mark*, the
+time and per-service counters at readiness, and never the control's: two boots
+differ, and borrowing another run's mark manufactures a storm or hides one. A
+mark is therefore taken in exactly one way, by the readiness wait running from
+boot in the world being measured. It is never stored in a reproducer and never
+taken after a restore.
+
+## Reproducers
+
+A finding can be saved as one JSON file: `bucket-NN.json` per bucket under
+`hunt --out-dir`, `crash-sweep-NN.json` under `crash-sweep --out-dir`, or
+wherever `--reproducer` or `shrink --out` points. It holds what is needed to
+ask the same question again: the seed and `--torn-writes`, the scheduled inputs
+with their simulated timestamps, the *observation point* (the simulated time
+the search had reached before any finish-break judge, and whether that judge
+then ran), the judge's settings, the readiness timeout, the runtime-oracle
+settings with the clean control's figures, and the failure. A file from another
+format version is refused. The file does not pin the project: `seedbox.yaml` is
+loaded with the current environment.
+
+Each tool boots a fresh cluster, delivers the saved inputs, observes at the
+saved observation point, and compares what it sees with the saved finding.
+
+| Tool | Question | How |
+| --- | --- | --- |
+| `replay` | Does it still reproduce? | One cold run to the observation point. Prints `reproduced` and `matched_kind`. |
+| `shrink` | What is the smallest schedule that still fails this way? | Delta debugging over fault spans, never splitting a pair, then shortening durations. |
+| `sweep` | How wide is the trigger window? | Moves one parameter of one fault (offset, duration or latency) across a range. |
+| `bisect` | From what time is the failure unavoidable? | At a cut, heal every active fault, drop every later one and run on, with the finish-break judge if one is configured. A cut is safe if the cluster finishes cleanly and broken if it fails. A binary search between the two bounds the point of no return. |
+| `verify-fix` | Does `--candidate` fix it? | Confirms the original project still reproduces the finding, then runs the candidate at the saved timing and across neighbouring offsets, so a patch that only moves the race by a few milliseconds is not accepted. |
+
+**Verdicts.** `sweep` and `verify-fix` label each point, and `bisect` each cut
+(its names in parentheses):
+
+| Label | The evaluation |
+| --- | --- |
+| `FAIL` (`BROKEN`) | failed with the saved finding |
+| `FAIL_OTHER` (`BROKEN_OTHER`) | failed some other way |
+| `PASS` (`SAFE`) | exited cleanly with every required measurement made |
+| `UNMEASURED` | lacked a measurement it needed, finished or not: the services never all reported ready, or a service has no counterpart in the control |
+| `UNDECIDED` | neither failed nor exited cleanly |
+
+- `verify-fix`: any candidate failure is `NOT_FIXED`. Otherwise it is `FIXED`
+  only if the original reproduced the saved finding, fully measured, and every
+  candidate point is `PASS`; anything less is `INDETERMINATE`.
+  `--skip-baseline` takes your word that the original reproduces.
+- `bisect`: `INDETERMINATE` when a bound of the window is `UNDECIDED` or
+  `UNMEASURED`, and `NO_SAFE_LOWER_BOUND` when even the earliest cut failed.
+
+**Completion allowance.** A failing run often stops earlier than a healthy one
+finishes, so at the saved observation point a `verify-fix` candidate or a
+healed `bisect` cut may simply still be running. Those two kinds of evaluation,
+and no others, then drop their remaining inputs and continue for up to the
+judge's patience. They are checked again at the end, so a late failure or a
+clean exit counts. A measurement missing at the saved point stays missing.
+
+**Reusing work.** `shrink`, `sweep` and `verify-fix`'s candidate points restore
+one checkpoint taken just before the earliest input they will deliver, instead
+of booting for every evaluation; `bisect` takes checkpoints along its first
+replay and rewinds each cut from the nearest. When a run-wide oracle is
+enabled, a checkpoint must sit at or after the ready mark. If the first fault
+then lands during startup, `sweep` and `verify-fix` boot every point from
+scratch, `bisect` starts cutting at readiness, and `shrink` refuses.
 
 ## Checking a recorded history
 
-`check-history` verifies a history an oracle wrote, with no world involved.
-`--mode linearizability` checks a multi-key register history of reads, writes
-and compare-and-swaps, including operations whose outcome is unknown, which it
-may place anywhere or nowhere. A key whose search exhausts its state budget is
-inconclusive, but a definite violation on any other key still decides the
-history. `--mode elle` checks a list-append history for Adya anomalies at the
-`--isolation` level (`read-committed`, `snapshot` or `serializable`).
+`check-history` verifies a history file an oracle wrote; no world is involved.
+
+- `--mode linearizability` checks a register history of reads, writes and
+  compare-and-swaps, key by key. A write or compare-and-swap whose outcome is
+  unknown may take effect at any time after it was invoked, or never. A key
+  whose search exhausts its state budget is inconclusive, but a definite
+  violation on another key still decides the history.
+- `--mode elle` checks a list-append history for Adya anomalies (aborted or
+  intermediate reads, diverging list prefixes, and cycles in the dependency
+  graph between transactions) at the `--isolation` level.
+
+A history with nothing to check is inconclusive, not satisfied.
 
 ## Exit codes
 
-`0` satisfied, `1` violated, `2` bad invocation, an unreadable input, a refused
-evaluation or a failed write, `3` inconclusive. `check-history` returns all four.
-`check-oracles` returns `1` for a violation and `3` when the workload or a
-requested measurement did not complete. `bisect` returns `3` for a window that is
-not a measurement, whether because a bounding cut never reached a verdict or
-because its earliest cut was already broken. `verify-fix` decides in one order: any
-candidate hit is `NOT_FIXED`, then a baseline that did not reproduce the saved
-finding, or could not be measured, is `INDETERMINATE`, then any undecided or
-unmeasured point is `INDETERMINATE`, and only a baseline that reproduced the
-finding, with no hits and every point decided, is `FIXED`. `--skip-baseline`
-takes your word for that confirmation instead of making one, so a `FIXED` under
-it rests on a check made elsewhere. `NOT_FIXED` returns `1` and `INDETERMINATE`
-returns `3`. A
-failed preflight, like any other refused invocation, returns `2`. The remaining
-subcommands report their findings and return `0`.
+| Code | Meaning | Returned by |
+| --- | --- | --- |
+| `0` | satisfied, or the command ran and reported | every subcommand |
+| `1` | violated | `check-history`, `check-oracles`, `verify-fix` (`NOT_FIXED`) |
+| `2` | bad invocation, unreadable input, refused evaluation, failed preflight or a runtime error | every subcommand |
+| `3` | inconclusive | `check-history`, `check-oracles`, `bisect` (`INDETERMINATE`, `NO_SAFE_LOWER_BOUND`), `verify-fix` (`INDETERMINATE`) |
 
-## Determinism
-
-Every decision a search makes — which cell to pull, which target, which fault,
-which offset, every shuffle and every tie-break — comes from a seeded PRNG, so
-an `(arm, seed)` pair determines the whole trajectory, and a rerun of the same
-command emits the same reproducer for the same bucket. Every budget is a count
-of probes or evaluations and every window is simulated time; no host clock
-enters a decision. Host durations appear in reports only.
+The search arms, `hunt`, `bench-rewind`, `replay`, `shrink` and `sweep` report
+what they found and return `0`.
