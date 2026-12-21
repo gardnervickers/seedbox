@@ -16,9 +16,11 @@
 //!   arm and tool reaches a verdict through.
 //! - [`shrink`]: automatic pair-aware delta debugging and duration tightening
 //!   of failing [`seedbox_branch::Program`]s using in-place rewind.
+//! - [`bisect`]: reverse-time search for the point of no return.
 //! - [`runner`]: host runner connecting real prepared `seedbox.yaml` projects
 //!   to in-place PV snapshot rewind, and every reproducer tool.
 
+pub mod bisect;
 pub mod faults;
 pub mod general_oracles;
 pub mod oracles;
