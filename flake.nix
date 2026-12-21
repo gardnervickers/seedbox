@@ -291,6 +291,9 @@
               cc -O2 -Wall -Wextra -Werror -pthread -static -L${pkgs.glibc.static}/lib \
                 -I${boundaryHeaders} \
                 ${./crates/seedbox-machine/src/pv/guest_translator_registers.c} -o "$out/registers"
+              cc -O2 -Wall -Wextra -Werror -static -L${pkgs.glibc.static}/lib \
+                -I${boundaryHeaders} \
+                ${./crates/seedbox-machine/src/pv/guest_translator_faults.c} -o "$out/faults"
               cc -O2 -static -pthread -L${pkgs.glibc.static}/lib \
                 "$exclusives/jit-pages.c" -o "$out/jit-pages"
               # Drop local symbols, including the assembler's temporary filename.

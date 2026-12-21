@@ -268,6 +268,45 @@ fn dynamic_reserved_registers() {
     );
 }
 
+/// Shapes the fault fixture checks. The ARM64 half adds the call to a page
+/// that is not executable; the protection matrix for a fetch fault at a direct
+/// entry stays with `guest_amd64_memory.c` on AMD64.
+#[cfg(target_arch = "aarch64")]
+const FAULT_CHECKS: u32 = 12;
+#[cfg(target_arch = "x86_64")]
+const FAULT_CHECKS: u32 = 11;
+
+/// A floor on the charges the fixture's metered work takes at period one,
+/// read off its own loop size: both architectures run the same 2048-round
+/// repair loop, and a round cannot cost less than the block holding the
+/// faulting access and the block resumed after the handler repaired it, so it
+/// charges at least twice its rounds before the handler's own blocks, the
+/// call and the loop's branch. The ARM64 run charges 14673 after the
+/// checkpoint, so the floor leaves the restore well inside the loop.
+const FAULT_CHARGES: u64 = 4_096;
+
+#[test]
+#[ignore = "requires a translator kernel, fault fixtures and native PV worker"]
+fn dynamic_fault_context() {
+    let expected = format!("DYNAMIC FAULTS {FAULT_CHECKS}\nDYNAMIC PASS");
+    let faults = |period| {
+        eprintln!("faults period={period}");
+        let vm = boot(dynamic("faults", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // every program counter, fault address and si_call_addr the fixture
+    // checks is compared against what Linux reports without a translator.
+    assert_eq!(faults(0), expected);
+    assert_eq!(faults(97), expected);
+    // Period one charges every logical block, so the repair loop spans stop
+    // intervals. Compare a restored checkpoint and another fresh boot.
+    assert_eq!(
+        replay(dynamic("faults", 1, 0), FAULT_CHARGES).output,
+        expected
+    );
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
