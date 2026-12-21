@@ -4,6 +4,8 @@
 use crate::{
     add_duration,
     bisect::{bisect_point_of_no_return, BisectConfig, BisectReport},
+    chain::{run_chain, ChainConfig, ChainReport},
+    explore::{explore, ExploreConfig, ExploreReport},
     general_oracles::{
         advance_capturing_quiet_branch, probe_quiet_window, quiet_measurement_gap, CleanBaseline,
         GeneralOracleConfig, QuietWindowReport,
@@ -963,6 +965,66 @@ pub fn run_project_scout(
     let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
     let mut restorer = SessionRestore(&mut session);
     let report = run_scout(run, &mut restorer, config).map_err(|e| format!("scout: {e}"))?;
+    let target_failure = report
+        .shrunk
+        .first()
+        .map(|s| &s.failure)
+        .or_else(|| report.failures.first());
+    let cold = conclude_arm(
+        &mut session,
+        &services,
+        inputs,
+        &config.judging(),
+        target_failure,
+        save_reproducer,
+        verify_cold,
+    )?;
+    Ok((report, cold, prepare_wall))
+}
+
+/// Run Depth-2+ Look-Back Tree Search (`chain`) on a real prepared project.
+pub fn run_project_chain(
+    inputs: &ProjectInputs,
+    config: &ChainConfig,
+    verify_cold: bool,
+    save_reproducer: Option<&Path>,
+) -> Result<(ChainReport, Option<ColdReplayResult>, Duration), String> {
+    let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    let services = session.service_names();
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let mut restorer = SessionRestore(&mut session);
+    let report = run_chain(run, &mut restorer, config).map_err(|e| format!("chain: {e}"))?;
+    let target_failure = report
+        .shrunk
+        .first()
+        .map(|s| &s.failure)
+        .or_else(|| report.failures.first());
+    let cold = conclude_arm(
+        &mut session,
+        &services,
+        inputs,
+        &config.judging(),
+        target_failure,
+        save_reproducer,
+        verify_cold,
+    )?;
+    Ok((report, cold, prepare_wall))
+}
+
+/// Run Guided Multiverse Tree Search on a real prepared project.
+pub fn run_project_explore(
+    inputs: &ProjectInputs,
+    config: &ExploreConfig,
+    verify_cold: bool,
+    save_reproducer: Option<&Path>,
+) -> Result<(ExploreReport, Option<ColdReplayResult>, Duration), String> {
+    let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    let services = session.service_names();
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let mut restorer = SessionRestore(&mut session);
+    let report = explore(run, &mut restorer, config).map_err(|e| format!("explore: {e}"))?;
     let target_failure = report
         .shrunk
         .first()

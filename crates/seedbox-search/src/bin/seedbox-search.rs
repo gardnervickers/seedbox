@@ -1,6 +1,8 @@
 use clap::{Args, Parser, Subcommand};
 use seedbox_search::{
     bisect::Window,
+    chain::ChainConfig,
+    explore::ExploreConfig,
     faults::FaultKind,
     general_oracles::{
         GeneralOracleConfig, DEFAULT_IDLE_THRESHOLD, DEFAULT_QUIET_DRAIN_GRACE_MS,
@@ -10,8 +12,9 @@ use seedbox_search::{
     repro::SweepParam,
     runner::{
         bench_rewind, bisect_project_reproducer, check_project_oracles, replay_project_reproducer,
-        run_project_plain, run_project_scout, shrink_project_reproducer, sweep_project_reproducer,
-        verify_fix_reproducer, ColdReplayResult, FixVerdict, ProjectInputs, SweepPoint,
+        run_project_chain, run_project_explore, run_project_plain, run_project_scout,
+        shrink_project_reproducer, sweep_project_reproducer, verify_fix_reproducer,
+        ColdReplayResult, FixVerdict, ProjectInputs, SweepPoint,
     },
     scout::{ScoutConfig, ScoutReport},
     shrink::ShrinkReport,
@@ -409,6 +412,66 @@ enum Command {
     Scout(ProbeArgs),
     /// Run two-phase Reallocation (explore shuffled look-back cells, then focus on winners).
     Reallocate(ProbeArgs),
+    /// Run Depth-2+ Look-Back Tree Search (screen healthy depth-1 roots, then look back into recovery events).
+    Chain {
+        #[command(flatten)]
+        args: ProbeArgs,
+        /// Number of depth-1 candidates to screen for Stage-2 promotion.
+        #[arg(long, default_value_t = 6)]
+        stage1_candidates: usize,
+        /// Maximum healthy depth-1 roots kept for Stage 2.
+        #[arg(long, default_value_t = 4)]
+        max_stage1_roots: usize,
+        /// Post-fault recovery window in milliseconds to scout for Stage-2 events.
+        #[arg(long, default_value_t = 3000)]
+        recovery_window_ms: u64,
+    },
+    /// Run novelty-guided multiverse tree search on a real project.
+    Explore {
+        #[command(flatten)]
+        common: CommonArgs,
+        #[command(flatten)]
+        oracles: OracleArgs,
+        #[arg(long, default_value_t = 15)]
+        ready_timeout_s: u64,
+        #[arg(long, default_value_t = 16)]
+        budget: usize,
+        #[arg(long, default_value_t = 4)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 8)]
+        max_frontier: usize,
+        #[arg(long, default_value_t = 1500)]
+        step_ms: u64,
+        #[arg(long, default_value_t = 200)]
+        fault_min_ms: u64,
+        #[arg(long, default_value_t = 1200)]
+        fault_max_ms: u64,
+        #[arg(long, default_value_t = 2)]
+        max_faults_per_step: usize,
+        /// Comma-separated fault kinds (or "standard" / "clean" / "all").
+        #[arg(long, default_value = "standard")]
+        faults: String,
+        #[arg(long)]
+        keep_going: bool,
+        #[arg(long)]
+        no_auto_shrink: bool,
+        #[arg(long)]
+        verify_cold: bool,
+        #[arg(long, default_value_t = 3)]
+        judge_every: usize,
+        /// Simulated time the --finish-break judge waits for a verdict, and the
+        /// extra window a judged step advances when there is no breakpoint to
+        /// judge at.
+        #[arg(long, default_value_t = 20000)]
+        judge_patience_ms: u64,
+        /// Simulated settle time given to the --finish-break judge.
+        #[arg(long, default_value_t = 200)]
+        judge_settle_ms: u64,
+        #[arg(long)]
+        finish_break: Option<String>,
+        #[arg(long)]
+        reproducer: Option<PathBuf>,
+    },
     /// Cold-boot replay a saved reproducer JSON file from time 0.
     Replay {
         #[command(flatten)]
@@ -655,6 +718,41 @@ fn print_scout_report(
     print_cold(cold)
 }
 
+/// Build the depth-2 chain configuration from the shared probe arguments.
+///
+/// Every field a probe argument sets has to be carried across, the runtime
+/// oracles included: assembling the struct field by field is how `chain` came
+/// to accept the --check-* flags and then run no oracle at all.
+fn chain_config(
+    scout: ScoutConfig,
+    stage1_candidates: usize,
+    max_stage1_roots: usize,
+    recovery_window: Duration,
+) -> ChainConfig {
+    ChainConfig {
+        seed: scout.seed,
+        ready_timeout: scout.ready_timeout,
+        horizon: scout.horizon,
+        checkpoint_interval: scout.checkpoint_interval,
+        lead_time: scout.lead_time,
+        fault_duration: scout.fault_duration,
+        recovery_window,
+        probe_window: scout.probe_window,
+        stage1_candidates,
+        max_stage1_roots,
+        stage2_probes: scout.max_probes,
+        faults: scout.faults,
+        detector: scout.detector,
+        stop_on_first_failure: scout.stop_on_first_failure,
+        auto_shrink: scout.auto_shrink,
+        finish_break: scout.finish_break,
+        judge_settle: scout.judge_settle,
+        judge_patience: scout.judge_patience,
+        general_oracles: scout.general_oracles,
+        baseline: scout.baseline,
+    }
+}
+
 /// How one swept point came out. A point that never reached a verdict has not
 /// passed: calling it `PASS` is how an undecided candidate reads as a fix.
 fn point_status(point: &SweepPoint) -> &'static str {
@@ -820,6 +918,129 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 args.reproducer.as_deref(),
             )
             .and_then(|(r, cold, prep)| print_scout_report("reallocate", &r, cold.as_ref(), prep))
+        }),
+        Command::Chain {
+            args,
+            stage1_candidates,
+            max_stage1_roots,
+            recovery_window_ms,
+        } => args.to_config("chain", false).and_then(|scout_cfg| {
+            let cfg = chain_config(
+                scout_cfg,
+                stage1_candidates,
+                max_stage1_roots,
+                Duration::from_millis(recovery_window_ms),
+            );
+            run_project_chain(
+                &args.common.inputs()?,
+                &cfg,
+                args.verify_cold,
+                args.reproducer.as_deref(),
+            )
+            .and_then(|(r, cold, prep)| {
+                out!(
+                    "arm=chain prepare={:.1}ms wall={:.1}ms stage0_events={} stage1_screened={} stage1_promoted={} stage2_probes={} decided={} features={} failures={} shrunk={}",
+                    prep.as_secs_f64() * 1e3,
+                    r.total_wall.as_secs_f64() * 1e3,
+                    r.stage0_events,
+                    r.stage1_screened,
+                    r.stage1_promoted,
+                    r.stage2_probes,
+                    r.decided_probes,
+                    r.unique_features,
+                    r.failures.len(),
+                    r.shrunk.len(),
+                );
+                for (i, p) in r.probes.iter().enumerate() {
+                    out!(
+                        "  probe #{:02} [d{}]: @{:.3}s ({}) {} decided={} failed={} wall={:.1}ms",
+                        i + 1,
+                        p.depth,
+                        p.rewind_to.as_nanos() as f64 / 1e9,
+                        p.event.reason,
+                        p.fault_label,
+                        p.decided,
+                        p.failed,
+                        p.elapsed.as_secs_f64() * 1e3,
+                    );
+                }
+                for f in r.failures.iter().take(3) {
+                    print_failure("FAILURE", f)?;
+                }
+                for s in &r.shrunk {
+                    print_shrunk(s)?;
+                }
+                print_cold(cold.as_ref())?;
+                Ok(())
+            })
+        }),
+        Command::Explore {
+            common,
+            oracles,
+            ready_timeout_s,
+            budget,
+            max_depth,
+            max_frontier,
+            step_ms,
+            fault_min_ms,
+            fault_max_ms,
+            max_faults_per_step,
+            faults,
+            keep_going,
+            no_auto_shrink,
+            verify_cold,
+            judge_every,
+            judge_patience_ms,
+            judge_settle_ms,
+            finish_break,
+            reproducer,
+        } => FaultKind::parse_list(&faults).and_then(|fault_kinds| {
+            let general_oracles = oracles.config_without_baseline("explore")?;
+            let cfg = ExploreConfig {
+                seed: common.seed,
+                ready_timeout: Duration::from_secs(ready_timeout_s),
+                budget,
+                max_depth,
+                max_frontier,
+                step_window: Duration::from_millis(step_ms),
+                fault_duration_min: Duration::from_millis(fault_min_ms),
+                fault_duration_max: Duration::from_millis(fault_max_ms),
+                max_faults_per_step,
+                faults: fault_kinds,
+                stop_on_first_failure: !keep_going,
+                auto_shrink: !no_auto_shrink,
+                finish_break,
+                judge_every,
+                judge_settle: Duration::from_millis(judge_settle_ms),
+                judge_patience: Duration::from_millis(judge_patience_ms),
+                no_break_window: Duration::from_millis(judge_patience_ms),
+                general_oracles,
+                ..ExploreConfig::default()
+            };
+            run_project_explore(&common.inputs()?, &cfg, verify_cold, reproducer.as_deref())
+                .and_then(|(r, cold, prep)| {
+                    out!(
+                        "arm=explore prepare={:.1}ms boot={:.1}ms search={:.1}ms steps={} decided={} saved={} evicted={} features={} max_depth={} failures={} shrunk={}",
+                        prep.as_secs_f64() * 1e3,
+                        r.boot_wall.as_secs_f64() * 1e3,
+                        r.search_wall.as_secs_f64() * 1e3,
+                        r.steps_run,
+                        r.decided_branches,
+                        r.branches_saved,
+                        r.branches_evicted,
+                        r.unique_features,
+                        r.max_depth_reached,
+                        r.failures.len(),
+                        r.shrunk.len(),
+                    );
+                    for f in r.failures.iter().take(3) {
+                        print_failure("FAILURE", f)?;
+                    }
+                    for s in &r.shrunk {
+                        print_shrunk(s)?;
+                    }
+                    print_cold(cold.as_ref())
+                })
         }),
         Command::Replay {
             common,
@@ -1292,6 +1513,20 @@ mod tests {
         assert_eq!(cfg.storm_multiplier, Some(0.5));
     }
 
+    #[test]
+    fn chain_carries_every_probe_argument_including_the_oracles() {
+        let scout = probe_args(&["--check-service-health", "--finish-break", "done"])
+            .to_config("chain", false)
+            .expect("accepted");
+        let cfg = chain_config(scout.clone(), 6, 4, Duration::from_millis(3_000));
+        assert_eq!(cfg.general_oracles, scout.general_oracles);
+        assert!(cfg.general_oracles.check_service_health);
+        assert_eq!(cfg.finish_break.as_deref(), Some("done"));
+        assert_eq!(cfg.judge_settle, scout.judge_settle);
+        assert_eq!(cfg.judge_patience, scout.judge_patience);
+        assert_eq!(cfg.stage2_probes, scout.max_probes);
+        assert_eq!(cfg.recovery_window, Duration::from_millis(3_000));
+    }
     #[test]
     fn check_history_verdicts_get_distinct_exit_codes() {
         let op = |id: usize, call_ns: u64, ret_ns: u64, op: linearizability::RegOp| {
