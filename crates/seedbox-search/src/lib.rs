@@ -15,6 +15,8 @@
 //!   back into the recovery that follows it.
 //! - [`explore`]: novelty-guided multiverse tree search with memory-budgeted
 //!   branch eviction.
+//! - [`hunt`]: the multi-lane campaign that runs the arms, with its preflight
+//!   controls, deduplication and cold verification.
 //! - `bandit` (crate-private): the UCB1 bookkeeping the look-back arms share.
 //!
 //! Judging a world and re-judging a saved one:
@@ -37,6 +39,7 @@ pub mod chain;
 pub mod explore;
 pub mod faults;
 pub mod general_oracles;
+pub mod hunt;
 pub mod oracles;
 pub mod repro;
 pub mod runner;

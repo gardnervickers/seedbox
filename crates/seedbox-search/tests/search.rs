@@ -103,6 +103,10 @@ enum BugMode {
     /// and then exits 1 at t=1000: two different findings, one of which the
     /// service-health oracle sees long before the other.
     NoisyLogThenOracleFailure,
+    /// The oracle only reports once it has been asked to finish: it exits 1
+    /// well after a control window ends, so only a control that invokes the
+    /// finish-break judge ever sees its verdict.
+    OracleFailsOnlyAtTheBreak,
     /// `m1` fails as a machine — not as an application — once time passes 100,
     /// which poisons the Driver.
     ErrorsOnDemand,
@@ -354,6 +358,9 @@ impl Machine for BuggyNode {
             }
             (Role::Oracle, BugMode::NoisyLogThenOracleFailure) if upto.as_nanos() >= 1000 => {
                 emit(1000u64.max(now), Response::ApplicationOutcome { code: 1 });
+            }
+            (Role::Oracle, BugMode::OracleFailsOnlyAtTheBreak) if upto.as_nanos() >= 300 => {
+                emit(300u64.max(now), Response::ApplicationOutcome { code: 1 });
             }
             (
                 Role::Oracle,
@@ -1624,6 +1631,68 @@ fn a_chain_screen_saves_the_horizon_it_actually_reached() {
         repro.until_ns,
         repro.failure_at_ns
     );
+}
+
+/// A damaged control has to be judged the way an attempt is, finish breakpoint
+/// included. This workload's oracle only concludes after the control window has
+/// passed, so only a control that invokes the judge sees its verdict: without
+/// that, a project whose oracle works perfectly is reported as one the campaign
+/// is blind to.
+#[test]
+fn a_damaged_control_is_caught_only_because_the_judge_runs() {
+    use seedbox_search::{hunt::evaluate_control, repro::Judging};
+
+    let judging = Judging {
+        finish_break: Some("done".into()),
+        settle: Duration::from_nanos(50),
+        patience: Duration::from_nanos(800),
+        ..Judging::default()
+    };
+    let advance = |run: &mut Run<BuggyNode>, _ready: Timestamp, until: Timestamp| {
+        run.advance(until).map_err(|e| e.to_string())?;
+        Ok(())
+    };
+
+    // The control window ends at t=60, long before the oracle's verdict at 300;
+    // the judge then advances up to its patience and sees it.
+    let mut run = Run::new(
+        make_driver(BugMode::OracleFailsOnlyAtTheBreak, None),
+        Program::default(),
+    )
+    .unwrap();
+    let caught = evaluate_control(
+        &mut run,
+        &judging,
+        Duration::from_nanos(50),
+        Duration::from_nanos(50),
+        advance,
+    )
+    .expect("control evaluates");
+    assert!(
+        caught.failure.is_some(),
+        "the damaged control's oracle only reports at the break (exit {:?}, finished at {:?})",
+        caught.exit,
+        caught.finished_at
+    );
+    // With no breakpoint configured there is nothing to judge at, and the same
+    // window shows nothing: that is the case the judge is there for.
+    let mut blind = Run::new(
+        make_driver(BugMode::OracleFailsOnlyAtTheBreak, None),
+        Program::default(),
+    )
+    .unwrap();
+    let missed = evaluate_control(
+        &mut blind,
+        &Judging {
+            finish_break: None,
+            ..judging.clone()
+        },
+        Duration::from_nanos(50),
+        Duration::from_nanos(50),
+        advance,
+    )
+    .expect("control evaluates");
+    assert!(missed.failure.is_none());
 }
 
 /// The clean baseline walk is an evaluated world: its findings are reported, so
