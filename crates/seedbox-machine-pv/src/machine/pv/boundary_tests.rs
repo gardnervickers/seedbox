@@ -237,7 +237,7 @@ fn dynamic_reserved_registers() {
 /// Checks the alias fixture performs. A case that silently stops running
 /// changes this line, and a facility the kernel does not offer appears as a
 /// named skip rather than as a pass.
-const ALIAS_CHECKS: u32 = 38;
+const ALIAS_CHECKS: u32 = 39;
 
 /// Code written through a data alias of an executable mapping, then executed,
 /// across the lifetimes of that mapping. Cache-boundary bugs hide at a single

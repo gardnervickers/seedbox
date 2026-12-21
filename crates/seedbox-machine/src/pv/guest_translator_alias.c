@@ -112,6 +112,9 @@ static uint64_t counter(unsigned index)
  * bytes, with every slot inside the first page. */
 enum { SLOTS = 64, STRIDE = 16, SEQUENCE = 12, UPDATES = 1024, CALLS = 1024 };
 enum { PLAIN, TRAP, LITERAL };
+/* Distinct from every value the oracle publishes, so its first update to a
+ * primed slot already changes that slot's bytes. */
+#define PRIMED 0xa5a5
 /* Sum of (uint16_t)(i * 7 + 1) for i < 1024: 7 * (1023 * 1024 / 2) + 1024.
  * No term reaches 65536, so none of them wraps. */
 #define EXPECTED_SUM 3667456L
@@ -331,8 +334,11 @@ static void case_closed(void)
 static void case_late(void)
 {
     struct alias a = open_alias();
-    set("late: primed", a.w, a.x, 1);
+    set("late: primed", a.w, a.x, PRIMED);
     require(!munmap(a.w, page_size));
+    /* Warm the entry again while no writable alias of the file exists at all,
+     * so the first call after one appears is the interesting one. */
+    check("late: warm with no writable alias", invoke(a.x) == PRIMED);
     a.w = mapping(a.fd, RW, MAP_SHARED, 0);
     oracle("late", a.w, a.x, PLAIN);
     close_alias(&a);
@@ -341,7 +347,7 @@ static void case_late(void)
 static void case_protect(void)
 {
     struct alias a = open_alias();
-    set("protect: primed", a.w, a.x, 1);
+    set("protect: primed", a.w, a.x, PRIMED);
     require(!mprotect(a.w, page_size, PROT_READ) && !mprotect(a.w, page_size, RW));
     require(!mprotect(a.x, page_size, PROT_READ) && !mprotect(a.x, page_size, RX));
     oracle("protect", a.w, a.x, PLAIN);
@@ -381,7 +387,7 @@ static void case_reuse(void)
 static void case_remap(void)
 {
     struct alias a = open_alias();
-    set("remap: primed", a.w, a.x, 1);
+    set("remap: primed", a.w, a.x, PRIMED);
     void *room = mmap(NULL, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     require(room != MAP_FAILED);
     void *moved = mremap(a.x, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, room);
@@ -404,7 +410,7 @@ static void case_remap(void)
 static void case_replace(void)
 {
     struct alias a = open_alias();
-    set("replace: primed", a.w, a.x, 1);
+    set("replace: primed", a.w, a.x, PRIMED);
     int other = backing();
     unsigned char *w2 = mapping(other, RW, MAP_SHARED, 0);
     emit(w2, 19, PLAIN);
@@ -420,9 +426,9 @@ static void case_stable(void)
 {
     struct alias a = open_alias();
     long stale = 0;
-    set("stable: primed", a.w, a.x, 1);
+    set("stable: primed", a.w, a.x, PRIMED);
     for (int i = 0; i < CALLS; i++)
-        stale += invoke(a.x) != 1;
+        stale += invoke(a.x) != PRIMED;
     check("stable: unchanged bytes keep answering", !stale);
     oracle("stable", a.w, a.x, PLAIN);
     close_alias(&a);
@@ -431,7 +437,7 @@ static void case_stable(void)
 static void case_private(void)
 {
     struct alias a = open_alias();
-    set("private: primed", a.w, a.x, 1);
+    set("private: primed", a.w, a.x, PRIMED);
     unsigned char *cow = mapping(a.fd, RW | PROT_EXEC, MAP_PRIVATE, 0);
     set("private: the copy answers", cow, cow, 19);
     oracle("private", a.w, a.x, PLAIN);
@@ -449,11 +455,13 @@ static void case_mixed(void)
     unsigned char *own = mmap(area, page_size, RW,
                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     require(own == area);
-    unsigned char *shared = mmap(area + page_size, page_size, RX,
+    /* Not yet executable: the one protection change below has to grant
+     * execute permission to the shared mapping as well as the private one. */
+    unsigned char *shared = mmap(area + page_size, page_size, PROT_READ,
                                  MAP_SHARED | MAP_FIXED, a.fd, 0);
     require(shared == area + page_size);
     emit(own, 19, PLAIN);
-    /* One protection change over a private and a shared executable page. */
+    /* One protection change over a private and a shared page. */
     require(!mprotect(own, 2 * page_size, RX));
     publish(own, own, SEQUENCE);
     check("mixed: the private page answers", invoke(own) == 19);
@@ -490,7 +498,7 @@ static void case_process(void)
     struct alias a = open_alias();
     int ready[2], consumed[2];
     require(!pipe2(ready, O_CLOEXEC) && !pipe2(consumed, O_CLOEXEC));
-    set("process: primed", a.w, a.x, 1);
+    set("process: primed", a.w, a.x, PRIMED);
     pid_t child = fork();
     require(child >= 0);
     if (!child) {
