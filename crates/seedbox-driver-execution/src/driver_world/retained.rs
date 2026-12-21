@@ -277,6 +277,75 @@ pub fn runtime_digest(inputs: &PreparedInputs, store: &ContentStore) -> Result<C
     Ok(digest)
 }
 
+/// Materialize a retained Driver preparation into `inputs_dir` (hard-linking
+/// store objects where possible) and return a [`Prepared`] ready for
+/// [`super::branch::Session::open`].
+/// The resolved policy has no timer jitter and no stop tolerance, whatever
+/// schedule a server run of the same profile used.
+pub fn materialize_prepared(
+    inputs: &PreparedInputs,
+    store: &ContentStore,
+    runtime: &crate::runtime_assets::Inputs,
+    engine_executable: &Path,
+    seed: u64,
+    control: Option<&str>,
+    inputs_dir: &Path,
+) -> Result<Prepared> {
+    validate_contract(&inputs.profile)?;
+    let closure = Closure::from_inputs(inputs)?
+        .ok_or_else(|| bad("Driver preparation manifest is missing"))?;
+    let bytes = store.read(&closure.manifest)?;
+    super::checkpoint::validate_metadata(&bytes)?;
+    let mut prepared: Prepared = serde_json::from_slice(&bytes)?;
+    validate_inventory(&inputs.profile, &prepared.inventory)?;
+    let binding = super::binding::Binding::new(runtime.clone())?;
+    // As `request` does for a server run: the bound runtime must be the
+    // archive this preparation retained.
+    let archive = match &prepared.inventory {
+        wire::Inventory::Pv { runtime, .. } | wire::Inventory::Tcg { runtime, .. } => runtime,
+    };
+    binding.wire.validate_archive(archive).map_err(bad)?;
+    let engine_digest = crate::settled::file_digest(engine_executable)?;
+    {
+        let policy = match &mut prepared.inventory {
+            wire::Inventory::Pv { policy, .. } | wire::Inventory::Tcg { policy, .. } => policy,
+        };
+        let resolved = wire::BackendPolicy {
+            seed,
+            timer_jitter_ns: 0,
+            stop_tolerance_ns: 0,
+            torn_writes: inputs.profile.semantic_parameters.torn_writes,
+            full_state: inputs.profile.witness_mode == crate::execution::WitnessMode::FullState,
+            seeded_pv_speed: policy.as_ref().is_some_and(|p| p.seeded_pv_speed),
+            boot_end_evidence: false,
+            controller: control.map(str::to_owned),
+        };
+        resolved.validate().map_err(bad)?;
+        *policy = Some(resolved);
+    }
+    let mut materialized: BTreeMap<ContentDigest, std::path::PathBuf> = BTreeMap::new();
+    visit(&mut prepared, |artifact| {
+        let digest = ContentDigest::try_from(artifact.sha256.clone())?;
+        let path = if digest == engine_digest {
+            engine_executable.to_path_buf()
+        } else if let Some(path) = binding.files.get(&digest) {
+            path.clone()
+        } else if let Some(path) = materialized.get(&digest) {
+            path.clone()
+        } else {
+            let path = store.materialize_input(&digest, inputs_dir)?;
+            materialized.insert(digest, path.clone());
+            path
+        };
+        artifact.artifact = path
+            .to_str()
+            .ok_or_else(|| bad("Driver input path is not UTF-8"))?
+            .into();
+        Ok(())
+    })?;
+    Ok(prepared)
+}
+
 pub(crate) fn request(
     request: &ExecutionRequest<'_>,
     host_control: &Path,
