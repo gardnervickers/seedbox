@@ -361,6 +361,17 @@ fn traps_publication_and_virtual_registers() {
     }
     assert_eq!(at(0xd50b_7530).reads, 1 << 16);
     assert_eq!(at(0xd503_215f).reads, 3 << 16);
+    // CHKFEAT names no operand: X16 carries the query and the answer, and it
+    // is the one hint-space encoding depending on the application's X16.
+    let chkfeat = at(0xd503_251f);
+    assert_eq!(
+        (chkfeat.op, chkfeat.reads, chkfeat.writes),
+        (Op::Copy, 1 << 16, 1 << 16)
+    );
+    for word in [0xd503_241f, 0xd503_24ff, 0xd503_253f] {
+        let i = at(word); // BTI, PACM and the hint above CHKFEAT
+        assert_eq!((i.op, i.reads | i.writes), (Op::Copy, 0), "{word:#x}");
+    }
 }
 
 #[test]
