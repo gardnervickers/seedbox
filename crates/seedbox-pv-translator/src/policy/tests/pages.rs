@@ -1,3 +1,5 @@
+extern crate std;
+
 use super::*;
 use crate::policy::arena::{restore, Control, Page, Registers, Restored, PAGE};
 
@@ -346,8 +348,55 @@ fn every_word_in_coalesced_folded_and_fused_expansions_recovers_precisely() {
         let (b, layout) = compiled(words, fixed);
         put(&mut page, 0, &b, layout);
         let (c, base_regs) = inputs();
+        // Derive the expected liveness from the emitted instructions and the
+        // decoder, independently of the rows the emitter wrote. X16 holds the
+        // application value from its load out of the control page, or from a
+        // write by the original instruction, until the anchor is restored,
+        // and the control page copy goes stale from such a write until the
+        // value is stored back. Where only the register has the value the row
+        // must say so; where only the control page has it the row must not.
+        let mut holds = false;
+        let mut current = true;
+        let mut live_credit = false;
         for local in 0..usize::from(layout.emitted) {
             let step = b.steps[local];
+            let word = b.code[local];
+            let (before_holds, before_current) = (holds, current);
+            let expected_credit = live_credit;
+            if word & 0xffff_fc1f == 0xf940_4010 {
+                // ldr x16, [xN, #128]
+                holds = true;
+            } else if word & 0xffff_fc1f == 0xf900_4010 {
+                // str x16, [xN, #128]
+                current = true;
+            } else if word & 0xffe0_ffff == 0xaa00_03f0 {
+                // mov x16, xN
+                holds = false;
+            } else if word == 0xf940_4a12 {
+                // ldr x18, [x16, #144]
+                live_credit = true;
+            } else if word == 0xf940_7e12 {
+                // ldr x18, [x16, #248]
+                live_credit = false;
+            } else if decode(PC + 4 * local as u64, &word.to_le_bytes())
+                .is_ok_and(|i| i.writes & (1 << 16) != 0)
+            {
+                holds = true;
+                current = false;
+            }
+            if step.restore < 128 {
+                let live = step.restore & LIVE_X16 != 0;
+                if !before_holds {
+                    assert!(!live, "{name}@{local} X16 is not in the register");
+                } else if !before_current {
+                    assert!(live, "{name}@{local} only the register has X16");
+                }
+            }
+            assert_eq!(
+                step.word & LIVE_CREDIT != 0,
+                expected_credit,
+                "{name}@{local} credit liveness"
+            );
             assert!(
                 valid_step(step, layout.count, b.literals),
                 "{name} word {local}: invalid step {step:?}"
@@ -372,7 +421,6 @@ fn every_word_in_coalesced_folded_and_fused_expansions_recovers_precisely() {
                     "{name}@{local}"
                 );
             }
-            // X16 must be live iff LIVE_X16 is set (and step is a spill row < 128).
             let x16_live = step.restore < 128 && step.restore & LIVE_X16 != 0;
             assert_eq!(
                 regs[ANCHOR as usize],

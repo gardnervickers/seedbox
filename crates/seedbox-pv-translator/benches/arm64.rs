@@ -96,16 +96,19 @@ impl Pinned for Memory {
 }
 
 impl Pages for Memory {
-    fn page(&mut self, at: Location) -> Option<&mut Page> {
+    fn pin(&mut self, at: Location) -> Option<&mut Page> {
+        self.0.get_mut(at.slot())
+    }
+    fn writable(&mut self, at: Location) -> Option<&mut Page> {
         self.0.get_mut(at.slot())
     }
     fn sync(&mut self, at: Location, len: u32) -> Option<()> {
-        black_box((self.page(at)?, len));
+        black_box((self.writable(at)?, len));
         Some(())
     }
     fn release(&mut self, at: Location, value: u32) -> Option<()> {
         let i = at.offset() as usize % PAGE;
-        self.page(at)?[i..i + 4].copy_from_slice(&value.to_le_bytes());
+        self.writable(at)?[i..i + 4].copy_from_slice(&value.to_le_bytes());
         Some(())
     }
 }

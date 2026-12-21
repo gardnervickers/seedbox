@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
-//! Per-task virtual memory plan. Linux reserves the whole span with
-//! PROT_NONE, then places just these regions. The gaps stay inaccessible.
+//! Virtual memory plan for one address space, shared by its threads. Linux
+//! reserves the whole span with PROT_NONE, then places just these regions.
+//! The gaps stay inaccessible.
 use super::{
     arena::{PAGE, SLOT},
     cache::ARENA,

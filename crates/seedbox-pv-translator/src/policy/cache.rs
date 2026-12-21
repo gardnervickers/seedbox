@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
-//! Single-writer, per-task cache. The owner is stopped for all mutations.
+//! Translation cache shared by every thread of one `mm_struct`. A thread
+//! mutates it only while stopped in the kernel, and no call that can sleep
+//! runs between the first mutation and a consistent cache again, so a
+//! sibling thread never observes a half-written publication.
 //! The backing store can be Linux shmem pages or byte arrays in a host test.
 use super::{
     arena::{Page, PAGE, SLOT},
@@ -9,12 +12,12 @@ use super::{
 pub use crate::launch::INDEX;
 // Keep chains short as the arena fills. The direct target array
 // only stores fast entries and costs four times as much per site.
-const BUCKETS: u32 = 65536;
-const FAST_SLOTS: u32 = 65536;
+pub(crate) const BUCKETS: u32 = 65536;
+pub(crate) const FAST_SLOTS: u32 = 65536;
 pub(crate) const TARGETS: u32 = INDEX + 4 * BUCKETS;
 pub const ARENA: u32 = TARGETS + 16 * FAST_SLOTS;
-const CHAIN: usize = 12;
-const NEXT: u32 = 16;
+pub(crate) const CHAIN: usize = 12;
+pub(crate) const NEXT: u32 = 16;
 const HEADER: usize = CODE as usize;
 const PENDING: usize = 256;
 // Several branches can converge on the same unpublished target.
@@ -71,14 +74,36 @@ pub trait Pinned {
 /// Only release publishes a new chain head. All offsets and publication
 /// spans are checked before handing a page to the storage provider.
 pub trait Pages: Pinned {
-    fn page(&mut self, at: Location) -> Option<&mut Page>;
+    /// Pin the backing page, allocating it when it is still cold. This is
+    /// the only storage call that can sleep, so it runs before any shared
+    /// cache field has been mutated.
+    fn pin(&mut self, at: Location) -> Option<&mut Page>;
+    /// Already pinned storage. Never allocates, so it never sleeps and a
+    /// sibling thread of the same address space cannot run during it.
+    fn writable(&mut self, at: Location) -> Option<&mut Page>;
     fn sync(&mut self, at: Location, len: u32) -> Option<()>;
     fn release(&mut self, at: Location, value: u32) -> Option<()>;
 }
 
+/// Pin one checked offset before publication mutates the cache.
+fn pin(pages: &mut impl Pages, off: u32) -> Option<()> {
+    let at = Location::new(off, pages.length())?;
+    pages.pin(at)?;
+    Some(())
+}
+
+/// Pin every page a publication writes. Allocation can sleep, so this runs
+/// with no borrow of the shared cache held and before the switch re-check.
+pub fn pin_pages(pages: &mut impl Pages, offsets: &[u32]) -> Option<()> {
+    for &off in offsets {
+        pin(pages, off)?;
+    }
+    Some(())
+}
+
 fn bytes(pages: &mut impl Pages, off: u32) -> Option<&mut [u8]> {
     let at = Location::new(off, pages.length())?;
-    pages.page(at)?.get_mut(at.within as usize..)
+    pages.writable(at)?.get_mut(at.within as usize..)
 }
 
 fn resident(pages: &impl Pinned, off: u32) -> Option<&[u8]> {
@@ -94,8 +119,15 @@ fn sync(pages: &mut impl Pages, off: u32, len: u32) -> Option<()> {
     pages.sync(at, len)
 }
 
-fn read32(pages: &mut impl Pages, off: u32) -> Option<u32> {
-    Some(u32::from_le_bytes(*bytes(pages, off)?.first_chunk()?))
+fn resident32(pages: &impl Pinned, off: u32) -> Option<u32> {
+    Some(u32::from_le_bytes(*resident(pages, off)?.first_chunk()?))
+}
+
+/// Read a chain head without pinning anything. Publication pins an index
+/// page before it installs the first entry on it, so an unpinned bucket
+/// page cannot hold a head and reads as empty.
+fn head(pages: &impl Pinned, off: u32) -> u32 {
+    resident32(pages, off).unwrap_or(0)
 }
 
 fn write32(pages: &mut impl Pages, off: u32, value: u32) -> Option<()> {
@@ -360,14 +392,14 @@ impl Cache {
         self.stats.resets += 1;
     }
 
-    /// Pin the arena and index pages that `publish` will write, before
-    /// re-checking for an intervening context switch and mutating cache state.
-    pub fn prepare_publish(&self, pages: &mut impl Pages, pc: u64) -> Option<()> {
-        let off = self.destination();
-        let _ = bytes(pages, off)?;
-        let _ = bytes(pages, fast_slot(pc))?;
-        let _ = bytes(pages, bucket(pc))?;
-        Some(())
+    /// The pages `publish` writes: the destination slot, the fast target and
+    /// the bucket. The caller pins them before publication mutates anything,
+    /// with no borrow of this cache held, because pinning can sleep. Nothing
+    /// after that allocates, so a publication cannot be interrupted with the
+    /// cache half written. Both index pages stay pinned for the life of the
+    /// address space, so later lookups for the same PC find them resident.
+    pub fn publication_pages(&self, pc: u64) -> [u32; 3] {
+        [self.destination(), fast_slot(pc), bucket(pc)]
     }
 
     fn pending(&mut self, pc: u64) -> &mut [Pending; CALLERS] {
@@ -382,14 +414,11 @@ impl Cache {
         if entry.pc == pc && entry.debit != 0 {
             return Some(entry.debit);
         }
-        if let Some(head_bytes) = resident(pages, bucket(pc)).and_then(|b| b.first_chunk::<4>()) {
-            let head = u32::from_le_bytes(*head_bytes);
-            if let Some(Lookup::Hit(off, layout)) = Self::find(pages, pc, head) {
-                if layout.entry != 0 && layout.flags & super::FIXED != 0 {
-                    let debit = off + 4 * (u32::from(layout.entry) + 2);
-                    self.continuations[idx] = Continuation { pc, debit, _pad: 0 };
-                    return Some(debit);
-                }
+        if let Some(Lookup::Hit(off, layout)) = Self::find(pages, pc, head(pages, bucket(pc))) {
+            if layout.entry != 0 && layout.flags & super::FIXED != 0 {
+                let debit = off + 4 * (u32::from(layout.entry) + 2);
+                self.continuations[idx] = Continuation { pc, debit, _pad: 0 };
+                return Some(debit);
             }
         }
         self.continuations[idx] = Continuation {
@@ -418,14 +447,14 @@ impl Cache {
 
     // A progress stop samples an actual destination. Refresh its fast
     // slot even if cold code displaced it after the original publication.
-    // Only existing entries qualify, so both pages are already pinned.
+    // Only existing entries qualify, so both pages are already pinned and
+    // nothing here allocates.
     pub(super) fn refresh_target(&self, pages: &mut impl Pages, pc: u64) -> Option<()> {
         let tag = resident(pages, fast_slot(pc))?.first_chunk::<8>()?;
         if *tag == pc.to_le_bytes() {
             return Some(());
         }
-        let head = u32::from_le_bytes(*resident(pages, bucket(pc))?.first_chunk()?);
-        if let Lookup::Hit(off, layout) = Self::find(pages, pc, head)? {
+        if let Lookup::Hit(off, layout) = Self::find(pages, pc, head(pages, bucket(pc)))? {
             self.write_target(pages, pc, off, layout)?;
         }
         Some(())
@@ -450,9 +479,31 @@ impl Cache {
         let dest = if pc == b.pc {
             source
         } else {
-            read32(pages, bucket(pc))?
+            head(pages, bucket(pc))
         };
         self.connect(pages, pc, source, exit, dest)
+    }
+
+    /// Validate a return trap site without touching the cache. The words
+    /// below sit in the block that is executing, so they are resident, and
+    /// classification must not mutate anything: the patch runs only after
+    /// the thread has recovered out of dispatch mode.
+    pub(super) fn probe_site(pages: &impl Pinned, off: u32, second: bool) -> Option<u32> {
+        let (back, words) = if second {
+            (16, &super::RETURN_PROBE[3..])
+        } else {
+            (28, &super::RETURN_PROBE[..])
+        };
+        if off as usize % PAGE < CODE as usize + back as usize {
+            return None;
+        }
+        let probe = off - back;
+        for (i, &word) in words.iter().enumerate() {
+            if resident32(pages, probe + 4 * i as u32)? != word {
+                return None;
+            }
+        }
+        Some(probe)
     }
 
     // The first two distinct returns capture X30 in X17 and populate up to
@@ -464,33 +515,15 @@ impl Cache {
         pc: u64,
         second: bool,
     ) -> Option<()> {
-        let probe = if second {
-            if off as usize % PAGE < CODE as usize + 16 {
-                return None;
-            }
-            let p = off - 16;
-            for (i, &word) in super::RETURN_PROBE[3..].iter().enumerate() {
-                if read32(pages, p + 4 * i as u32)? != word {
-                    return None;
-                }
-            }
-            write32(pages, off, super::SAVE_PAIR)?;
-            p
+        let probe = Self::probe_site(pages, off, second)?;
+        let word = if second {
+            super::SAVE_PAIR
         } else {
-            if off as usize % PAGE < CODE as usize + 28 {
-                return None;
-            }
-            let p = off - 28;
-            for (i, word) in super::RETURN_PROBE.into_iter().enumerate() {
-                if read32(pages, p + 4 * i as u32)? != word {
-                    return None;
-                }
-            }
-            write32(pages, off, 0xd420_0000 | (super::RETURN_TRAP2 << 5))?;
-            p
+            0xd420_0000 | (super::RETURN_TRAP2 << 5)
         };
+        write32(pages, off, word)?;
         sync(pages, off, 4)?;
-        let dest = read32(pages, bucket(pc))?;
+        let dest = head(pages, bucket(pc));
         self.connect(pages, pc, probe, Exit::default(), dest)
     }
 
@@ -555,7 +588,7 @@ impl Cache {
         if off == ARENA && self.used != 0 {
             self.reset(pages);
         }
-        let next = read32(pages, bucket(pc))?;
+        let next = head(pages, bucket(pc));
         encode(bytes(pages, off)?, b, l, next)?;
         if l.entry != 0 {
             for incoming in self.pending(pc) {
@@ -591,7 +624,7 @@ impl Cache {
     // A JIT can switch back to an older version. Relink that entry at the
     // head, leaving the rest of the chain reachable.
     fn reuse(&mut self, pages: &mut impl Pages, b: &Block) -> Option<u32> {
-        let head = read32(pages, bucket(b.pc))?;
+        let head = head(pages, bucket(b.pc));
         let mut prev = 0;
         let mut off = head;
         for _ in 0..CHAIN {
@@ -701,20 +734,28 @@ impl Cache {
         }
     }
 
-    pub fn snapshot(&mut self, pages: u32, period: u32, credits: u32, resumes: u64) -> &Stats {
-        let s = &mut self.stats;
+    /// Copy the process-wide counters and derive the two totals that have
+    /// no counter of their own. The caller owns the result: nothing here
+    /// mutates state a sibling thread of the same address space shares, and
+    /// the copy stays still while Linux copies it out to userspace.
+    pub fn snapshot(&self, pages: u32, period: u32, credits: u32, resumes: u64) -> Stats {
+        let mut s = self.stats;
         s.pages = u64::from(pages);
-        // Include partial periods so two paths can be compared even
-        // when they start with different numbers of available credits.
+        // Whole periods are process-wide; the partial period belongs to the
+        // calling thread. Include it so two paths can be compared even when
+        // they start with different numbers of available credits.
         s.debits = s
             .charges
-            .wrapping_mul(u64::from(period))
-            .wrapping_add(u64::from(period.wrapping_sub(credits)));
+            .saturating_mul(u64::from(period))
+            .saturating_add(u64::from(period.saturating_sub(credits)));
         // Each paid entry resumes a lookup. All other entries decrement
         // W18 directly, without writing a statistics counter on hot edges.
+        // A sibling thread's misses can exceed this thread's entries, so
+        // the difference saturates instead of wrapping.
         s.hits = resumes
-            .wrapping_add(s.debits.wrapping_sub(s.charges))
-            .wrapping_sub(s.misses);
+            .saturating_add(s.debits)
+            .saturating_sub(s.charges)
+            .saturating_sub(s.misses);
         s
     }
 }
