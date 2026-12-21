@@ -295,6 +295,51 @@ fn dynamic_signal_frames_nesting_and_alternate_stacks() {
     assert_eq!(replay(dynamic("signals", 1, 0), 60_000).output, expected);
 }
 
+/// Invariants the queue fixture checks: fourteen temporary-mask forms, three
+/// realtime-queue properties, two ordering, two across fork, one through a
+/// signalfd, four waits, five routing, five stop and continue, three at an
+/// interrupted read, two between blocks, five shared signal numbers and four
+/// dispositions. Both architectures check the same number of them, and a
+/// phase that silently stops running changes this line.
+const QUEUE_CHECKS: u32 = 50;
+
+/// A floor on the charges the queue fixture's metered work takes at period
+/// one, read off the fixture's own populations rather than measured. Its
+/// stop and continue phase requires the child's compute counter to advance
+/// in each of thirty-two cycles, and one advance is a loop of 20000
+/// iterations over a volatile accumulator, so that phase alone is 640000
+/// logical blocks before the publisher's own loop, the 1000 short blocks the
+/// between-blocks loop runs, and every yield either side spends waiting; the
+/// restore checkpoint has to land before nearly all of it. Those populations
+/// are the fixture's shared C, not its per-architecture assembly, so the
+/// same floor holds on both; the ARM64 run reports 915 ms of simulated time
+/// against this 400 ms floor.
+const QUEUE_CHARGES: u64 = 400_000;
+
+#[test]
+#[ignore = "requires a translator kernel, queue fixtures and native PV worker"]
+fn dynamic_pending_queues_masks_and_stop_continue() {
+    let expected = format!("DYNAMIC QUEUES {QUEUE_CHECKS}\nDYNAMIC PASS");
+    let queues = |period| {
+        eprintln!("queues period={period}");
+        let vm = boot(dynamic("queues", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // every queue, mask and frame the fixture inspects is the one Linux
+    // keeps without the translator. The fixture's counter oracle refuses an
+    // unarmed run, and its report holds no count that a race can move.
+    assert_eq!(queues(0), expected);
+    assert_eq!(queues(97), expected);
+    // Period one charges every logical block, so the senders, the publishing
+    // child and the interrupted reads all span stop intervals. Compare a
+    // restored checkpoint and another fresh boot.
+    assert_eq!(
+        replay(dynamic("queues", 1, 0), QUEUE_CHARGES).output,
+        expected
+    );
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
