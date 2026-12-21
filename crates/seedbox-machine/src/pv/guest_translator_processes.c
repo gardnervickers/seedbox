@@ -577,8 +577,11 @@ static int raw_thread_mask(void)
     }
     require(!pthread_sigmask(SIG_UNBLOCK, &blocked, NULL));
     uint64_t mask = __atomic_load_n(&raw_child_mask, __ATOMIC_ACQUIRE);
-    if (rc <= 0 || !(mask & (1ull << (SIGUSR1 - 1))))
+    if (rc <= 0 || !(mask & (1ull << (SIGUSR1 - 1)))) {
+        fprintf(stderr, "raw CLONE_THREAD rc=%ld errno=%d mask=%#llx\n", rc, errno,
+                (unsigned long long)mask);
         return 3;
+    }
     return 0;
 }
 
@@ -600,8 +603,10 @@ static int raw_vm_child(void)
         require(waitpid((pid_t)rc, &status, __WALL) == (pid_t)rc);
     require(!pthread_sigmask(SIG_UNBLOCK, &blocked, NULL));
     uint64_t mask = __atomic_load_n(&raw_child_mask, __ATOMIC_ACQUIRE);
-    if (rc <= 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 7)
+    if (rc <= 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 7) {
+        fprintf(stderr, "raw CLONE_VM rc=%ld errno=%d status=%#x\n", rc, errno, status);
         return 2;
+    }
     return (mask & (1ull << (SIGUSR1 - 1))) ? 0 : 3;
 }
 

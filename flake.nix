@@ -163,7 +163,8 @@
             commandLine = amd64CommandLine;
           };
           amd64Boundary = pkgs.runCommand "seedbox-amd64-boundary" {
-            nativeBuildInputs = [ pkgs.zig ];
+            # binutils reads the static-PIE fixture's ELF type back.
+            nativeBuildInputs = [ pkgs.zig pkgs.binutils ];
             src = pkgs.lib.fileset.toSource {
               root = ./crates/seedbox-machine/src/pv;
               fileset = pkgs.lib.fileset.unions [
@@ -188,9 +189,14 @@
             done
             # The process fixture also needs itself as a static PIE, which
             # applies its own relocations before any library code runs.
-            zig cc -target x86_64-linux-musl -O2 -static-pie -fPIE -s -pthread \
+            # This compiler ignores -static-pie, so ask for the position
+            # independence and the static link separately and check the
+            # result really is one.
+            zig cc -target x86_64-linux-musl -O2 -fPIE -pie -static -s -pthread \
               -mno-red-zone -Wall -Wextra -Werror -I${boundaryHeaders} \
               "$src/guest_translator_processes.c" -o "$out/processes-pie"
+            test "$(readelf -h "$out/processes-pie" | awk '/Type:/ {print $2}')" = DYN
+            test -z "$(readelf -l "$out/processes-pie" | grep INTERP)"
             # The public Driver test compiles its freestanding application
             # on the host before giving it to the guest.
             ln -s ${pkgs.llvmPackages.clang-unwrapped}/bin/clang "$out/clang"
@@ -305,6 +311,7 @@
                 -L${pkgs.glibc.static}/lib -I${boundaryHeaders} \
                 ${./crates/seedbox-machine/src/pv/guest_translator_processes.c} \
                 -o "$out/processes-pie"
+              test "$(readelf -h "$out/processes-pie" | awk '/Type:/ {print $2}')" = DYN
               cc -O2 -static -pthread -L${pkgs.glibc.static}/lib \
                 "$exclusives/jit-pages.c" -o "$out/jit-pages"
               # Drop local symbols, including the assembler's temporary filename.
