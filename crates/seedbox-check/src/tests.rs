@@ -200,7 +200,7 @@ fn test_raw_machine_requirements_do_not_acquire_etcd_oci_or_cli_inputs() {
     let mut no_engine = host();
     no_engine.tools.remove("podman");
     assert!(!no_engine.engine(&Environment::new()));
-    for suite in [Suite::MachinePv, Suite::MachineTcg] {
+    for suite in [Suite::MachinePv, Suite::MachineTcg, Suite::PvTranslator] {
         let inputs: Environment = machine_inputs(suite)
             .into_iter()
             .map(|key| {
@@ -214,6 +214,85 @@ fn test_raw_machine_requirements_do_not_acquire_etcd_oci_or_cli_inputs() {
             })
             .collect();
         assert!(requirements(suite, &no_engine, &inputs, &temp.0).is_empty());
+    }
+}
+
+#[test]
+fn translator_suite_runs_guest_fixtures_without_an_engine_or_retained_runtime() {
+    let temp = fixture();
+    let root = &temp.0;
+    assert_eq!(
+        suites(&["pv-translator-x86"]),
+        [Suite::Portable, Suite::PvTranslator]
+    );
+    assert!(!suites(&["linux", "mac"]).contains(&Suite::PvTranslator));
+    assert!(!Suite::PvTranslator.applications());
+    // It submits no public service, so it needs no retained runtime package.
+    assert!(service_targets(Suite::PvTranslator).is_empty());
+    let h = host();
+    let missing = requirements(Suite::PvTranslator, &h, &Environment::new(), root);
+    assert!(!missing.iter().any(|r| r.contains(SERVICE_RUNTIME)));
+    for key in machine_inputs(Suite::PvTranslator) {
+        assert!(missing.iter().any(|r| r.contains(&key)), "{key}");
+    }
+    // The PV suite selects the same boundary cases through its unfiltered
+    // ignored library run, so it declares their inputs too.
+    for key in BOUNDARY_INPUTS {
+        assert!(
+            machine_inputs(Suite::MachinePv).contains(&key.to_string()),
+            "{key}"
+        );
+    }
+    let mut denied = h.clone();
+    denied.kvm = Some("denied".into());
+    assert!(
+        requirements(Suite::PvTranslator, &denied, &Environment::new(), root)
+            .iter()
+            .any(|r| r.contains("/dev/kvm"))
+    );
+    let executable = root.join("input");
+    install_executable(&executable, "fixture");
+    let inputs: Environment = machine_inputs(Suite::PvTranslator)
+        .into_iter()
+        .map(|key| {
+            let path = if key.ends_with("_ASSETS") {
+                root
+            } else {
+                &executable
+            };
+            (key, path.to_string_lossy().into_owned())
+        })
+        .collect();
+    assert!(requirements(Suite::PvTranslator, &h, &inputs, root).is_empty());
+    let runs = machine_suite_runs(&suites(&["pv-translator-x86"]), &Environment::new(), root);
+    assert_eq!(
+        runs.iter()
+            .map(|job| job.args.join(" "))
+            .collect::<Vec<_>>(),
+        [
+            "cargo test -p seedbox-machine-pv --locked --lib -- --ignored machine::pv::boundary_tests::",
+            "cargo test -p seedbox-machine-pv --locked --test pv_progress -- --ignored",
+            "cargo test -p seedbox-driver --locked --test pv_instructions -- --ignored",
+        ]
+    );
+    assert_eq!(
+        runs.iter().map(|job| job.name.as_str()).collect::<Vec<_>>(),
+        [
+            "pv-translator-x86/seedbox-machine-pv/--lib/",
+            "pv-translator-x86/seedbox-machine-pv/--test/pv_progress",
+            "pv-translator-x86/seedbox-driver/--test/pv_instructions",
+        ]
+    );
+    // One metered guest at a time by default; an explicit count still wins.
+    for job in &runs {
+        assert_eq!(job.environment["RUST_TEST_THREADS"], "1");
+    }
+    for job in machine_suite_runs(
+        &suites(&["pv-translator-x86"]),
+        &env(&[("RUST_TEST_THREADS", "4")]),
+        root,
+    ) {
+        assert_eq!(job.environment["RUST_TEST_THREADS"], "4");
     }
 }
 
