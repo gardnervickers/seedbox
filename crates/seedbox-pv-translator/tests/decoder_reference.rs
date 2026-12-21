@@ -637,7 +637,7 @@ fn register_dependencies_match_the_reference_operands() {
         };
         let (reads, writes) = (ours.reads & !implicit.0, ours.writes & !implicit.1);
         let want = masks(&insn, &mut factory);
-        if (reads, writes) == want || known_register_defect(&insn, reads, writes, want) {
+        if (reads, writes) == want {
             continue;
         }
         offenders.push(format!(
@@ -649,21 +649,6 @@ fn register_dependencies_match_the_reference_operands() {
         ));
     }
     report("registers", offenders, checked);
-}
-
-/// KNOWN DEFECT, of the shape the vectored predecessor of this test found in
-/// the literal loads: a dependency on a register the instruction does not
-/// name. The FEAT_FPRCVT scalar conversions (`fcvtps s0, d0`, `ucvtf d0, s0`)
-/// convert between two SIMD&FP registers, and `aarch64/vector.rs` reads the
-/// old rmode 00 rows, so it reports Rn read or Rd written as a general
-/// register. Expected reads 0 writes 0; `0x1e720000` gives reads 0x1,
-/// `0x1e7d0000` gives writes 0x1.
-fn known_register_defect(insn: &Reference, reads: u32, writes: u32, want: (u32, u32)) -> bool {
-    let word = insn.decoded_word();
-    let (rd, rn) = (1 << (word & 31), 1 << (word >> 5 & 31));
-    group(insn) == "simd_dp/float2int"
-        && want == (0, 0)
-        && ((reads, writes) == (rn, 0) || (reads, writes) == (0, rd))
 }
 
 /// Pinned so that a decoder change which moves words between outcomes shows

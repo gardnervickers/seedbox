@@ -305,9 +305,20 @@ fn scalar_vector_and_memory_register_banks() {
         (0x1e27_0210, anchor, 0, None),          // fmov s16,w16
         (0x9e66_0030, 0, anchor, None),          // fmov x16,d1
         (0x9e78_0210, 0, anchor, None),          // fcvtzs x16,d16
-        (0x4e18_1e10, anchor, 0, None),          // ins v16.d[1],x16
-        (0x4e18_3e10, 0, anchor, None),          // umov x16,v16.d[1]
-        (0x4e04_0e0b, anchor, 0, None),          // dup v11.4s,w16
+        (0x9eae_0010, 0, anchor, None),          // fmov x16,v0.d[1]
+        (0x9eaf_0200, anchor, 0, None),          // fmov v0.d[1],x16
+        (0x1e7e_0010, 0, anchor, None),          // fjcvtzs w16,d0
+        (0x1e42_8200, anchor, 0, None),          // scvtf d0,w16,#32
+        // FEAT_FPRCVT filled the rounding-mode rows the conversions to and
+        // from a general register left free. Both operands are SIMD&FP
+        // registers, so no register field names one the translator can borrow.
+        (0x1e72_0000, 0, 0, None),      // fcvtps s0,d0
+        (0x1e72_0210, 0, 0, None),      // fcvtps s16,d16
+        (0x1e7d_0000, 0, 0, None),      // ucvtf d0,s0
+        (0x9e34_0215, 0, 0, None),      // fcvtms d21,s16
+        (0x4e18_1e10, anchor, 0, None), // ins v16.d[1],x16
+        (0x4e18_3e10, 0, anchor, None), // umov x16,v16.d[1]
+        (0x4e04_0e0b, anchor, 0, None), // dup v11.4s,w16
         (0xf940_9200, anchor, 1, Load(8)),
         (0xa914_0a01, anchor | 6, 0, Store(8)),
         (0xa954_1203, anchor, 24, Load(8)),
@@ -330,6 +341,7 @@ fn scalar_vector_and_memory_register_banks() {
     }
     let q = at(0x9c00_0010);
     assert_eq!((q.memory, q.writes), (Load(16), 0));
+    assert!(at(0x1e7e_0010).writes_nzcv); // FJCVTZS reports an inexact result
     assert!(at(0x1e62_cc20).reads_nzcv);
     assert!(at(0x1e63_2210).writes_nzcv);
     assert!(at(0x7a51_8200).reads_nzcv);
