@@ -8,10 +8,13 @@
 //!
 //! Judging a world and re-judging a saved one:
 //!
+//! - [`general_oracles`]: the opt-in runtime oracles — service health, busy
+//!   spin and network storms — and the clean control they compare against.
 //! - [`oracles`]: formal consistency checkers for a recorded history
 //!   (linearizability and Elle list-append isolation).
 
 pub mod faults;
+pub mod general_oracles;
 pub mod oracles;
 pub mod signals;
 
@@ -72,6 +75,26 @@ pub enum FailureKind {
     PropertyViolated { property: String },
     /// A required guest property was never evaluated before completion.
     RequirementUnmet { property: String },
+    /// General-purpose service health oracle: a non-oracle service exited
+    /// non-zero without a requested shutdown or logged a fatal panic/assert.
+    ServiceUnhealthy { machine: String, reason: String },
+    /// General-purpose idle oracle: a live service kept running (machine time
+    /// advanced with slices saturated, see [`general_oracles`]) through a quiet
+    /// window, or far longer than the clean control did.
+    BusySpin {
+        machine: String,
+        /// Percentage of the measured window the service stayed busy.
+        busy_pct: u32,
+        window_ms: u64,
+    },
+    /// General-purpose storm oracle: excessive network packet amplification or
+    /// sustained packet flood during a quiet window.
+    NetworkStorm {
+        machine: String,
+        packets: u64,
+        baseline_packets: u64,
+        rate_per_sec: u64,
+    },
 }
 
 /// High-level triage classification of a discovered failure so campaigns can
@@ -214,6 +237,15 @@ pub fn triage_failure(failure: &Failure) -> FailureTriage {
         FailureKind::PropertyViolated { .. } | FailureKind::RequirementUnmet { .. } => {
             FailureClass::PropertyViolation
         }
+        FailureKind::ServiceUnhealthy { .. }
+        | FailureKind::BusySpin { .. }
+        | FailureKind::NetworkStorm { .. } => {
+            if injected_eio && is_eio_alert {
+                FailureClass::ExpectedFailStopOnEio
+            } else {
+                FailureClass::ResourceOrHealthAnomaly
+            }
+        }
         _ if is_data_bug => FailureClass::ConsistencyOrDataLoss,
         _ if injected_eio && is_eio_alert => FailureClass::ExpectedFailStopOnEio,
         _ if !injected_eio => FailureClass::ZeroEioCrashOrUnavailable,
@@ -225,6 +257,9 @@ pub fn triage_failure(failure: &Failure) -> FailureTriage {
         FailureKind::OracleExited(s) => format!("oracle_exit({s})"),
         FailureKind::PropertyViolated { property } => format!("prop({property})"),
         FailureKind::RequirementUnmet { property } => format!("req({property})"),
+        FailureKind::ServiceUnhealthy { machine, .. } => format!("svc_unhealthy({machine})"),
+        FailureKind::BusySpin { machine, .. } => format!("busy_spin({machine})"),
+        FailureKind::NetworkStorm { machine, .. } => format!("net_storm({machine})"),
     };
     let signature = format!(
         "{kind_label}::{}::{}",
@@ -582,9 +617,75 @@ pub fn sub_duration(ts: Timestamp, duration: Duration) -> Timestamp {
     Timestamp::from_nanos(ts.as_nanos().saturating_sub(nanos))
 }
 
+/// Whether a replayed failure counts as the same finding as `expected`.
+///
+/// Busy and storm kinds carry measured values (percentages, packet counts) that
+/// differ run to run, so they match on the service they name. A service-health
+/// finding also matches on *what* made the service unhealthy — the exit code, or
+/// the normalized fatal line — because a panic and an unrelated nonzero exit on
+/// the same node are not the same finding. Every other kind must match exactly.
+pub fn same_failure_kind(a: &FailureKind, b: &FailureKind) -> bool {
+    match (a, b) {
+        (FailureKind::BusySpin { machine: m1, .. }, FailureKind::BusySpin { machine: m2, .. }) => {
+            m1 == m2
+        }
+        (
+            FailureKind::NetworkStorm { machine: m1, .. },
+            FailureKind::NetworkStorm { machine: m2, .. },
+        ) => m1 == m2,
+        (
+            FailureKind::ServiceUnhealthy {
+                machine: m1,
+                reason: r1,
+            },
+            FailureKind::ServiceUnhealthy {
+                machine: m2,
+                reason: r2,
+            },
+        ) => m1 == m2 && service_health_class(r1) == service_health_class(r2),
+        _ => a == b,
+    }
+}
+
+/// The category of an unhealthy service: its exit code, or its fatal line with
+/// numbers and addresses normalized away. A boot counter and a log line's own
+/// numbers move between runs; the category does not.
+fn service_health_class(reason: &str) -> String {
+    if let Some(rest) = reason.strip_prefix("unexpected exit code ") {
+        let code = rest.split_whitespace().next().unwrap_or("?");
+        return format!("exit {code}");
+    }
+    if let Some(snippet) = reason.strip_prefix("fatal log: ") {
+        return format!("fatal {}", signals::normalize_line(snippet));
+    }
+    reason.to_owned()
+}
+
+/// Whether `candidate` is the finding a tool was given to work on: the same
+/// kind, and the same `RESULT fail <CLASS>` tag where the oracle emitted one.
+///
+/// Shrinking, bisecting or verifying a fix against some other failure that
+/// turned up instead answers a question nobody asked.
+pub fn matches_saved_failure(
+    candidate: &Failure,
+    expected_kind: &FailureKind,
+    expected_tag: Option<&str>,
+) -> bool {
+    if !same_failure_kind(&candidate.kind, expected_kind) {
+        return false;
+    }
+    match expected_tag {
+        Some(tag) => oracle_failure_tag(candidate).as_deref() == Some(tag),
+        None => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use seedbox_branch::Input;
+    use seedbox_driver::driver::{InputKey, Target};
+    use seedbox_engine_protocol::control::{DiskOp, DiskScope};
 
     fn failure(
         kind: FailureKind,
@@ -602,6 +703,23 @@ mod tests {
             oracle_class: None,
             observed: Observation::at(Timestamp::from_nanos(1)),
         }
+    }
+
+    fn eio_program() -> Program {
+        Program::new(vec![Input::action(
+            Timestamp::from_nanos(1),
+            InputKey::new("eio-start").unwrap(),
+            Action::DeviceFault {
+                target: Target::Name("n1".into()),
+                fault: DeviceFault::DiskError {
+                    op: DiskOp::Write,
+                    ppm: 1_000_000,
+                    effect: DiskEffect::Eio,
+                    scope: DiskScope::Data,
+                },
+            },
+        )])
+        .unwrap()
     }
 
     #[test]
@@ -647,5 +765,216 @@ mod tests {
             )),
             None
         );
+    }
+
+    #[test]
+    fn the_oracle_class_outlives_the_lines_kept_for_display() {
+        // The class is read while the output is collected, so it survives
+        // however much the oracle said afterwards. A tag read back from the
+        // last twenty-five lines would be gone here, and a replay failing with
+        // another class would match.
+        let mut reported = failure(
+            FailureKind::OracleFailed { code: 1 },
+            &["cleanup line"; 26],
+            &[],
+            Program::default(),
+        );
+        reported.oracle_class = Some("LOST_WRITE".to_owned());
+        assert_eq!(oracle_failure_tag(&reported).as_deref(), Some("LOST_WRITE"));
+
+        let mut other = reported.clone();
+        other.oracle_class = Some("DUPLICATE_WRITE".to_owned());
+        assert!(!matches_saved_failure(
+            &other,
+            &reported.kind,
+            oracle_failure_tag(&reported).as_deref()
+        ));
+        assert!(matches_saved_failure(
+            &reported.clone(),
+            &reported.kind,
+            oracle_failure_tag(&reported).as_deref()
+        ));
+
+        // Without a collected class, the displayed tail still answers.
+        assert_eq!(
+            oracle_failure_tag(&failure(
+                FailureKind::OracleFailed { code: 1 },
+                &["RESULT fail acked=12 LOST_WRITE key=7"],
+                &[],
+                Program::default(),
+            ))
+            .as_deref(),
+            Some("LOST_WRITE")
+        );
+        assert_eq!(
+            result_fail_class("RESULT fail HASHKV_MISMATCH n=2").as_deref(),
+            Some("HASHKV_MISMATCH")
+        );
+        assert_eq!(result_fail_class("all good"), None);
+    }
+
+    #[test]
+    fn triage_separates_data_loss_fail_stop_and_health_anomalies() {
+        // A data-integrity tag is a consistency bug whatever else happened.
+        let data = triage_failure(&failure(
+            FailureKind::OracleFailed { code: 1 },
+            &["RESULT fail HASHKV_MISMATCH"],
+            &[],
+            eio_program(),
+        ));
+        assert_eq!(data.class, FailureClass::ConsistencyOrDataLoss);
+        assert!(data.injected_eio);
+
+        // A node that fail-stops on the EIO we injected is expected behaviour.
+        let fail_stop = triage_failure(&failure(
+            FailureKind::OracleFailed { code: 1 },
+            &["RESULT fail UNAVAILABLE"],
+            &["[1.000s n1] fatal: input/output error on wal"],
+            eio_program(),
+        ));
+        assert_eq!(fail_stop.class, FailureClass::ExpectedFailStopOnEio);
+
+        // The same crash with no disk fault injected is a real one.
+        let zero_eio = triage_failure(&failure(
+            FailureKind::OracleFailed { code: 1 },
+            &["RESULT fail UNAVAILABLE"],
+            &["[1.000s n1] panic: nil map"],
+            Program::default(),
+        ));
+        assert_eq!(zero_eio.class, FailureClass::ZeroEioCrashOrUnavailable);
+        assert!(!zero_eio.injected_eio);
+
+        // Property violations and runtime-oracle findings have their own classes.
+        assert_eq!(
+            triage_failure(&failure(
+                FailureKind::PropertyViolated {
+                    property: "no_data_loss".into()
+                },
+                &[],
+                &[],
+                Program::default(),
+            ))
+            .class,
+            FailureClass::PropertyViolation
+        );
+        assert_eq!(
+            triage_failure(&failure(
+                FailureKind::BusySpin {
+                    machine: "n2".into(),
+                    busy_pct: 99,
+                    window_ms: 500,
+                },
+                &[],
+                &[],
+                Program::default(),
+            ))
+            .class,
+            FailureClass::ResourceOrHealthAnomaly
+        );
+    }
+
+    #[test]
+    fn a_signature_separates_kinds_and_normalizes_the_alert() {
+        let one = triage_failure(&failure(
+            FailureKind::OracleFailed { code: 1 },
+            &["RESULT fail LOST_WRITE"],
+            &["[1.234s m2] panic: lost key 4711 at offset 0xbeef"],
+            Program::default(),
+        ));
+        let other_node_and_time = triage_failure(&failure(
+            FailureKind::OracleFailed { code: 1 },
+            &["RESULT fail LOST_WRITE"],
+            &["[9.999s m3] panic: lost key 23 at offset 0xfeed"],
+            Program::default(),
+        ));
+        assert_eq!(one.signature, other_node_and_time.signature);
+        assert!(one.signature.starts_with("oracle(1)::LOST_WRITE::"));
+
+        // A different failure kind with the same tag is a different bucket.
+        let other_kind = triage_failure(&failure(
+            FailureKind::ServiceUnhealthy {
+                machine: "m2".into(),
+                reason: "exit 1".into(),
+            },
+            &["RESULT fail LOST_WRITE"],
+            &["[1.234s m2] panic: lost key 4711 at offset 0xbeef"],
+            Program::default(),
+        ));
+        assert_ne!(one.signature, other_kind.signature);
+    }
+
+    #[test]
+    fn a_replayed_runtime_oracle_finding_matches_on_its_service() {
+        let busy = |pct| FailureKind::BusySpin {
+            machine: "n1".into(),
+            busy_pct: pct,
+            window_ms: 500,
+        };
+        // Measured values move between runs; the service does not.
+        assert!(same_failure_kind(&busy(91), &busy(97)));
+        assert!(!same_failure_kind(
+            &busy(91),
+            &FailureKind::BusySpin {
+                machine: "n2".into(),
+                busy_pct: 91,
+                window_ms: 500,
+            }
+        ));
+        // A service-health finding keeps its category: the boot counter and a
+        // log line's own numbers move between runs, but a panic is not an
+        // unrelated nonzero exit.
+        let unhealthy = |machine: &str, reason: &str| FailureKind::ServiceUnhealthy {
+            machine: machine.to_owned(),
+            reason: reason.to_owned(),
+        };
+        assert!(same_failure_kind(
+            &unhealthy(
+                "n1",
+                "unexpected exit code 1 on boot 2 without requested shutdown"
+            ),
+            &unhealthy(
+                "n1",
+                "unexpected exit code 1 on boot 5 without requested shutdown"
+            ),
+        ));
+        assert!(same_failure_kind(
+            &unhealthy("n1", "fatal log: panic: lost key 4711 at offset 0xbeef"),
+            &unhealthy("n1", "fatal log: panic: lost key 23 at offset 0xfeed"),
+        ));
+        assert!(!same_failure_kind(
+            &unhealthy("n1", "fatal log: panic: lost key 4711"),
+            &unhealthy(
+                "n1",
+                "unexpected exit code 1 on boot 2 without requested shutdown"
+            ),
+        ));
+        assert!(!same_failure_kind(
+            &unhealthy(
+                "n1",
+                "unexpected exit code 1 on boot 2 without requested shutdown"
+            ),
+            &unhealthy(
+                "n1",
+                "unexpected exit code 2 on boot 2 without requested shutdown"
+            ),
+        ));
+        assert!(!same_failure_kind(
+            &unhealthy("n1", "fatal log: panic: lost key 4711"),
+            &unhealthy("n2", "fatal log: panic: lost key 4711"),
+        ));
+
+        // Everything else still has to match exactly.
+        assert!(!same_failure_kind(
+            &FailureKind::OracleFailed { code: 1 },
+            &FailureKind::OracleFailed { code: 2 }
+        ));
+        assert!(same_failure_kind(
+            &FailureKind::PropertyViolated {
+                property: "p".into()
+            },
+            &FailureKind::PropertyViolated {
+                property: "p".into()
+            }
+        ));
     }
 }
