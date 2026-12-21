@@ -89,6 +89,11 @@ jobs:
         run: |
           grep -m1 '^vendor_id' /proc/cpuinfo
           grep -m1 '^model name' /proc/cpuinfo
+          # The runner's own processor, not the guest's CPUID, decides what
+          # untranslated guest code does with a feature the guest is not
+          # offered, and which paths the guest's libc selects. A failure that
+          # depends on the runner is read against this line.
+          grep -m1 '^flags' /proc/cpuinfo
           uname -r
           sudo chmod a+rw /dev/kvm
           python3 - <<'PYTHON'

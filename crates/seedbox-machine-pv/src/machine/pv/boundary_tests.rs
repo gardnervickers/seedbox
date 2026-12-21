@@ -1,8 +1,10 @@
 //! Boot opt-in PV kernels directly and compare witnesses after restore and fresh boots.
 use super::*;
 use seedbox_machine::{
-    clock::SimulationClock, machine::ExecutionEvidence, rng::SeededRng,
-    test_support::test_environment::Environment,
+    clock::SimulationClock,
+    machine::{ExecutionEvidence, StateEvidence},
+    rng::SeededRng,
+    test_support::{stop_scenario, test_environment::Environment},
 };
 use seedbox_test_time::HangGuard;
 use std::time::Duration;
@@ -39,12 +41,27 @@ fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
     vm
 }
 
-#[derive(Debug, PartialEq)]
+/// What one run of a fixture ended with. Deliberately neither `Debug` nor
+/// `PartialEq`: a whole state's page hashes are hundreds of kilobytes, so a
+/// comparison names the fields it compares and reports the rest through
+/// [`look`].
 struct Outcome {
     reached: Timestamp,
     execution: ExecutionEvidence,
-    state: String,
+    state: StateEvidence,
     output: String,
+}
+
+/// One capture as the shared stop scenario's difference report reads it, so a
+/// full-state mismatch names the evidence parts and the guest physical pages
+/// that differ instead of two combined digests.
+fn look(outcome: &Outcome) -> stop_scenario::Look {
+    stop_scenario::Look {
+        at: outcome.reached.as_nanos(),
+        console: outcome.output.clone().into_bytes(),
+        witness: Some(outcome.execution.clone()),
+        state: Some(outcome.state.clone()),
+    }
 }
 
 type Checkpoint = (Snapshot, u64, SeededRng);
@@ -101,7 +118,7 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
         .collect::<Vec<_>>()
         .join("\n");
     let execution = PVMachine::execution_evidence(&mut env).unwrap().unwrap();
-    let state = PVMachine::state_evidence(&mut env).unwrap().unwrap().digest;
+    let state = PVMachine::state_evidence(&mut env).unwrap().unwrap();
     (
         Outcome {
             reached,
@@ -215,6 +232,20 @@ const REGISTER_CHECKS: u32 = 197;
 #[cfg(target_arch = "x86_64")]
 const REGISTER_CHECKS: u32 = 10;
 
+/// A floor on the charges the fixture's metered work takes at period one,
+/// read off the fixture's own loop sizes rather than measured: the restore
+/// checkpoint has to land before nearly all of them. Each ARM64 reserved
+/// register has two 20000-iteration loops of its own. The AMD64 half has no
+/// loop that long: its two shape threads each run 64 rounds of an indirect
+/// jump and call through all fifteen general registers, four blocks apiece,
+/// and of a red-zone fill and compare over sixteen words, one and two blocks
+/// an iteration, which is 13824 logical blocks before the rounds' remaining
+/// transfers, the main thread's own shapes and libc.
+#[cfg(target_arch = "aarch64")]
+const REGISTER_CHARGES: u64 = 60_000;
+#[cfg(target_arch = "x86_64")]
+const REGISTER_CHARGES: u64 = 10_000;
+
 #[test]
 #[ignore = "requires a translator kernel, register fixtures and native PV worker"]
 fn dynamic_reserved_registers() {
@@ -229,9 +260,12 @@ fn dynamic_reserved_registers() {
     // own counter oracle refuses a translated run that was never armed.
     assert_eq!(registers(0), expected);
     assert_eq!(registers(97), expected);
-    // Period one charges every logical block, so the metered loops span stop
+    // Period one charges every logical block, so the metered work spans stop
     // intervals. Compare a restored checkpoint and another fresh boot.
-    assert_eq!(replay(dynamic("registers", 1, 0), 60_000).output, expected);
+    assert_eq!(
+        replay(dynamic("registers", 1, 0), REGISTER_CHARGES).output,
+        expected
+    );
 }
 
 /// Invariants the signal fixture checks: seven frame shapes with and without
@@ -305,17 +339,28 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
     let (snapshot, now, rng) = saved.expect("capture in the metered loop");
     // At most one stop interval of the metered work can have completed.
     assert!(reference.reached.as_nanos() - now >= charges * priced_syscall_ns(1000) - 500_000);
-    let check = |other: Outcome| {
-        if std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_some() {
-            // KASAN/lockdep debug kernels can record different kernel-internal
-            // timestamps in RAM across different BoundaryReached intervals; check
-            // exact architectural determinism (reached, witness, output).
-            assert_eq!(
-                (reference.reached, &reference.execution, &reference.output),
-                (other.reached, &other.execution, &other.output)
-            );
-        } else {
-            assert_eq!(reference, other);
+    // Which legs differ in full state is itself evidence, so every leg runs
+    // and they are reported together: a restore that loses something shows up
+    // in the restored legs alone, while a stop interval that changes what the
+    // machine keeps shows up in the fresh boot as well.
+    let mut differences = Vec::new();
+    let mut check = |leg: &str, other: Outcome| {
+        // Exact architectural determinism: reached, witness and output.
+        assert_eq!(
+            (reference.reached, &reference.execution, &reference.output),
+            (other.reached, &other.execution, &other.output),
+            "{leg}"
+        );
+        // KASAN/lockdep debug kernels can record different kernel-internal
+        // timestamps in RAM across different BoundaryReached intervals, so
+        // only the comparison above applies to them.
+        if std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_none() && reference.state != other.state {
+            differences.push(format!(
+                "{leg} is {} against the reference's {}:\n{}",
+                other.state.digest,
+                reference.state.digest,
+                stop_scenario::differences(&look(&reference), &look(&other))
+            ));
         }
     };
     let branch = PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
@@ -326,20 +371,31 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
             branch.restored()
         );
     }
-    check(run(branch, now, rng.clone(), false).0);
+    check(
+        "the restored branch",
+        run(branch, now, rng.clone(), false).0,
+    );
     if RETAINS {
         // Rewind a second time in the same parked worker to verify repeated reuse.
         let second =
             PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
         assert!(matches!(second.restored(), Some(Restored::Rewound { .. })));
-        check(run(second, now, rng, false).0);
+        check("the second rewind", run(second, now, rng, false).0);
     }
-    check(run(boot(initrd), 0, SeededRng::new(17), false).0);
+    check(
+        "a fresh boot",
+        run(boot(initrd), 0, SeededRng::new(17), false).0,
+    );
+    assert!(
+        differences.is_empty(),
+        "full state differs:\n{}",
+        differences.join("\n")
+    );
     eprintln!(
         "boundary reached={}ns witness={} full_state={}",
         reference.reached.as_nanos(),
         reference.execution.witness,
-        reference.state
+        reference.state.digest
     );
     reference
 }
@@ -402,10 +458,11 @@ fn amd64_architectural_state_at_transfers_and_partial_string_faults() {
     };
     let native = instructions(0);
     assert!(native.starts_with("DYNAMIC INSTRUCTIONS ") && native.ends_with("\nDYNAMIC PASS"));
-    // The guest is offered no XOP, LWP, FMA4, TBM or RTM, and the fixture
-    // has checked that the encodings the translator refuses fault under
-    // translation. VEX-encoded FMA4 is copied, so its line is only compared
-    // between runs.
+    // The guest is offered no XOP, LWP, FMA4, TBM or RTM, whichever processor
+    // runs it. Only the translated legs below hold those encodings to #UD:
+    // untranslated they are whatever this processor does with them, which a
+    // guest CPUID cannot change. VEX-encoded FMA4 is copied, so its line is
+    // only compared between runs.
     assert!(native.contains("\nDYNAMIC ABSENT 0 0\n"), "{native}");
     assert!(native.contains("\nDYNAMIC VEX fma4 "), "{native}");
     // A compatibility-mode or fast system call is copied, so it must fault
