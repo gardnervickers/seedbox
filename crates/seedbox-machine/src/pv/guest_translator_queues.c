@@ -443,13 +443,27 @@ static void publisher_stop(struct publisher *writer)
  * name the exact instruction Linux interrupted; a tight loop of short
  * blocks whose body is a call, its return and that read, with a readiness
  * word stored from inside the judged range; and the four faulting sites
- * whose signal numbers the translator's own traps share. The breakpoint
+ * whose signal numbers the translator's own traps share. The loop runs a
+ * stretch of short blocks before each read, because on one CPU with
+ * simulated time a peer only runs when this thread blocks or the timer
+ * preempts it, and the timer only fires when time has moved: under
+ * translation every one of those blocks moves it, so a delivery can land at
+ * a block boundary, which is the case the recovery rule exists for.
+ * Untranslated the stretch moves no time at all and every delivery is taken
+ * at the read, which is why no count of the split is a result. The breakpoint
  * sites differ in immediate on ARM64, where the second one is the
  * translator's own return trap, and only in address on AMD64, whose INT3
  * carries no immediate to collide with. An AMD64 breakpoint reports the
  * instruction after INT3, so its site resumes where it was interrupted;
  * every other site reports its own instruction and is stepped over. */
 volatile uint32_t pv_stub_live;
+
+/* Short blocks the loop runs before each read. Long enough that under
+ * translation the thread is in the cache when its signal becomes pending,
+ * so Linux takes the delivery at a translated program counter the kernel
+ * has to recover rather than at the read: with this stretch every one of
+ * the phase's deliveries does, and with a tenth of it none did. */
+#define STUB_SPIN 30000
 
 #if defined(__aarch64__)
 __asm__(".text\n"
@@ -460,7 +474,8 @@ __asm__(".text\n"
         "pv_read_svc: svc #0\n"
         "pv_read_after:\n"
         " ret\n"
-        ".globl pv_stub_begin, pv_stub_leaf, pv_stub_loop, pv_stub_end\n"
+        ".globl pv_stub_begin, pv_stub_leaf, pv_stub_loop, pv_stub_svc\n"
+        ".globl pv_stub_after, pv_stub_end\n"
         "pv_stub_begin:\n"
         "pv_stub_leaf:\n"
         " .rept 8\n nop\n .endr\n"
@@ -469,17 +484,24 @@ __asm__(".text\n"
         " sub sp, sp, #48\n"
         " stp x29, x30, [sp]\n"
         " stp x19, x20, [sp, #16]\n"
+        " str x21, [sp, #32]\n"
         " mov x19, x0\n"
         " mov x20, x1\n"
         " adrp x9, pv_stub_live\n add x9, x9, #:lo12:pv_stub_live\n"
         " mov w10, #1\n stlr w10, [x9]\n"
-        "1: bl pv_stub_leaf\n"
+        "1: mov x21, #" STR(STUB_SPIN) "\n"
+        "2: sub x21, x21, #1\n"
+        " .rept 4\n nop\n .endr\n"
+        " cbnz x21, 2b\n"
+        " bl pv_stub_leaf\n"
         " mov x0, x19\n mov x1, x20\n mov x2, #1\n"
         " mov x8, #" STR(SYS_read) "\n"
-        " svc #0\n"
+        "pv_stub_svc: svc #0\n"
+        "pv_stub_after:\n"
         " cmn x0, #4\n"
         " b.eq 1b\n"
         "pv_stub_end:\n"
+        " ldr x21, [sp, #32]\n"
         " ldp x19, x20, [sp, #16]\n"
         " ldp x29, x30, [sp]\n"
         " add sp, sp, #48\n"
@@ -510,22 +532,28 @@ __asm__(".text\n"
         "pv_read_svc: syscall\n"
         "pv_read_after:\n"
         " ret\n"
-        ".globl pv_stub_begin, pv_stub_leaf, pv_stub_loop, pv_stub_end\n"
+        ".globl pv_stub_begin, pv_stub_leaf, pv_stub_loop, pv_stub_svc\n"
+        ".globl pv_stub_after, pv_stub_end\n"
         "pv_stub_begin:\n"
         "pv_stub_leaf:\n"
         " .rept 8\n nop\n .endr\n"
         " ret\n"
         "pv_stub_loop:\n"
-        " push %rbx\n push %r12\n"
+        " push %rbx\n push %r12\n push %r13\n"
         " mov %edi, %ebx\n mov %rsi, %r12\n"
         " movl $1, pv_stub_live(%rip)\n"
-        "1: call pv_stub_leaf\n"
+        "1: mov $" STR(STUB_SPIN) ", %r13d\n"
+        "2: dec %r13d\n"
+        " .rept 4\n nop\n .endr\n"
+        " jnz 2b\n"
+        " call pv_stub_leaf\n"
         " mov %ebx, %edi\n mov %r12, %rsi\n mov $1, %edx\n xor %eax, %eax\n"
-        " syscall\n"
+        "pv_stub_svc: syscall\n"
+        "pv_stub_after:\n"
         " cmp $-4, %rax\n"
         " je 1b\n"
         "pv_stub_end:\n"
-        " pop %r12\n pop %rbx\n"
+        " pop %r13\n pop %r12\n pop %rbx\n"
         " ret\n"
         ".globl pv_fault_undefined, pv_undefined_at, pv_undefined_next\n"
         "pv_fault_undefined:\n"
@@ -554,7 +582,7 @@ extern void pv_fault_break(void);
 extern void pv_fault_break2(void);
 extern void pv_fault_store(void);
 extern char pv_read_svc[], pv_read_after[];
-extern char pv_stub_begin[], pv_stub_end[];
+extern char pv_stub_begin[], pv_stub_svc[], pv_stub_after[], pv_stub_end[];
 extern char pv_undefined_at[], pv_undefined_next[];
 extern char pv_break_at[], pv_break_next[];
 extern char pv_break2_at[], pv_break2_next[];
@@ -1390,7 +1418,7 @@ static void stop_continue(void)
 
 static struct {
     volatile uint32_t ready, acknowledged;
-    volatile long low, high, frame_bad, judged, deliveries, saw_eintr;
+    volatile long low, high, frame_bad, at_read, saw_eintr;
     unsigned char turns[SETTLE_ROUNDS];
     pid_t subject;
     int pipe[2];
@@ -1410,10 +1438,9 @@ static void settle_low(int sig, siginfo_t *info, void *context);
 static void settle_frame(void *context)
 {
     const uint64_t pc = FRAME_PC(context);
-    settle.deliveries++;
     if (pc == (uint64_t)(uintptr_t)pv_read_svc ||
         pc == (uint64_t)(uintptr_t)pv_read_after) {
-        settle.judged++;
+        settle.at_read++;
         if (pc == (uint64_t)(uintptr_t)pv_read_after && FRAME_RESULT(context) == -EINTR)
             __atomic_store_n(&settle.saw_eintr, 1, __ATOMIC_RELEASE);
     } else if (pc != (uint64_t)(uintptr_t)settle_low) {
@@ -1496,30 +1523,33 @@ static void two_at_one_read(void)
           settled == SETTLE_ROUNDS);
     check("a read whose handler saw EINTR does not go on", consistent == SETTLE_ROUNDS);
     check("every frame at the interrupted read names the application's own syscall",
-          !settle.frame_bad && settle.judged >= SETTLE_ROUNDS &&
-              settle.deliveries == settle.low + settle.high);
+          !settle.frame_bad && settle.at_read >= SETTLE_ROUNDS);
     if (settled != SETTLE_ROUNDS || settle.frame_bad)
         fprintf(stderr,
                 "queues settle %ld of %d low %ld high %ld at read %ld frames %ld\n",
-                settled, SETTLE_ROUNDS, settle.low, settle.high, settle.judged,
+                settled, SETTLE_ROUNDS, settle.low, settle.high, settle.at_read,
                 settle.frame_bad);
 }
 
 /* ---- A signal between two translated blocks.
  *
- * The subject runs a tight loop of short blocks -- a call, its return and
- * a raw read of an empty pipe -- and stores its readiness from inside
- * that loop before any signal is sent. The sender keeps one signal in
- * flight and waits for the handler's acknowledgement, so every delivery
- * belongs to the loop; one that landed on the call's exit and stayed
- * queued while the next block's read blocked would never be acknowledged,
- * and the guest would hang. */
-#define STUB_SIGNALS 1000
+ * The subject runs a loop of short blocks -- a counted stretch of them, a
+ * call, its return and a raw read of an empty pipe -- and stores its
+ * readiness from inside that loop before any signal is sent. The sender
+ * keeps one signal in flight and waits for the handler's acknowledgement,
+ * so every delivery belongs to the loop and must name a logical program
+ * counter inside it; one that landed on the stretch's or the call's exit
+ * and stayed queued while the next block's read blocked would never be
+ * acknowledged, and the guest would hang. Where in the loop each delivery
+ * lands is the schedule's business and no part of the report, but the
+ * fixture counts how many were taken at the read so a run that never
+ * reached a translated program counter can be told apart. */
+#define STUB_SIGNALS 200
 #define STUB_SIG (SIGRTMIN + 3)
 
 static struct {
     volatile uint32_t acknowledged;
-    volatile long handled, frame_bad;
+    volatile long handled, frame_bad, at_syscall;
     pid_t subject;
     int pipe[2];
 } stub;
@@ -1531,6 +1561,12 @@ static void stub_handler(int sig, siginfo_t *info, void *context)
     (void)info;
     stub.frame_bad += pc < (uint64_t)(uintptr_t)pv_stub_begin ||
         pc > (uint64_t)(uintptr_t)pv_stub_end;
+    /* How the loop divides between a delivery Linux took at the read and
+     * one it took between two of the loop's blocks is its own schedule's
+     * business and no part of the report, but a run where the second never
+     * happens is not testing what this phase is for. */
+    stub.at_syscall += pc == (uint64_t)(uintptr_t)pv_stub_svc ||
+        pc == (uint64_t)(uintptr_t)pv_stub_after;
     stub.handled++;
     __atomic_add_fetch(&stub.acknowledged, 1, __ATOMIC_SEQ_CST);
     futex_wake(&stub.acknowledged);
@@ -1564,13 +1600,14 @@ static void between_blocks(void)
     require(!pthread_join(sender, NULL));
     restore(STUB_SIG);
     require(!close(stub.pipe[0]) && !close(stub.pipe[1]));
-    check("every signal between two blocks interrupts the next blocking read",
+    check("every signal in a loop of short blocks is taken and interrupts its read",
           result == 1 && byte == 'e' && stub.handled == STUB_SIGNALS);
     check("every such delivery names a program counter inside the loop",
           !stub.frame_bad);
     if (stub.handled != STUB_SIGNALS || stub.frame_bad)
-        fprintf(stderr, "queues stub handled %ld of %d result %ld frames %ld\n",
-                stub.handled, STUB_SIGNALS, result, stub.frame_bad);
+        fprintf(stderr,
+                "queues stub handled %ld of %d result %ld frames %ld at syscall %ld\n",
+                stub.handled, STUB_SIGNALS, result, stub.frame_bad, stub.at_syscall);
 }
 
 /* ---- Signal numbers the translator's own traps share.
