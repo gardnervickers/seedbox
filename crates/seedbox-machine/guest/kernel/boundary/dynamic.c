@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Per-task mappings and publication for the AArch64 PV experiment.
- * A task enters Linux with exactly one live set of rows. It cannot replace
- * them until its own dispatcher has left the entire arena. */
+/* Per-mm_struct mappings and publication for the AArch64 PV experiment.
+ * Every thread of one address space shares the cache, its arena and its
+ * control page; each keeps its own execution state and page descriptor.
+ * A thread enters Linux with exactly one live set of rows. It cannot
+ * replace them until its own dispatcher has left the entire arena. */
 #include <linux/file.h>
 #include <linux/irqflags.h>
 #include <linux/mm.h>
@@ -91,7 +93,7 @@ extern size_t sb_shared_size(void);
 extern size_t sb_thread_size(void);
 extern void sb_shared_init(struct sb_shared *, u64, struct sb_config, u64, struct sb_guest *);
 extern void sb_thread_init(struct sb_thread *, struct sb_config);
-extern const struct sb_stats *sb_snapshot(const struct sb_thread *, struct sb_shared *,
+extern const struct sb_stats *sb_snapshot(struct sb_thread *, const struct sb_shared *,
 					  const struct sb_guest *, u32);
 extern void sb_fault(struct sb_thread *, const struct sb_shared *, u64);
 extern void sb_transfer(struct sb_thread *, struct sb_guest *);
@@ -112,9 +114,12 @@ struct sb_mm_cache {
 	struct page *pages[];
 };
 
+/* Each thread keeps its own descriptor of the shared storage, so no two
+ * threads lend Rust the same object across a call that can sleep. */
 struct sb_dynamic {
 	struct sb_thread *thread;
 	struct sb_mm_cache *shared;
+	struct sb_guest io;
 };
 
 /* Rust's MmCache and Dynamic contain only the initialized prefixes. */
@@ -123,6 +128,8 @@ static_assert(offsetof(struct sb_mm_cache, io) == 8);
 static_assert(offsetof(struct sb_mm_cache, base) == 32);
 static_assert(offsetof(struct sb_dynamic, thread) == 0);
 static_assert(offsetof(struct sb_dynamic, shared) == 8);
+static_assert(offsetof(struct sb_dynamic, io) == 16);
+static_assert(sizeof(struct sb_dynamic) == 40);
 
 #define owner (current->thread.boundary)
 extern u64 *seedbox_exclusive_epoch;
@@ -328,14 +335,25 @@ void *sb_linux_page(struct sb_guest *io, struct sb_location at, bool allocate)
 		return NULL;
 	page = mc->pages[at.slot];
 	if (!page && allocate) {
-		page = shmem_read_mapping_page(mc->store->f_mapping, at.file_page);
-		if (IS_ERR(page)) {
-			mc->page_error = -PTR_ERR(page);
+		struct page *fresh = shmem_read_mapping_page(mc->store->f_mapping,
+							    at.file_page);
+
+		if (IS_ERR(fresh)) {
+			mc->page_error = -PTR_ERR(fresh);
 			return NULL;
 		}
-		set_page_dirty(page);
-		mc->pages[at.slot] = page;
-		mc->pinned++;
+		/* The lookup takes a reference and can sleep, so a sibling
+		 * thread of this mm_struct may have pinned the same slot
+		 * meanwhile. Teardown drops one reference per slot. */
+		page = mc->pages[at.slot];
+		if (page) {
+			put_page(fresh);
+		} else {
+			set_page_dirty(fresh);
+			page = fresh;
+			mc->pages[at.slot] = page;
+			mc->pinned++;
+		}
 	}
 	return page ? page_address(page) : NULL;
 }
@@ -433,6 +451,7 @@ void sb_dynamic_prepare(void)
 		mc->users++;
 	}
 	d->shared = mc;
+	d->io = mc->io;
 	sb_thread_init(d->thread, owner.config);
 	owner.dynamic = d;
 }
@@ -444,7 +463,7 @@ long sb_dynamic_stats(unsigned long out, unsigned long size)
 
 	if (!d || size != sizeof(*stats))
 		return -EINVAL;
-	stats = sb_snapshot(d->thread, d->shared->shared, &d->shared->io, d->shared->pinned);
+	stats = sb_snapshot(d->thread, d->shared->shared, &d->io, d->shared->pinned);
 	return copy_to_user((void __user *)out, stats, size) ? -EFAULT : 0;
 }
 
@@ -453,7 +472,7 @@ void sb_dynamic_transfer(void)
 	struct sb_dynamic *d = owner.dynamic;
 
 	if (d)
-		sb_transfer(d->thread, &d->shared->io);
+		sb_transfer(d->thread, &d->io);
 }
 
 void sb_dynamic_abort(struct pt_regs *regs, unsigned long address)
@@ -480,7 +499,7 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 {
 	struct sb_dynamic *d = owner.dynamic;
 	struct sb_mm_cache *mc = d->shared;
-	struct sb_outcome r = sb_break(d->thread, mc->shared, &mc->io,
+	struct sb_outcome r = sb_break(d->thread, mc->shared, &d->io,
 				       &regs->user_regs, esr_brk_comment(esr));
 	void __user *addr = (void __user *)r.pc;
 
