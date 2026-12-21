@@ -236,20 +236,24 @@ pub fn decode(input: &[u8]) -> Result<Instruction<'_>, Error> {
     };
     let mut modrm = 0;
     let mut m = 0;
+    // AMD XOP, not a POP memory operand. The guest is offered no XOP, LWP,
+    // FMA4 or TBM, so the instruction must fault as it does on a processor
+    // without them. The byte read as ModRM is the XOP map selector; the
+    // operands after it are never decoded, because the faulting form that
+    // replaces the instruction also ends the slot.
+    let mut xop = false;
     if has_modrm(map, op, vector != 0) {
         modrm = cursor.pos;
         m = cursor.byte()?;
-        if map == 0 && op == 0x8f && m & 31 >= 8 {
-            // AMD XOP, not a POP memory operand.
-            return Err(Error::Unsupported);
-        }
+        xop = map == 0 && op == 0x8f && m & 31 >= 8;
         // MOV to/from control and debug registers ignores ModRM.mod.
-        if !(map == 1 && vector == 0 && matches!(op, 0x20..=0x23)) {
+        if !xop && !(map == 1 && vector == 0 && matches!(op, 0x20..=0x23)) {
             cursor.addressing(m)?;
         }
     }
     let group = (m >> 3) & 7;
     let effect = match (map, op) {
+        _ if xop => Op::Invalid,
         _ if vector != 0 => {
             cursor.skip(immediate(map, op, m, operand, address32, 0))?;
             Op::Copy
@@ -264,10 +268,15 @@ pub fn decode(input: &[u8]) -> Result<Instruction<'_>, Error> {
         (0, 0xff) if group == 3 || group == 5 => return Err(Error::Unsupported),
         (0, 0xc3) => Op::Return(0),
         (0, 0xc2) => Op::Return(u16::from_le_bytes([cursor.byte()?, cursor.byte()?])),
-        (0, 0xca | 0xcb | 0xcf) | (1, 0x07 | 0x34 | 0x35) => return Err(Error::Unsupported),
+        // A far return or IRET needs a second code segment, which a guest
+        // with no LDT and no compatibility mode cannot have. SYSENTER,
+        // SYSEXIT and SYSRET are copied instead: SYSENTER_CS is invalid
+        // without CONFIG_IA32_EMULATION and the ring-0 pair faults at CPL3,
+        // so the processor raises the same #GP it raises natively.
+        (0, 0xca | 0xcb | 0xcf) => return Err(Error::Unsupported),
+        // Vector 0x80 has no gate either, so INT 0x80 is an ordinary INT n.
         (0, 0xcd) => match cursor.byte()? {
             3 => Op::Breakpoint,
-            0x80 => return Err(Error::Unsupported),
             _ => Op::Copy,
         },
         (0, 0xcc) => Op::Breakpoint,
@@ -298,11 +307,25 @@ pub fn decode(input: &[u8]) -> Result<Instruction<'_>, Error> {
         // User-mode MONITORX/MWAITX complete without waiting on the host clock.
         // Privileged MONITOR/MWAIT stay Op::Copy so they raise #GP in user mode.
         (1, 0x01) if matches!(m, 0xfa | 0xfb) => Op::MonitorHint,
-        // UD2, RDPRU and the WAITPKG instructions are unavailable.
+        // UD2, RDPRU, the WAITPKG instructions and the remaining
+        // transactional pair are unavailable. A processor without RTM
+        // raises #UD for all four transactional forms.
         (1, 0x0b) => Op::Invalid,
+        (1, 0x01) if matches!(m, 0xd5 | 0xd6) => Op::Invalid,
         (1, 0x01) if m == 0xfd => Op::Invalid,
         (1, 0xae) if m & 0xf8 == 0xf0 && (short || rep != 0) => Op::Invalid,
-        (0, 0xc6 | 0xc7) if m == 0xf8 => return Err(Error::Unsupported),
+        // XABORT and XBEGIN need RTM, which guest CPUID does not advertise
+        // and no deterministic transaction can provide.
+        (0, 0xc6) if m == 0xf8 => {
+            cursor.skip(1)?;
+            Op::Invalid
+        }
+        (0, 0xc7) if m == 0xf8 => {
+            // REX.W overrides the operand-size prefix: the displacement is
+            // 16-bit only for the operand size the prefixes actually select.
+            cursor.skip(if operand == 2 { 2 } else { 4 })?;
+            Op::Invalid
+        }
         (0, 0xa4..=0xa7 | 0xaa..=0xaf) if rep != 0 => Op::Repeat {
             compare: matches!(op, 0xa6 | 0xa7 | 0xae | 0xaf),
             equal: rep == 0xf3,
