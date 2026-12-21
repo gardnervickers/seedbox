@@ -40,10 +40,10 @@
  * they work, while a CLONE_VM thread sees the process-wide cache it shares.
  *
  * Nothing is paced or timed. Readiness, ordering and completion come from
- * pipes, futexes, semaphores, wait status and signal state only; the one
- * zero-timeout signal wait checks state that the kernel already established
- * inside the write that would have generated the signal, not an elapsed
- * interval.
+ * pipes, futexes, semaphores, wait status and signal state only; the two
+ * zero-timeout signal waits check state the kernel already established
+ * inside the sending system call that would have generated the signal, not
+ * an elapsed interval.
  *
  * Deliberately not here: interrupted waits and syscall restart, which belong
  * to the restart family; a successful and a failed exec after vfork and the
@@ -218,10 +218,17 @@ static int own_cache(uint64_t predecessor)
     if (!stats())
         return 0;
     uint64_t first = stats_values[STAT_COMPILED];
-    if (!first || first >= predecessor)
+    if (!first || first >= predecessor) {
+        fprintf(stderr, "cache compiled=%llu predecessor=%llu\n",
+                (unsigned long long)first, (unsigned long long)predecessor);
         return 0;
+    }
     work_result += fresh_work(first);
-    return stats() && stats_values[STAT_COMPILED] > first;
+    if (!stats() || stats_values[STAT_COMPILED] <= first) {
+        fprintf(stderr, "cache did not grow past %llu\n", (unsigned long long)first);
+        return 0;
+    }
+    return 1;
 }
 
 /* ---- Futex and pipe plumbing. Every wait below is for a value another
