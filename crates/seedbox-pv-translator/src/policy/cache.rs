@@ -12,12 +12,12 @@ use super::{
 pub use crate::launch::INDEX;
 // Keep chains short as the arena fills. The direct target array
 // only stores fast entries and costs four times as much per site.
-const BUCKETS: u32 = 65536;
-const FAST_SLOTS: u32 = 65536;
+pub(crate) const BUCKETS: u32 = 65536;
+pub(crate) const FAST_SLOTS: u32 = 65536;
 pub(crate) const TARGETS: u32 = INDEX + 4 * BUCKETS;
 pub const ARENA: u32 = TARGETS + 16 * FAST_SLOTS;
-const CHAIN: usize = 12;
-const NEXT: u32 = 16;
+pub(crate) const CHAIN: usize = 12;
+pub(crate) const NEXT: u32 = 16;
 const HEADER: usize = CODE as usize;
 const PENDING: usize = 256;
 // Several branches can converge on the same unpublished target.

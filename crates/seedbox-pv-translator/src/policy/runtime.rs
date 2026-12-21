@@ -528,10 +528,14 @@ impl ThreadState {
         let ip = off.wrapping_sub(RUNTIME);
         let second = immediate == super::RETURN_TRAP2;
         let trap = match (self.mode, ip, immediate) {
-            (COMPILING, super::PUBLISH_GATE, 0x522) => Trap::Publish,
-            (DISPATCH, super::MISS_GATE, 0x521) => Trap::Miss,
-            (DISPATCH, super::PAY_GATE, 0x520) => Trap::Pay,
-            (DISPATCH, _, 0x524) if frame.regs[18] == 0 && shared.cache.contains(off) => Trap::Pay,
+            (COMPILING, super::PUBLISH_GATE, super::PUBLISH_IMM) => Trap::Publish,
+            (DISPATCH, super::MISS_GATE, super::MISS_IMM) => Trap::Miss,
+            (DISPATCH, super::PAY_GATE, super::PAY_IMM) => Trap::Pay,
+            (DISPATCH, _, super::UNPAID_IMM)
+                if frame.regs[18] == 0 && shared.cache.contains(off) =>
+            {
+                Trap::Pay
+            }
             (DISPATCH, _, super::RETURN_TRAP | super::RETURN_TRAP2)
                 if shared.cache.contains(off)
                     && Cache::probe_site(pages, off as u32, second).is_some() =>
