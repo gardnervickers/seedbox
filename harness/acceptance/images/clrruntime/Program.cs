@@ -75,6 +75,13 @@ sealed class Boa : Snake { public override int Weight(int x) => base.Weight(x) +
 // carries the optimization tier the method was compiled at in bits 7 and up of
 // MethodFlags, so a run can count what the just-in-time compiler produced
 // rather than infer it.
+//
+// The runtime provider is a native event source, so its events reach a managed
+// listener through EventPipe's buffered dispatch rather than on the thread that
+// wrote them. Inside a simulated guest, where this scenario's whole run takes
+// about twelve milliseconds of guest time, that dispatch has not run by the
+// time the scenario ends: every tier reads zero while JitInfo still reports a
+// hundred methods compiled. On a host the two agree.
 sealed class JitWatch : EventListener
 {
     public readonly long[] Tiers = new long[16];
