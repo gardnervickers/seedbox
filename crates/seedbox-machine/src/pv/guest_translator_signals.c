@@ -1012,6 +1012,9 @@ static void *rewrite_tgkill_sender(void *argument)
     require(!syscall(SYS_tgkill, getpid(), spin_target, SIGUSR1));
     while (!__atomic_load_n(&rewrite_captured, __ATOMIC_ACQUIRE))
         sched_yield();
+    /* The handler normally leaves through the landing pad, but release the
+     * loop anyway so a resume back into it ends in a verdict, not a wait. */
+    __atomic_store_n(&pv_spin_flag, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -1228,14 +1231,17 @@ static void rewrite_handler(int sig, siginfo_t *info, void *context)
     (void)sig;
     capture(uc, &f);
     const int asynchronous = rewriting.mode == 2;
-    if (asynchronous && (f.pc < (uint64_t)(uintptr_t)pv_spin_loop ||
-                         f.pc >= (uint64_t)(uintptr_t)pv_spin_end))
-        return;
     if (rewriting.captured)
         return;
     long bad = 0;
-    if (!asynchronous && f.pc != rewriting.site)
-        bad++;
+    /* The loop is ready, so a PC that is not the loop's is a translated
+     * address. Record it and go on: refusing to record would leave the
+     * sender waiting for an acknowledgement that never comes. */
+    if (asynchronous)
+        bad += f.pc < (uint64_t)(uintptr_t)pv_spin_loop ||
+            f.pc >= (uint64_t)(uintptr_t)pv_spin_end;
+    else
+        bad += f.pc != rewriting.site;
     bad += register_mismatch(&f, &rewriting.from, asynchronous ? LOOP_SKIP : 0);
     bad += vector_mismatch(&f, &rewriting.from);
     bad += (f.flags & FLAG_MASK) != (rewriting.from.flags & FLAG_MASK);
@@ -1298,11 +1304,12 @@ static void rewrites(void)
                     require(!pthread_create(&rewrite_sender, NULL, rewrite_tgkill_sender,
                                             NULL));
                     pv_spin_site(&rewriting.from, (void *)&pv_spin_flag);
+                    require(!pthread_join(rewrite_sender, NULL));
                 } else {
                     pv_break_site(&rewriting.from, NULL);
                 }
-                /* Only reached if no handler ever ran, which the counts
-                 * below then report. */
+                /* Only reached if the handler resumed the application where
+                 * it was, which the counts below then report. */
                 continue;
             }
             if (mode == 2)
