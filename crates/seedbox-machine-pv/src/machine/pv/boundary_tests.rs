@@ -263,6 +263,26 @@ fn dynamic_alias_publication() {
     assert_eq!(replay(dynamic("alias", 1, 0), 30_000).output, expected);
 }
 
+/// Checks the JIT fixture performs, as `ALIAS_CHECKS` does for the alias one.
+const JIT_CHECKS: u32 = 11;
+
+/// Generated code published while other threads execute it, with signals,
+/// mapping lifetimes and process creation in the middle of it.
+#[test]
+#[ignore = "requires a translator kernel, JIT fixtures and native PV worker"]
+fn dynamic_jit_concurrency() {
+    let expected = format!("DYNAMIC JIT {JIT_CHECKS} skips 0\nDYNAMIC PASS");
+    let jit = |period| {
+        eprintln!("jit period={period}");
+        let vm = boot(dynamic("jit", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    for period in [0, 2, 97, u32::MAX] {
+        assert_eq!(jit(period), expected, "period {period}");
+    }
+    assert_eq!(replay(dynamic("jit", 1, 0), 20_000).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
