@@ -50,6 +50,8 @@ applications! {
     dns => "dns",
     enospc => "enospc",
     exclusives => "exclusives",
+    goruntime => "goruntime",
+    jsruntime => "jsruntime",
     key_value => "key-value",
     mac_capabilities => "mac-capabilities",
     network_faults => "network-faults",
