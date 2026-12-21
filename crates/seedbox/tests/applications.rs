@@ -22,10 +22,10 @@ use support::failure_capture;
 // network faults, volume durability across crashes, clock state across reboot,
 // concurrent application behavior, guest property findings (with an allowed
 // crash and a machine's reboot), an oracle's seeded fault profile as part of
-// the compared results, and the two managed runtimes, whose schedulers,
+// the compared results, and the managed runtimes, whose schedulers,
 // collectors and just-in-time compilers are the most demanding thing the
 // comparisons have to reproduce.
-const REPEAT_WORKLOADS: [&str; 9] = [
+const REPEAT_WORKLOADS: [&str; 10] = [
     "dns",
     "network-faults",
     "volume-crash",
@@ -35,6 +35,7 @@ const REPEAT_WORKLOADS: [&str; 9] = [
     "profile",
     "goruntime",
     "jsruntime",
+    "erlruntime",
 ];
 
 macro_rules! applications {
@@ -53,6 +54,7 @@ applications! {
     device_faults => "device-faults",
     dns => "dns",
     enospc => "enospc",
+    erlruntime => "erlruntime",
     exclusives => "exclusives",
     goruntime => "goruntime",
     jsruntime => "jsruntime",
