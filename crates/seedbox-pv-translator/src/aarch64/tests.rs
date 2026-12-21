@@ -31,6 +31,18 @@ fn branches_addresses_and_traps_have_explicit_actions() {
     assert_eq!(at(0x9400_0003).writes, 1 << 30);
     assert_eq!(at(0x58ff_ff67).memory, Memory::Load(8));
     assert_eq!(at(0x9800_0046).memory, Memory::Load(4));
+    // A literal form has no base register: bits 9:5 carry its immediate, so
+    // the rejected memory shape's base must not survive into the dependency.
+    for (word, writes) in [
+        (0x187f_ffffu32, 0), // LDR WZR, .-4; bits 9:5 are 31, not SP
+        (0x1808_1041, 1 << 1),
+        (0x1c08_1041, 0), // LDR S1, .+0x10208
+        (0x9808_1041, 1 << 1),
+        (0xd808_1041, 0), // literal PRFM
+    ] {
+        let i = at(word);
+        assert_eq!((i.reads, i.writes), (0, writes), "{word:#x}");
+    }
     assert_eq!(at(0xd61f_0000).op, Op::Indirect(Indirect::Jump, 0));
     let call = at(0xd63f_03c0); // BLR X30 reads the old link before overwriting it
     assert_eq!(call.op, Op::Indirect(Indirect::Call, 30));
