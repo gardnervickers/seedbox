@@ -57,7 +57,7 @@ We do not need to support every possible application. If someone intentionally t
   catalogues or delete unrelated offline data. Imports are non-idempotent; do not
   retry uncertain uploads.
 
-## ARM64 PV translator
+## PV translator
 
 - Simulated time may change between implementations. Prefer a simpler,
   deterministic accounting rule over reproducing old nanosecond totals.
@@ -79,9 +79,10 @@ We do not need to support every possible application. If someone intentionally t
   exact instructions or register control. Keep the shared library free of
   unsafe code. Isolate unavoidable `unsafe` at the boundary and document the
   safety invariant at the use site.
-- Iterate with the host tests and focused microbenchmarks in
-  [the ARM64 harness](harness/arm64-boundary.md). Verify kernel and execution
-  changes on ARM64 before drawing conclusions.
+- Iterate with the host tests and focused microbenchmarks in the
+  [ARM64](harness/arm64-boundary.md) and [AMD64](harness/amd64-boundary.md)
+  harnesses. Verify kernel and execution changes on the architecture they
+  affect before drawing conclusions.
 
 ## Tests and CLI
 

@@ -65,7 +65,6 @@ fn pure_configured_assembly_is_exact_creation_input_including_the_pv_budget() {
     );
 }
 
-#[cfg(feature = "pv-translator")]
 fn compiler(name: &str, bytes: &[u8], extra: bool) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
     for path in [name, "extra"] {
@@ -81,7 +80,6 @@ fn compiler(name: &str, bytes: &[u8], extra: bool) -> Vec<u8> {
     tar.into_inner().unwrap()
 }
 
-#[cfg(feature = "pv-translator")]
 #[test]
 fn translator_input_is_specific_to_one_architecture_and_one_entry() {
     let arm = |data: &[u8], extra| compiler("arm64-compiler", data, extra);
@@ -125,7 +123,6 @@ fn translator_input_is_specific_to_one_architecture_and_one_entry() {
     }
 }
 
-#[cfg(feature = "pv-translator")]
 #[test]
 fn translated_launch_retains_image_and_period_without_a_filesystem_overlay() {
     let (name, magic, image) = if guest::ELF_MACHINE == 62 {
