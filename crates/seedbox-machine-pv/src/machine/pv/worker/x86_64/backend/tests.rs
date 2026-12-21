@@ -272,6 +272,59 @@ fn undeliverable_vcpu_event_leftovers_are_canonical() {
     assert_eq!(evidence::exception_evidence(&live)[0], 1);
 }
 
+#[test]
+fn undefined_attributes_of_null_segments_are_not_evidence() {
+    let null = kvm_segment {
+        selector: 3,
+        unusable: 1,
+        ..Default::default()
+    };
+    let state = |segment: kvm_segment| kvm_sregs {
+        cs: segment,
+        ds: segment,
+        es: segment,
+        fs: segment,
+        gs: segment,
+        ss: segment,
+        tr: segment,
+        ldt: segment,
+        ..Default::default()
+    };
+    // What the processor kept from an earlier load of the same register.
+    let kept = kvm_segment {
+        base: 0x1000,
+        limit: 0xffff_ffff,
+        type_: 3,
+        dpl: 3,
+        db: 1,
+        s: 1,
+        g: 1,
+        avl: 1,
+        ..null
+    };
+    let (a, b) = (
+        evidence::segment_evidence(&state(null)),
+        evidence::segment_evidence(&state(kept)),
+    );
+    // CS, DS, ES, TR and LDT agree; FS and GS keep their bases, SS its DPL.
+    for index in [0, 1, 2, 6, 7] {
+        assert_eq!(a[index], b[index], "segment {index}");
+    }
+    for index in [3, 4] {
+        assert_eq!(b[index], [0x1000, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    }
+    assert_eq!(b[5], [0, 0, 3, 0, 0, 3, 0, 0, 0, 0, 0, 1]);
+    // A usable segment keeps every field.
+    let live = kvm_segment {
+        unusable: 0,
+        present: 1,
+        ..kept
+    };
+    for segment in evidence::segment_evidence(&state(live)) {
+        assert_eq!(segment, [0x1000, 0xffff_ffff, 3, 3, 1, 3, 1, 1, 0, 1, 1, 0]);
+    }
+}
+
 /// Two vCPUs created at different host times report identical MSR state:
 /// no captured register advances with host time (bd-82e: Hyper-V counters).
 #[test]
