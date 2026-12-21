@@ -15,16 +15,17 @@
  * rather than from fixing the schedule, which changes with the period:
  *
  *  - Handshake phase. Each of two lanes has a writer that publishes
- *    monotone version numbers into its own slot and an executor that keeps
- *    calling it. The executor reads the published version before the call
- *    and after it; a correct machine can only answer with a value between
- *    the two, so an older value after a publication is a failure, however
- *    the two threads interleaved. The last version is published last, so
- *    the highest value any executor sees is exactly the round count. A
- *    signaller paces the rounds: it waits for each publication, sends one
- *    signal to that lane's executor, and waits for the handler to
- *    acknowledge it before the writer's next round, so every signal lands
- *    on a thread that is calling freshly published code.
+ *    monotone version numbers into its own slot and an executor that calls
+ *    it. The writer does not touch the slot again until the executor has
+ *    acknowledged the round, so inside a round there is exactly one correct
+ *    answer: a call that returns anything but the published version entered
+ *    a stale translation. The two lanes run at once, so one lane's slot is
+ *    being patched while the other's is being called, in the same page and
+ *    the same translation cache. A signaller paces the rounds: it waits for
+ *    each publication, sends one signal to that lane's executor, and waits
+ *    for the handler to acknowledge it, and the executor keeps calling until
+ *    that handler has run, so every signal lands on a thread that is
+ *    executing freshly published code rather than waiting inside Linux.
  *
  *  - Storm phase. Both writers republish each slot alternately as two
  *    different byte sequences that return the same value, so every
@@ -126,26 +127,36 @@ enum { EXEC_CHILDREN = 3, PATCH_CHILDREN = 2 };
 static unsigned char *jit;
 static size_t page_size;
 
-/* Two byte sequences that return the same value. Alternating between them
- * changes the bytes at every publication while leaving exactly one correct
- * answer, and every byte-wise mixture of the two is still a valid return. */
+/* Two byte sequences that return the same value. Each unit is stored on its
+ * own, naturally aligned, so a reader can only ever see one of the two at
+ * each position; `toggle` changes the one unit that differs, which is how
+ * the storm republishes a slot without changing its answer. */
 static void emit(unsigned char *w, unsigned value, int alternate)
 {
 #if defined(__aarch64__)
-    uint32_t code[3];
+    volatile uint32_t *code = (volatile uint32_t *)(void *)w;
     code[0] = 0x52800000u | ((value & 0xffffu) << 5); /* movz w0, #value */
     code[1] = alternate ? 0xd503201fu /* nop */ : 0xd65f03c0u /* ret */;
     code[2] = 0xd65f03c0u;
-    memcpy(w, code, sizeof(code));
 #else
-    unsigned char code[8];
+    volatile unsigned char *code = w;
     uint32_t word = value;
     code[0] = 0xb8; /* mov $value,%eax */
-    memcpy(code + 1, &word, 4);
+    for (unsigned i = 0; i < 4; i++)
+        code[1 + i] = (unsigned char)(word >> (8 * i));
     code[5] = alternate ? 0x90 /* nop */ : 0xc3 /* ret */;
     code[6] = 0xc3;
     code[7] = 0xc3;
-    memcpy(w, code, sizeof(code));
+#endif
+}
+
+static void toggle(unsigned char *w, int alternate)
+{
+#if defined(__aarch64__)
+    ((volatile uint32_t *)(void *)w)[1] =
+        alternate ? 0xd503201fu /* nop */ : 0xd65f03c0u /* ret */;
+#else
+    ((volatile unsigned char *)w)[5] = alternate ? 0x90 /* nop */ : 0xc3 /* ret */;
 #endif
 }
 
@@ -206,6 +217,7 @@ static void publish_word(volatile uint32_t *word, uint32_t value)
 
 struct lane {
     volatile uint32_t version;   /* the writer's last published version */
+    volatile uint32_t acked;     /* rounds the executor has finished calling */
     volatile uint32_t handled;   /* signals this lane's handler acknowledged */
     volatile pid_t executor;     /* the thread the signaller aims at */
     uint32_t index;              /* the lane's number */
@@ -216,6 +228,19 @@ struct lane {
 static struct lane lanes[LANES];
 static volatile uint32_t ready;
 static volatile uint32_t handler_bad;
+/* A worker thread whose own task was not armed as the process is. */
+static volatile uint32_t unarmed;
+
+/* Each thread keeps its own statistics, so this reads into its own stack
+ * rather than the array the main thread's counters use. */
+static void expect_armed(void)
+{
+    uint64_t values[SB_STATS_BYTES / 8];
+    int rc = prctl(SB_STATS, values, sizeof(values), 0, 0);
+    require(!rc || errno == EINVAL);
+    if ((!rc) != active)
+        __atomic_add_fetch(&unarmed, 1, __ATOMIC_RELAXED);
+}
 
 static void on_signal(int sig, siginfo_t *info, void *context)
 {
@@ -240,23 +265,27 @@ static void arrive(void)
 
 static void await_all(uint32_t count)
 {
-    while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) < count)
-        futex_wait_while(&ready, __atomic_load_n(&ready, __ATOMIC_ACQUIRE));
+    /* Wait on the value this load observed: reloading it between the test
+     * and the wait would lose the last arrival's wakeup. */
+    for (uint32_t seen; (seen = __atomic_load_n(&ready, __ATOMIC_ACQUIRE)) < count;)
+        futex_wait_while(&ready, seen);
 }
 
 static void *lane_writer(void *argument)
 {
     struct lane *lane = argument;
     unsigned char *slot = slot_of(lane->index * 32);
+    expect_armed();
     arrive();
     await_all(2 * LANES + 1);
     for (uint32_t round = 1; round <= ROUNDS; round++) {
         emit(slot, round, (int)(round & 1));
         publish(slot, SEQUENCE);
         publish_word(&lane->version, round);
-        /* One acknowledged signal per round keeps the executor alive and
-         * the signaller in step without timing anything. */
-        futex_wait_while(&lane->handled, round - 1);
+        /* The executor has finished calling this version, and its handler has
+         * run, before the slot changes again: inside a round there is exactly
+         * one correct answer, whatever order the threads ran in. */
+        futex_wait_while(&lane->acked, round - 1);
     }
     return NULL;
 }
@@ -267,6 +296,7 @@ static void *lane_executor(void *argument)
     void *slot = slot_of(lane->index * 32);
     lane->executor = (pid_t)syscall(SYS_gettid);
     lane->low = UINT32_MAX;
+    expect_armed();
     arrive();
     await_all(2 * LANES + 1);
     for (uint32_t round = 1; round <= ROUNDS; round++) {
@@ -279,11 +309,9 @@ static void *lane_executor(void *argument)
         for (uint32_t n = 0; n < CALLS_PER_ROUND ||
              __atomic_load_n(&lane->handled, __ATOMIC_ACQUIRE) < round; n++) {
             require(n < ROUND_CAP);
-            uint32_t before = __atomic_load_n(&lane->version, __ATOMIC_ACQUIRE);
             uint32_t got = (uint32_t)invoke(slot);
-            uint32_t after = __atomic_load_n(&lane->version, __ATOMIC_ACQUIRE);
             lane->calls++;
-            if (got < before || got > after)
+            if (got != round)
                 lane->bad++;
             if (got < lane->low)
                 lane->low = got;
@@ -292,6 +320,7 @@ static void *lane_executor(void *argument)
             if (n % CALLS_PER_YIELD == CALLS_PER_YIELD - 1)
                 sched_yield();
         }
+        publish_word(&lane->acked, round);
     }
     return NULL;
 }
@@ -300,6 +329,7 @@ static void *lane_signaller(void *argument)
 {
     (void)argument;
     pid_t self = getpid();
+    expect_armed();
     arrive();
     await_all(2 * LANES + 1);
     for (uint32_t round = 1; round <= ROUNDS; round++)
@@ -335,14 +365,15 @@ static void phase_handshake(void)
         require(!pthread_join(threads[i], NULL));
     require(!sigaction(SIGUSR1, &previous, NULL));
 
-    uint64_t bad = 0, calls = 0;
-    int reached = 1, advanced = 1, acknowledged = 1;
+    uint64_t bad = 0;
+    int spanned = 1, acknowledged = 1;
     for (unsigned k = 0; k < LANES; k++) {
         bad += lanes[k].bad;
-        calls += lanes[k].calls;
-        reached &= lanes[k].high == ROUNDS;
-        advanced &= lanes[k].low < lanes[k].high;
-        acknowledged &= lanes[k].handled == ROUNDS;
+        /* Each round's calls all answered with that round, so the values the
+         * executor saw run from the first version to the last. */
+        spanned &= lanes[k].low == 1 && lanes[k].high == ROUNDS &&
+            lanes[k].calls >= (uint64_t)ROUNDS * CALLS_PER_ROUND;
+        acknowledged &= lanes[k].handled == ROUNDS && lanes[k].acked == ROUNDS;
         if (lanes[k].bad || lanes[k].high != ROUNDS)
             fprintf(stderr, "JIT lane %u bad %llu calls %llu low %u high %u handled %u\n", k,
                     (unsigned long long)lanes[k].bad, (unsigned long long)lanes[k].calls,
@@ -351,12 +382,11 @@ static void phase_handshake(void)
     compiled = counter(STAT_COMPILED) - compiled;
     if (active && compiled < (uint64_t)LANES * ROUNDS)
         fprintf(stderr, "JIT handshake compiled %llu\n", (unsigned long long)compiled);
-    check("handshake: no executor saw a value from before a publication", !bad);
-    check("handshake: every executor reached the last version", reached && calls);
-    check("handshake: every executor saw the code change", advanced);
+    check("handshake: every call answered with the published version", !bad);
+    check("handshake: every version was published and called", spanned);
     check("handshake: one signal per lane per round", acknowledged && !handler_bad);
-    /* Every published change invalidates that slot's entry, so a translated
-     * run cannot have fewer compilations than published changes. */
+    /* Every round changes the slot and is then called, so a translated run
+     * cannot have fewer compilations than published changes. */
     check("handshake: a compilation per published change",
           !active || compiled >= (uint64_t)LANES * ROUNDS);
 }
@@ -370,10 +400,13 @@ static void *storm_writer(void *argument)
 {
     unsigned k = (unsigned)(uintptr_t)argument;
     uint64_t i = 0;
+    expect_armed();
     for (; !__atomic_load_n(&storm_stop, __ATOMIC_ACQUIRE) && i < STORM_BUDGET; i++) {
         unsigned index = k * 32 + (unsigned)(i % LANE_SLOTS);
         unsigned char *slot = slot_of(index);
-        emit(slot, index, (int)(i & 1));
+        /* The slots start on the other variant, so the first visit to each of
+         * them already changes its bytes. */
+        toggle(slot, (int)(i & 1) ^ 1);
         publish(slot, SEQUENCE);
         __atomic_add_fetch(&written[k], 1, __ATOMIC_RELAXED);
         sched_yield();
@@ -387,6 +420,7 @@ static void *storm_executor(void *argument)
 {
     unsigned k = (unsigned)(uintptr_t)argument;
     uint64_t i = 0, bad = 0;
+    expect_armed();
     for (; !__atomic_load_n(&storm_stop, __ATOMIC_ACQUIRE) && i < STORM_BUDGET; i++) {
         unsigned index = k * 32 + (unsigned)(i % LANE_SLOTS);
         uint32_t got = (uint32_t)invoke(slot_of(index));
@@ -411,6 +445,7 @@ static void *storm_mapper(void *argument)
 {
     (void)argument;
     uint64_t bad = 0;
+    expect_armed();
     for (unsigned i = 0; i < LIFETIMES; i++) {
         unsigned char *p = mmap(NULL, page_size, PROT_READ | PROT_WRITE | PROT_EXEC,
                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -425,10 +460,14 @@ static void *storm_mapper(void *argument)
     return NULL;
 }
 
-/* A child that writes and runs code in its own copy of the shared page. */
+/* A child that writes and runs code in its own copy of the shared page. It
+ * also has to be armed exactly as its parent was: a child acquires its own
+ * cache on its first return to userspace. */
 static int patch_child_body(void)
 {
     unsigned char *slot = slot_of(CHILD_SLOT);
+    if (stats() != active)
+        return 2;
     emit(slot, 0x4d2, 0);
     publish(slot, SEQUENCE);
     if (invoke(slot) != 0x4d2)
@@ -478,9 +517,12 @@ static __attribute__((noinline)) pid_t vfork_exit(void)
 static void phase_storm(void)
 {
     pthread_t threads[2 * LANES + 1];
+    uint64_t before[LANES], ran[LANES];
     int good = 0, patched = 0;
+    /* Every slot answers with its own index, in the variant the writers
+     * change away from on their first visit. */
     for (unsigned index = 0; index < LANES * 32; index++)
-        emit(slot_of(index), index, 0);
+        emit(slot_of(index), index, 1);
     publish(jit, (size_t)LANES * 32 * STRIDE);
     for (unsigned k = 0; k < LANES; k++) {
         require(!pthread_create(&threads[k], NULL, storm_executor, (void *)(uintptr_t)k));
@@ -488,10 +530,10 @@ static void phase_storm(void)
     }
     require(!pthread_create(&threads[2 * LANES], NULL, storm_mapper, NULL));
 
-    uint64_t before = __atomic_load_n(&written[0], __ATOMIC_RELAXED) +
-        __atomic_load_n(&written[1], __ATOMIC_RELAXED);
-    uint64_t ran = __atomic_load_n(&executed[0], __ATOMIC_RELAXED) +
-        __atomic_load_n(&executed[1], __ATOMIC_RELAXED);
+    for (unsigned k = 0; k < LANES; k++) {
+        before[k] = __atomic_load_n(&written[k], __ATOMIC_RELAXED);
+        ran[k] = __atomic_load_n(&executed[k], __ATOMIC_RELAXED);
+    }
 
     int wanted = 0;
     pid_t pid = fork();
@@ -522,22 +564,29 @@ static void phase_storm(void)
         patched += reaped(pid, 0);
     }
 
+    /* Sample before stopping: every lane has to have published and called
+     * while the children were being created, not afterwards. */
+    int live = 1;
+    for (unsigned k = 0; k < LANES; k++)
+        live &= __atomic_load_n(&written[k], __ATOMIC_RELAXED) > before[k] &&
+            __atomic_load_n(&executed[k], __ATOMIC_RELAXED) > ran[k];
     publish_word(&storm_stop, 1);
     for (unsigned i = 0; i < 2 * LANES + 1; i++)
         require(!pthread_join(threads[i], NULL));
 
-    uint64_t after = written[0] + written[1], done = executed[0] + executed[1];
     check("storm: every call answered with its slot's value", !storm_bad);
     check("storm: map, execute and unmap lifetimes", mapped == LIFETIMES && !mapper_bad);
-    check("storm: processes were created under live patching",
-          after > before && done > ran && written[0] && written[1]);
+    check("storm: every lane patched and ran while the children were created", live);
     check("storm: exec and vfork children exited as asked",
           wanted == EXEC_CHILDREN + 1 - skips && good == wanted);
     check("storm: fork children patched and ran their own copy",
           patched == PATCH_CHILDREN);
-    /* The parent's own page is untouched by the children's copies. */
+    /* The children patched the slot they own in their own copy of the page;
+     * the parent's copy still answers with its own value. */
     check("storm: the parent's slots survived the children",
-          (uint32_t)invoke(slot_of(0)) == 0 && (uint32_t)invoke(slot_of(32)) == 32);
+          (uint32_t)invoke(slot_of(CHILD_SLOT)) == CHILD_SLOT &&
+              (uint32_t)invoke(slot_of(0)) == 0 && (uint32_t)invoke(slot_of(32)) == 32);
+    check("storm: every worker thread was armed as the task is", !unarmed);
 }
 
 int main(int argc, char **argv)
