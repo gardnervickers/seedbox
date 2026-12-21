@@ -634,7 +634,8 @@ impl ThreadState {
         // look like an application bug, so count every undefined word and
         // report the first one in this block for a rate-limited warning.
         if b.undefined != 0 {
-            cache.stats.undefined += u64::from(b.undefined.min(WORDS as u32));
+            let words = u64::from(b.undefined.min(WORDS as u32));
+            shared.with(|s| s.cache.stats.undefined += words);
             let at = (b.undefined_at as usize).min(WORDS - 1);
             return Outcome {
                 pc: pc.wrapping_add(4 * at as u64),
