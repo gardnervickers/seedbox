@@ -599,11 +599,12 @@ static void teardown(void)
     case SEL_ACCEPT:
     case SEL_CONNECT:
         require(!close(fixture.listener));
-        for (int fd = 0; fd < 3; fd++) {
-            int which = fd == 0 ? fixture.client : fd == 1 ? fixture.filler : fixture.socket;
-            if (which >= 0)
-                require(!close(which));
-        }
+        if (fixture.client >= 0)
+            require(!close(fixture.client));
+        if (fixture.filler >= 0)
+            require(!close(fixture.filler));
+        if (fixture.socket >= 0)
+            require(!close(fixture.socket));
         break;
     case SEL_RECVMSG:
         require(!close(fixture.pair[0]) && !close(fixture.pair[1]));
