@@ -3,7 +3,7 @@
 //! address of a kernel object or user-space reference survives a call.
 use super::{
     arena::{self, Control, Registers, Restored, PAGE},
-    cache::{Cache, Fetch, Location, Mapping, Pages, Pinned, Stats},
+    cache::{self, Cache, Fetch, Location, Mapping, Pages, Pinned, Stats},
     mapping::Config,
     Block, Task, COMPILER, SYSCALL, WORDS,
 };
@@ -129,6 +129,22 @@ pub struct ThreadState {
     scratch: Block,
 }
 
+/// Access to the process-wide state. Every thread of the same `mm_struct`
+/// reaches the very same object, and Linux runs a sibling thread whenever
+/// this one sleeps, so a borrow may never span a call that can sleep:
+/// allocation, a user read, a mapping lookup or a progress charge. Each
+/// borrow below covers one span of policy with no such call in it.
+pub trait Mm {
+    fn with<R>(&mut self, act: impl FnOnce(&mut Shared) -> R) -> R;
+}
+
+/// A host test and the single-threaded wrapper own their state outright.
+impl Mm for Shared {
+    fn with<R>(&mut self, act: impl FnOnce(&mut Shared) -> R) -> R {
+        act(self)
+    }
+}
+
 /// Single-thread convenience pairing for host unit tests.
 #[derive(Default)]
 pub struct Runtime {
@@ -166,19 +182,15 @@ impl Shared {
         control.ctr = ctr & !(1 << 29);
     }
 
-    fn mapping(&mut self, guest: &mut impl Guest, pc: u64) -> Mapping {
-        let before = guest.observe();
-        if let Some(m) = self
-            .vma
-            .lookup(pc, before.generation, before.text_generation)
-        {
-            return m;
-        }
-        let (m, start, end) = guest.mapping_range(pc);
-        if guest.observe().text_generation == before.text_generation {
-            self.vma.insert(start, end, before.text_generation, m);
-        }
-        m
+    /// Executable mapping facts already proved for this text generation.
+    /// Asking Linux for a fresh one takes the mapping lock and can sleep,
+    /// so the caller does that between borrows and reports the answer back.
+    fn cached_mapping(&self, info: Return, pc: u64) -> Option<Mapping> {
+        self.vma.lookup(pc, info.generation, info.text_generation)
+    }
+
+    fn cache_mapping(&mut self, start: u64, end: u64, generation: u64, m: Mapping) {
+        self.vma.insert(start, end, generation, m);
     }
 }
 
@@ -379,16 +391,16 @@ impl ThreadState {
     /// A real application BRK stays on Linux's normal exception path.
     pub fn breakpoint(
         &mut self,
-        shared: &mut Shared,
+        shared: &mut impl Mm,
         guest: &mut impl Guest,
         frame: &mut Frame,
         immediate: u32,
     ) -> Outcome {
-        let Some(trap) = self.trap(shared, guest, frame, immediate) else {
+        let Some(trap) = shared.with(|s| self.trap(s, guest, frame, immediate)) else {
             if self.mode == COMPILING {
                 // A private compiler panic must never turn into SIGTRAP at
                 // the application's saved PC.
-                self.interrupt(shared, guest, frame);
+                shared.with(|s| self.interrupt(s, guest, frame));
                 return Outcome {
                     pc: frame.pc,
                     word: immediate,
@@ -404,54 +416,80 @@ impl ThreadState {
         // X17 holds the dispatcher's return target until recovery restores
         // the application's own value.
         let returning = frame.regs[17];
-        self.interrupt(shared, guest, frame);
+        shared.with(|s| self.interrupt(s, guest, frame));
+        let pc = frame.pc;
         match trap {
-            Trap::Miss => return self.miss(shared, guest, frame.pc),
+            Trap::Miss => return self.miss(shared, guest, pc),
             Trap::Publish => {
                 let block = guest.compiled();
-                return self.publish(shared, guest, frame.pc, error, &block);
+                return self.publish(shared, guest, pc, error, &block);
             }
             Trap::Pay => {
+                // A charge accounts for guest progress and can yield the CPU
+                // to a sibling thread, so nothing is borrowed across it.
                 guest.charge(frame);
-                self.paid(shared);
-                let _ = shared.cache.refresh_target(guest, frame.pc);
+                shared.with(|s| {
+                    self.paid(s);
+                    let _ = s.cache.refresh_target(guest, pc);
+                });
             }
             // Patch the inline probe only now that this thread no longer
             // depends on the shared control page.
             Trap::Linked(off, second) => {
-                let _ = shared.cache.learn(guest, off, returning, second);
+                shared.with(|s| {
+                    let _ = s.cache.learn(guest, off, returning, second);
+                });
             }
         }
         Outcome::default()
     }
 
-    fn miss(&mut self, shared: &mut Shared, guest: &mut impl Guest, pc: u64) -> Outcome {
-        let mapping = shared.mapping(guest, pc);
-        let mut fetch = shared
-            .cache
-            .fetch(&mut self.task, &mut self.scratch, pc, mapping);
+    fn miss(&mut self, shared: &mut impl Mm, guest: &mut impl Guest, pc: u64) -> Outcome {
+        let before = guest.observe();
+        let mapping = match shared.with(|s| s.cached_mapping(before, pc)) {
+            Some(m) => m,
+            None => {
+                // Linux walks its own structures under the mapping lock.
+                let (m, start, end) = guest.mapping_range(pc);
+                let stable = guest.observe().text_generation == before.text_generation;
+                shared.with(|s| {
+                    if stable {
+                        s.cache_mapping(start, end, before.text_generation, m);
+                    }
+                });
+                m
+            }
+        };
+        let mut fetch = shared.with(|s| {
+            s.cache
+                .fetch(&mut self.task, &mut self.scratch, pc, mapping)
+        });
         if fetch == Fetch::Read {
+            // Reading application text can fault and schedule.
             let copied = guest.read(pc, &mut self.scratch.source, self.scratch.count);
             let now = guest.observe();
-            fetch = shared.cache.fetched(
-                guest,
-                &mut self.task,
-                &self.scratch,
-                copied,
-                now.generation,
-                now.switches,
-            );
+            fetch = shared.with(|s| {
+                s.cache.fetched(
+                    guest,
+                    &mut self.task,
+                    &self.scratch,
+                    copied,
+                    now.generation,
+                    now.switches,
+                )
+            });
         }
         let reason = match fetch {
             Fetch::Compile => {
+                let (base, destination) = shared.with(|s| (s.cache.base, s.cache.destination()));
                 if let Some(error) = guest.compile(
                     &mut self.scratch,
-                    shared.cache.base + u64::from(shared.cache.destination() + super::CODE),
-                    shared.cache.base + RUNTIME,
+                    base + u64::from(destination + super::CODE),
+                    base + RUNTIME,
                 ) {
                     self.task.compile = 0;
                     return Self::publish_block(
-                        &mut shared.cache,
+                        shared,
                         &mut self.task,
                         guest,
                         pc,
@@ -513,7 +551,7 @@ impl ThreadState {
     }
 
     fn publish_block(
-        cache: &mut Cache,
+        shared: &mut impl Mm,
         task: &mut Task,
         guest: &mut impl Guest,
         pc: u64,
@@ -521,8 +559,11 @@ impl ThreadState {
         b: &Block,
     ) -> Outcome {
         let now = guest.observe();
-        if task.switches != now.switches || task.fetched_generation != now.generation {
-            cache.stats.abandoned += 1;
+        let stale = |task: &Task, info: Return| {
+            task.switches != info.switches || task.fetched_generation != info.generation
+        };
+        if stale(task, now) {
+            shared.with(|s| s.cache.stats.abandoned += 1);
             return Outcome::default();
         }
         if error != 0 {
@@ -532,39 +573,41 @@ impl ThreadState {
                 reason: Reason::Unsupported,
             };
         }
+        let invalid = Outcome {
+            pc,
+            word: b.count,
+            reason: Reason::InvalidBlock,
+        };
         // Pin the arena and index pages before mutating any shared cache
         // field; shmem allocation may sleep and schedule a sibling thread.
-        if cache.prepare_publish(guest, pc).is_none() {
-            return Outcome {
-                pc,
-                word: b.count,
-                reason: Reason::InvalidBlock,
-            };
+        let pages = shared.with(|s| s.cache.publication_pages(pc));
+        if cache::pin_pages(guest, &pages).is_none() {
+            return invalid;
         }
         let after = guest.observe();
-        if task.switches != after.switches || task.fetched_generation != after.generation {
-            cache.stats.abandoned += 1;
+        if stale(task, after) {
+            shared.with(|s| s.cache.stats.abandoned += 1);
             return Outcome::default();
         }
-        if cache.publish(guest, task, pc, b).is_none() {
-            return Outcome {
-                pc,
-                word: b.count,
-                reason: Reason::InvalidBlock,
-            };
+        // Nothing below allocates, so the publication cannot be interrupted.
+        if shared
+            .with(|s| s.cache.publish(guest, task, pc, b))
+            .is_none()
+        {
+            return invalid;
         }
         Outcome::default()
     }
 
     pub(super) fn publish(
         &mut self,
-        shared: &mut Shared,
+        shared: &mut impl Mm,
         guest: &mut impl Guest,
         pc: u64,
         error: u32,
         b: &Block,
     ) -> Outcome {
-        Self::publish_block(&mut shared.cache, &mut self.task, guest, pc, error, b)
+        Self::publish_block(shared, &mut self.task, guest, pc, error, b)
     }
 }
 

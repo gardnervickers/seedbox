@@ -63,9 +63,12 @@ struct sb_mm_cache {
 	struct page *pages[SB_PAGES];
 };
 
+/* Each thread keeps its own descriptor of the shared storage, so no two
+ * threads lend Rust the same object across a call that can sleep. */
 struct sb_dynamic {
 	struct sb_thread *thread;
 	struct sb_mm_cache *shared;
+	struct sb_guest io;
 };
 
 static_assert(PAGE_SIZE == 4096);
@@ -286,6 +289,7 @@ static bool prepare(unsigned long pc)
 		mc->users++;
 	}
 	d->shared = mc;
+	d->io = mc->io;
 	sb_thread_init(d->thread, owner.period, get_random_u64());
 	owner.cache = d;
 	return true;
@@ -355,7 +359,7 @@ void sb_amd64_transfer(void)
 bool sb_user_enter(struct pt_regs *regs, unsigned int kind)
 {
 	struct sb_dynamic *d = owner.cache;
-	int consumed = sb_recover(d->thread, d->shared->shared, &d->shared->io,
+	int consumed = sb_recover(d->thread, d->shared->shared, &d->io,
 				  d->shared->control, regs, kind);
 
 	if (unlikely(consumed < 0)) {
@@ -404,7 +408,7 @@ bool sb_user_return(struct pt_regs *regs)
 		return false;
 	}
 	d = owner.cache;
-	out = sb_dispatch(d->thread, d->shared->shared, &d->shared->io,
+	out = sb_dispatch(d->thread, d->shared->shared, &d->io,
 			  d->shared->control, &next);
 	switch (out.reason) {
 	case SB_READY:

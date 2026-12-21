@@ -92,6 +92,15 @@ fn pin(pages: &mut impl Pages, off: u32) -> Option<()> {
     Some(())
 }
 
+/// Pin every page a publication writes. Allocation can sleep, so this runs
+/// with no borrow of the shared cache held and before the switch re-check.
+pub fn pin_pages(pages: &mut impl Pages, offsets: &[u32]) -> Option<()> {
+    for &off in offsets {
+        pin(pages, off)?;
+    }
+    Some(())
+}
+
 fn bytes(pages: &mut impl Pages, off: u32) -> Option<&mut [u8]> {
     let at = Location::new(off, pages.length())?;
     pages.writable(at)?.get_mut(at.within as usize..)
@@ -383,17 +392,14 @@ impl Cache {
         self.stats.resets += 1;
     }
 
-    /// Pin the arena and index pages that `publish` will write, before
-    /// re-checking for an intervening context switch and mutating cache state.
-    /// Nothing after this point allocates, so publication cannot sleep with
-    /// the cache half written. Both index pages stay pinned for the life of
-    /// the address space, so later lookups for the same PC find them resident.
-    pub fn prepare_publish(&self, pages: &mut impl Pages, pc: u64) -> Option<()> {
-        let off = self.destination();
-        pin(pages, off)?;
-        pin(pages, fast_slot(pc))?;
-        pin(pages, bucket(pc))?;
-        Some(())
+    /// The pages `publish` writes: the destination slot, the fast target and
+    /// the bucket. The caller pins them before publication mutates anything,
+    /// with no borrow of this cache held, because pinning can sleep. Nothing
+    /// after that allocates, so a publication cannot be interrupted with the
+    /// cache half written. Both index pages stay pinned for the life of the
+    /// address space, so later lookups for the same PC find them resident.
+    pub fn publication_pages(&self, pc: u64) -> [u32; 3] {
+        [self.destination(), fast_slot(pc), bucket(pc)]
     }
 
     fn pending(&mut self, pc: u64) -> &mut [Pending; CALLERS] {

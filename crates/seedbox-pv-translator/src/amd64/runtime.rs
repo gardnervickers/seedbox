@@ -2,6 +2,8 @@
 //! The kernel resolves a cold edge with the task stopped. Hot direct edges
 //! jump straight to a metered immutable entry. Both paths use the same
 //! remaining-instruction allowance and the same per-task counter.
+use core::cell::Cell;
+
 use super::decode::{decode, Error};
 use super::emit::{self, Row, Slot};
 use super::{Control, INSTRUCTIONS};
@@ -180,6 +182,22 @@ pub struct ThreadState {
     extra: u8,
 }
 
+/// Access to the process-wide cache. Every thread of the same `mm_struct`
+/// reaches the very same object, and Linux runs a sibling thread whenever
+/// this one sleeps, so a borrow may never span a call that can sleep: page
+/// allocation, a source read, a mapping lookup or a progress charge. Each
+/// borrow below covers one span of policy with no such call in it.
+pub trait Mm {
+    fn with<R>(&mut self, act: impl FnOnce(&mut Shared) -> R) -> R;
+}
+
+/// A host test and the single-threaded wrapper own their state outright.
+impl Mm for Shared {
+    fn with<R>(&mut self, act: impl FnOnce(&mut Shared) -> R) -> R {
+        act(self)
+    }
+}
+
 pub struct State {
     pub thread: ThreadState,
     pub shared: Shared,
@@ -213,24 +231,34 @@ impl Shared {
         self.text = text;
     }
 
-    fn mapping(&mut self, guest: &impl Guest, pc: u64) -> Mapping {
+    /// Linux walks its own mapping structures under a lock it can sleep on,
+    /// so the lookup runs between borrows and its answer is cached after.
+    fn mapping(mm: &mut impl Mm, guest: &impl Guest, pc: u64) -> Mapping {
         let before = guest.observe();
-        if let Some(m) = self.vma.lookup(pc, before.generation, before.text) {
+        if let Some(m) = mm.with(|s| s.vma.lookup(pc, before.generation, before.text)) {
             return m;
         }
         let (m, start, end) = guest.mapping_range(pc);
-        if guest.observe().text == before.text {
-            self.vma.insert(start, end, before.text, m);
-        }
+        let stable = guest.observe().text == before.text;
+        mm.with(|s| {
+            if stable {
+                s.vma.insert(start, end, before.text, m);
+            }
+        });
         m
     }
 
-    fn read(&mut self, guest: &mut impl Guest, pc: u64, bytes: &mut [u8]) -> Result<bool, Outcome> {
-        let mapping = self.mapping(guest, pc);
+    fn read(
+        mm: &mut impl Mm,
+        guest: &mut impl Guest,
+        pc: u64,
+        bytes: &mut [u8],
+    ) -> Result<bool, Outcome> {
+        let mapping = Self::mapping(mm, guest, pc);
         if mapping.present == 0 {
             return Err(Outcome::new(Reason::Unmapped, pc));
         }
-        if mapping.special != 0 || pc.wrapping_sub(self.base) < LENGTH as u64 {
+        if mapping.special != 0 || pc.wrapping_sub(mm.with(|s| s.base)) < LENGTH as u64 {
             return Err(Outcome::new(Reason::Denied, pc));
         }
         if mapping.executable == 0 {
@@ -253,21 +281,21 @@ impl Shared {
     }
 
     fn fetch(
-        &mut self,
+        mm: &mut impl Mm,
         guest: &mut impl Guest,
         pc: u64,
         buf: &mut [u8; emit::SOURCE],
     ) -> Result<(usize, bool), Outcome> {
         let n = emit::SOURCE.min(PAGE - pc as usize % PAGE);
         let (first, rest) = buf.split_at_mut(n);
-        let mut stable = self.read(guest, pc, first)?;
+        let mut stable = Self::read(mm, guest, pc, first)?;
         if n < 15 && decode(first) == Err(Error::Truncated) {
             // Request the second page only for a straddling instruction.
             // Keep that instruction alone so the next block is page-local.
             let tail = rest
                 .get_mut(..15 - n)
                 .ok_or(Outcome::new(Reason::Invalid, pc))?;
-            stable &= self.read(guest, pc.wrapping_add(n as u64), tail)?;
+            stable &= Self::read(mm, guest, pc.wrapping_add(n as u64), tail)?;
             let length = decode(buf).map_or(15, |i| i.bytes.len());
             return Ok((length, stable));
         }
@@ -335,14 +363,16 @@ impl ThreadState {
 
     fn lookup(
         &mut self,
-        shared: &mut Shared,
+        shared: &mut impl Mm,
         pc: u64,
         stamp: Stamp,
         guest: &mut impl Guest,
     ) -> Result<u16, Outcome> {
         let hash = (pc ^ (pc >> 12) ^ (pc >> 24)) as usize & (BUCKETS - 1);
         let invalid = Outcome::new(Reason::Invalid, pc);
-        let mut link = shared.buckets[hash];
+        let mut link = shared
+            .with(|s| s.buckets.get(hash).copied())
+            .ok_or(invalid)?;
         let mut source = [0u8; emit::SOURCE];
         let mut fetched = None;
         for _ in 0..12 {
@@ -356,7 +386,7 @@ impl ThreadState {
                 // Permissions and the exact original bytes are both needed.
                 // A writable alias need not cause any syscall before a jump.
                 if fetched.is_none() {
-                    fetched = Some(shared.fetch(guest, pc, &mut source)?);
+                    fetched = Some(Shared::fetch(shared, guest, pc, &mut source)?);
                     if guest.observe() != stamp {
                         return Err(Outcome::new(Reason::Retry, pc));
                     }
@@ -367,44 +397,56 @@ impl ThreadState {
                     continue;
                 }
             }
-            shared.hits += 1;
+            shared.with(|s| s.hits += 1);
             return Ok(id);
         }
         let (n, stable) = match fetched {
             Some(f) => f,
             None => {
-                let f = shared.fetch(guest, pc, &mut source)?;
+                let f = Shared::fetch(shared, guest, pc, &mut source)?;
                 if guest.observe() != stamp {
                     return Err(Outcome::new(Reason::Retry, pc));
                 }
                 f
             }
         };
-        if shared.capacity == 0 {
-            return Err(Outcome::new(Reason::Allocation, pc));
-        }
         // Pin the candidate slot's backing page before mutating shared state.
         // If allocation sleeps, retry cleanly without wiping sibling entries.
-        let candidate = if shared.used == shared.capacity {
-            0
-        } else {
-            shared.used
-        };
-        if guest.writable(candidate).is_none() {
-            return Err(Outcome::new(Reason::Allocation, pc));
+        let candidate = shared.with(|s| {
+            if s.capacity == 0 {
+                None
+            } else if s.used == s.capacity {
+                Some(0)
+            } else {
+                Some(s.used)
+            }
+        });
+        let allocation = Outcome::new(Reason::Allocation, pc);
+        if guest.writable(candidate.ok_or(allocation)?).is_none() {
+            return Err(allocation);
         }
         if guest.observe() != stamp {
             return Err(Outcome::new(Reason::Retry, pc));
         }
-        if shared.used == shared.capacity {
-            shared.reset(shared.text);
+        // The slot taken next is exactly the pinned candidate, so writing it
+        // allocates nothing and no sibling thread runs while it is written.
+        let (id, chain, address, base) = shared.with(|s| {
+            if s.used == s.capacity {
+                s.reset(s.text);
+            }
+            (
+                s.used,
+                s.buckets.get(hash).copied().unwrap_or_default(),
+                s.address(s.used),
+                s.base,
+            )
+        });
+        if Some(id) != candidate {
+            return Err(invalid);
         }
-        let id = shared.used;
-        let slot = guest
-            .writable(id)
-            .ok_or(Outcome::new(Reason::Allocation, pc))?;
+        let slot = guest.writable(id).ok_or(allocation)?;
         let input = source.get(..n).ok_or(invalid)?;
-        slot.compile(pc, self.remaining, shared.address(id), shared.base, input)
+        slot.compile(pc, self.remaining, address, base, input)
             .map_err(|e| Outcome {
                 reason: match e {
                     Error::Unsupported => Reason::Unsupported,
@@ -415,22 +457,26 @@ impl ThreadState {
                 bytes: u32::from_le_bytes([source[0], source[1], source[2], source[3]]),
             })?;
         slot.stable = u8::from(stable);
-        slot.chain = shared.buckets[hash];
-        shared.used += 1;
-        shared.buckets[hash] = id + 1;
-        shared.compilations += 1;
+        slot.chain = chain;
+        shared.with(|s| {
+            if let Some(head) = s.buckets.get_mut(hash) {
+                s.used += 1;
+                *head = id + 1;
+                s.compilations += 1;
+            }
+        });
         Ok(id)
     }
 
     fn connect(
         &mut self,
-        shared: &mut Shared,
+        shared: &mut impl Mm,
         guest: &mut impl Guest,
         entry: u64,
         pc: u64,
     ) -> Option<()> {
         let id = self.pending.checked_sub(1)?;
-        if id >= shared.used {
+        if id >= shared.with(|s| s.used) {
             return None;
         }
         let slot = guest.writable(id)?;
@@ -440,21 +486,21 @@ impl ThreadState {
         {
             return None;
         }
-        let after = shared.address(id) + emit::ENTRY as u64 + u64::from(self.at) + 5;
+        let after = shared.with(|s| s.address(id)) + emit::ENTRY as u64 + u64::from(self.at) + 5;
         slot.link(
             self.at,
             i32::try_from(entry.wrapping_sub(after) as i64).ok()?,
         )?;
-        shared.links += 1;
+        shared.with(|s| s.links += 1);
         Some(())
     }
 
     /// Only the final, IRQ-masked return commits the candidate frame.
     pub fn dispatch(
         &mut self,
-        shared: &mut Shared,
+        shared: &mut impl Mm,
         guest: &mut impl Guest,
-        ctl: &mut Control,
+        ctl: &Cell<Control>,
         frame: &mut Frame,
     ) -> Outcome {
         let pc = frame.ip;
@@ -464,21 +510,27 @@ impl ThreadState {
             }
             self.restart_left = 0;
         }
+        // A charge accounts for guest progress and can yield the CPU to a
+        // sibling thread, so nothing is borrowed across it.
         if self.debit(guest) {
             return Outcome::new(Reason::Retry, pc);
         }
         let stamp = guest.observe();
-        if stamp.text != shared.text {
-            shared.reset(stamp.text);
-        }
+        shared.with(|s| {
+            if stamp.text != s.text {
+                s.reset(stamp.text);
+            }
+        });
         let found = self.lookup(shared, pc, stamp, guest);
         let now = guest.observe();
         if now != stamp {
             // A page allocation or source read slept. Recheck both mappings
             // and bytes before exposing a new edge, even on a failed fetch.
-            if now.text != shared.text {
-                shared.reset(now.text);
-            }
+            shared.with(|s| {
+                if now.text != s.text {
+                    s.reset(now.text);
+                }
+            });
             return Outcome::new(Reason::Retry, pc);
         }
         let id = match found {
@@ -488,10 +540,12 @@ impl ThreadState {
         let Some(slot) = guest.slot(id) else {
             return Outcome::new(Reason::Invalid, pc);
         };
-        let address = shared.address(id) + emit::ENTRY as u64;
+        let address = shared.with(|s| s.address(id)) + emit::ENTRY as u64;
         frame.ip = address + u64::from(slot.body);
-        if slot.repeat != 0 {
-            let count = count(frame.cx, slot.repeat);
+        let repeat = slot.repeat;
+        let stable = slot.stable;
+        if repeat != 0 {
+            let count = count(frame.cx, repeat);
             let limit = if self.piece == 0 { PIECE } else { self.piece };
             self.original_count = frame.cx;
             self.piece = count.min(limit);
@@ -501,12 +555,15 @@ impl ThreadState {
             }
         } else {
             self.piece = 0;
-            if self.pending != 0 && self.pending_reset == shared.resets && slot.stable != 0 {
+            if self.pending != 0 && self.pending_reset == shared.with(|s| s.resets) && stable != 0 {
                 self.connect(shared, guest, address, pc);
             }
         }
         self.pending = 0;
-        ctl.credits = self.credits;
+        ctl.set(Control {
+            credits: self.credits,
+            ..ctl.get()
+        });
         Outcome::new(Reason::Ready, pc)
     }
 
@@ -570,10 +627,13 @@ impl ThreadState {
         &mut self,
         shared: &Shared,
         guest: &impl Guest,
-        ctl: &Control,
+        control: &Cell<Control>,
         frame: &mut Frame,
         entry: Entry,
     ) -> Option<bool> {
+        // Ring 3 wrote this page while it ran, and no sibling thread runs
+        // during recovery, which makes no call that can sleep.
+        let ctl = control.get();
         let back = match entry {
             Entry::Interrupt => 0,
             Entry::Break => 1,
@@ -652,10 +712,13 @@ impl ThreadState {
 }
 
 impl State {
-    pub fn init(&mut self, ctl: &mut Control, base: u64, period: u32, capacity: u16, seed: u64) {
+    pub fn init(&mut self, ctl: &Cell<Control>, base: u64, period: u32, capacity: u16, seed: u64) {
         self.shared.init(base, capacity);
         self.thread.init(period, seed);
-        ctl.credits = period;
+        ctl.set(Control {
+            credits: period,
+            ..ctl.get()
+        });
     }
 
     pub fn stats(&mut self) -> &Stats {
@@ -669,7 +732,7 @@ impl State {
     pub fn dispatch(
         &mut self,
         guest: &mut impl Guest,
-        ctl: &mut Control,
+        ctl: &Cell<Control>,
         frame: &mut Frame,
     ) -> Outcome {
         self.thread.dispatch(&mut self.shared, guest, ctl, frame)
@@ -678,7 +741,7 @@ impl State {
     pub fn recover(
         &mut self,
         guest: &impl Guest,
-        ctl: &Control,
+        ctl: &Cell<Control>,
         frame: &mut Frame,
         entry: Entry,
     ) -> Option<bool> {

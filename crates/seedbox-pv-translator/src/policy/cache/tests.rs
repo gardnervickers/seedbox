@@ -8,18 +8,45 @@ use crate::{
         arena::Control,
         mapping::configure,
         runtime::{
-            Frame, Guest, Outcome, Reason, Return, Runtime, Shared, Stopped, ThreadState, Trap,
+            Frame, Guest, Mm, Outcome, Reason, Return, Runtime, Shared, Stopped, ThreadState, Trap,
         },
         COMPILER, ENTER, RESUME, SYSCALL,
     },
 };
-use std::{boxed::Box, collections::BTreeMap, vec::Vec};
+use std::{boxed::Box, cell::RefCell, collections::BTreeMap, rc::Rc, vec::Vec};
 
 const BASE: u64 = 0x1000_0000;
 const PC: u64 = 0x40_0000;
 const IMAGE: u64 = BASE + 0x6000;
 const RET: u32 = 0xd65f_03c0;
 const PERIOD: u32 = 97;
+
+/// Where a Linux call that can sleep falls relative to a borrow of the
+/// process-wide cache. A sibling thread of the same address space takes its
+/// own borrow whenever one of those calls schedules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Borrow,
+    Release,
+    Sleeps(&'static str),
+}
+
+type Log = Rc<RefCell<Vec<Step>>>;
+
+/// The shared cache as every thread of the address space reaches it.
+struct Process<'a> {
+    shared: &'a mut Shared,
+    log: Log,
+}
+
+impl Mm for Process<'_> {
+    fn with<R>(&mut self, act: impl FnOnce(&mut Shared) -> R) -> R {
+        self.log.borrow_mut().push(Step::Borrow);
+        let result = act(self.shared);
+        self.log.borrow_mut().push(Step::Release);
+        result
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
@@ -63,6 +90,7 @@ struct Host {
     unavailable: bool,
     switch_on_alloc: bool,
     sibling: Option<Sibling>,
+    log: Log,
     source: Vec<u32>,
     reads: Vec<(u64, u32)>,
     scratch: Option<Block>,
@@ -83,9 +111,13 @@ impl Stopped for Host {
 
 impl Guest for Host {
     fn mapping(&mut self, _: u64) -> Mapping {
+        // Linux takes the mapping lock, which it can sleep on.
+        self.log.borrow_mut().push(Step::Sleeps("mapping"));
         self.mapping
     }
     fn read(&mut self, pc: u64, dst: &mut [u32; WORDS], count: u32) -> i32 {
+        // Reading application text can fault.
+        self.log.borrow_mut().push(Step::Sleeps("read"));
         self.reads.push((pc, count));
         let n = (count as usize).min(self.source.len());
         dst[..n].copy_from_slice(&self.source[..n]);
@@ -98,6 +130,8 @@ impl Guest for Host {
         self.scratch.clone().unwrap()
     }
     fn charge(&mut self, frame: &Frame) {
+        // A progress charge can yield the CPU to a sibling thread.
+        self.log.borrow_mut().push(Step::Sleeps("charge"));
         self.charges.push(*frame);
     }
 }
@@ -136,6 +170,7 @@ impl Pages for Host {
         if !self.pages.contains_key(&at.slot) {
             // Linux can sleep in shmem_read_mapping_page and run a sibling
             // thread of the same address space before the page is pinned.
+            self.log.borrow_mut().push(Step::Sleeps("pin"));
             if self.switch_on_alloc {
                 self.now.switches += 1;
                 self.switch_on_alloc = false;
@@ -1940,6 +1975,87 @@ fn publication_links_a_cold_target_without_pinning_an_index_page() {
     assert_eq!(resident32(&h, bucket(PC + 4)), Some(dest));
     assert_eq!(resident32(&h, bucket(PC)), Some(first));
     assert_eq!(rt.shared.cache.pending(target)[0].pc, target);
+}
+
+#[test]
+fn no_borrow_of_the_shared_cache_spans_a_call_that_can_sleep() {
+    let cfg = configure(PERIOD.into(), 4096, 32).unwrap();
+    let log: Log = Log::default();
+    let mut shared = Shared::default();
+    let mut thread = ThreadState::default();
+    let mut control = Control::default();
+    shared.init(BASE, cfg, u64::MAX, &mut control);
+    thread.init(cfg);
+    let mut h = Host {
+        length: cfg.length,
+        control,
+        mapping: text(1),
+        source: std::vec![RET; WORDS],
+        now: entry(1),
+        log: log.clone(),
+        ..Host::default()
+    };
+    let mut regs = frame(PC);
+    thread.task.remaining = WORDS as u32;
+    let now = h.now;
+    let mut c = h.control;
+    thread.resume(&mut shared, &mut h, &mut regs, &mut c, now);
+    h.control = c;
+
+    // A miss reads the mapping and the source, a publication pins pages and
+    // a payment charges guest progress: every one of them can schedule.
+    fn run(
+        shared: &mut Shared,
+        log: &Log,
+        thread: &mut ThreadState,
+        h: &mut Host,
+        regs: &mut Frame,
+        immediate: u32,
+    ) {
+        let mut process = Process {
+            shared,
+            log: log.clone(),
+        };
+        assert_eq!(
+            thread.breakpoint(&mut process, h, regs, immediate),
+            Outcome::default()
+        );
+    }
+    regs.pc = IMAGE + super::super::MISS_GATE;
+    regs.regs[17] = PC;
+    run(&mut shared, &log, &mut thread, &mut h, &mut regs, 0x521);
+    let mut block = h.compiled();
+    translate(&mut block, BASE + u64::from(ARENA + CODE), IMAGE).unwrap();
+    h.stage(&block);
+    c = h.control;
+    thread.resume(&mut shared, &mut h, &mut regs, &mut c, now);
+    h.control = c;
+    regs.pc = IMAGE + super::super::PUBLISH_GATE;
+    regs.regs[0] = 0;
+    run(&mut shared, &log, &mut thread, &mut h, &mut regs, 0x522);
+    c = h.control;
+    thread.resume(&mut shared, &mut h, &mut regs, &mut c, now);
+    h.control = c;
+    regs.pc = IMAGE + super::super::PAY_GATE;
+    regs.regs[18] = 1;
+    run(&mut shared, &log, &mut thread, &mut h, &mut regs, 0x520);
+
+    let steps = log.borrow();
+    let mut depth = 0i32;
+    let mut slept = 0;
+    for &step in steps.iter() {
+        match step {
+            Step::Borrow => depth += 1,
+            Step::Release => depth -= 1,
+            Step::Sleeps(name) => {
+                slept += 1;
+                assert_eq!(depth, 0, "{name} runs inside a borrow: {steps:?}");
+            }
+        }
+    }
+    assert_eq!(depth, 0);
+    // The mapping lookup, the source read, three pinned pages and the charge.
+    assert_eq!(slept, 6, "{steps:?}");
 }
 
 #[test]

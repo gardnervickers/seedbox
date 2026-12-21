@@ -112,9 +112,12 @@ struct sb_mm_cache {
 	struct page *pages[];
 };
 
+/* Each thread keeps its own descriptor of the shared storage, so no two
+ * threads lend Rust the same object across a call that can sleep. */
 struct sb_dynamic {
 	struct sb_thread *thread;
 	struct sb_mm_cache *shared;
+	struct sb_guest io;
 };
 
 /* Rust's MmCache and Dynamic contain only the initialized prefixes. */
@@ -123,6 +126,8 @@ static_assert(offsetof(struct sb_mm_cache, io) == 8);
 static_assert(offsetof(struct sb_mm_cache, base) == 32);
 static_assert(offsetof(struct sb_dynamic, thread) == 0);
 static_assert(offsetof(struct sb_dynamic, shared) == 8);
+static_assert(offsetof(struct sb_dynamic, io) == 16);
+static_assert(sizeof(struct sb_dynamic) == 40);
 
 #define owner (current->thread.boundary)
 extern u64 *seedbox_exclusive_epoch;
@@ -444,6 +449,7 @@ void sb_dynamic_prepare(void)
 		mc->users++;
 	}
 	d->shared = mc;
+	d->io = mc->io;
 	sb_thread_init(d->thread, owner.config);
 	owner.dynamic = d;
 }
@@ -455,7 +461,7 @@ long sb_dynamic_stats(unsigned long out, unsigned long size)
 
 	if (!d || size != sizeof(*stats))
 		return -EINVAL;
-	stats = sb_snapshot(d->thread, d->shared->shared, &d->shared->io, d->shared->pinned);
+	stats = sb_snapshot(d->thread, d->shared->shared, &d->io, d->shared->pinned);
 	return copy_to_user((void __user *)out, stats, size) ? -EFAULT : 0;
 }
 
@@ -464,7 +470,7 @@ void sb_dynamic_transfer(void)
 	struct sb_dynamic *d = owner.dynamic;
 
 	if (d)
-		sb_transfer(d->thread, &d->shared->io);
+		sb_transfer(d->thread, &d->io);
 }
 
 void sb_dynamic_abort(struct pt_regs *regs, unsigned long address)
@@ -491,7 +497,7 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 {
 	struct sb_dynamic *d = owner.dynamic;
 	struct sb_mm_cache *mc = d->shared;
-	struct sb_outcome r = sb_break(d->thread, mc->shared, &mc->io,
+	struct sb_outcome r = sb_break(d->thread, mc->shared, &d->io,
 				       &regs->user_regs, esr_brk_comment(esr));
 	void __user *addr = (void __user *)r.pc;
 

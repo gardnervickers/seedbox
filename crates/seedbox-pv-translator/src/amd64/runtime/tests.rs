@@ -1,11 +1,44 @@
+extern crate std;
+
 use super::*;
+use core::cell::{Cell, RefCell};
+use std::{rc::Rc, vec::Vec};
 
 const PC: u64 = 0x400000;
 const BASE: u64 = 0x7f00_0000_0000;
 
+/// Where a Linux call that can sleep falls relative to a borrow of the
+/// process-wide cache. A sibling thread of the same address space takes its
+/// own borrow whenever one of those calls schedules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Borrow,
+    Release,
+    Sleeps(&'static str),
+}
+
+type Log = Rc<RefCell<Vec<Step>>>;
+
+/// The shared cache as every thread of the address space reaches it.
+struct Spans<'a> {
+    shared: &'a mut Shared,
+    log: Log,
+}
+
+impl Mm for Spans<'_> {
+    fn with<R>(&mut self, act: impl FnOnce(&mut Shared) -> R) -> R {
+        self.log.borrow_mut().push(Step::Borrow);
+        let result = act(self.shared);
+        self.log.borrow_mut().push(Step::Release);
+        result
+    }
+}
+
 struct Linux {
+    log: Log,
     text: [u8; 2 * PAGE],
     slots: [Slot; 4],
+    pinned: [bool; 4],
     immutable: bool,
     stamp: Stamp,
     switch_on_read: bool,
@@ -24,9 +57,17 @@ impl Guest for Linux {
         self.slots.get(usize::from(id))
     }
     fn writable(&mut self, id: u16) -> Option<&mut Slot> {
-        if self.switch_on_alloc {
-            self.stamp.switches += 1;
-            self.switch_on_alloc = false;
+        // Only a cold page allocates, and only allocation can sleep and run
+        // a sibling thread of the same address space.
+        if let Some(pinned) = self.pinned.get_mut(usize::from(id)) {
+            if !*pinned {
+                *pinned = true;
+                self.log.borrow_mut().push(Step::Sleeps("pin"));
+                if self.switch_on_alloc {
+                    self.stamp.switches += 1;
+                    self.switch_on_alloc = false;
+                }
+            }
         }
         self.slots.get_mut(usize::from(id))
     }
@@ -34,6 +75,8 @@ impl Guest for Linux {
         self.stamp
     }
     fn mapping(&self, pc: u64) -> Mapping {
+        // Linux takes the mapping lock, which it can sleep on.
+        self.log.borrow_mut().push(Step::Sleeps("mapping"));
         Mapping {
             present: u8::from(pc.wrapping_sub(PC) < (self.pages * PAGE) as u64),
             executable: self.executable.into(),
@@ -43,6 +86,8 @@ impl Guest for Linux {
         }
     }
     fn read(&mut self, pc: u64, out: &mut [u8]) -> bool {
+        // Reading application text can fault.
+        self.log.borrow_mut().push(Step::Sleeps("read"));
         self.reads += 1;
         assert!(pc as usize % PAGE + out.len() <= PAGE);
         if self.switch_on_read {
@@ -54,6 +99,8 @@ impl Guest for Linux {
         !self.truncated
     }
     fn charge(&mut self) {
+        // A progress charge can yield the CPU to a sibling thread.
+        self.log.borrow_mut().push(Step::Sleeps("charge"));
         self.charges += 1;
     }
     fn clock(&self) -> u64 {
@@ -66,7 +113,7 @@ impl Guest for Linux {
 struct Task {
     state: State,
     linux: Linux,
-    ctl: Control,
+    ctl: Cell<Control>,
     frame: Frame,
 }
 
@@ -111,8 +158,10 @@ impl Task {
     fn new(bytes: &[u8], period: u32) -> Self {
         let mut task = Self {
             linux: Linux {
+                log: Log::default(),
                 text: [0xcc; 2 * PAGE],
                 slots: [const { Slot::EMPTY }; 4],
+                pinned: [false; 4],
                 stamp: Stamp::default(),
                 immutable: true,
                 switch_on_read: false,
@@ -129,21 +178,21 @@ impl Task {
                 ip: PC,
                 ..Frame::default()
             },
-            ctl: Control::default(),
+            ctl: Cell::new(Control::default()),
             state: State {
                 thread: zero_thread(),
                 shared: zero_shared(),
             },
         };
         task.linux.text[..bytes.len()].copy_from_slice(bytes);
-        task.state.init(&mut task.ctl, BASE, period, 4, 42);
+        task.state.init(&task.ctl, BASE, period, 4, 42);
         task
     }
     fn dispatch(&mut self) -> Outcome {
         for _ in 0..5 {
             let outcome = self
                 .state
-                .dispatch(&mut self.linux, &mut self.ctl, &mut self.frame);
+                .dispatch(&mut self.linux, &self.ctl, &mut self.frame);
             if outcome.reason != Reason::Retry {
                 return outcome;
             }
@@ -287,8 +336,11 @@ fn meter_uses_stored_credit_as_the_commit_point() {
         let mut t = Task::new(&[0xeb, 0xfe], 3);
         let id = t.enter();
         t.frame.cx = if at == 0 { 123 } else { 0 };
-        t.ctl.saved = 123;
-        t.ctl.credits = stored;
+        t.ctl.set(Control {
+            saved: 123,
+            credits: stored,
+            ..t.ctl.get()
+        });
         t.recover(id, at, Entry::Interrupt);
         assert_eq!(t.frame.cx, 123);
         assert_eq!(t.state.thread.remaining, left);
@@ -432,15 +484,17 @@ fn serializing_fallthrough_refetches_mutable_text_without_a_new_debit() {
 struct Process {
     linux: Linux,
     shared: Shared,
-    ctl: Control,
+    ctl: Cell<Control>,
 }
 
 impl Process {
     fn new(bytes: &[u8], capacity: u16) -> Self {
         let mut p = Self {
             linux: Linux {
+                log: Log::default(),
                 text: [0xcc; 2 * PAGE],
                 slots: [const { Slot::EMPTY }; 4],
+                pinned: [false; 4],
                 stamp: Stamp::default(),
                 immutable: true,
                 switch_on_read: false,
@@ -454,7 +508,7 @@ impl Process {
                 truncated: false,
             },
             shared: zero_shared(),
-            ctl: Control::default(),
+            ctl: Cell::new(Control::default()),
         };
         p.linux.text[..bytes.len()].copy_from_slice(bytes);
         p.shared.init(BASE, capacity);
@@ -463,7 +517,7 @@ impl Process {
 
     fn enter(&mut self, thread: &mut ThreadState, frame: &mut Frame) -> usize {
         for _ in 0..5 {
-            let out = thread.dispatch(&mut self.shared, &mut self.linux, &mut self.ctl, frame);
+            let out = thread.dispatch(&mut self.shared, &mut self.linux, &self.ctl, frame);
             if out.reason != Reason::Retry {
                 assert_eq!(out.reason, Reason::Ready);
                 return ((frame.ip - BASE - PAGE as u64) as usize) / emit::SIZE;
@@ -515,10 +569,13 @@ fn sibling_threads_share_cache_and_isolate_credits_and_entropy() {
 
     // Thread 1 compiles slot 0 and uses 1 credit (credits: 5 -> 4).
     let id1 = proc.enter(&mut t1, &mut f1);
-    assert_eq!(proc.ctl.credits, 4);
+    assert_eq!(proc.ctl.get().credits, 4);
     assert_eq!(proc.linux.reads, 1);
     // Simulate translated inline link spending 2 more credits on thread 1 before trapping.
-    proc.ctl.credits = 2;
+    proc.ctl.set(Control {
+        credits: 2,
+        ..proc.ctl.get()
+    });
     proc.stop(&mut t1, &mut f1, id1, emit::RANDOM, Entry::Break);
     let draw1 = f1.ax;
 
@@ -528,13 +585,13 @@ fn sibling_threads_share_cache_and_isolate_credits_and_entropy() {
     assert_eq!(proc.shared.compilations, 1);
     assert_eq!(proc.shared.hits, 1);
     assert_eq!(proc.linux.reads, 1);
-    assert_eq!(proc.ctl.credits, 4);
+    assert_eq!(proc.ctl.get().credits, 4);
     proc.stop(&mut t2, &mut f2, id2, emit::RANDOM, Entry::Break);
     assert_ne!(f2.ax, draw1);
 
     // Thread 1 resumes with its saved credits (2) restored into shared Control.
     proc.enter(&mut t1, &mut f1);
-    assert_eq!(proc.ctl.credits, 2);
+    assert_eq!(proc.ctl.get().credits, 2);
     assert_eq!(t1.stats(&proc.shared).debits, 3);
     assert_eq!(t2.stats(&proc.shared).debits, 1);
     assert_eq!(t1.stats(&proc.shared).draws, 1);
@@ -598,14 +655,14 @@ fn sleeping_alloc_or_read_retries_without_wiping_sibling_cache() {
 
     // Thread 2 sleeps on source read: must retry without resetting slot 0.
     proc.linux.switch_on_read = true;
-    let out = t2.dispatch(&mut proc.shared, &mut proc.linux, &mut proc.ctl, &mut f2);
+    let out = t2.dispatch(&mut proc.shared, &mut proc.linux, &proc.ctl, &mut f2);
     assert_eq!(out.reason, Reason::Retry);
     assert_eq!(proc.shared.resets, 0);
     assert_eq!(proc.shared.compilations, 1);
 
     // Thread 2 sleeps on slot allocation: must retry without resetting slot 0 or double-debiting.
     proc.linux.switch_on_alloc = true;
-    let out = t2.dispatch(&mut proc.shared, &mut proc.linux, &mut proc.ctl, &mut f2);
+    let out = t2.dispatch(&mut proc.shared, &mut proc.linux, &proc.ctl, &mut f2);
     assert_eq!(out.reason, Reason::Retry);
     assert_eq!(proc.shared.resets, 0);
     assert_eq!(proc.shared.compilations, 1);
@@ -616,4 +673,42 @@ fn sleeping_alloc_or_read_retries_without_wiping_sibling_cache() {
     assert_eq!(proc.shared.resets, 0);
     assert_eq!(proc.shared.compilations, 2);
     assert_eq!(t2.stats(&proc.shared).debits, 1);
+}
+
+#[test]
+fn no_borrow_of_the_shared_cache_spans_a_call_that_can_sleep() {
+    // PC+0: 48 0f c7 f0 (rdrand rax); eb fa (jmp PC+0)
+    let mut proc = Process::new(&[0x48, 0x0f, 0xc7, 0xf0, 0xeb, 0xfa], 4);
+    let log = proc.linux.log.clone();
+    let mut thread = zero_thread();
+    thread.init(1, 7);
+    let mut frame = Frame {
+        ip: PC,
+        ..Frame::default()
+    };
+    // One credit per period charges guest progress on the first entry, and
+    // the cold lookup reads the mapping, the source bytes and a slot page.
+    for _ in 0..2 {
+        let mut spans = Spans {
+            shared: &mut proc.shared,
+            log: log.clone(),
+        };
+        thread.dispatch(&mut spans, &mut proc.linux, &proc.ctl, &mut frame);
+    }
+
+    let steps = log.borrow();
+    let mut depth = 0i32;
+    let mut slept = 0;
+    for &step in steps.iter() {
+        match step {
+            Step::Borrow => depth += 1,
+            Step::Release => depth -= 1,
+            Step::Sleeps(name) => {
+                slept += 1;
+                assert_eq!(depth, 0, "{name} runs inside a borrow: {steps:?}");
+            }
+        }
+    }
+    assert_eq!(depth, 0);
+    assert!(slept >= 4, "{steps:?}");
 }
