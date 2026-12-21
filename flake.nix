@@ -67,6 +67,15 @@
             fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "h")
               ./crates/seedbox-machine/guest/kernel/boundary;
           };
+          # The translator fixtures and the support header they share. Both
+          # boundary builds compile them from one directory, under the same
+          # fixture names, so the sibling header resolves either way.
+          pvFixtures = pkgs.lib.fileset.unions [
+            ./crates/seedbox-machine/src/pv/guest_translator_support.h
+            (pkgs.lib.fileset.fileFilter
+              (f: f.hasExt "c" && pkgs.lib.hasPrefix "guest_translator_" f.name)
+              ./crates/seedbox-machine/src/pv)
+          ];
           translatorSource = ./crates/seedbox-pv-translator;
           translatorLibrary = pkgs.lib.fileset.difference
             (pkgs.lib.fileset.fileFilter (file: file.hasExt "rs" && file.name != "tests.rs")
@@ -167,8 +176,8 @@
             src = pkgs.lib.fileset.toSource {
               root = ./crates/seedbox-machine/src/pv;
               fileset = pkgs.lib.fileset.unions [
-                ./crates/seedbox-machine/src/pv/guest_translator_transitions.c
                 ./crates/seedbox-machine/src/pv/guest_amd64_stats.h
+                pvFixtures
                 (pkgs.lib.fileset.fileFilter
                   (f: f.hasExt "c" && pkgs.lib.hasPrefix "guest_amd64_" f.name)
                   ./crates/seedbox-machine/src/pv)
@@ -182,11 +191,10 @@
               zig cc -target x86_64-linux-musl -O2 -static -s -pthread -mno-red-zone \
                 -Wall -Wextra -Werror -I${boundaryHeaders} "$1" -o "$out/$2"
             }
-            for file in "$src"/guest_amd64_*.c; do
-              name=''${file##*amd64_}
+            for file in "$src"/guest_amd64_*.c "$src"/guest_translator_*.c; do
+              name=''${file##*_}
               build "$file" "''${name%.c}"
             done
-            build "$src/guest_translator_transitions.c" transitions
             # The public Driver test compiles its freestanding application
             # on the host before giving it to the guest.
             ln -s ${pkgs.llvmPackages.clang-unwrapped}/bin/clang "$out/clang"
@@ -264,6 +272,10 @@
                 ];
               };
               exclusives = ./harness/acceptance/images/exclusives;
+              fixtures = pkgs.lib.fileset.toSource {
+                root = ./crates/seedbox-machine/src/pv;
+                fileset = pvFixtures;
+              };
             } ''
               mkdir "$out"
               cp ${arm64Compiler}/runtime "$out/runtime"
@@ -286,9 +298,11 @@
               cc -O2 -Wall -Wextra -Werror -static -L${pkgs.glibc.static}/lib \
                 -I${boundaryHeaders} \
                 ${./crates/seedbox-machine/tests/fixtures/pv-dynamic-mappings.c} -o "$out/mappings"
-              cc -O2 -Wall -Wextra -Werror -pthread -static -L${pkgs.glibc.static}/lib \
-                -I${boundaryHeaders} \
-                ${./crates/seedbox-machine/src/pv/guest_translator_transitions.c} -o "$out/transitions"
+              for fixture in "$fixtures"/guest_translator_*.c; do
+                name=''${fixture##*_}
+                cc -O2 -Wall -Wextra -Werror -pthread -static -L${pkgs.glibc.static}/lib \
+                  -I${boundaryHeaders} "$fixture" -o "$out/''${name%.c}"
+              done
               cc -O2 -static -pthread -L${pkgs.glibc.static}/lib \
                 "$exclusives/jit-pages.c" -o "$out/jit-pages"
               # Drop local symbols, including the assembler's temporary filename.
