@@ -122,6 +122,35 @@ fn module_pmu_parameter_requires_explicit_disabled_evidence() {
     }
 }
 
+/// Extended feature bits the guest never sees: SVM, the core, northbridge
+/// and LLC performance counters, MONITORX, and the four Bulldozer-era
+/// extensions the translator answers with #UD (XOP, LWP, FMA4, TBM).
+const ABSENT_EXTENDED: u32 =
+    1 << 2 | 1 << 11 | 1 << 15 | 1 << 16 | 1 << 21 | 1 << 23 | 1 << 24 | 1 << 28 | 1 << 29;
+
+/// Hiding a feature in CPUID never disables the instruction in hardware, so
+/// the mask has to match what the decoder refuses: a guest told it has XOP
+/// would take an impossible #UD from code it is entitled to run.
+#[test]
+fn guest_cpuid_hides_every_extension_the_translator_refuses() {
+    let entry = kvm_cpuid_entry2 {
+        function: 0x8000_0001,
+        eax: u32::MAX,
+        ebx: u32::MAX,
+        ecx: u32::MAX,
+        edx: u32::MAX,
+        ..Default::default()
+    };
+    let masked = guest_cpuid(CpuId::from_entries(&[entry]).unwrap());
+    let out = &masked.as_slice()[0];
+    assert_eq!(out.ecx & ABSENT_EXTENDED, 0);
+    // Nothing else in the leaf changes, including LAHF/SAHF and long mode.
+    assert_eq!(
+        [out.eax, out.ebx, out.ecx | ABSENT_EXTENDED, out.edx],
+        [u32::MAX; 4]
+    );
+}
+
 #[test]
 fn guest_pmu_cpuid_is_identical_with_disabled_or_absent_vpmu() {
     let disabled = guest_cpuid(CpuId::from_entries(&[pmu_cpuid(5)]).unwrap());
@@ -154,8 +183,8 @@ fn pv_guest_cpuid_hides_host_sensitive_features() {
             (7, 0) => [0, 1 << 1 | 1 << 4 | 1 << 11 | 1 << 18, 1 << 5 | 1 << 22, 0],
             (0xa | 0xb | 0x15 | 0x16 | 0x1f | 0x8000_001e | 0x8000_0022, _) => [u32::MAX; 4],
             (0x4000_0000..=0x4fff_ffff, _) => [u32::MAX; 4],
-            // SVM, perf counters, MONITORX.
-            (0x8000_0001, _) => [0, 0, 1 << 2 | 1 << 23 | 1 << 24 | 1 << 28 | 1 << 29, 0],
+            // SVM, perf counters, MONITORX; XOP, LWP, FMA4, TBM.
+            (0x8000_0001, _) => [0, 0, ABSENT_EXTENDED, 0],
             (0x8000_0007, _) => [u32::MAX, u32::MAX, u32::MAX, !(1 << 8)],
             (0x8000_0008, _) => [0, 1 << 4, 0xff, 0],
             _ => continue,
