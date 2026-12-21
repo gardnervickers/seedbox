@@ -21,9 +21,11 @@ use support::failure_capture;
 // independent same-seed and retained-input comparisons, covering dynamic
 // network faults, volume durability across crashes, clock state across reboot,
 // concurrent application behavior, guest property findings (with an allowed
-// crash and a machine's reboot), and an oracle's seeded fault profile as part
-// of the compared results.
-const REPEAT_WORKLOADS: [&str; 7] = [
+// crash and a machine's reboot), an oracle's seeded fault profile as part of
+// the compared results, and the managed runtimes, whose schedulers,
+// collectors and just-in-time compilers are the most demanding thing the
+// comparisons have to reproduce.
+const REPEAT_WORKLOADS: [&str; 11] = [
     "dns",
     "network-faults",
     "volume-crash",
@@ -31,6 +33,10 @@ const REPEAT_WORKLOADS: [&str; 7] = [
     "race",
     "properties",
     "profile",
+    "goruntime",
+    "jsruntime",
+    "luaruntime",
+    "erlruntime",
 ];
 
 macro_rules! applications {
@@ -49,8 +55,12 @@ applications! {
     device_faults => "device-faults",
     dns => "dns",
     enospc => "enospc",
+    erlruntime => "erlruntime",
     exclusives => "exclusives",
+    goruntime => "goruntime",
+    jsruntime => "jsruntime",
     key_value => "key-value",
+    luaruntime => "luaruntime",
     mac_capabilities => "mac-capabilities",
     network_faults => "network-faults",
     pause_kinds => "pause-kinds",

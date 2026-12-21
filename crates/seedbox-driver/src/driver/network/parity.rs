@@ -588,6 +588,7 @@ impl Network {
             if is_reset_frame(&delivered) {
                 self.connections.observe(from.0, to.0, &delivered);
             }
+            self.wire_coverage.observe(from, to, &delivered);
             fact.fate = FrameFate::Scheduled;
             fact.due = Some(Timestamp::from_nanos(at));
             fact.bytes = delivered.len();

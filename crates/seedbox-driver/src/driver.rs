@@ -63,7 +63,7 @@ pub use input::{
 pub use network::{
     Connection, FrameFact, FrameFacts, FrameFate, InvalidNetworkConfig, LinkPolicy, NetworkConfig,
     NetworkFaultCounts, NetworkFaults, NetworkPair, NetworkPairCounts, NetworkPolicy,
-    NetworkSettlement, NetworkSetup, QueueCounts, SelectionCounts,
+    NetworkSettlement, NetworkSetup, QueueCounts, SelectionCounts, WorldFootprint,
 };
 use playback::Playback;
 pub use playback::{PlaybackRate, PlaybackStatus};
@@ -162,6 +162,11 @@ struct Entry<M> {
     /// a machine that is not yet switched on would. Its first run, whenever
     /// it comes, ends this.
     powered_on_at: Option<Timestamp>,
+    /// Strictly observational cumulative active CPU nanoseconds executed by
+    /// this machine across committed runs. Never serialized or part of evidence.
+    active_cpu_ns: u64,
+    /// Strictly observational count of committed runs ending at `BoundaryReached`.
+    boundary_hits: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -233,6 +238,8 @@ impl<M> Entry<M> {
             staged: Vec::new(),
             last_ended_published: None,
             powered_on_at: None,
+            active_cpu_ns: 0,
+            boundary_hits: 0,
         }
     }
 
@@ -2586,6 +2593,69 @@ where
             .control
             .world_view(&self.driver.execution.machines)
             .map_err(Error::Control)
+    }
+
+    /// Observe open TCP incarnations observed on the simulated network from
+    /// `from` to `to` with incarnation strictly greater than `after`. Reads
+    /// committed state only: runs no machine and draws no RNG.
+    pub fn connections(
+        &self,
+        from: &str,
+        to: &str,
+        after: u64,
+    ) -> Result<Vec<Connection>, Error<M::Error>> {
+        self.driver.check_valid()?;
+        Ok(self.driver.execution.network.connections(from, to, after))
+    }
+
+    /// Observe all open TCP incarnations across every distinct pair of named
+    /// machines in identity order. Reads committed state only.
+    pub fn all_connections(&self) -> Result<Vec<Connection>, Error<M::Error>> {
+        let view = self.view()?;
+        let names: Vec<&str> = view
+            .machines
+            .iter()
+            .filter_map(|m| m.name.as_deref())
+            .collect();
+        let mut out = Vec::new();
+        for &from in &names {
+            for &to in &names {
+                if from != to {
+                    out.extend(self.driver.execution.network.connections(from, to, 0));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Observe committed network counts, open connection count, in-flight
+    /// frames, per-machine tx counters, and AFL-style wire-protocol edge
+    /// coverage. Strictly observational: runs no machine and draws no RNG.
+    pub fn world_footprint(&self) -> Result<WorldFootprint, Error<M::Error>> {
+        let open_conns = self.all_connections()?.len();
+        let mut fp = self.driver.execution.network.footprint(open_conns);
+        fp.per_machine_active_cpu_ns = self
+            .driver
+            .execution
+            .machines
+            .iter()
+            .map(|e| e.active_cpu_ns)
+            .collect();
+        fp.per_machine_boundary_hits = self
+            .driver
+            .execution
+            .machines
+            .iter()
+            .map(|e| e.boundary_hits)
+            .collect();
+        fp.per_machine_exited = self
+            .driver
+            .execution
+            .machines
+            .iter()
+            .map(|e| matches!(e.stopped, StopReason::Exited { .. }))
+            .collect();
+        Ok(fp)
     }
 
     /// How far committed output reaches at this barrier, exclusively: every

@@ -224,6 +224,90 @@ fn dynamic_transitions() {
     }
 }
 
+/// Shapes the register fixture checks: 65 per ARM64 reserved register plus
+/// its thread and signal cases, and the AMD64 analogue's own set. A shape set
+/// that silently stops running changes this line.
+#[cfg(target_arch = "aarch64")]
+const REGISTER_CHECKS: u32 = 197;
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code, reason = "the AMD64 lane is enabled separately")]
+const REGISTER_CHECKS: u32 = 10;
+
+/// A floor on the charges the fixture's metered work takes at period one,
+/// read off the fixture's own loop sizes rather than measured: the restore
+/// checkpoint has to land before nearly all of them. Each ARM64 reserved
+/// register has two 20000-iteration loops of its own. The AMD64 half has no
+/// loop that long: its two shape threads each run 64 rounds of an indirect
+/// jump and call through all fifteen general registers, four blocks apiece,
+/// and of a red-zone fill and compare over sixteen words, one and two blocks
+/// an iteration, which is 13824 logical blocks before the rounds' remaining
+/// transfers, the main thread's own shapes and libc.
+#[cfg(target_arch = "aarch64")]
+const REGISTER_CHARGES: u64 = 60_000;
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code, reason = "the AMD64 lane is enabled separately")]
+const REGISTER_CHARGES: u64 = 10_000;
+
+// The AMD64 half of this fixture compiles in the AMD64 boundary build but has
+// never run; that lane is enabled separately.
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "requires a translator kernel, register fixtures and native PV worker"]
+fn dynamic_reserved_registers() {
+    let expected = format!("DYNAMIC REGISTERS {REGISTER_CHECKS} checks\nDYNAMIC PASS");
+    let registers = |period| {
+        eprintln!("registers period={period}");
+        let vm = boot(dynamic("registers", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest: the
+    // differential oracle for every shape the fixture checks. The fixture's
+    // own counter oracle refuses a translated run that was never armed.
+    assert_eq!(registers(0), expected);
+    assert_eq!(registers(97), expected);
+    // Period one charges every logical block, so the metered work spans stop
+    // intervals. Compare a restored checkpoint and another fresh boot.
+    assert_eq!(
+        replay(dynamic("registers", 1, 0), REGISTER_CHARGES).output,
+        expected
+    );
+}
+
+/// The restart fixture's own report. Each letter is one selector of the
+/// matrix, in the order the fixture names them: E where Linux reports EINTR
+/// and R where it restarts the call. The kernel ABI is the same on both
+/// architectures, so a letter that differs there is a finding and not a
+/// configuration difference.
+#[cfg(target_arch = "aarch64")]
+const RESTART_REPORT: &str = "DYNAMIC RESTART EINTR EEEEEEEE
+DYNAMIC RESTART RESTART RREEREEE
+DYNAMIC RESTART NESTED RREEREEE
+DYNAMIC RESTART 136 checks";
+
+// The AMD64 half of this fixture compiles in the AMD64 boundary build but has
+// never run; that lane is enabled separately.
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "requires a translator kernel, restart fixtures and native PV worker"]
+fn dynamic_syscall_restart() {
+    let expected = format!("{RESTART_REPORT}\nDYNAMIC PASS");
+    let restart = |period| {
+        eprintln!("restart period={period}");
+        let vm = boot(dynamic("restart", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // every frame, every result and the whole table come from Linux alone.
+    assert_eq!(restart(0), expected);
+    assert_eq!(restart(97), expected);
+    // Period one charges every logical block, so an interrupted call and its
+    // restart can fall on either side of a metering barrier. Compare a
+    // restored checkpoint and another fresh boot. The floor is read off the
+    // fixture's structure: twenty-four matrix cells and four stopped waits,
+    // each of which polls the blocked entry and compiles fresh blocks.
+    assert_eq!(replay(dynamic("restart", 1, 0), 40_000).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
@@ -416,9 +500,9 @@ fn amd64_architectural_state_at_transfers_and_partial_string_faults() {
 #[ignore = "requires the AMD64 translator kernel, fixtures and KVM worker"]
 fn amd64_rseq_and_interrupted_syscall_frames() {
     for period in [0, 1, 97] {
-        eprintln!("signals period={period}");
-        let vm = boot(dynamic("signals", period, 0));
+        eprintln!("rseq period={period}");
+        let vm = boot(dynamic("rseq", period, 0));
         let (result, _) = run(vm, 0, SeededRng::new(17), false);
-        assert_eq!(result.output, "DYNAMIC SIGNALS\nDYNAMIC PASS");
+        assert_eq!(result.output, "DYNAMIC RSEQ\nDYNAMIC PASS");
     }
 }

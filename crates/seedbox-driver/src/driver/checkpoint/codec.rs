@@ -57,6 +57,8 @@ impl<S> Checkpoint<S> {
                     staged,
                     last_ended_published,
                     powered_on_at,
+                    active_cpu_ns,
+                    boundary_hits,
                 } = entry;
                 let machine = map(machine.expect("opaque stopped capture"))?;
                 Ok(Entry {
@@ -72,6 +74,8 @@ impl<S> Checkpoint<S> {
                     staged,
                     last_ended_published,
                     powered_on_at,
+                    active_cpu_ns,
+                    boundary_hits,
                 })
             })
             .collect::<std::result::Result<_, E>>()?;
@@ -660,6 +664,8 @@ impl<T: Wire> Wire for Entry<T> {
                 staged: Wire::get(d)?,
                 last_ended_published: Wire::get(d)?,
                 powered_on_at: Wire::get(d)?,
+                active_cpu_ns: 0,
+                boundary_hits: 0,
             })
         })
     }
