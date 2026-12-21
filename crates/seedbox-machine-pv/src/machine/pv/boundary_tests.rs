@@ -295,6 +295,68 @@ fn dynamic_signal_frames_nesting_and_alternate_stacks() {
     assert_eq!(replay(dynamic("signals", 1, 0), 60_000).output, expected);
 }
 
+/// Period-invariant facts the timer fixture checks: ten groups of counts,
+/// orderings, errno results and state transitions that do not depend on how
+/// much simulated time a stretch of user code consumes. A group that silently
+/// stops running changes this line. The fixture's second report line holds its
+/// time-dependent observations instead, and no period compares that with
+/// another period's.
+const TIMER_CHECKS: u32 = 47;
+
+/// A floor on the simulated time the timer fixture's metered work takes, in
+/// priced syscalls of a microsecond each, read off the ported program's own
+/// table rather than measured: the restore checkpoint has to land before
+/// nearly all of it. The 42 operations of the generated itimer program wait
+/// 2,927,542 us between them before the fixture's divisor of eight, so
+/// 365,942 us of deadline follow the readiness marker in that group alone,
+/// and the other nine groups add their own timerfd windows, overrun windows
+/// and priced CPU-time loops. Both architectures run the same table, so
+/// unlike the register fixture -- whose loops differ per architecture -- this
+/// is one number for both.
+const TIMER_CHARGES: u64 = 300_000;
+
+#[test]
+#[ignore = "requires a translator kernel, timer fixtures and native PV worker"]
+fn dynamic_timers_and_clocks() {
+    let invariant = format!("DYNAMIC TIMERS {TIMER_CHECKS}");
+    let timers = |period| {
+        eprintln!("timers period={period}");
+        let vm = boot(dynamic("timers", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // The fixture's first line is period-invariant: period zero execs the
+    // same binary untranslated in the same guest, so the counts, orderings
+    // and errno results it reports are the kernel's own without the
+    // translator, and a translated period must report them identically. Its
+    // second line is the charge model talking -- expiry counts, overruns, the
+    // CPU-time loops and a digest of every remaining time -- which differs
+    // between an untranslated and a translated run by construction, so no
+    // period compares it with another period's.
+    for period in [0, 1, 97] {
+        let output = timers(period);
+        let (first, rest) = output.split_once('\n').unwrap_or((&output, ""));
+        assert_eq!(first, invariant, "period {period}");
+        assert!(
+            rest.starts_with("DYNAMIC EXPIRIES ") && rest.ends_with("\nDYNAMIC PASS"),
+            "period {period}: {output}"
+        );
+    }
+    // The determinism oracle, and the point of this family: within one
+    // period every leg is the same binary at the same charge model, so the
+    // time-dependent line must agree byte for byte across a fresh boot, a
+    // checkpoint restored at a different stop spacing and a second fresh
+    // boot. A difference there is a host interruption or a stop spacing
+    // reaching guest time.
+    for period in [1, 97] {
+        let output = replay(dynamic("timers", period, 0), TIMER_CHARGES).output;
+        assert!(output.starts_with(&invariant), "period {period}: {output}");
+        assert!(
+            output.contains("\nDYNAMIC EXPIRIES "),
+            "period {period}: {output}"
+        );
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
