@@ -19,7 +19,11 @@ suite has its own log in the printed report directory. The runner waits
 for every suite to finish and fails if any suite failed.
 
 For just the host and native checks, use `cargo xtask arm64 native` or
-`bash harness/check-arm64-boundary.sh` in the dev shell. To follow a full
+`bash harness/check-arm64-boundary.sh` in the dev shell. The `debug` mode
+runs the same boundary and progress fixtures on a kernel built with KASAN,
+UBSAN, lockdep, atomic-sleep and VM checks, and fails on any of their
+diagnostics. It skips the application suites, and because the sanitizers
+change guest RAM it relaxes the full-state digest comparison. To follow a full
 pass with host timings and alternating guest comparisons, run
 `cargo xtask arm64 verify /path/to/reference/pv/aarch64`. The reference
 directory must hold a separately supplied guest's kernel, init,
@@ -136,11 +140,15 @@ image and a nonzero period, and execs an independent ELF. Linux chooses its
 entry PC. The host, guest init and kernel share the [launch rules](../crates/seedbox-pv-translator/src/launch.rs).
 The image must include the first compiler instruction and fit below the
 index. The [mapping plan](../crates/seedbox-pv-translator/src/policy/mapping.rs)
-gives each thread a writable control page and stack, a read-only index
-and an executable arena. Linux reserves the span before mapping the
-regions, leaving the guard page and unused compiler pages inaccessible.
-Child tasks share the executable compiler image. A failed exec keeps the
-existing cache. A committed exec replaces it.
+gives each address space one writable control page and stack, a read-only
+index and an executable arena of up to 64 MiB. Linux reserves the span
+before mapping the regions, leaving the guard page and unused compiler
+pages inaccessible. Every thread of that address space shares the cache,
+the arena and the control page, and keeps its own execution state, credit,
+statistics and page descriptor. A `clone(CLONE_VM)` thread therefore enters
+warm, while `fork` leaves the child with none of it. Child tasks share the
+executable compiler image. A failed exec keeps the existing cache. A
+committed exec replaces it.
 
 ### Dispatch and recovery
 
@@ -166,10 +174,10 @@ even if the block was cached. An inline comparison that misses retries
 the lookup with its credit already spent.
 
 A miss fetches at most 64 executable words up to the page boundary, then
-calls the [compiler](../crates/seedbox-pv-translator/src/block.rs) on the
-private stack. The compiler writes a single scratch block in the control
-page. The kernel copies that block into private storage before validating
-its layout and recovery steps. Each entry packs the emitted code, aligned
+runs the [compiler](../crates/seedbox-pv-translator/src/block.rs) in the
+kernel on private storage and validates its layout and recovery steps. The
+same compiler is still mapped in the image for an EL0 round trip, which the
+host tests drive through the control page's scratch block. Each entry packs the emitted code, aligned
 literal pool, original instructions and recovery steps in a single page.
 The kernel pins that page, so a fault can recover by walking its headers
 without faulting again. The application has no writable code alias.
@@ -186,8 +194,8 @@ return, IRQs are masked on the sole vCPU. Rust can recover an interrupted
 translation and set up dispatch in one short borrow of the pinned control
 page.
 
-The per-thread cache remembers one syscall successor in immutable text.
-An exact hit keeps the application's X17 live and enters the destination
+The shared cache remembers up to sixteen syscall successors in immutable
+text, direct-mapped by PC. An exact hit keeps the application's X17 live and enters the destination
 at its usual debit. A restart resumes the already paid syscall. Signal
 delivery cancels the restart, and revoking text or clearing the cache
 invalidates the link.
@@ -199,6 +207,17 @@ The [page interface](../crates/seedbox-pv-translator/src/policy/cache.rs)
 lets Linux pin storage and synchronize instructions. Rust publishes
 the index head with a release store. Fault recovery can only borrow an already
 pinned page and never follows pointers from the control page.
+
+Pinning a cold page is the only storage call that can sleep, and Linux then
+runs a sibling thread of the same address space. Publication therefore pins
+the destination, the fast target and the bucket first, re-checks the task
+switch count, and mutates nothing until every page it needs is resident. All
+other accesses take the resident path, so a cold index page reads as an empty
+bucket: it can hold nothing, because its page is pinned before the first
+entry is published into it. For the same reason the kernel entry points hand
+out the shared cache one span at a time, with every sleeping call between
+spans, and each thread keeps its own descriptor and its own copy of the
+statistics for Linux to copy out.
 
 The [kernel adapter](../crates/seedbox-pv-translator/src/kernel.rs) calls
 Linux directly. Recovery and final return use narrower Rust traits with
@@ -221,9 +240,9 @@ or interruption can recover it even after X17 advances.
 
 Rust can link a direct branch when it publishes either end. It patches
 one instruction while the owning thread is in Linux and synchronizes
-the instruction cache. Each task keeps up to four unresolved branches per
-bucket in a 512-bucket table (32 KiB). Publishing a target can link
-several callers at once. If a bucket is full, Rust replaces the entry
+the instruction cache. The address space keeps up to four unresolved
+branches per bucket in a 256-bucket table (16 KiB). Publishing a target
+can link several callers at once. If a bucket is full, Rust replaces the entry
 with the lowest source offset. The displaced branch still reaches the
 dispatcher. A cache reset clears both the table and the index.
 
@@ -242,9 +261,11 @@ the same accounting rule.
 
 When an `ADR` or `ADRP` writes X16 or X18 and the next instruction loads
 through that register, the [compiler](../crates/seedbox-pv-translator/src/block.rs)
-can hold the address in the load destination. This requires a 64-bit
-unsigned-offset `LDR` with a writable destination other than X16 or X18.
-The compiler saves the logical address before the load. If the load
+can hold the address in the load destination. This requires an unsigned-offset
+64-bit, 32-bit or byte load, including one that reloads the same reserved
+register, whose destination is not the zero register. A `CBZ`, `CBNZ`, `TBZ`
+or `TBNZ` on that register immediately after such a reload folds in as a side
+exit. The compiler saves the logical address before the load. If the load
 faults, recovery keeps that address, restores the old destination and
 resumes at the load. Each original instruction counts once.
 
@@ -256,11 +277,15 @@ at every point inside the leaf and at the return site. Indirect callers
 and interrupted work use the ordinary entry with a logical link.
 
 On its first ordinary return an immutable block traps after capturing
-X30. Rust replaces that trap with the normal indirect lookup's register
-save. When the first destination is immutable and within reach, a guard
+X30. Rust learns that target, leaves a second trap, and learns one more
+before restoring the normal indirect lookup's register save permanently.
+For each learned destination that is immutable and within reach, a guard
 compares X30 with its full logical PC and branches to its X17 restore.
-All other callers keep the normal lookup. Both instructions and the
-destination belong to the same per-task arena and expire together.
+All other callers keep the normal lookup. A non-leaf `RET` can also carry
+its own inline copy of the fast target lookup. Both instructions and the
+destination belong to the same shared arena and expire together. The patch
+is applied only after the trapping thread has recovered its registers out
+of the shared control page.
 
 ### Changes to executable mappings
 
@@ -319,10 +344,10 @@ allowance. A branch to the same address incurs a new debit.
 `DYNAMIC HOT` checks a period-one loop, its compilation count, direct and
 indirect calls, live flags, and X16 through X18. An indirect branch to a
 cold index page must preserve a live reservation through the first store
-attempt. `DYNAMIC PRIVATE` checks cache turnover and independent counters
-after a child shares the address space. `DYNAMIC SIMD` checks both halves
-of all 32 vector registers, FPCR and FPSR across translation and system
-calls. The host restores a checkpoint
+attempt. `DYNAMIC PRIVATE` checks that a `CLONE_VM` child reuses the shared
+cache, compiling only its own new blocks, while its credits and charges stay
+its own. `DYNAMIC SIMD` checks both halves of all 32 vector registers, FPCR
+and FPSR across translation and system calls. The host restores a checkpoint
 during the loop and compares another fresh run at different stop intervals.
 
 The [charge fixture](../crates/seedbox-machine/tests/fixtures/pv-dynamic-charges.S)

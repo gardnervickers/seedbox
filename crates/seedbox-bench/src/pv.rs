@@ -102,7 +102,7 @@ impl Pv {
     }
 
     /// The same machine with the application run natively: no translator
-    /// prefix, the runtime still in the filesystem, so boot is unchanged.
+    /// prefix and no progress runtime, so only the workload differs.
     pub fn native(variant: &Variant, fixtures: &Path) -> Result<Self, String> {
         Self::with_mode(variant, &[], fixtures, true)
     }
