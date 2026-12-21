@@ -14,7 +14,7 @@ export KBUILD_BUILD_TIMESTAMP='Thu Jan 1 00:00:00 UTC 1970'
 make -s -C source O="$PWD/build" HOSTCC="$HOST_CC" HOSTCXX="$HOST_CXX" RUSTC=false allnoconfig
 source/scripts/kconfig/merge_config.sh -m -O "$PWD/build" build/.config "$inputs/config.fragment"
 make -s -C source O="$PWD/build" HOSTCC="$HOST_CC" HOSTCXX="$HOST_CXX" RUSTC=false olddefconfig
-python3 "$inputs/check-config.py" source "$inputs/config.fragment" build/.config
+python3 "$inputs/check-config.py" source build/.config "$inputs/config.fragment"
 make -s -C source O="$PWD/build" HOSTCC="$HOST_CC" HOSTCXX="$HOST_CXX" RUSTC=false -j"${NIX_BUILD_CORES:-4}" Image
 python3 "$inputs/audit.py" --objdump "$TARGET_OBJDUMP" build/vmlinux build/arch/arm64/kernel/vdso/vdso.so.dbg | tee "$output/counter-audit.txt"
 cp build/arch/arm64/boot/Image "$output/kernel"

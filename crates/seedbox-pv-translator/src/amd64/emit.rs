@@ -106,13 +106,19 @@ impl Slot {
             .copied()
     }
 
-    /// A link can only replace a private five-byte exit. The caller has
-    /// already checked the destination's lifetime and the credit phase.
+    /// A link can only replace a private five-byte exit that is still a trap.
+    /// A sibling thread of the same address space can link the same exit
+    /// first, and counting that edge twice would overstate the statistics.
+    /// The caller has already checked the destination's lifetime and the
+    /// credit phase.
     pub fn link(&mut self, at: u8, displacement: i32) -> Option<()> {
         if !matches!(self.row(at)?, Row { at: a, how: FIRST | SECOND, .. } if a == at) {
             return None;
         }
         let bytes = self.code.get_mut(at as usize..)?.first_chunk_mut::<5>()?;
+        if bytes[0] != 0xcc {
+            return None;
+        }
         bytes[0] = 0xe9;
         bytes[1..].copy_from_slice(&displacement.to_le_bytes());
         Some(())
