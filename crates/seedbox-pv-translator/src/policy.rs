@@ -43,6 +43,12 @@ pub const DIRECT_CALL: u8 = 136;
 pub const LEAF_RETURN: u8 = 137;
 
 pub const SAVE_PAIR: u32 = 0xa907_3e0e;
+/// Private breakpoint immediates. The dispatcher assembles the first three
+/// at its gates; the two return traps sit inline in published blocks.
+pub(crate) const PAY_IMM: u32 = 0x520;
+pub(crate) const MISS_IMM: u32 = 0x521;
+pub(crate) const PUBLISH_IMM: u32 = 0x522;
+pub(crate) const UNPAID_IMM: u32 = 0x524;
 pub const RETURN_TRAP: u32 = 0x525;
 pub const RETURN_TRAP2: u32 = 0x526;
 pub const RETURN_PROBE: [u32; 7] = [

@@ -5,8 +5,15 @@
 //! SAFETY: each exported name has exactly one definition in the guest.
 //! The declarations and layout checks are in boundary.h, dynamic.c and boundary.c.
 //! Linux lends the stopped task's kernel-private state, not a user pointer.
-//! Compiler output and control reads use private copies. Only the final
-//! IRQ-masked return takes a short exclusive loan of the control page.
+//! Compiler output and control reads use private copies.
+//!
+//! The thread state, the frame and the Linux descriptor belong to one task,
+//! but the cache, the control page and the pinned pages behind the descriptor
+//! belong to the whole `mm_struct`. A sibling thread of the same address space
+//! runs whenever this one sleeps, so the shared cache is lent out only for
+//! spans with no call that can sleep: `sb_break` takes a pointer and borrows
+//! per span, while the entries that run with IRQs masked, or before the cache
+//! is published, hold a borrow for their whole call.
 #![no_std]
 pub mod aarch64;
 pub mod block;
@@ -19,7 +26,7 @@ use policy::{
     cache::{Invalidation, Location, Mapping, Pages, Pinned, Stats},
     mapping::{self, Config, Region},
     probe::{Gate, Map, Probe},
-    runtime::{Frame, Guest, Outcome, Return, Shared, Stopped, ThreadState, OUTPUT},
+    runtime::{Frame, Guest, Mm, Outcome, Return, Shared, Stopped, ThreadState, OUTPUT},
     Block, WORDS,
 };
 
@@ -68,8 +75,11 @@ impl Pinned for LinuxGuest {
 }
 
 impl Pages for LinuxGuest {
-    fn page(&mut self, at: Location) -> Option<&mut Page> {
+    fn pin(&mut self, at: Location) -> Option<&mut Page> {
         sb_linux_page(self, at, true)
+    }
+    fn writable(&mut self, at: Location) -> Option<&mut Page> {
+        sb_linux_page(self, at, false)
     }
     fn sync(&mut self, at: Location, len: u32) -> Option<()> {
         let page = self.pinned(at)?;
@@ -214,10 +224,12 @@ pub extern "C" fn sb_thread_init(thread: &mut ThreadState, config: Config) {
     thread.init(config);
 }
 
+/// The returned pointer is private to this thread, so Linux can copy it to
+/// userspace across a fault without a sibling thread changing it.
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_snapshot<'a>(
-    thread: &ThreadState,
-    shared: &'a mut Shared,
+    thread: &'a mut ThreadState,
+    shared: &Shared,
     guest: &LinuxGuest,
     pages: u32,
 ) -> &'a Stats {
@@ -234,23 +246,24 @@ pub extern "C" fn sb_fault(thread: &mut ThreadState, shared: &Shared, address: u
 #[repr(C)]
 pub struct MmCache<'a> {
     shared: &'a mut Shared,
-    guest: LinuxGuest,
 }
 
 /// Prefix of sb_dynamic, owned exclusively by one task_struct. Linux passes
-/// a null pointer until both fields are initialized and clears it before
-/// teardown.
+/// a null pointer until every field is initialized and clears it before
+/// teardown. The descriptor is this thread's own copy, so two threads of one
+/// address space never lend the same one out.
 #[repr(C)]
 pub struct Dynamic<'a> {
     thread: &'a mut ThreadState,
     mm: &'a mut MmCache<'a>,
+    guest: LinuxGuest,
 }
 
 const _: () = {
-    assert!(core::mem::offset_of!(MmCache, guest) == 8);
-    assert!(core::mem::size_of::<MmCache>() == 32);
+    assert!(core::mem::size_of::<MmCache>() == 8);
     assert!(core::mem::offset_of!(Dynamic, mm) == 8);
-    assert!(core::mem::size_of::<Dynamic>() == 16);
+    assert!(core::mem::offset_of!(Dynamic, guest) == 16);
+    assert!(core::mem::size_of::<Dynamic>() == 40);
 };
 
 #[unsafe(no_mangle)]
@@ -260,7 +273,7 @@ pub extern "C" fn sb_boundary_recover(
     frame: &mut Frame,
 ) {
     match dynamic {
-        Some(d) => d.thread.interrupt(d.mm.shared, &mut d.mm.guest, frame),
+        Some(d) => d.thread.interrupt(d.mm.shared, &mut d.guest, frame),
         None => probe.recover(frame),
     }
 }
@@ -276,15 +289,15 @@ pub extern "C" fn sb_boundary_return(
         probe.enter(frame);
         return;
     };
-    let info = d.mm.guest.observe();
+    let info = d.guest.observe();
     // SAFETY: IRQs are masked on the sole guest CPU through final return.
     // Every sibling thread in the same mm is in LOGICAL mode while stopped,
     // so no EL0 task can access this pinned, initialized control page during
     // the loan. Recovery and index clearing touch only disjoint cache pages
     // and cannot schedule.
-    let control = unsafe { &mut *d.mm.guest.control };
+    let control = unsafe { &mut *d.guest.control };
     d.thread
-        .resume(d.mm.shared, &mut d.mm.guest, frame, control, info);
+        .resume(d.mm.shared, &mut d.guest, frame, control, info);
 }
 
 #[unsafe(no_mangle)]
@@ -294,7 +307,7 @@ pub extern "C" fn sb_boundary_syscall(
     frame: &mut Frame,
 ) -> bool {
     match dynamic {
-        Some(d) => d.thread.syscall(d.mm.shared, frame, d.mm.guest.control()),
+        Some(d) => d.thread.syscall(d.mm.shared, frame, d.guest.control()),
         None => probe.syscall(frame),
     }
 }
@@ -304,15 +317,33 @@ pub extern "C" fn sb_transfer(thread: &mut ThreadState, guest: &mut LinuxGuest) 
     thread.transfer(guest);
 }
 
+/// The process-wide cache behind this pointer, reached through one borrow
+/// per span of policy below. Linux can run a sibling thread of the same
+/// `mm_struct` between those spans, and it takes its own borrow then.
+#[repr(transparent)]
+struct SharedCache(*mut Shared);
+
+impl Mm for SharedCache {
+    fn with<R>(&mut self, act: impl FnOnce(&mut Shared) -> R) -> R {
+        // SAFETY: dynamic.c passes the live, aligned, initialized cache of
+        // this task's mm_struct, which outlives the call, and `act` performs
+        // no Linux call that can sleep, so no sibling thread runs and no
+        // other borrow of the same cache exists for this span.
+        act(unsafe { &mut *self.0 })
+    }
+}
+
+/// A private BRK. Page allocation, reading application text and charging
+/// guest progress all sleep here, so the cache arrives as a pointer.
 #[unsafe(no_mangle)]
 pub extern "C" fn sb_break(
     thread: &mut ThreadState,
-    shared: &mut Shared,
+    shared: *mut Shared,
     guest: &mut LinuxGuest,
     frame: &mut Frame,
     immediate: u32,
 ) -> Outcome {
-    thread.breakpoint(shared, guest, frame, immediate)
+    thread.breakpoint(&mut SharedCache(shared), guest, frame, immediate)
 }
 
 // The fixed probe uses the same application-only register prefix and
