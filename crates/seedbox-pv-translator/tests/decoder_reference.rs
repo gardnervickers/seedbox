@@ -41,11 +41,12 @@
 //! * The architecture allows a privileged word several behaviours at EL0 and
 //!   Linux emulates part of that space, so its outcome is not fixed either.
 //!
-//! Two further silences are in the oracles rather than the population, each
-//! because the reference's hand-maintained access tables are less complete
-//! than its decode tables; both are named at their use site. Note also what
-//! is deliberately *not* asserted: that an architecturally reserved encoding
-//! is refused. A copied word the processor will not execute raises its own
+//! One further silence is in an oracle rather than the population: the
+//! reference's hand-maintained flag table is less complete than its decode
+//! tables, and the three places it says nothing where this decoder does are
+//! named at their use site. Note also what is deliberately *not* asserted:
+//! that an architecturally reserved encoding is refused. A copied word the
+//! processor will not execute raises its own
 //! undefined-instruction exception from the code cache, which the guest
 //! delivers at the logical PC, so copying such a word is correct.
 
