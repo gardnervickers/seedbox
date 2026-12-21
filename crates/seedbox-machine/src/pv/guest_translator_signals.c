@@ -965,11 +965,9 @@ static void *pipe_sender(void *argument)
     const long wanted = (long)(intptr_t)argument;
     for (long sent = 0; sent < wanted; sent++) {
         char byte;
-        if (read(request_pipe[0], &byte, 1) != 1)
-            return NULL;
+        require(read(request_pipe[0], &byte, 1) == 1);
         require(!syscall(SYS_tgkill, getpid(), spin_target, SIGUSR1));
-        if (read(acknowledge_pipe[0], &byte, 1) != 1)
-            return NULL;
+        require(read(acknowledge_pipe[0], &byte, 1) == 1);
     }
     __atomic_store_n(&pv_spin_flag, 1, __ATOMIC_RELEASE);
     return NULL;
