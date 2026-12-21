@@ -328,14 +328,25 @@ void *sb_linux_page(struct sb_guest *io, struct sb_location at, bool allocate)
 		return NULL;
 	page = mc->pages[at.slot];
 	if (!page && allocate) {
-		page = shmem_read_mapping_page(mc->store->f_mapping, at.file_page);
-		if (IS_ERR(page)) {
-			mc->page_error = -PTR_ERR(page);
+		struct page *fresh = shmem_read_mapping_page(mc->store->f_mapping,
+							    at.file_page);
+
+		if (IS_ERR(fresh)) {
+			mc->page_error = -PTR_ERR(fresh);
 			return NULL;
 		}
-		set_page_dirty(page);
-		mc->pages[at.slot] = page;
-		mc->pinned++;
+		/* The lookup takes a reference and can sleep, so a sibling
+		 * thread of this mm_struct may have pinned the same slot
+		 * meanwhile. Teardown drops one reference per slot. */
+		page = mc->pages[at.slot];
+		if (page) {
+			put_page(fresh);
+		} else {
+			set_page_dirty(fresh);
+			page = fresh;
+			mc->pages[at.slot] = page;
+			mc->pinned++;
+		}
 	}
 	return page ? page_address(page) : NULL;
 }

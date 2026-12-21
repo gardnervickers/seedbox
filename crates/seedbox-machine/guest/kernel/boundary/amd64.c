@@ -309,11 +309,21 @@ struct sb_slot *sb_allocate(struct sb_guest *io, u16 id)
 		return NULL;
 	page = mc->pages[n];
 	if (!page) {
-		page = shmem_read_mapping_page(mc->store->f_mapping, n + 1);
-		if (IS_ERR(page))
+		struct page *fresh = shmem_read_mapping_page(mc->store->f_mapping, n + 1);
+
+		if (IS_ERR(fresh))
 			return NULL;
-		set_page_dirty(page);
-		mc->pages[n] = page;
+		/* The lookup takes a reference and can sleep, so a sibling
+		 * thread of this mm_struct may have pinned the same page
+		 * meanwhile. Teardown drops one reference per page. */
+		page = mc->pages[n];
+		if (page) {
+			put_page(fresh);
+		} else {
+			set_page_dirty(fresh);
+			page = fresh;
+			mc->pages[n] = page;
+		}
 	}
 	return page_address(page) + offset_in_page(off);
 }
