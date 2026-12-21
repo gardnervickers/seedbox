@@ -16,10 +16,12 @@
  * one, indirect branches through each register, threads sharing the writable
  * page, and the same asynchronous signal.
  *
- * The fixture checks itself and prints one line, so the same binary at period
- * 0 (no translation), period 1 and period 97 must print identical bytes. The
- * statistics prctl is the counter oracle: it must refuse an untranslated run
- * and report growing compiled blocks and debits in a translated one.
+ * The fixture checks itself and prints one result line, so the same binary at
+ * period 0 (no translation), period 1 and period 97 must print identical
+ * bytes; the readiness marker before the metered work is there for the host's
+ * mid-run checkpoint. The statistics prctl is the counter oracle: it must
+ * refuse an untranslated run and report growing compiled blocks and debits in
+ * a translated one.
  *
  * No timing is involved: the signal sender waits for each acknowledgement,
  * and the loop it interrupts yields so that one guest CPU runs both without
