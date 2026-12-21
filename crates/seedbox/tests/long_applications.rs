@@ -36,6 +36,7 @@ long_applications! {
     disk_rebuild => "disk-rebuild",
     durability => "durability",
     etcd_lease => "etcd-lease",
+    jitstress => "jitstress",
     kafka_idempotent_retry => "kafka-idempotent-retry",
     kafka_startup_crash => "kafka-startup-crash",
     large_volume => "large-volume",
