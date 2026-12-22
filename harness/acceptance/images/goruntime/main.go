@@ -1,9 +1,24 @@
+<<<<<<< HEAD
 // Go runtime probes for the PV translator: asynchronous preemption
 // (sysmon's SIGURG and the context it rewrites), goroutine stack growth,
 // copying and shrinking, the concurrent collector's write barriers and
 // finalizers, child processes started through Go's own clone/exec path,
 // memory faults turned into recoverable panics, and callbacks from C
 // threads (cgo.go).
+||||||| 5b21c59f6
+// Go runtime probes for the PV translator, ported from the retired DynamoRIO
+// language corpus: asynchronous preemption (sysmon's SIGURG and the context it
+// rewrites), goroutine stack growth, copying and shrinking, the concurrent
+// collector's write barriers and finalizers, child processes started through
+// Go's own clone/exec path, memory faults turned into recoverable panics, and
+// callbacks from C threads (cgo.go).
+=======
+// Go runtime probes for the PV translator: asynchronous preemption (sysmon's SIGURG and the context it
+// rewrites), goroutine stack growth, copying and shrinking, the concurrent
+// collector's write barriers and finalizers, child processes started through
+// Go's own clone/exec path, memory faults turned into recoverable panics, and
+// callbacks from C threads (cgo.go).
+>>>>>>> origin/fix/drop-test-headers
 //
 // There is no untranslated control run on the application path, so the image
 // judges itself. The driver (no arguments) runs every scenario in its own

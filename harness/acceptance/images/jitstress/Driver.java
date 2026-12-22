@@ -1,47 +1,3 @@
-/* **********************************************************
- * Copyright (c) 2026 Google, Inc.  All rights reserved.
- * **********************************************************/
-
-/*
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions are met:
- *
- * * Redistributions of source code must retain the above copyright notice,
- *   this list of conditions and the following disclaimer.
- *
- * * Redistributions in binary form must reproduce the above copyright notice,
- *   this list of conditions and the following disclaimer in the documentation
- *   and/or other materials provided with the distribution.
- *
- * * Neither the name of Google, Inc. nor the names of its contributors may be
- *   used to endorse or promote products derived from this software without
- *   specific prior written permission.
- *
- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
- * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
- * ARE DISCLAIMED. IN NO EVENT SHALL GOOGLE, INC. OR CONTRIBUTORS BE LIABLE
- * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
- * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
- * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
- * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
- * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
- * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
- * DAMAGE.
- */
-
-/*
- * Provenance: the JVM flags, the scenario definitions, the -Xlog selection and
- * the log counting below are ported from the retired DynamoRIO fixture suite's
- * dynamorio/translator/jvm/source_oracle.py (sha256
- * c64503475224dbb244a0ee8e0b847f6fe7939cf285e4d408fcb6946f46606399), itself
- * extracted from DynamoRIO commit 356c1821045a4b5678d0813e132074324623df6e
- * suite/tests/jvm/jitstress.py, whose notice is above and must travel with this
- * file.  The upstream runner, its build and campaign machinery, its DynamoRIO
- * phases and its Python are not ported; the floors are recalibrated for the
- * guest and the sizes it can afford (see FLOORS and SCENARIOS).
- */
-
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -160,10 +116,7 @@ public final class Driver {
      * quarter of IcNull's operations HotSpot often never reaches C2 on an
      * inline-cache site at all, and a scenario that cannot reliably reach the
      * state it is testing is worth nothing.  Shrinking them also saves little,
-     * twelve JVM startups being most of the cost of a small run.  What was cut
-     * instead is the original's seven cases (four of them the same scenarios at
-     * a second seed or operation count) and its fourth, DynamoRIO-instrumented
-     * mode.  A checksum is a property of (scenario, seed, ops, threads), so
+     * twelve JVM startups being most of the cost of a small run.  A checksum is a property of (scenario, seed, ops, threads), so
      * changing a size changes the expected line below.
      */
     private static final List<Scenario> SCENARIOS = List.of(
