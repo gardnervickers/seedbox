@@ -5,6 +5,9 @@
 PV clock reads charge time but yield before crossing the VMM's published bound.
 A computation-only loop instead advances through the translator's block-entry credit and charged syscalls.
 x86 kernel cpu_relax hooks also charge bounded reads with interrupts masked; arbitrary assembly loops do not.
+Each direct reclaim attempt in the page allocator costs 100 us. Allocators retry there until an
+out-of-memory victim exits, and with the clock stopped neither the tick that schedules the victim
+nor the OOM reaper's timer would come.
 The [translator](../harness/arm64-boundary.md) documents metering, dispatch and recovery.
 
 Syscall charges sample their price once. Each segment keeps its first clock read

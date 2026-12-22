@@ -200,6 +200,14 @@ static void seedbox_charge(u64 remaining)
 	}
 }
 
+/* Charge one direct reclaim attempt, in sleepable context with no spinlock
+ * held. An attempt frees about 32 pages (SWAP_CLUSTER_MAX) when it succeeds, so
+ * 100 us is a plausible 1.3 GB/s; 100 fruitless ones reach the next tick. */
+void seedbox_reclaim_progress(void)
+{
+	seedbox_charge(100000);
+}
+
 /* The task that is charging its translated compute, if any.
  * Time moves only at rendezvous in the kernel, so every tick lands there; a
  * tick that interrupts this charge samples user work. One guest CPU, and no

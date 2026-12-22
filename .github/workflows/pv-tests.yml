@@ -164,8 +164,8 @@ jobs:
         if: env.SUITE == 'pv'
         run: nix develop --command bash harness/check.sh linux-apps
       # linux-apps runs no ignored native driver tests, so run the x86_64 KVM
-      # disk fault and block request breakpoint cases here.
-      - name: Native PV disk faults and block request breakpoints
+      # disk fault, block request breakpoint and out-of-memory cases here.
+      - name: Native PV disk faults, block request breakpoints and memory exhaustion
         if: env.SUITE == 'pv'
         run: |
           seedbox_flake="$(bash tools/dev-flake.sh)"
@@ -181,6 +181,10 @@ jobs:
             --ignored --test-threads 1 pv_device_faults pv_block_request_breakpoint
           nix develop --command cargo test --locked -p seedbox-machine-pv --lib -- \
             --ignored faults_and_holds_outlive
+          # A guest that stops its own clock never returns to the host.
+          SEEDBOX_PV_OOM_INITRD=$inputs/machinePvTestFixtures/oom-initrd \
+            timeout 600 nix develop --command cargo test --locked -p seedbox-machine-pv \
+            --test guest_services -- --ignored --test-threads 1 oom
       # The only host with x86-64 KVM: the AMD64 translator's guest fixtures run
       # nowhere else. The runner prepares its inputs from the assets rooted
       # above and reuses this job's release artifacts for the native worker.

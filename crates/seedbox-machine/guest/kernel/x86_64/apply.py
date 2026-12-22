@@ -84,6 +84,17 @@ def changes(root):
                        "\taccount_process_tick(p, user_tick || seedbox_user_tick());\n")
     edit("kernel/time/timer.c", user_ticks)
 
+    # A direct reclaim attempt costs guest time. Otherwise an allocator retrying
+    # until an OOM victim exits stops the clock, so neither the tick that would
+    # schedule the victim nor the OOM reaper's timer ever comes.
+    def reclaim_progress(s):
+        s = replace(s, "#include <asm/div64.h>\n", "#include <asm/div64.h>\n#include <asm/seedbox.h>\n")
+        return replace(s,
+            "\tif (current->flags & PF_MEMALLOC)\n\t\tgoto nopage;\n\n\t/* Try direct reclaim and then allocating */\n",
+            "\tif (current->flags & PF_MEMALLOC)\n\t\tgoto nopage;\n\n\tseedbox_reclaim_progress();\n\n"
+            "\t/* Try direct reclaim and then allocating */\n")
+    edit("mm/page_alloc.c", reclaim_progress)
+
     # Fixed 1 GHz TSC and the PV timer instead of HPET/PIT calibration and ticks.
     def x86_init(s):
         s = replace(s, "#include <asm/iommu.h>\n", "#include <asm/iommu.h>\n#include <asm/seedbox.h>\n")
