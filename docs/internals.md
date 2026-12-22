@@ -8,6 +8,8 @@ x86 kernel cpu_relax hooks also charge bounded reads with interrupts masked; arb
 Each direct reclaim attempt in the page allocator costs 100 us. Allocators retry there until an
 out-of-memory victim exits, and with the clock stopped neither the tick that schedules the victim
 nor the OOM reaper's timer would come.
+For the same reason a task that frees part of the directory cache sleeps while another task holds
+entries there; Linux walks the tree until they are gone.
 The [translator](../harness/arm64-boundary.md) documents metering, dispatch and recovery.
 
 Syscall charges sample their price once. Each segment keeps its first clock read
