@@ -13,7 +13,6 @@
 #include <unistd.h>
 static int failure(const char *what) { dprintf(2, "prepared fixture: %s errno=%d\n", what, errno); return 71; }
 static int private_launch_state_closed(const char *executable) {
-    if (getenv("SEEDBOX_DR_EXECUTABLE_FD")) return failure("private executable environment leaked");
     uid_t real, effective, saved;
     if (getresuid(&real, &effective, &saved) || real != 1234 || effective != 1234 || saved != 1234)
         return failure("irreversible credentials");
@@ -69,14 +68,6 @@ static int control_call(int fd, const char *request, int pending_sleep) {
     return failure("control reply length");
 }
 int main(int argc, char **argv) {
-    if (argc > 1 && !strcmp(argv[1], "--wrapper")) {
-        if (argc < 5 || strcmp(argv[2], "--")) return failure("wrapper argv");
-        int fd = open("/seedbox/progress/lib/runtime-data", O_RDONLY);
-        char data[8];
-        if (fd < 0 || read(fd, data, sizeof(data)) != 7 || memcmp(data, "runtime", 7)) return failure("runtime tree");
-        close(fd); puts("WRAPPER"); fflush(stdout);
-        execvp(argv[3], argv + 3); return failure("wrapper exec");
-    }
     int script = strstr(argv[0], "interpreter") != NULL;
     int probe = !script && argc == 4 && !strcmp(argv[3], "--control-probe");
     const char *first, *empty;

@@ -1,4 +1,4 @@
-//! Native common preparation: image metadata, retained launch and private wrapper.
+//! Native common preparation: image metadata and retained launch.
 use crate as machine_crate;
 use machine_crate::machine::{ExitReason, Machine, RunContext, StopReason, Timestamp};
 use machine_crate::{
@@ -27,15 +27,8 @@ impl RngStream for FixtureRng {
 pub fn input(name: &str) -> PathBuf {
     std::env::var_os(name).expect(name).into()
 }
-pub fn archive(binary: &[u8], runtime: bool) -> FilesystemArchive {
-    archive_mode(binary, runtime, 0o111)
-}
-pub fn archive_mode(binary: &[u8], runtime: bool, program_mode: u32) -> FilesystemArchive {
-    archive_with_modes(binary, runtime, program_mode, 0o755)
-}
 pub fn archive_with_modes(
     binary: &[u8],
-    runtime: bool,
     program_mode: u32,
     directory_mode: u32,
 ) -> FilesystemArchive {
@@ -62,88 +55,67 @@ pub fn archive_with_modes(
         }
     };
     use tar::EntryType as T;
-    if runtime {
-        entry(
-            "seedbox/progress/wrapper",
-            T::Regular,
-            0o755,
-            0,
-            0,
-            binary,
-            None,
-        );
-        entry(
-            "seedbox/progress/lib/runtime-data",
-            T::Regular,
-            0o644,
-            0,
-            0,
-            b"runtime",
-            None,
-        );
-    } else {
-        entry("opt/bin", T::Directory, directory_mode, 0, 0, b"", None);
-        entry("shadow/program", T::Directory, 0o755, 0, 0, b"", None);
-        entry("shadow/script", T::Directory, 0o755, 0, 0, b"", None);
-        entry(
-            "opt/bin/program",
-            T::Regular,
-            program_mode,
-            0,
-            0,
-            binary,
-            None,
-        );
-        entry("usr/bin/interpreter", T::Regular, 0o755, 0, 0, binary, None);
-        entry(
-            "opt/bin/script",
-            T::Regular,
-            0o755,
-            0,
-            0,
-            b"#!/usr/bin/interpreter --script-option\nfixture-script\n",
-            None,
-        );
-        entry(
-            "etc/passwd",
-            T::Regular,
-            0o644,
-            0,
-            0,
-            b"app:x:1234:2345::/work:/bin/sh\n",
-            None,
-        );
-        entry(
-            "etc/group",
-            T::Regular,
-            0o644,
-            0,
-            0,
-            b"team:x:2345:\n",
-            None,
-        );
-        entry("work", T::Directory, 0o750, 1234, 2345, b"", None);
-        entry("data", T::Directory, 0o750, 1234, 2345, b"", None);
-        entry(
-            "data/file",
-            T::Regular,
-            0o640,
-            1234,
-            2345,
-            b"retained payload\n",
-            None,
-        );
-        entry("data/hard", T::Link, 0, 0, 0, b"", Some("data/file"));
-        entry(
-            "data/link",
-            T::Symlink,
-            0o777,
-            1234,
-            2345,
-            b"",
-            Some("file"),
-        );
-    }
+    entry("opt/bin", T::Directory, directory_mode, 0, 0, b"", None);
+    entry("shadow/program", T::Directory, 0o755, 0, 0, b"", None);
+    entry("shadow/script", T::Directory, 0o755, 0, 0, b"", None);
+    entry(
+        "opt/bin/program",
+        T::Regular,
+        program_mode,
+        0,
+        0,
+        binary,
+        None,
+    );
+    entry("usr/bin/interpreter", T::Regular, 0o755, 0, 0, binary, None);
+    entry(
+        "opt/bin/script",
+        T::Regular,
+        0o755,
+        0,
+        0,
+        b"#!/usr/bin/interpreter --script-option\nfixture-script\n",
+        None,
+    );
+    entry(
+        "etc/passwd",
+        T::Regular,
+        0o644,
+        0,
+        0,
+        b"app:x:1234:2345::/work:/bin/sh\n",
+        None,
+    );
+    entry(
+        "etc/group",
+        T::Regular,
+        0o644,
+        0,
+        0,
+        b"team:x:2345:\n",
+        None,
+    );
+    entry("work", T::Directory, 0o750, 1234, 2345, b"", None);
+    entry("data", T::Directory, 0o750, 1234, 2345, b"", None);
+    entry(
+        "data/file",
+        T::Regular,
+        0o640,
+        1234,
+        2345,
+        b"retained payload\n",
+        None,
+    );
+    entry("data/hard", T::Link, 0, 0, 0, b"", Some("data/file"));
+    entry(
+        "data/link",
+        T::Symlink,
+        0o777,
+        1234,
+        2345,
+        b"",
+        Some("file"),
+    );
     FilesystemArchive::new(tar.into_inner().unwrap()).unwrap()
 }
 // Used by integration admission tests, not the private snapshot fixture.
@@ -206,24 +178,15 @@ where
             "denied launch must fail supervisor admission before a program outcome"
         );
     }
-    let stream = |selected| {
-        events
-            .iter()
-            .filter_map(|e| match &e.payload {
-                Response::ApplicationOutput { stream, bytes } if *stream == selected => {
-                    Some(bytes.as_slice())
-                }
-                _ => None,
-            })
-            .flatten()
-            .copied()
-            .collect::<Vec<_>>()
-    };
-    assert!(stream(Stream::Stdout).is_empty(), "denied program executed");
-    let stderr = String::from_utf8(stream(Stream::Stderr)).unwrap();
     assert!(
-        !stderr.contains("Failed to create process"),
-        "authorization must precede DR: {stderr}"
+        !events.iter().any(|e| matches!(
+            &e.payload,
+            Response::ApplicationOutput {
+                stream: Stream::Stdout,
+                ..
+            }
+        )),
+        "denied program executed"
     );
 }
 pub fn definition(binary: &[u8], script: bool) -> MachineDefinition {
@@ -233,7 +196,7 @@ pub fn definition(binary: &[u8], script: bool) -> MachineDefinition {
             memory_bytes: 128 * 1024 * 1024,
         },
         application: PreparedApplication {
-            filesystem: archive(binary, false),
+            filesystem: archive_with_modes(binary, 0o111, 0o755),
             launch: Launch {
                 argv: vec![
                     if script { "script" } else { "program" }.into(),
@@ -252,7 +215,7 @@ pub fn definition(binary: &[u8], script: bool) -> MachineDefinition {
         network: None,
     }
 }
-pub fn check<M: Machine<Context = ()>>(mut machine: M, script: bool, wrapped: bool)
+pub fn check<M: Machine<Context = ()>>(mut machine: M, script: bool)
 where
     M::Error: Debug,
 {
@@ -376,8 +339,7 @@ where
         .collect();
     assert!(stderr.is_empty(), "{}", String::from_utf8_lossy(&stderr));
     let expected = format!(
-        "{}MODE={}\nARGV0={}\nUID=1234 GID=2345\nCWD=/work\nVALUE=a=b c\nFILE=retained payload\nLINKS=ok\nCONTROL=ok\n",
-        if wrapped { "WRAPPER\n" } else { "" },
+        "MODE={}\nARGV0={}\nUID=1234 GID=2345\nCWD=/work\nVALUE=a=b c\nFILE=retained payload\nLINKS=ok\nCONTROL=ok\n",
         if script { "SCRIPT" } else { "ELF" },
         if script {
             "/usr/bin/interpreter"

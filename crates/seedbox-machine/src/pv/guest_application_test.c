@@ -24,17 +24,11 @@ static int output(void *opaque, unsigned stream, const unsigned char *bytes, siz
     return 0;
 }
 int main(int argc, char **argv) {
-    if (argc > 1 && !strcmp(argv[1], "--wrapper")) {
-        if (argc != 7 || strcmp(argv[2], "--") || strcmp(argv[3], "/bin/sh") ||
-            strcmp(argv[5], "one two") || argv[6][0]) return 6;
-        execvp(argv[3], argv + 3); return 7;
-    }
     if (argc != 2 && argc != 3) return 2;
     struct sbx_application application;
     if (sbx_application_load(&application, argv[1])) return 3;
     if (argc == 3 && !strcmp(argv[2], "--inspect")) {
         for (char **item = application.arguments; *item; ++item) printf("arg:%zu:%s\n", strlen(*item), *item);
-        for (char **item = application.execution_prefix; *item; ++item) printf("prefix:%zu:%s\n", strlen(*item), *item);
         for (char **item = application.environment; *item; ++item) printf("env:%zu:%s\n", strlen(*item), *item);
         printf("cwd:%s\nuser:%s\n", application.working_directory, application.user);
         sbx_application_destroy(&application); return 0;

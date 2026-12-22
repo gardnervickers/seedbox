@@ -397,33 +397,16 @@ fn assert_boot_epoch_and_budget(archive: &[u8], epoch: u32, budget: u32) {
         u32::from_le_bytes(archive[clock..clock + 4].try_into().unwrap()),
         epoch
     );
-    let start = archive
+    // The translator launch record: its architecture's magic, then the budget.
+    let launch = archive
         .windows(8)
-        .position(|bytes| bytes == b"SBXAPP2\0")
+        .position(|bytes| bytes == b"SBXAMD1\0" || bytes == b"SBXARM1\0")
         .unwrap()
         + 8;
-    let mut cursor = start;
-    let read = |cursor: &mut usize| {
-        let count = u32::from_le_bytes(archive[*cursor..*cursor + 4].try_into().unwrap()) as usize;
-        *cursor += 4;
-        (0..count)
-            .map(|_| {
-                let len =
-                    u32::from_le_bytes(archive[*cursor..*cursor + 4].try_into().unwrap()) as usize;
-                *cursor += 4;
-                let value = archive[*cursor..*cursor + len].to_vec();
-                *cursor += len;
-                value
-            })
-            .collect::<Vec<_>>()
-    };
-    let _argv = read(&mut cursor);
-    let prefix = read(&mut cursor);
-    let position = prefix
-        .iter()
-        .position(|value| value == b"--blocks-per-progress-call")
-        .unwrap();
-    assert_eq!(prefix[position + 1], budget.to_string().as_bytes());
+    assert_eq!(
+        u32::from_le_bytes(archive[launch..launch + 4].try_into().unwrap()),
+        budget
+    );
 }
 
 // Exercise the production constructor and archive assembly, independently of
@@ -504,27 +487,28 @@ impl BootFactory for TestBoot {
         use seedbox_machine::{application, definition};
         let mut filesystem = Vec::new();
         store.copy_to(&request.filesystem, &mut filesystem)?;
-        let application = application::DerivedApplication {
-            application: definition::PreparedApplication {
-                filesystem: definition::FilesystemArchive::new(filesystem)
-                    .map_err(|error| Error::Integrity(error.to_string()))?,
-                launch: definition::Launch {
-                    argv: request.launch.argv.clone(),
-                    environment: request.launch.environment.clone(),
-                    working_directory: request.launch.working_dir.clone(),
-                    user: request.launch.user.clone(),
-                },
+        let application = definition::PreparedApplication {
+            filesystem: definition::FilesystemArchive::new(filesystem)
+                .map_err(|error| Error::Integrity(error.to_string()))?,
+            launch: definition::Launch {
+                argv: request.launch.argv.clone(),
+                environment: request.launch.environment.clone(),
+                working_directory: request.launch.working_dir.clone(),
+                user: request.launch.user.clone(),
             },
-            execution_prefix: std::iter::once("/fixture/progress".into())
-                .chain(self.blocks.translator_arguments())
-                .collect(),
         };
         let mut environment =
             application::GuestEnvironment::new(request.name, request.hosts, false);
         environment.configs = request.configs.clone();
-        let segments =
-            application::boot_derived_configured(&application, &self.bootstrap, &environment, None)
-                .map_err(|error| Error::Integrity(error.to_string()))?;
+        let segments = application::boot_translated(
+            &application,
+            &self.bootstrap,
+            Some(&environment),
+            None,
+            self.blocks.get(),
+            &application::Translator::Amd64,
+        )
+        .map_err(|error| Error::Integrity(error.to_string()))?;
         Ok(BootArchive {
             segments,
             filesystem: request.filesystem,
