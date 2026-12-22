@@ -28,6 +28,8 @@ nix develop "$(bash tools/dev-flake.sh)" --command bash harness/check-amd64-boun
 ```
 
 With no argument this is the `native` mode: host tests and guest fixtures.
+The script prepares the inputs and the `pv-translator-x86` suite selects the
+guest fixtures. Ordinary CI runs this mode on its x86-64 KVM runner.
 `applications [TEST…]`, `long_applications`, `determinism` and `all` run
 `native` first and then the named suites, and need a local image engine
 (`DOCKER_HOST` if it is not the default socket).

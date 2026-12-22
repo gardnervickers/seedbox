@@ -531,11 +531,51 @@ pub fn standalone_packages<C: Commands>(checks: &mut Checks<C>, os: &str) -> boo
     }
     passed
 }
+/// One `cargo test` over a native suite's ignored cases, optionally narrowed to
+/// a backend selector or module path.
+fn native_job(
+    suite: Suite,
+    (package, kind, target, filter): (&str, &str, &str, Option<&str>),
+    environment: &Environment,
+    root: &Path,
+) -> Job {
+    let mut args = words(&["cargo", "test", "-p", package, "--locked", kind]);
+    if !target.is_empty() {
+        args.push(target.into());
+    }
+    args.extend(words(&["--", "--ignored"]));
+    if let Some(filter) = filter {
+        args.push(filter.into());
+    }
+    Job::new(
+        &format!("{}/{package}/{kind}/{target}", suite.name()),
+        args,
+        environment,
+        root,
+    )
+}
+/// The AMD64 translator's guest fixtures: the boundary cases that boot the
+/// translator kernel directly, the factory's metered progress cases and the
+/// public Driver instruction cases.
+const TRANSLATOR_SELECTIONS: [(&str, &str, &str, Option<&str>); 3] = [
+    (
+        "seedbox-machine-pv",
+        "--lib",
+        "",
+        Some("machine::pv::boundary_tests::"),
+    ),
+    ("seedbox-machine-pv", "--test", "pv_progress", None),
+    ("seedbox-driver", "--test", "pv_instructions", None),
+];
 pub fn machine_suite_runs(suites: &[Suite], environment: &Environment, root: &Path) -> Vec<Job> {
-    let mut environment = environment.clone();
-    environment
-        .entry("RUST_TEST_THREADS".into())
-        .or_insert("2".into());
+    let threads = |count: &str| {
+        let mut environment = environment.clone();
+        environment
+            .entry("RUST_TEST_THREADS".into())
+            .or_insert(count.into());
+        environment
+    };
+    let environment = threads("2");
     let mut result = Vec::new();
     for (suite, selector, backend, terminal) in [
         (
@@ -581,21 +621,8 @@ pub fn machine_suite_runs(suites: &[Suite], environment: &Environment, root: &Pa
         ] {
             selections.push((backend, "--test", target, Some(selector)));
         }
-        for (package, kind, target, filter) in selections {
-            let mut args = words(&["cargo", "test", "-p", package, "--locked", kind]);
-            if !target.is_empty() {
-                args.push(target.into());
-            }
-            args.extend(words(&["--", "--ignored"]));
-            if let Some(filter) = filter {
-                args.push(filter.into());
-            }
-            result.push(Job::new(
-                &format!("{}/{package}/{kind}/{target}", suite.name()),
-                args,
-                &environment,
-                root,
-            ));
+        for selection in selections {
+            result.push(native_job(suite, selection, &environment, root));
         }
         // Public-service acceptance is feature-gated rather than ignored:
         // build with the suite's feature and run the whole target unfiltered.
@@ -622,6 +649,19 @@ pub fn machine_suite_runs(suites: &[Suite], environment: &Environment, root: &Pa
         // of the old --ignored native selection. Keep its existing workspace
         // compile/execution classification unchanged; do not add an ignored
         // filter or independently schedule refused fixtures here.
+    }
+    if suites.contains(&Suite::PvTranslator) {
+        // Every translator case boots its own metered guest under its own hang
+        // guard, so these run one guest at a time unless the caller says otherwise.
+        let environment = threads("1");
+        for selection in TRANSLATOR_SELECTIONS {
+            result.push(native_job(
+                Suite::PvTranslator,
+                selection,
+                &environment,
+                root,
+            ));
+        }
     }
     result
 }
