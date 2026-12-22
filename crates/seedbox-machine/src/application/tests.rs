@@ -364,6 +364,21 @@ fn retained_recipe_decodes_and_linux_executes_path_script_and_restart() {
     // The production interpreter resolver implements Linux ELF/shebang rules;
     // macOS validates the real C decoder, without pretending Mach-O is ELF.
     if cfg!(target_os = "linux") {
+        // The host's execvp may supply the shell itself, which the guest's
+        // musl does not, so check the resolver directly.
+        let resolved = Command::new(&executable)
+            .arg(&recipe_path)
+            .arg("--resolve")
+            .guarded_output()
+            .unwrap();
+        let program = script.to_str().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&resolved.stdout),
+            format!(
+                "arg:7:/bin/sh\narg:{}:{program}\narg:7:one two\narg:0:\n",
+                program.len()
+            )
+        );
         let once = format!(
             "cwd={}\nfirst=<one two>\nempty=<>\nvalue=<a=b\nc>\n",
             root.display()

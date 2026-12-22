@@ -820,8 +820,9 @@ static void frame(const struct shape *shape, int alternate)
     }
     check(label, passes == rounds);
     if (shape->code == SI_TIMER)
+        /* Twice, so that compute is still charged after a signal returns. */
         check("a timer expires in translated code, not only at a system call",
-              !sb_active || delivery.computing);
+              !sb_active || delivery.computing > 1);
 }
 
 static void frames(void)

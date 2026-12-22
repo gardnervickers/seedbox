@@ -197,7 +197,7 @@ notification, so existing runs keep their bytes.
 
 ### Guest yield hook
 
-`preempt` uses two host-owned words of PV ABI 3's shared page: word 88 holds
+`preempt` uses two host-owned words of the PV ABI's shared page: word 88 holds
 the rate in parts per million and word 96 the seed; zero means off. The ARM
 kernel's `seedbox_syscall_progress` runs at syscall entry, in process
 context, and `sb_boundary_charge` when a translated thread has spent its block

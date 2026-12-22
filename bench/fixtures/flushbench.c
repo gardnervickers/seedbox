@@ -3,9 +3,8 @@
  * readiness yields 200 times after the parked count.
  * THREADS peers park; the main thread then invalidates one 64-byte line of a page of
  * generated code ITERS times and prints ns per iteration.
- *   MODE empty : the page's code ran once before the loop, never inside it (after the first flush the page
- *                has no translated blocks);
- *   MODE live  : the code is called before every invalidation (each flush makes the next call translate its block again);
+ *   MODE empty : the page's code ran once before the loop, never inside it;
+ *   MODE live  : the code is called before every invalidation;
  *   MODE call  : the code is called every iteration, with no invalidation (baseline for live);
  *   MODE none  : an empty loop reading the clock only.
  * PARK read: peers block in read() on an empty pipe;

@@ -2,6 +2,7 @@
  * guest tests separately establish chroot and Linux UID/GID behavior. */
 #define _GNU_SOURCE
 #include "guest_application.h"
+#include "guest_launch_path.h"
 #include "guest_supervisor.h"
 #include <errno.h>
 #include <stdio.h>
@@ -32,6 +33,14 @@ int main(int argc, char **argv) {
         for (char **item = application.environment; *item; ++item) printf("env:%zu:%s\n", strlen(*item), *item);
         printf("cwd:%s\nuser:%s\n", application.working_directory, application.user);
         sbx_application_destroy(&application); return 0;
+    }
+    if (argc == 3 && !strcmp(argv[2], "--resolve")) {
+        extern char **environ;
+        environ = application.environment;
+        char **resolved = sbx_script_arguments(application.arguments);
+        if (!resolved) return 6;
+        for (; *resolved; ++resolved) printf("arg:%zu:%s\n", strlen(*resolved), *resolved);
+        return 0;
     }
     struct sbx_supervisor supervisor;
     sbx_supervisor_init(&supervisor);
