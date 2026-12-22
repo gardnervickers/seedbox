@@ -51,7 +51,7 @@ fn property_and_crash_frames_decode_on_the_host() {
         .collect();
     assert_eq!(
         reports[0].message,
-        "libdynamorio.so: keel-watchdog: potentially unexpected fatal signal 6."
+        "libworker.so: keel-watchdog: potentially unexpected fatal signal 6."
     );
     assert_eq!(reports[0].signal, 6);
     assert_eq!(

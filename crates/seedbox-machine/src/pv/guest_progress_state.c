@@ -1,22 +1,16 @@
 /* Public PV application-state contract: every taken branch admits a progress
  * checkpoint, while the scratch register, arithmetic flags, stack and SIMD
  * values remain live. A synchronous fault also exposes the restored app state
- * to a signal handler before resuming the same checks. ARM64 also checks x0 and
- * x30, which a checkpoint that re-enters the code cache directly restores
- * through the fragment prefix and the clean call's link-register slot. No
- * pacing is involved.
+ * to a signal handler before resuming the same checks. No pacing is involved.
  *
- * On ARM64 the client keeps a block's budget in a register the block
- * overwrites before reading, and its application value only in thread-local
- * storage until that overwrite. Three faults bound that window for x17:
- *   0. before the overwrite: the handler must see the old value;
+ * On ARM64 the translator borrows x17 at transfers, so three faults check the
+ * application's own x17 in the frame:
+ *   0. before the block overwrites it: the old value;
  *   1. after an overwrite with a different value, in the block that begins
- *      with it: the handler must see the new value, so the window has closed;
+ *      with it: the new value;
  *   2. in the overwriting instruction itself (a load from an unmapped
- *      address): the handler must see the value from before the load.
- * Faults 0 and 1 are permanently undefined instructions (`.inst 0`, UDF).
- * The fixture relies on the translator decoding UDF as an instruction that
- * names no register, so the scan for a block's register continues past it. */
+ *      address): the value from before the load.
+ * Faults 0 and 1 are permanently undefined instructions (`.inst 0`, UDF). */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>
@@ -149,11 +143,10 @@ __asm__(
     "0:\n"
     ".inst 0\n" /* fault 0: x17 still has its first value */
     /* The handler resumes here, in a new block that begins with the
-     * overwrite, so the next fault comes after that block's window. */
+     * overwrite, so the next fault sees the new value. */
     "movz x17, #0x4321, lsl #16\n"
     ".inst 0\n" /* fault 1: x17 has the new value */
-    /* The block from here overwrites x17 with a load that faults. x17 comes
-     * before x2 in the client's order of preference. */
+    /* The block from here overwrites x17 with a load that faults. */
     "mov x2, #16\n"
     "ldr x17, [x2]\n" /* fault 2: x17 keeps the value from before the load */
     "mov x17, x1\n"

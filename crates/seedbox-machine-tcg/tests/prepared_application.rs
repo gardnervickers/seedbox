@@ -15,7 +15,6 @@ fn tcg(script: bool) {
     check(
         backend.create(&definition(&binary, script)).unwrap(),
         script,
-        false,
     );
 }
 #[test]
@@ -45,8 +44,7 @@ fn tcg_native_runtime_respects_execute_traversal_and_uid_authorization() {
         (0o111, 0o755, "4294967295:2345", "errno 22"),
     ] {
         let mut workload = definition(&binary, false);
-        workload.application.filesystem =
-            archive_with_modes(&binary, false, program_mode, directory_mode);
+        workload.application.filesystem = archive_with_modes(&binary, program_mode, directory_mode);
         workload.application.launch.user = user.into();
         check_denied(backend.create(&workload).unwrap(), error);
     }

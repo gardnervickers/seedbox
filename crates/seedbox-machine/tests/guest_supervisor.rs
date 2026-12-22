@@ -81,11 +81,10 @@ fn real_oracle_socket_correlation_and_management_demultiplexing() {
 }
 
 #[test]
-fn runtime_credentials_reject_numeric_and_named_sentinels_before_mutation() {
+fn credentials_reject_numeric_and_named_sentinels_before_mutation() {
     let directory = tempfile::tempdir().expect("isolated credential test directory");
-    let executable = directory.path().join("guest-runtime-credentials-test");
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pv/guest_runtime_credentials_test.c");
+    let executable = directory.path().join("guest-credentials-test");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pv/guest_credentials_test.c");
     let compiler = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
     let build = Command::new(compiler)
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
@@ -105,7 +104,7 @@ fn runtime_credentials_reject_numeric_and_named_sentinels_before_mutation() {
     assert!(result.status.success(), "{result:?}");
     assert_eq!(
         result.stdout,
-        b"runtime credential sentinels rejected before mutation\n"
+        b"credential sentinels rejected before mutation\n"
     );
 }
 

@@ -3,7 +3,6 @@
 //! (DESIGN stage 1). Timing is reported, never asserted: this is a normal
 //! binary, and its tests check statistics and identity only.
 mod bench;
-mod colima;
 mod measure;
 mod plan;
 mod project;
@@ -33,14 +32,12 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum TierArg {
-    C,
     P,
     J,
 }
 impl From<TierArg> for Tier {
     fn from(t: TierArg) -> Tier {
         match t {
-            TierArg::C => Tier::C,
             TierArg::P => Tier::P,
             TierArg::J => Tier::J,
         }
@@ -49,7 +46,7 @@ impl From<TierArg> for Tier {
 
 #[derive(clap::Args)]
 struct Inputs {
-    /// Directory of built fixtures (bench/fixtures.nix output), for C and P.
+    /// Directory of built fixtures (bench/fixtures.nix output), for P.
     #[arg(long, default_value = "bench-fixtures")]
     fixtures: PathBuf,
     /// Directory of pinned projects (bench/projects), for J.
@@ -58,9 +55,6 @@ struct Inputs {
     /// HVF lock directory, held per block of four launches at P and J.
     #[arg(long, default_value_t = default_lock())]
     lock: String,
-    /// Colima CPU for C launches.
-    #[arg(long, default_value = "1")]
-    cpu: String,
 }
 fn default_lock() -> String {
     std::env::var("HOME")
@@ -101,7 +95,7 @@ enum Command {
         /// Comma-separated bench names.
         #[arg(long, value_delimiter = ',', required = true)]
         bench: Vec<String>,
-        /// Inputs allowed to differ (`progress.tar`, `options`, `seedbox`, ...).
+        /// Inputs allowed to differ (`progress.tar`, `kernel`, `seedbox`, ...).
         #[arg(long, value_delimiter = ',')]
         subject: Vec<String>,
         /// Equivalence margin m, percent.
@@ -124,31 +118,17 @@ enum Command {
         #[command(flatten)]
         inputs: Inputs,
     },
-    /// Attribution launches with DR release statistics (never timed pairs).
-    Stats {
-        #[arg(long, required = true)]
-        a: Vec<PathBuf>,
-        #[arg(long, value_enum)]
-        tier: TierArg,
-        #[arg(long)]
-        bench: String,
-        #[command(flatten)]
-        inputs: Inputs,
-    },
     /// Each bench with and without the translator, alternating launches:
-    /// medians per operation and the ratio to native (C and P).
+    /// medians per operation and the ratio to native, at P.
     Native {
         #[arg(long)]
         a: PathBuf,
-        #[arg(long, value_enum)]
-        tier: TierArg,
         #[arg(long, value_delimiter = ',', required = true)]
         bench: Vec<String>,
         /// Launch pairs per bench, after one discarded warm-up pair.
         #[arg(long, default_value_t = 5)]
         pairs: usize,
-        /// Output directory: `launches.jsonl` (appended, one line per
-        /// launch) and the C runtime cache, which Colima must be able to mount.
+        /// Output directory: `launches.jsonl` (appended, one line per launch).
         #[arg(long)]
         out: PathBuf,
         #[command(flatten)]
@@ -166,7 +146,6 @@ enum Command {
 
 /// One adapter per variant, for the session's tier.
 enum Adapter {
-    C(colima::Colima),
     #[cfg(seedbox_bench_pv)]
     P(Box<pv::Pv>),
     J(project::Project),
@@ -175,36 +154,12 @@ impl Adapter {
     fn new(
         tier: Tier,
         v: &Variant,
-        extra: &[String],
         inputs: &Inputs,
         scratch: &std::path::Path,
-    ) -> Result<Self, String> {
-        Self::with_mode(tier, v, extra, inputs, scratch, false)
-    }
-    fn with_mode(
-        tier: Tier,
-        v: &Variant,
-        extra: &[String],
-        inputs: &Inputs,
-        scratch: &std::path::Path,
-        native: bool,
     ) -> Result<Self, String> {
         Ok(match tier {
-            Tier::C => {
-                let mut c = colima::Colima::new(v, extra, &abs(&inputs.fixtures)?, scratch)?;
-                c.cpu = inputs.cpu.clone();
-                c.native = native;
-                Adapter::C(c)
-            }
             #[cfg(seedbox_bench_pv)]
-            Tier::P if native => Adapter::P(Box::new(pv::Pv::native(v, &abs(&inputs.fixtures)?)?)),
-            Tier::J if native => return Err("the J tier has no native run".into()),
-            #[cfg(seedbox_bench_pv)]
-            Tier::P => {
-                let mut options = v.translator_options.clone();
-                options.extend(extra.iter().cloned());
-                Adapter::P(Box::new(pv::Pv::new(v, &options, &abs(&inputs.fixtures)?)?))
-            }
+            Tier::P => Adapter::P(Box::new(pv::Pv::new(v, &abs(&inputs.fixtures)?)?)),
             #[cfg(not(seedbox_bench_pv))]
             Tier::P => return Err("the P tier needs a native PV host".into()),
             Tier::J => Adapter::J(project::Project::new(
@@ -214,9 +169,23 @@ impl Adapter {
             )?),
         })
     }
-    fn launch(&mut self, b: &bench::Bench) -> Result<(measure::Measure, Vec<u8>), String> {
+    /// The P tier with the application run without the translator.
+    fn native(v: &Variant, inputs: &Inputs) -> Result<Self, String> {
+        #[cfg(seedbox_bench_pv)]
+        {
+            Ok(Adapter::P(Box::new(pv::Pv::native(
+                v,
+                &abs(&inputs.fixtures)?,
+            )?)))
+        }
+        #[cfg(not(seedbox_bench_pv))]
+        {
+            let _ = (v, inputs);
+            Err("the P tier needs a native PV host".into())
+        }
+    }
+    fn launch(&mut self, b: &bench::Bench) -> Result<measure::Measure, String> {
         match self {
-            Adapter::C(c) => c.launch(b),
             #[cfg(seedbox_bench_pv)]
             Adapter::P(p) => p.launch(b),
             Adapter::J(j) => j.launch(b),
@@ -251,8 +220,8 @@ fn lock_parent(path: &Path) -> Option<&Path> {
 }
 
 impl Lock {
-    fn take(path: &str, tier: Tier) -> Result<Lock, String> {
-        if tier == Tier::C || path.is_empty() {
+    fn take(path: &str) -> Result<Lock, String> {
+        if path.is_empty() {
             return Ok(Lock(None));
         }
         let path = PathBuf::from(path);
@@ -303,7 +272,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
         Command::List => {
-            for b in bench::BENCHES {
+            for b in bench::available() {
                 println!(
                     "{:16} {:?} {} {}",
                     b.name,
@@ -322,12 +291,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         } => {
             let cases = bench::pv_cases(&bench)?;
             let variant = Variant::load(&a)?;
-            let mut pv = Adapter::new(Tier::P, &variant, &[], &inputs, &inputs.fixtures)?;
-            let mut lock = Lock::take(&inputs.lock, Tier::P)?;
+            let mut pv = Adapter::new(Tier::P, &variant, &inputs, &inputs.fixtures)?;
+            let mut lock = Lock::take(&inputs.lock)?;
             for case in cases {
                 let mut check = None;
                 for _ in 0..repeat.get() {
-                    let (m, _) = pv.launch(case)?;
+                    let m = pv.launch(case)?;
                     if m.check.is_empty() || check.as_ref().is_some_and(|old| old != &m.check) {
                         return Err(format!("{} missing or inconsistent work check", case.name));
                     }
@@ -356,7 +325,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Id { a, tier } => {
-            let id = identity(&Variant::load(&a)?, tier.into())?;
+            let id = Variant::load(&a)?.identity(&[tier.into()])?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&id).map_err(|e| e.to_string())?
@@ -392,50 +361,14 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             };
             report::run_session(session, &inputs)
         }
-        Command::Stats {
-            a,
-            tier,
-            bench,
-            inputs,
-        } => {
-            let b = bench::find(&bench)?;
-            let scratch = std::env::temp_dir().join("seedbox-bench-stats");
-            std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
-            for path in a {
-                let v = Variant::load(&path)?;
-                let mut adapter = Adapter::new(
-                    tier.into(),
-                    &v,
-                    &["-rstats_to_stderr".into()],
-                    &inputs,
-                    &scratch,
-                )?;
-                let _lock = Lock::take(&inputs.lock, tier.into())?;
-                let (m, stderr) = adapter.launch(b)?;
-                println!(
-                    "== {} {} check={} sim_total_ns={:?}",
-                    v.name, b.name, m.check, m.sim_total_ns
-                );
-                println!("{}", String::from_utf8_lossy(&stderr));
-            }
-            Ok(ExitCode::SUCCESS)
-        }
         Command::Guard { name, a, inputs } => guard(&name, &Variant::load(&a)?, &inputs),
         Command::Native {
             a,
-            tier,
             bench,
             pairs,
             out,
             inputs,
-        } => native(
-            &Variant::load(&a)?,
-            tier.into(),
-            &bench,
-            pairs,
-            out,
-            &inputs,
-        ),
+        } => native(&Variant::load(&a)?, &bench, pairs, out, &inputs),
     }
 }
 
@@ -444,7 +377,6 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
 /// Prints one Markdown row per bench: medians per operation and the ratio.
 fn native(
     v: &Variant,
-    tier: Tier,
     benches: &[String],
     pairs: usize,
     out: PathBuf,
@@ -459,11 +391,11 @@ fn native(
         .append(true)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut native = Adapter::with_mode(tier, v, &[], inputs, &scratch, true)?;
-    let mut translated = Adapter::new(tier, v, &[], inputs, &scratch)?;
+    let mut native = Adapter::native(v, inputs)?;
+    let mut translated = Adapter::new(Tier::P, v, inputs, &scratch)?;
     println!(
-        "| {} ({:?}) | ops | native µs/op | DR µs/op | × native | DR sim µs/op | pairs |",
-        v.name, tier
+        "| {} | ops | native µs/op | translated µs/op | × native | translated sim µs/op | pairs |",
+        v.name
     );
     println!("|---|---|---|---|---|---|---|");
     for name in benches {
@@ -471,20 +403,20 @@ fn native(
         let ops = b.ops.max(1) as f64;
         let (mut n, mut d, mut sim) = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..=pairs {
-            let lock = Lock::take(&inputs.lock, tier)?;
+            let lock = Lock::take(&inputs.lock)?;
             let mut run = |native_first: bool| -> Result<_, String> {
                 let first = if native_first {
                     &mut native
                 } else {
                     &mut translated
                 };
-                let a = first.launch(b)?.0;
+                let a = first.launch(b)?;
                 let second = if native_first {
                     &mut translated
                 } else {
                     &mut native
                 };
-                let c = second.launch(b)?.0;
+                let c = second.launch(b)?;
                 Ok(if native_first { (a, c) } else { (c, a) })
             };
             let (mn, md) = run(i % 2 == 0)?;
@@ -495,9 +427,9 @@ fn native(
                     mn.check, md.check
                 ));
             }
-            for (mode, m) in [("native", &mn), ("dr", &md)] {
+            for (mode, m) in [("native", &mn), ("translated", &md)] {
                 let line = serde_json::json!({
-                    "variant": v.name, "tier": format!("{tier:?}"), "bench": name,
+                    "variant": v.name, "bench": name,
                     "mode": mode, "warmup": i == 0, "ops": b.ops, "measure": m,
                 });
                 writeln!(log, "{line}").map_err(|e| e.to_string())?;
@@ -505,7 +437,7 @@ fn native(
             if i > 0 {
                 n.push(mn.value_ns as f64 / ops / 1e3);
                 d.push(md.value_ns as f64 / ops / 1e3);
-                if let Some(s) = md.sim_ns.or(md.fixture_ns.filter(|_| tier == Tier::P)) {
+                if let Some(s) = md.sim_ns.or(md.fixture_ns) {
                     sim.push(s as f64 / ops / 1e3);
                 }
             }
@@ -537,29 +469,6 @@ fn native(
     Ok(ExitCode::SUCCESS)
 }
 
-fn identity(v: &Variant, tier: Tier) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let mut id = v.identity(&[tier])?;
-    if tier == Tier::C {
-        let out = seedbox_exec::output(
-            std::process::Command::new("docker")
-                .args(["image", "inspect", "--format", "{{.Id}}", &v.image]),
-        )
-        .map_err(|e| format!("docker: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "image {}: {}",
-                v.image,
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        id.insert(
-            "c/image-id".into(),
-            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
-        );
-    }
-    Ok(id)
-}
-
 /// G1 (DESIGN §9): two threads' compare-and-swap increments with a block
 /// boundary between each load- and store-exclusive, at budgets 1, 97 and
 /// 10,000. Completion is the positive signal; a lost reservation retries
@@ -582,22 +491,18 @@ fn guard(name: &str, v: &Variant, inputs: &Inputs) -> Result<ExitCode, String> {
         for budget in [1, 97, 10_000] {
             let mut variant = v.clone();
             variant.budget = budget;
-            let mut p = pv::Pv::new(
-                &variant,
-                &variant.translator_options,
-                &abs(&inputs.fixtures)?,
-            )?;
+            let mut p = pv::Pv::new(&variant, &abs(&inputs.fixtures)?)?;
             // As pv_progress: five simulated seconds for boot, plus one PV
             // call per bounded block (2,000,000) and a million more for the
             // loader, stdio and exit, at the variant's factor.
             p.sim_limit_ns = 5_000_000_000 + 3_000_000 * u64::from(variant.factor);
-            let lock = Lock::take(&inputs.lock, Tier::P)?;
+            let lock = Lock::take(&inputs.lock)?;
             let result = p.launch(&g1);
             drop(lock);
-            let ok = matches!(&result, Ok((m, _)) if m.check == "EXCLUSIVE=OK COUNT=2000");
+            let ok = matches!(&result, Ok(m) if m.check == "EXCLUSIVE=OK COUNT=2000");
             failed |= !ok;
             match result {
-                Ok((m, _)) => println!(
+                Ok(m) => println!(
                     "g1 {} budget={budget}: {} ({})",
                     v.name,
                     if ok { "PASS" } else { "FAIL" },
@@ -628,17 +533,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("file");
         std::fs::write(&file, b"x").unwrap();
-        assert!(Lock::take(file.to_str().unwrap(), Tier::P).is_err());
+        assert!(Lock::take(file.to_str().unwrap()).is_err());
 
         #[cfg(unix)]
         {
             let broken = dir.path().join("dangling");
             std::os::unix::fs::symlink(dir.path().join("missing"), &broken).unwrap();
-            assert!(Lock::take(broken.to_str().unwrap(), Tier::P).is_err());
+            assert!(Lock::take(broken.to_str().unwrap()).is_err());
         }
 
         let rel = dir.path().join("ok.lock");
-        let lock = Lock::take(rel.to_str().unwrap(), Tier::P).unwrap();
+        let lock = Lock::take(rel.to_str().unwrap()).unwrap();
         assert!(rel.is_dir());
         assert_eq!(lock_parent(&rel), Some(dir.path()));
         drop(lock);
