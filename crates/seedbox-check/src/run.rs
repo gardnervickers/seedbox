@@ -198,12 +198,9 @@ pub fn observe<C: Commands>(checks: &mut Checks<C>, suites: &[Suite]) -> Result<
     );
     // No root capability is needed at all by the TCG-only fixture suite.
     if host.system == "Linux"
-        && suites.iter().any(|s| {
-            !matches!(
-                s,
-                Suite::Portable | Suite::MachineTcg | Suite::Dynamorio | Suite::DynamorioIsolated
-            )
-        })
+        && suites
+            .iter()
+            .any(|s| !matches!(s, Suite::Portable | Suite::MachineTcg))
     {
         if unsafe { libc::geteuid() } == 0 {
             host.root_prefix = Some(vec![]);
@@ -238,36 +235,6 @@ pub fn observe<C: Commands>(checks: &mut Checks<C>, suites: &[Suite]) -> Result<
                 .ok_or("KVM probe has no result")?
                 .into(),
         );
-    }
-    if host.system == "Linux" && suites.contains(&Suite::DynamorioIsolated) {
-        if let Some(fixtures) = checks.environment.get("SEEDBOX_DYNAMORIO_FIXTURES") {
-            let launcher = Path::new(fixtures).join("bin/seedbox-dr-isolate");
-            if executable(&launcher) {
-                for mode in ["pid1", "pids"] {
-                    let selected = if mode == "pid1" {
-                        checks
-                            .environment
-                            .get("SEEDBOX_DYNAMORIO_PID1_LAUNCHER")
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| launcher.clone())
-                    } else {
-                        launcher.clone()
-                    };
-                    let mut job = checks.job(
-                        &format!("isolate-{mode}-preflight"),
-                        vec![
-                            selected.to_string_lossy().into(),
-                            "preflight".into(),
-                            mode.into(),
-                        ],
-                    );
-                    job.timeout = Some(Duration::from_secs(150));
-                    if checks.commands.execute(&job).is_ok_and(|o| o.code == 0) {
-                        host.tools.insert(format!("dynamorio-isolate-{mode}"));
-                    }
-                }
-            }
-        }
     }
     let mut sockets = socket_candidates(&checks.environment);
     if let Some(path) = checks
@@ -531,11 +498,51 @@ pub fn standalone_packages<C: Commands>(checks: &mut Checks<C>, os: &str) -> boo
     }
     passed
 }
+/// One `cargo test` over a native suite's ignored cases, optionally narrowed to
+/// a backend selector or module path.
+fn native_job(
+    suite: Suite,
+    (package, kind, target, filter): (&str, &str, &str, Option<&str>),
+    environment: &Environment,
+    root: &Path,
+) -> Job {
+    let mut args = words(&["cargo", "test", "-p", package, "--locked", kind]);
+    if !target.is_empty() {
+        args.push(target.into());
+    }
+    args.extend(words(&["--", "--ignored"]));
+    if let Some(filter) = filter {
+        args.push(filter.into());
+    }
+    Job::new(
+        &format!("{}/{package}/{kind}/{target}", suite.name()),
+        args,
+        environment,
+        root,
+    )
+}
+/// The AMD64 translator's guest fixtures: the boundary cases that boot the
+/// translator kernel directly, the factory's metered progress cases and the
+/// public Driver instruction cases.
+const TRANSLATOR_SELECTIONS: [(&str, &str, &str, Option<&str>); 3] = [
+    (
+        "seedbox-machine-pv",
+        "--lib",
+        "",
+        Some("machine::pv::boundary_tests::"),
+    ),
+    ("seedbox-machine-pv", "--test", "pv_progress", None),
+    ("seedbox-driver", "--test", "pv_instructions", None),
+];
 pub fn machine_suite_runs(suites: &[Suite], environment: &Environment, root: &Path) -> Vec<Job> {
-    let mut environment = environment.clone();
-    environment
-        .entry("RUST_TEST_THREADS".into())
-        .or_insert("2".into());
+    let threads = |count: &str| {
+        let mut environment = environment.clone();
+        environment
+            .entry("RUST_TEST_THREADS".into())
+            .or_insert(count.into());
+        environment
+    };
+    let environment = threads("2");
     let mut result = Vec::new();
     for (suite, selector, backend, terminal) in [
         (
@@ -581,21 +588,8 @@ pub fn machine_suite_runs(suites: &[Suite], environment: &Environment, root: &Pa
         ] {
             selections.push((backend, "--test", target, Some(selector)));
         }
-        for (package, kind, target, filter) in selections {
-            let mut args = words(&["cargo", "test", "-p", package, "--locked", kind]);
-            if !target.is_empty() {
-                args.push(target.into());
-            }
-            args.extend(words(&["--", "--ignored"]));
-            if let Some(filter) = filter {
-                args.push(filter.into());
-            }
-            result.push(Job::new(
-                &format!("{}/{package}/{kind}/{target}", suite.name()),
-                args,
-                &environment,
-                root,
-            ));
+        for selection in selections {
+            result.push(native_job(suite, selection, &environment, root));
         }
         // Public-service acceptance is feature-gated rather than ignored:
         // build with the suite's feature and run the whole target unfiltered.
@@ -622,6 +616,19 @@ pub fn machine_suite_runs(suites: &[Suite], environment: &Environment, root: &Pa
         // of the old --ignored native selection. Keep its existing workspace
         // compile/execution classification unchanged; do not add an ignored
         // filter or independently schedule refused fixtures here.
+    }
+    if suites.contains(&Suite::PvTranslator) {
+        // Every translator case boots its own metered guest under its own hang
+        // guard, so these run one guest at a time unless the caller says otherwise.
+        let environment = threads("1");
+        for selection in TRANSLATOR_SELECTIONS {
+            result.push(native_job(
+                Suite::PvTranslator,
+                selection,
+                &environment,
+                root,
+            ));
+        }
     }
     result
 }
@@ -687,7 +694,7 @@ fn application_threads(cpus: usize, memory_bytes: u64) -> usize {
     }
 }
 
-fn native_test_threads(package: &str, target: &str) -> usize {
+pub(crate) fn native_test_threads(package: &str, target: &str) -> usize {
     if cfg!(target_os = "linux") && package == "seedbox" && target == "applications" {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
         // SAFETY: sysconf queries have no pointer arguments or mutable state.
@@ -738,11 +745,7 @@ pub fn cargo_tests<C: Commands>(
         ];
         if matches!(
             target.as_str(),
-            "applications"
-                | "long_applications"
-                | "determinism"
-                | "dynamorio"
-                | "dynamorio_isolated"
+            "applications" | "long_applications" | "determinism"
         ) {
             command.push("--nocapture".into());
         }
@@ -764,10 +767,6 @@ pub fn cargo_tests<C: Commands>(
             (_, "applications") => None,
             // Long workloads bound each run with their own wall-time limits.
             ("seedbox", "long_applications" | "determinism") => None,
-            // The complete ordinary DR corpus includes managed runtimes and
-            // many native/plain/client phases. Allow a diagnostic run to reach
-            // every case; each phase keeps its own shorter completion guard.
-            ("seedbox-machine", "dynamorio") => Some(Duration::from_secs(5400)),
             _ => Some(Duration::from_secs(1800)),
         };
         checks.run(job);
@@ -918,7 +917,6 @@ mod concurrency_tests {
         assert_eq!(application_threads(2, 16 * gib), 1);
         assert_eq!(application_threads(4, 8 * gib), 1);
         assert_eq!(application_threads(4, 0), 1);
-        assert_eq!(native_test_threads("seedbox-machine", "dynamorio"), 1);
         assert_eq!(native_test_threads("seedbox", "etcd_service_native"), 1);
     }
 }

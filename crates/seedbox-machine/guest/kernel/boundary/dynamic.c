@@ -35,7 +35,9 @@ struct sb_observation {
 
 enum sb_reason {
 	SB_HANDLED, SB_APPLICATION, SB_UNALIGNED, SB_UNMAPPED, SB_DENIED,
-	SB_TRUNCATED, SB_INVALID_FETCH, SB_UNSUPPORTED, SB_INVALID_BLOCK, SB_COMPILER_FAULT
+	SB_TRUNCATED, SB_INVALID_FETCH, SB_UNSUPPORTED, SB_INVALID_BLOCK, SB_COMPILER_FAULT,
+	SB_UNDEFINED_WORD, SB_INVALID_WINDOW, SB_OUT_OF_RANGE, SB_OVERFLOW,
+	SB_UNPREDICTABLE, SB_SYSTEM_REGISTER, SB_UNMODELLED_ATOMIC, SB_UNMODELLED_MEMORY
 };
 
 struct sb_outcome {
@@ -86,6 +88,9 @@ static_assert(offsetof(struct sb_observation, text_generation) == 24);
 static_assert(sizeof(struct sb_outcome) == 16);
 static_assert(offsetof(struct sb_outcome, word) == 8);
 static_assert(offsetof(struct sb_outcome, reason) == 12);
+/* Rust's Reason is repr(u32) in this order; the host test pins its end. */
+static_assert(SB_UNDEFINED_WORD == 10);
+static_assert(SB_UNMODELLED_MEMORY == 17);
 
 extern struct sb_config sb_configure(u64, u64, u64);
 extern struct sb_region sb_region(struct sb_config, u32);
@@ -131,7 +136,10 @@ static_assert(offsetof(struct sb_dynamic, shared) == 8);
 static_assert(offsetof(struct sb_dynamic, io) == 16);
 static_assert(sizeof(struct sb_dynamic) == 40);
 
-#define owner (current->thread.boundary)
+/* Prefixed: a bare `owner` collides with the field CONFIG_DEBUG_SPINLOCK
+ * adds to raw_spinlock_t, which any ratelimited printk in this file
+ * initializes. */
+#define sb_owner (current->thread.boundary)
 extern u64 *seedbox_exclusive_epoch;
 
 long sb_arm_dynamic(unsigned long period, unsigned long text,
@@ -144,7 +152,7 @@ long sb_arm_dynamic(unsigned long period, unsigned long text,
 
 	if (!config.capacity || !access_ok((void __user *)text, size))
 		return -EINVAL;
-	if (owner.runtime || owner.probe.map.count)
+	if (sb_owner.runtime || sb_owner.probe.map.count)
 		return -EBUSY;
 	file = shmem_file_setup("pv-translator", config.image_span, VM_NORESERVE);
 	if (IS_ERR(file))
@@ -170,8 +178,8 @@ long sb_arm_dynamic(unsigned long period, unsigned long text,
 		fput(file);
 		return err;
 	}
-	owner.runtime = file;
-	owner.config = config;
+	sb_owner.runtime = file;
+	sb_owner.config = config;
 	return 0;
 }
 
@@ -211,9 +219,9 @@ static void destroy(struct sb_mm_cache *mc)
 
 void sb_dynamic_release(struct mm_struct *mm)
 {
-	struct sb_dynamic *d = owner.dynamic;
+	struct sb_dynamic *d = sb_owner.dynamic;
 
-	owner.dynamic = NULL;
+	sb_owner.dynamic = NULL;
 	if (!d)
 		return;
 	if (d->shared) {
@@ -238,7 +246,7 @@ static int setup(struct sb_mm_cache *mc)
 	unsigned int i;
 	int err = 0;
 
-	mc->runtime = get_file(owner.runtime);
+	mc->runtime = get_file(sb_owner.runtime);
 	file = shmem_file_setup("pv-cache", mc->io.length, VM_NORESERVE);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
@@ -262,7 +270,7 @@ static int setup(struct sb_mm_cache *mc)
 	}
 	mc->base = base;
 	for (i = 0; ; i++) {
-		struct sb_region r = sb_region(owner.config, i);
+		struct sb_region r = sb_region(sb_owner.config, i);
 		unsigned long addr;
 
 		if (!r.length)
@@ -402,7 +410,7 @@ void sb_dynamic_prepare(void)
 	struct mm_struct *mm = current->mm;
 	struct sb_mm_cache *mc;
 	struct sb_dynamic *d;
-	unsigned int n = owner.config.pages;
+	unsigned int n = sb_owner.config.pages;
 	int err;
 
 	/* Pending work runs immediately after setup. Let Linux finish a
@@ -423,7 +431,7 @@ void sb_dynamic_prepare(void)
 			failed(0, "cache allocation", ENOMEM);
 		}
 		mc->mm = mm;
-		mc->io = (struct sb_guest) { mc, owner.config.length, n };
+		mc->io = (struct sb_guest) { mc, sb_owner.config.length, n };
 		err = setup(mc);
 		if (err) {
 			destroy(mc);
@@ -434,7 +442,7 @@ void sb_dynamic_prepare(void)
 		}
 		/* The opaque shared state follows the naturally aligned page pointer array. */
 		mc->shared = (void *)(mc->pages + n);
-		sb_shared_init(mc->shared, mc->base, owner.config,
+		sb_shared_init(mc->shared, mc->base, sb_owner.config,
 			       arm64_ftr_reg_user_value(&arm64_ftr_reg_ctrel0), &mc->io);
 		/* A sibling thread may have installed mm->sb_cache while setup() slept. */
 		if (mm->sb_cache) {
@@ -452,13 +460,13 @@ void sb_dynamic_prepare(void)
 	}
 	d->shared = mc;
 	d->io = mc->io;
-	sb_thread_init(d->thread, owner.config);
-	owner.dynamic = d;
+	sb_thread_init(d->thread, sb_owner.config);
+	sb_owner.dynamic = d;
 }
 
 long sb_dynamic_stats(unsigned long out, unsigned long size)
 {
-	struct sb_dynamic *d = owner.dynamic;
+	struct sb_dynamic *d = sb_owner.dynamic;
 	const struct sb_stats *stats;
 
 	if (!d || size != sizeof(*stats))
@@ -469,7 +477,7 @@ long sb_dynamic_stats(unsigned long out, unsigned long size)
 
 void sb_dynamic_transfer(void)
 {
-	struct sb_dynamic *d = owner.dynamic;
+	struct sb_dynamic *d = sb_owner.dynamic;
 
 	if (d)
 		sb_transfer(d->thread, &d->io);
@@ -477,27 +485,27 @@ void sb_dynamic_transfer(void)
 
 void sb_dynamic_abort(struct pt_regs *regs, unsigned long address)
 {
-	struct sb_dynamic *d = owner.dynamic;
+	struct sb_dynamic *d = sb_owner.dynamic;
 	unsigned long flags;
 
 	if (!d)
 		return;
 	local_irq_save(flags);
 	sb_fault(d->thread, d->shared->shared, address);
-	sb_boundary_recover(d, &owner.probe, &regs->user_regs);
+	sb_boundary_recover(d, &sb_owner.probe, &regs->user_regs);
 	local_irq_restore(flags);
 }
 
 void sb_bad_syscall(unsigned long pc)
 {
-	if (owner.dynamic)
+	if (sb_owner.dynamic)
 		failed(pc, "invalid syscall gate", 0);
 	do_exit(125 << 8);
 }
 
 bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 {
-	struct sb_dynamic *d = owner.dynamic;
+	struct sb_dynamic *d = sb_owner.dynamic;
 	struct sb_mm_cache *mc = d->shared;
 	struct sb_outcome r = sb_break(d->thread, mc->shared, &d->io,
 				       &regs->user_regs, esr_brk_comment(esr));
@@ -523,8 +531,33 @@ bool sb_dynamic_break(struct pt_regs *regs, unsigned long esr)
 		current->thread.fault_address = r.pc;
 		force_sig_fault(SIGSEGV, r.reason == SB_UNMAPPED ? SEGV_MAPERR : SEGV_ACCERR, addr);
 		return true;
+	case SB_UNDEFINED_WORD:
+		/* Not a refusal: the guest reproduces the undefined instruction and
+		 * the application takes its own SIGILL. Warn so a decoder that
+		 * mistakes a live encoding for an undefined one leaves a trail.
+		 * printk's limiter is per call site, so a task that publishes many
+		 * such blocks can silence another task's first one; the statistics
+		 * counter, not this line, is the complete record. */
+		pr_warn_ratelimited("pv-undefined: task %d (%s) at %#lx: %#x\n",
+				    current->pid, current->comm, (unsigned long)r.pc,
+				    r.word);
+		return true;
 	case SB_UNSUPPORTED:
-		failed(r.pc, "unsupported instruction", r.word);
+		failed(r.pc, "unmodelled instruction", r.word);
+	case SB_UNPREDICTABLE:
+		failed(r.pc, "unpredictable instruction", r.word);
+	case SB_SYSTEM_REGISTER:
+		failed(r.pc, "unmodelled system instruction", r.word);
+	case SB_UNMODELLED_ATOMIC:
+		failed(r.pc, "unmodelled atomic instruction", r.word);
+	case SB_UNMODELLED_MEMORY:
+		failed(r.pc, "unmodelled load/store instruction", r.word);
+	case SB_OVERFLOW:
+		failed(r.pc, "logical address overflow", r.word);
+	case SB_OUT_OF_RANGE:
+		failed(r.pc, "arena out of branch range", r.word);
+	case SB_INVALID_WINDOW:
+		failed(r.pc, "invalid compiler window", r.word);
 	case SB_COMPILER_FAULT:
 		failed(r.pc, "compiler trap", r.word);
 	case SB_INVALID_BLOCK:

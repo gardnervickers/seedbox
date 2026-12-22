@@ -23,7 +23,7 @@ static void frames(void) {
 
     char crash[SBX_CRASH_FRAME_BYTES];
     const char *reports[] = {
-        "6,812,4120304,-;libdynamorio.so: keel-watchdog: potentially unexpected fatal signal 6.\n",
+        "6,812,4120304,-;libworker.so: keel-watchdog: potentially unexpected fatal signal 6.\n",
         "6,813,4120305,-;keel-s3dd: potentially unexpected fatal signal 11.",
         /* kmsg escapes the task name's unprintable bytes and backslashes. */
         "6,814,4120306,c;a: b\\x5cc: potentially unexpected fatal signal 31.\n SUBSYSTEM=x\n",

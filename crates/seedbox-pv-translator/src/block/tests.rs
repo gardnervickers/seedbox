@@ -122,26 +122,98 @@ fn store_writeback_and_link_have_exact_commit_points() {
 fn stop_before_unreachable_bytes_and_reject_invalid_source() {
     assert!(Block::from_words(PC, &[]).is_err());
     assert!(Block::from_words(PC, &[NOP; WORDS + 1]).is_err());
+    // An encoding with no model stops the block; the following words are
+    // never reached and never compiled.
+    const REFUSED: u32 = 0xc840_7c00;
     for edge in [0x1400_0000, 0x5400_0000, 0x3410_0010, 0x3708_0011] {
-        let b = build(&[edge, 0xffff_ffff]);
+        let b = build(&[edge, REFUSED]);
         assert_eq!((b.count, last_gate(&b)), (1, ENTER));
     }
-    let b = build(&[0xd61f_0200, 0xffff_ffff]);
+    let b = build(&[0xd61f_0200, REFUSED]);
     assert_eq!((b.count, last_gate(&b)), (1, SLOW));
-    let b = build(&[0xd400_0001, 0xffff_ffff]);
+    let b = build(&[0xd400_0001, REFUSED]);
     assert_eq!((b.count, last_gate(&b)), (1, SYSCALL));
     let mut b = window(&[NOP, NOP]);
     b.pc += 4092;
     assert_eq!(translate(&mut b, CACHE, RUNTIME), Err(Error::InvalidWindow));
-    let mut b = window(&[0xffff_ffff]);
-    assert_eq!(translate(&mut b, CACHE, RUNTIME), Err(Error::Unsupported));
-    assert_eq!(b.error, 0xffff_ffff);
+    let mut b = window(&[0xc840_7c00]);
+    assert_eq!(
+        translate(&mut b, CACHE, RUNTIME),
+        Err(Error::Unsupported(Family::Atomic))
+    );
+    assert_eq!(b.error, 0xc840_7c00);
     let mut b = window(&[NOP]);
     assert_eq!(
         translate(&mut b, u64::MAX - 3, 0),
         Err(Error::InvalidWindow)
     );
     assert_eq!(translate(&mut b, CACHE, 0), Err(Error::OutOfRange));
+    let mut b = window(&[0x17e0_0000]); // B to a target below zero
+    assert_eq!(translate(&mut b, CACHE, RUNTIME), Err(Error::Overflow));
+    // Every refusal has its own status, so the kernel names what it refused.
+    for error in [
+        Error::InvalidWindow,
+        Error::OutOfRange,
+        Error::Overflow,
+        Error::Unsupported(Family::Unknown),
+        Error::Unsupported(Family::Unpredictable),
+        Error::Unsupported(Family::System),
+        Error::Unsupported(Family::Atomic),
+        Error::Unsupported(Family::Memory),
+    ] {
+        assert_ne!(error.code(), 0, "{error:?}");
+        for other in [
+            Error::InvalidWindow,
+            Error::OutOfRange,
+            Error::Overflow,
+            Error::Unsupported(Family::Unknown),
+            Error::Unsupported(Family::Unpredictable),
+            Error::Unsupported(Family::System),
+            Error::Unsupported(Family::Atomic),
+            Error::Unsupported(Family::Memory),
+        ] {
+            assert_eq!(error == other, error.code() == other.code(), "{error:?}");
+        }
+    }
+}
+
+// An undefined word is compiled, not refused: the guest executes the
+// permanently undefined encoding and the application takes its own SIGILL
+// at the original instruction, like any other recovered trap.
+#[test]
+fn undefined_words_compile_in_place_and_are_counted() {
+    let b = build(&[0xffff_ffff]);
+    assert_eq!((b.count, b.undefined, b.undefined_at), (1, 1, 0));
+    // One emitted word, borrowing nothing, recovering to the original PC.
+    assert_eq!(b.code[1], 0);
+    assert_eq!(
+        b.steps[1],
+        Step {
+            word: 0,
+            restore: 0
+        }
+    );
+    // A following instruction and a conditional exit still compile: the
+    // guest reaches them only if the application handles the trap.
+    let b = build(&[0x5400_0040, 0xffff_ffff, 0xd4a0_0001, NOP]);
+    assert_eq!((b.count, b.undefined, b.undefined_at), (4, 2, 1));
+    assert_eq!((b.code[2], b.code[3]), (0, 0));
+    assert_eq!(
+        b.steps[2],
+        Step {
+            word: 1,
+            restore: 0
+        }
+    );
+    assert_eq!(
+        b.steps[3],
+        Step {
+            word: 2,
+            restore: 0
+        }
+    );
+    let b = build(&[NOP; 2]);
+    assert_eq!((b.undefined, b.undefined_at), (0, 0));
 }
 
 #[test]
@@ -418,6 +490,7 @@ fn anchor_spills_follow_the_input_and_output_of_the_original_word() {
         (0xf900_0211, true, false), // STR X17,[X16]
         (0xeb30_63ff, true, false), // CMP SP,X16
         (0xd503_211f, true, false), // PACIA1716
+        (0xd503_251f, true, true),  // CHKFEAT X16
         (0xf940_0210, true, true),  // LDR X16,[X16]
         (0xf280_0010, true, true),  // MOVK X16,#0
         (0xf800_8612, true, true),  // STR X18,[X16],#8
