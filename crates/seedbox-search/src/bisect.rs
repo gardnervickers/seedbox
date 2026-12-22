@@ -215,7 +215,10 @@ where
         }
     };
 
-    let fail_at = failure.at.min(run.now());
+    // A judge heals everything at the horizon and the finding still followed, so
+    // the horizon is itself a broken cut. A later one would replay the judge's
+    // own inputs and then judge again under the same keys, which is refused.
+    let fail_at = failure.at.min(run.now()).min(config.target.until);
     let (full_program, full_trace) = run.into_parts();
     let history = History {
         program: &full_program,

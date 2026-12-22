@@ -597,6 +597,18 @@ fn print_shrunk(s: &ShrinkReport) -> Result<(), String> {
     print_failure("MINIMAL", &s.failure)
 }
 
+/// What a replay could not measure, for the line under its result. A finding a
+/// runtime oracle made cannot recur where that oracle had nothing to measure, so
+/// `reproduced=false` alone would read as the finding being gone.
+fn unmeasured_line(reproduced: bool, unmeasured: Option<&str>) -> Option<String> {
+    let gap = unmeasured?;
+    Some(if reproduced {
+        format!("  unmeasured: {gap}")
+    } else {
+        format!("  unmeasured: {gap}; this does not show the finding is gone")
+    })
+}
+
 fn print_cold(cold: Option<&ColdReplayResult>) -> Result<(), String> {
     if let Some(c) = cold {
         out!(
@@ -605,6 +617,9 @@ fn print_cold(cold: Option<&ColdReplayResult>) -> Result<(), String> {
             c.matched_kind,
             c.elapsed.as_secs_f64() * 1e3
         );
+        if let Some(line) = unmeasured_line(c.reproduced, c.unmeasured.as_deref()) {
+            out!("{line}");
+        }
         if let Some(f) = &c.failure {
             for line in f.oracle_tail.iter().rev().take(5).rev() {
                 out!("    cold_oracle: {line}");
@@ -713,7 +728,10 @@ fn report_linearizability(ops: usize, verdict: &linearizability::Verdict) -> Res
 /// Print an Elle verdict and return its exit code. The anomaly list is the
 /// result, so it goes to stdout with the verdict.
 fn report_elle(txns: &[elle::Txn], level: elle::IsolationLevel) -> Result<u8, String> {
-    let committed = txns.iter().filter(|t| t.committed).count();
+    let committed = txns
+        .iter()
+        .filter(|t| t.committed && !t.indeterminate)
+        .count();
     if let Some(detail) = elle::nothing_checked(txns) {
         out!(
             "check-history mode=elle isolation={level:?} txns={} committed={committed} \
@@ -835,6 +853,9 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     r.reproduced,
                     r.matched_kind,
                 );
+                if let Some(line) = unmeasured_line(r.reproduced, r.unmeasured.as_deref()) {
+                    out!("{line}");
+                }
                 if let Some(f) = &r.failure {
                     print_failure("REPLAYED", f)?;
                 }
@@ -1293,6 +1314,16 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_that_could_not_measure_says_so() {
+        assert_eq!(unmeasured_line(false, None), None);
+        let line = unmeasured_line(false, Some("m2 never reported ready")).unwrap();
+        assert!(line.contains("m2 never reported ready"), "{line}");
+        assert!(line.contains("does not show the finding is gone"), "{line}");
+        let line = unmeasured_line(true, Some("m2 never reported ready")).unwrap();
+        assert!(!line.contains("does not show"), "{line}");
+    }
+
+    #[test]
     fn check_history_verdicts_get_distinct_exit_codes() {
         let op = |id: usize, call_ns: u64, ret_ns: u64, op: linearizability::RegOp| {
             linearizability::HistoryOp {
@@ -1372,6 +1403,7 @@ mod tests {
             elle::Txn {
                 id: 1,
                 committed: true,
+                indeterminate: false,
                 ops: vec![elle::ListOp::Append {
                     key: "x".into(),
                     value: 1,
@@ -1380,6 +1412,7 @@ mod tests {
             elle::Txn {
                 id: 2,
                 committed: true,
+                indeterminate: false,
                 ops: vec![elle::ListOp::Read {
                     key: "x".into(),
                     values: vec![1],
@@ -1392,6 +1425,7 @@ mod tests {
             elle::Txn {
                 id: 1,
                 committed: false,
+                indeterminate: false,
                 ops: vec![elle::ListOp::Append {
                     key: "x".into(),
                     value: 1,
@@ -1400,6 +1434,7 @@ mod tests {
             elle::Txn {
                 id: 2,
                 committed: true,
+                indeterminate: false,
                 ops: vec![elle::ListOp::Read {
                     key: "x".into(),
                     values: vec![1],

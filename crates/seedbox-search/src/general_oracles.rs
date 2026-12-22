@@ -376,6 +376,13 @@ pub fn is_fatal_service_log(line: &str) -> bool {
         || lower.contains("abort trap")
 }
 
+/// Why a service that logged fatal `line` is unhealthy. The line is kept
+/// whole: findings are compared with its numbers normalized away, and cutting
+/// it first would cut two runs' lines at different words.
+pub(crate) fn fatal_log_reason(line: &str) -> String {
+    format!("fatal log: {line}")
+}
+
 /// Check a run's [`Trace`](seedbox_branch::Trace) for silent non-oracle service
 /// failures: unexpected non-zero exits (without a requested shutdown) or fatal
 /// panic/assertion/sanitizer output.
@@ -442,16 +449,16 @@ where
                 if !trimmed.is_empty() && is_fatal_service_log(trimmed) {
                     let mname = name_of(machine);
                     let diagnostics = collect_diagnostics(run.trace());
-                    let snippet: String = trimmed.chars().take(160).collect();
-                    let reason = format!("fatal log: {snippet}");
+                    let reason = fatal_log_reason(trimmed);
+                    let snippet: String = reason.chars().take(170).collect();
                     return Some(Failure {
                         at: record.at,
                         kind: FailureKind::ServiceUnhealthy {
                             machine: mname.clone(),
-                            reason: reason.clone(),
+                            reason,
                         },
                         program: run.program().clone(),
-                        detail: format!("service `{mname}` unhealthy: {reason}"),
+                        detail: format!("service `{mname}` unhealthy: {snippet}"),
                         oracle_tail: diagnostics.oracle_tail,
                         service_alerts: diagnostics.service_alerts,
                         oracle_class: diagnostics.oracle_class,
@@ -580,8 +587,7 @@ fn run_wide_finding(
     if let Some(mult) = config.storm_multiplier {
         let window_ns = since_ready_ns.max(1);
         if mult > 0.0 {
-            let duration_scale =
-                (window_ns as f64 / base.duration_ns.max(1) as f64).clamp(1.0, 2.0);
+            let duration_scale = (window_ns as f64 / base.duration_ns.max(1) as f64).max(1.0);
             let total_sent: u64 = (0..fp.per_machine_sent.len())
                 .filter(|&idx| idx != MachineId::ORACLE.index())
                 .map(|idx| sent_since_ready(fp, ready, idx))
@@ -685,7 +691,7 @@ fn run_wide_finding(
 }
 
 /// Packet ceiling for one post-`ready` window: `mult` times what the clean
-/// control sent (never below `floor`), scaled for a window up to twice as long.
+/// control sent (never below `floor`), scaled up for a longer window, so what is compared is a rate.
 fn storm_limit(baseline_sent: u64, floor: u64, mult: f64, duration_scale: f64) -> u64 {
     (baseline_sent.max(floor) as f64 * mult * duration_scale).ceil() as u64
 }
@@ -1405,6 +1411,32 @@ mod tests {
         assert_eq!(storm_limit(100, 200, 5.0, 1.0), 1_000);
         assert_eq!(storm_limit(0, 100, 5.0, 1.0), 500);
         assert_eq!(storm_limit(100, 100, 5.0, 2.0), 1_000);
+    }
+
+    /// A fault that stalls the workload keeps a run going long after the
+    /// control had finished. Sending at the control's own rate is no storm,
+    /// however long it lasts.
+    #[test]
+    fn a_long_run_at_the_controls_rate_is_not_a_storm() {
+        let mut base = clean_control();
+        base.at_finish.sent = vec![0, 40 + 1_000];
+        base.total_service_sent = 1_000;
+        let config = GeneralOracleConfig {
+            storm_multiplier: Some(5.0),
+            ..GeneralOracleConfig::default()
+        };
+        // The control sent 500 packets a second for 2s. This is 30s after ready.
+        let now = Timestamp::from_nanos(31_000_000_000);
+        let (steady, ready) = run_counters((40, 0, 0), (40 + 15_000, 0, 0), 1_000_000_000);
+        assert_eq!(
+            run_wide_verdict(&steady, &ready, &base, now, &config).finding,
+            None
+        );
+        let (storm, ready) = run_counters((40, 0, 0), (40 + 90_000, 0, 0), 1_000_000_000);
+        assert!(matches!(
+            run_wide_verdict(&storm, &ready, &base, now, &config).finding,
+            Some((FailureKind::NetworkStorm { .. }, _))
+        ));
     }
 
     #[test]
