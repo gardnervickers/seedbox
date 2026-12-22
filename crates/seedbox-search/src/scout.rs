@@ -4,14 +4,14 @@
 //!    `horizon`, taking sparse checkpoints every `checkpoint_interval`.
 //! 2. Scan the scout's [`Trace`](seedbox_branch::Trace) with a [`Detector`]
 //!    for interesting transitions (breakpoints, log milestones, crashes).
-//! 3. For each interesting event `(at, machine)`, rewind from the nearest
+//! 3. Shuffle the table of `(event, fault)` cells by the seed. For each cell in
+//!    turn, up to `max_probes`, rewind from the nearest
 //!    preceding [`Branch`] to `at - lead_time` (rewinding the parked worker
 //!    in place), inject targeted fault(s), advance `probe_window`, and check
 //!    for failures (optionally calling [`Run::judge`] and auto-shrinking).
-//! 4. When `reallocate` is enabled, spend the first half of the probe budget
-//!    exploring a shuffled table of `(event, fault)` cells, then reallocate
-//!    the second half toward cells that produced hits or novel features while
-//!    narrowing the look-back offset.
+//! 4. When `reallocate` is enabled, spend the first third of the probe budget
+//!    walking that table, then let a bandit favour cells that produced hits or
+//!    novel features while narrowing the look-back offset.
 use crate::{
     add_duration,
     bandit::{focused_lead_ns, pick_ucb1, record_outcome, warmup_lead_ns, Arm},
@@ -536,12 +536,11 @@ where
             });
         }
     }
-    if config.reallocate && cells.len() > 1 {
-        // Fisher-Yates shuffle for unbiased exploration order.
-        for i in (1..cells.len()).rev() {
-            let j = rng.range_usize(i + 1);
-            cells.swap(i, j);
-        }
+    // Fisher-Yates. In table order a budget smaller than the menu would never
+    // reach the last faults or the second event, whatever the seed.
+    for i in (1..cells.len()).rev() {
+        let j = rng.range_usize(i + 1);
+        cells.swap(i, j);
     }
 
     // Online UCB1 bandit: seed an initial shuffled slice (~1/3 of budget), then
