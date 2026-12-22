@@ -73,6 +73,19 @@
               ./crates/seedbox-machine/src/pv)
           ];
           translatorSource = ./crates/seedbox-pv-translator;
+          # The guest fixture written in Rust. rustc links std statically, so
+          # it needs only a linker and static glibc for the guest.
+          restartFixture = pkgs.lib.fileset.toSource {
+            root = translatorSource + "/examples/restart";
+            fileset = translatorSource + "/examples/restart";
+          };
+          buildRestart = guestPkgs: ''
+            rustc --edition=2021 --target ${guestPkgs.stdenv.hostPlatform.rust.rustcTarget} \
+              -O -D warnings -A linker-messages -C panic=abort -C strip=symbols -C target-feature=+crt-static \
+              -C relocation-model=static -C linker=${guestPkgs.stdenv.cc}/bin/${guestPkgs.stdenv.cc.targetPrefix}cc \
+              -L native=${guestPkgs.glibc.static}/lib \
+              ${restartFixture}/main.rs -o "$out/restart"
+          '';
           translatorLibrary = pkgs.lib.fileset.difference
             (pkgs.lib.fileset.fileFilter (file: file.hasExt "rs" && file.name != "tests.rs")
               (translatorSource + "/src"))
@@ -165,7 +178,7 @@
             commandLine = amd64CommandLine;
           };
           amd64Boundary = pkgs.runCommand "seedbox-amd64-boundary" {
-            nativeBuildInputs = [ pkgs.zig ];
+            nativeBuildInputs = [ pkgs.zig amd64Pkgs.buildPackages.rustc ];
             src = pkgs.lib.fileset.toSource {
               root = ./crates/seedbox-machine/src/pv;
               fileset = pkgs.lib.fileset.unions [
@@ -188,6 +201,7 @@
               name=''${file##*_}
               build "$file" "''${name%.c}"
             done
+            ${buildRestart amd64Pkgs}
             # The public Driver test compiles its freestanding application
             # on the host before giving it to the guest.
             ln -s ${pkgs.llvmPackages.clang-unwrapped}/bin/clang "$out/clang"
@@ -292,6 +306,7 @@
                 cc -O2 -Wall -Wextra -Werror -pthread -static -L${pkgs.glibc.static}/lib \
                   -I${boundaryHeaders} "$fixture" -o "$out/''${name%.c}"
               done
+              ${buildRestart pkgs}
               cc -O2 -static -pthread -L${pkgs.glibc.static}/lib \
                 "$exclusives/jit-pages.c" -o "$out/jit-pages"
               # Drop local symbols, including the assembler's temporary filename.

@@ -272,15 +272,14 @@ fn dynamic_reserved_registers() {
     );
 }
 
-/// The restart fixture's own report. Each letter is one selector of the
-/// matrix, in the order the fixture names them: E where Linux reports EINTR
-/// and R where it restarts the call. The kernel ABI is the same on both
-/// architectures, so a letter that differs there is a finding and not a
-/// configuration difference.
+/// What the restart fixture reports: for each kind of handler, one letter per
+/// interrupted call in the fixture's order, E where Linux returns EINTR and R
+/// where it restarts the call. The letters are Linux ABI facts (signal(7)) and
+/// the same on both architectures. The last line counts the fixture's checks.
 const RESTART_REPORT: &str = "DYNAMIC RESTART EINTR EEEEEEEE
 DYNAMIC RESTART RESTART RREEREEE
 DYNAMIC RESTART NESTED RREEREEE
-DYNAMIC RESTART 136 checks";
+DYNAMIC RESTART 142 checks";
 
 #[test]
 #[ignore = "requires a translator kernel, restart fixtures and native PV worker"]
@@ -297,9 +296,9 @@ fn dynamic_syscall_restart() {
     assert_eq!(restart(97), expected);
     // Period one charges every logical block, so an interrupted call and its
     // restart can fall on either side of a metering barrier. Compare a
-    // restored checkpoint and another fresh boot. The floor is read off the
-    // fixture's structure: twenty-four matrix cells and four stopped waits,
-    // each of which polls the blocked entry and compiles fresh blocks.
+    // restored checkpoint and another fresh boot. The floor puts that
+    // checkpoint well before the end: this guest runs for about 190 ms of its
+    // own time on ARM64, and the floor asks for 40 ms after the checkpoint.
     assert_eq!(replay(dynamic("restart", 1, 0), 40_000).output, expected);
 }
 
