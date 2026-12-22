@@ -1,4 +1,4 @@
-//! Freestanding entry point for the opt-in PV guest init.
+//! Freestanding entry point for the PV guest init.
 #![no_std]
 pub mod launch;
 

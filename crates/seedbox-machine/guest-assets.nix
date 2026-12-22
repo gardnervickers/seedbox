@@ -1,15 +1,11 @@
-# Offline aggregate output consumed by machine::{pv,tcg}::Factory.
+# Offline TCG guest asset directory consumed by machine::tcg::Factory.
 # All inputs are already-built guest files. Host worker/QEMU executables stay separate.
-{ pkgs, kernel, init, commandLine, progress ? null, firmware ? null }:
-assert (progress != null) != (firmware != null);
-let
-  pv = progress != null;
-  arguments = if pv then "--progress ${progress}" else "--firmware ${firmware}";
-in pkgs.runCommand "seedbox-machine-${if pv then "pv" else "tcg"}-guest-assets" {
+{ pkgs, kernel, init, commandLine, firmware }:
+pkgs.runCommand "seedbox-machine-tcg-guest-assets" {
   nativeBuildInputs = [ pkgs.python3 ];
 } ''
-  python3 ${./guest-assets.py} ${if pv then "pv" else "tcg"} \
+  python3 ${./guest-assets.py} \
     --kernel ${kernel} --init ${init} \
     --command-line-file ${pkgs.writeText "kernel-command-line" commandLine} \
-    ${arguments} --output "$out"
+    --firmware ${firmware} --output "$out"
 ''

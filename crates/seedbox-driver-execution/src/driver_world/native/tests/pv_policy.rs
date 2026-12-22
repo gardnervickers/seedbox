@@ -9,54 +9,26 @@ use seedbox_machine::{
 fn cold(policy: Option<BackendPolicy>) -> (String, pv::Snapshot) {
     let root = tempfile::tempdir().unwrap();
     #[cfg(target_arch = "x86_64")]
-    let (machine, kernel, loader) = {
+    let (machine, kernel) = {
         let mut kernel = assets::bzimage_header();
         kernel[0x22c..0x230].copy_from_slice(&0x7fffffffu32.to_le_bytes());
-        (62, kernel, "lib/ld-linux-x86-64.so.2")
+        (62, kernel)
     };
     #[cfg(target_arch = "aarch64")]
-    let (machine, kernel, loader) = {
+    let (machine, kernel) = {
         let mut kernel = vec![0; 4096];
         kernel[16..24].copy_from_slice(&4096u64.to_le_bytes());
         kernel[56..60].copy_from_slice(b"ARM\x64");
-        (183, kernel, "lib/ld-linux-aarch64.so.1")
+        (183, kernel)
     };
     std::fs::write(root.path().join("kernel"), kernel).unwrap();
     std::fs::write(root.path().join("init"), assets::image(machine)).unwrap();
     std::fs::write(root.path().join("command-line"), b"rdinit=/init").unwrap();
-    // These data-only asset names are the public offline PV runtime contract.
-    // The test does not duplicate backend protocol or physical state machinery.
-    let mut tar = tar::Builder::new(vec![]);
-    for name in [
-        "bin64/drrun",
-        "libseedbox_progress.so",
-        "lib64/release/libdynamorio.so",
-        "lib64/release/libdrpreload.so",
-        "ext/lib64/release/libdrmgr.so",
-        loader,
-        "lib/libc.so.6",
-        "lib/libm.so.6",
-        "lib/libdl.so.2",
-        "lib/libpthread.so.0",
-        "lib/librt.so.1",
-        "DynamoRIO-LICENSE.txt",
-        "DynamoRIO-ACKNOWLEDGEMENTS.txt",
-        "glibc-COPYING.LIB",
-    ] {
-        let bytes = if name.ends_with(".txt") || name.ends_with(".LIB") {
-            b"fixture license".to_vec()
-        } else {
-            assets::image(machine)
-        };
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(0o755);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_size(bytes.len() as u64);
-        tar.append_data(&mut header, format!("seedbox/progress/{name}"), &bytes[..])
-            .unwrap();
-    }
-    std::fs::write(root.path().join("progress.tar"), tar.into_inner().unwrap()).unwrap();
+    std::fs::write(
+        root.path().join("progress.tar"),
+        assets::translator_runtime(machine),
+    )
+    .unwrap();
     let factory = pv::Factory::new(&std::env::current_exe().unwrap(), root.path(), 86400).unwrap();
     let mut factory = match policy {
         Some(policy) => factory.with_policy(policy).unwrap(),

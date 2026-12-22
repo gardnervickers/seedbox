@@ -53,13 +53,9 @@
           pkgs = import nixpkgs { inherit system; };
           # The ARM64 benchmark can rebuild the dispatcher and compiler
           # independently of the test launchers and kernel.
-          boundaryKernel = import ./crates/seedbox-machine/pv-kernel.nix {
-            inherit pkgs;
-            boundary = true;
-          };
+          boundaryKernel = import ./crates/seedbox-machine/pv-kernel.nix { inherit pkgs; };
           boundaryKernelDebug = import ./crates/seedbox-machine/pv-kernel.nix {
             inherit pkgs;
-            boundary = true;
             debugSanitizers = true;
           };
           boundaryHeaders = pkgs.lib.fileset.toSource {
@@ -77,6 +73,19 @@
               ./crates/seedbox-machine/src/pv)
           ];
           translatorSource = ./crates/seedbox-pv-translator;
+          # The guest fixture written in Rust. rustc links std statically, so
+          # it needs only a linker and static glibc for the guest.
+          restartFixture = pkgs.lib.fileset.toSource {
+            root = translatorSource + "/examples/restart";
+            fileset = translatorSource + "/examples/restart";
+          };
+          buildRestart = guestPkgs: ''
+            rustc --edition=2021 --target ${guestPkgs.stdenv.hostPlatform.rust.rustcTarget} \
+              -O -D warnings -A linker-messages -C panic=abort -C strip=symbols -C target-feature=+crt-static \
+              -C relocation-model=static -C linker=${guestPkgs.stdenv.cc}/bin/${guestPkgs.stdenv.cc.targetPrefix}cc \
+              -L native=${guestPkgs.glibc.static}/lib \
+              ${restartFixture}/main.rs -o "$out/restart"
+          '';
           translatorLibrary = pkgs.lib.fileset.difference
             (pkgs.lib.fileset.fileFilter (file: file.hasExt "rs" && file.name != "tests.rs")
               (translatorSource + "/src"))
@@ -128,10 +137,7 @@
           };
           amd64Pkgs = if pkgs.stdenv.hostPlatform.isx86_64 then pkgs else pkgs.pkgsCross.gnu64;
           amd64CommandLine = "console=ttyS0 rdinit=/init rootfstype=ramfs random.trust_cpu=off random.trust_bootloader=on panic=-1 loglevel=4";
-          amd64TranslatorKernel = import ./crates/seedbox-machine/pv-kernel.nix {
-            pkgs = amd64Pkgs;
-            boundary = true;
-          };
+          amd64TranslatorKernel = import ./crates/seedbox-machine/pv-kernel.nix { pkgs = amd64Pkgs; };
           guestFormatter = (import ./nix/filesystem-tools.nix {
             inherit pkgs;
           }).filesystemTools.bin;
@@ -172,7 +178,7 @@
             commandLine = amd64CommandLine;
           };
           amd64Boundary = pkgs.runCommand "seedbox-amd64-boundary" {
-            nativeBuildInputs = [ pkgs.zig ];
+            nativeBuildInputs = [ pkgs.zig amd64Pkgs.buildPackages.rustc ];
             src = pkgs.lib.fileset.toSource {
               root = ./crates/seedbox-machine/src/pv;
               fileset = pkgs.lib.fileset.unions [
@@ -195,6 +201,7 @@
               name=''${file##*_}
               build "$file" "''${name%.c}"
             done
+            ${buildRestart amd64Pkgs}
             # The public Driver test compiles its freestanding application
             # on the host before giving it to the guest.
             ln -s ${pkgs.llvmPackages.clang-unwrapped}/bin/clang "$out/clang"
@@ -203,9 +210,7 @@
           machinePv = rec {
             arm = pkgs.stdenv.hostPlatform.isAarch64;
             kernel = boundaryKernel;
-            # Host-side inspection only: never part of the guest assets. It
-            # builds the kernel without the translator, so it does not yet
-            # describe the shipped image.
+            # Host-side inspection only: never part of the guest assets.
             kernelDebug = import ./crates/seedbox-machine/pv-kernel.nix { inherit pkgs; debug = true; };
             guest = pvGuest.${if arm then "aarch64" else "x86_64"};
             # Avoid a second, smaller tmpfs quota during initramfs unpacking;
@@ -227,8 +232,6 @@
         in {
           tcgQemu = machineTcg.qemu;
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          dynamorioTestFixtures = import ./crates/seedbox-machine/dynamorio-test-fixtures.nix { inherit pkgs; };
-          dynamorioDebugTestFixtures = import ./crates/seedbox-machine/dynamorio-test-fixtures.nix { inherit pkgs; debug = true; };
           machineTcgAssets = machineTcg.assets;
           # The x86-64 PV guest, also available to Linux AArch64 cross-builders
           # for guest tests; on an x86-64 host it is machinePvAssets itself.
@@ -260,7 +263,7 @@
             commandLine = machinePv.commandLine;
             compiler = arm64Compiler;
           };
-          # Test-only kernel, launcher and template, separate from normal PV assets.
+          # Test launcher, programs and template, separate from normal PV assets.
           machinePvBoundary = let
             probe = pkgs.runCommand "seedbox-arm64-probe" {
               nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc ];
@@ -303,6 +306,7 @@
                 cc -O2 -Wall -Wextra -Werror -pthread -static -L${pkgs.glibc.static}/lib \
                   -I${boundaryHeaders} "$fixture" -o "$out/''${name%.c}"
               done
+              ${buildRestart pkgs}
               cc -O2 -static -pthread -L${pkgs.glibc.static}/lib \
                 "$exclusives/jit-pages.c" -o "$out/jit-pages"
               # Drop local symbols, including the assembler's temporary filename.

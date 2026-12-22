@@ -1,6 +1,6 @@
 /* Exercise libc's named-ID results as well as numeric recipe IDs. Sentinel
- * identities must fail before any group/credential syscall, even when DR
- * startup temporarily retains saved root. This test needs no host privilege. */
+ * identities must fail before any group/credential syscall. This test needs no
+ * host privilege. */
 #define _GNU_SOURCE
 #include <pwd.h>
 #include <grp.h>
@@ -32,12 +32,11 @@ int main(void) {
     uid_t before = getuid(), effective = geteuid();
     gid_t group = getgid();
     for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
-        uid_t final_uid;
         errno = 0;
-        if (credentials(invalid[i], 1, &final_uid) != -1 || errno != EINVAL ||
+        if (credentials(invalid[i]) != -1 || errno != EINVAL ||
             getuid() != before || geteuid() != effective || getgid() != group)
             return 1;
     }
-    puts("runtime credential sentinels rejected before mutation");
+    puts("credential sentinels rejected before mutation");
     return 0;
 }

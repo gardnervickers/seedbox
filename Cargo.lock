@@ -1910,7 +1910,6 @@ dependencies = [
  "seedbox-exec",
  "seedbox-machine",
  "seedbox-machine-pv",
- "seedbox-spec",
  "serde",
  "serde_json",
  "sha2",

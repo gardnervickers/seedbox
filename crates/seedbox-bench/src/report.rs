@@ -2,7 +2,6 @@
 //! reports. Every launch stays in the output, including failed ones.
 use crate::{
     bench::{self, Bench},
-    identity,
     measure::Measure,
     plan::{self, Kind, Role},
     stats::{self, Interval, Verdict},
@@ -106,8 +105,8 @@ pub fn run_session(s: Session, inputs: &Inputs) -> Result<ExitCode, String> {
             ));
         }
     }
-    let identity_a = identity(&s.a, s.tier)?;
-    let identity_b = identity(&s.b, s.tier)?;
+    let identity_a = s.a.identity(&[s.tier])?;
+    let identity_b = s.b.identity(&[s.tier])?;
     let declared = match variant::gate(&identity_a, &identity_b, &s.subject) {
         Ok(d) => d,
         Err(refusal) => {
@@ -140,8 +139,8 @@ pub fn run_session(s: Session, inputs: &Inputs) -> Result<ExitCode, String> {
             .map(|_| dir)
             .map_err(|e| e.to_string())
     };
-    let mut a = Adapter::new(s.tier, &s.a, &[], inputs, &side("a")?)?;
-    let mut b = Adapter::new(s.tier, &s.b, &[], inputs, &side("b")?)?;
+    let mut a = Adapter::new(s.tier, &s.a, inputs, &side("a")?)?;
+    let mut b = Adapter::new(s.tier, &s.b, inputs, &side("b")?)?;
     let mut rng = plan::Rng::new(seed);
     let schedule = plan::schedule(benches.len(), s.blocks, s.aa_blocks, &mut rng);
     let mut launches = vec![];
@@ -150,7 +149,7 @@ pub fn run_session(s: Session, inputs: &Inputs) -> Result<ExitCode, String> {
     // One warm-up launch per variant and bench, discarded (rule 1).
     // P and J hold the HVF lock for one scheduled block (each bench's four
     // launches) and yield it between blocks (see Lock).
-    let lock = Lock::take(&inputs.lock, s.tier)?;
+    let lock = Lock::take(&inputs.lock)?;
     'session: for bench in &benches {
         for (adapter, v) in [(&mut a, &s.a), (&mut b, &s.b)] {
             let r = adapter.launch(bench);
@@ -166,7 +165,7 @@ pub fn run_session(s: Session, inputs: &Inputs) -> Result<ExitCode, String> {
     drop(lock);
     if correctness.is_none() {
         'blocks: for block in &schedule {
-            let _lock = Lock::take(&inputs.lock, s.tier)?;
+            let _lock = Lock::take(&inputs.lock)?;
             for &i in &block.benches {
                 let bench = benches[i];
                 for role in block.pattern {
@@ -195,7 +194,7 @@ pub fn run_session(s: Session, inputs: &Inputs) -> Result<ExitCode, String> {
     }
     drop((a, b));
     // Inputs read once must still be the inputs hashed before the session.
-    let changed = identity(&s.a, s.tier)? != identity_a || identity(&s.b, s.tier)? != identity_b;
+    let changed = s.a.identity(&[s.tier])? != identity_a || s.b.identity(&[s.tier])? != identity_b;
     // What each run resolved (J: clock epoch and image digests) must agree
     // across both sides, outside a declared subject.
     let resolved = resolved_mismatch(&launches, &s.subject);
@@ -271,11 +270,11 @@ fn resolved_mismatch(launches: &[LaunchRecord], subject: &[String]) -> Option<St
 /// Rule 7's correctness half: a launch whose check differs from the bench's
 /// first check is a wrong result, which ends the session.
 fn check(
-    r: &Result<(Measure, Vec<u8>), String>,
+    r: &Result<Measure, String>,
     bench: &'static str,
     expected: &mut BTreeMap<&str, String>,
 ) -> Option<String> {
-    let Ok((m, _)) = r else { return None };
+    let Ok(m) = r else { return None };
     let first = expected.entry(bench).or_insert_with(|| m.check.clone());
     (*first != m.check).then(|| format!("{bench}: check {} after {}", m.check, first))
 }
@@ -286,10 +285,10 @@ fn record(
     kind: Option<Kind>,
     role: Option<Role>,
     variant: &str,
-    r: Result<(Measure, Vec<u8>), String>,
+    r: Result<Measure, String>,
 ) -> LaunchRecord {
     let (measure, error) = match r {
-        Ok((m, _)) => (Some(m), None),
+        Ok(m) => (Some(m), None),
         Err(e) => (None, Some(e)),
     };
     if let Some(e) = &error {

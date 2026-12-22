@@ -303,7 +303,7 @@ def changes(root):
         s = replace(s, "#include <asm/syscall.h>",
                     "#include <asm/syscall.h>\n#include <asm/seedbox.h>")
         return replace(s, "\tadd_random_kstack_offset();",
-                       "\tseedbox_syscall_progress(regs, scno);\n\tadd_random_kstack_offset();")
+                       "\tseedbox_syscall_progress(scno);\n\tadd_random_kstack_offset();")
     edit("arch/arm64/kernel/syscall.c", syscall)
 
     def generic_timer(s):
@@ -383,9 +383,8 @@ def changes(root):
         return s
     edit("arch/arm64/include/asm/archrandom.h", rng)
     def fork_page_tables(s):
-        # A forked child under the translator runs the translator's own text
-        # and data before it execs or exits: about 200 faults per fork, where a
-        # native child takes 3. Two of fork's choices make most of them:
+        # A forked child runs its parent's text and data before it execs or
+        # exits. Two of fork's choices make most of the faults that takes:
         # - Fork copies no page tables for file mappings without anonymous
         #   pages, so the child faults executable text back in, one 64 KiB
         #   fault-around block at a time. Copy executable mappings' entries.

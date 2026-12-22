@@ -102,61 +102,28 @@ fn transients(root: &Path) -> usize {
 fn initial() -> Snapshot {
     let directory = tempfile::tempdir().unwrap();
     #[cfg(target_arch = "x86_64")]
-    let (machine, loader, kernel) = {
+    let (machine, kernel) = {
         // Structural boot-placement fields, not executable fixture code.
         let mut kernel = assets::bzimage_header();
         kernel[0x236..0x238].copy_from_slice(&0x21u16.to_le_bytes());
         kernel[0x22c..0x230].copy_from_slice(&0x7fffffffu32.to_le_bytes());
         kernel[0x258..0x260].copy_from_slice(&0x1000000u64.to_le_bytes());
         kernel[0x260..0x264].copy_from_slice(&(16u32 << 20).to_le_bytes());
-        (62, "lib/ld-linux-x86-64.so.2", kernel)
+        (62, kernel)
     };
     #[cfg(target_arch = "aarch64")]
-    let (machine, loader, kernel) = {
+    let (machine, kernel) = {
         let mut kernel = vec![0; 4096];
         kernel[16..24].copy_from_slice(&4096u64.to_le_bytes());
         kernel[56..60].copy_from_slice(b"ARM\x64");
-        (183, "lib/ld-linux-aarch64.so.1", kernel)
+        (183, kernel)
     };
     fs::write(directory.path().join("kernel"), kernel).unwrap();
     fs::write(directory.path().join("init"), assets::image(machine)).unwrap();
     fs::write(directory.path().join("command-line"), "rdinit=/init").unwrap();
-    let mut archive = tar::Builder::new(Vec::new());
-    for name in [
-        "bin64/drrun",
-        "libseedbox_progress.so",
-        "lib64/release/libdynamorio.so",
-        "lib64/release/libdrpreload.so",
-        "ext/lib64/release/libdrmgr.so",
-        loader,
-        "lib/libc.so.6",
-        "lib/libm.so.6",
-        "lib/libdl.so.2",
-        "lib/libpthread.so.0",
-        "lib/librt.so.1",
-        "DynamoRIO-LICENSE.txt",
-        "DynamoRIO-ACKNOWLEDGEMENTS.txt",
-        "glibc-COPYING.LIB",
-    ] {
-        let bytes = if name.ends_with(".txt") || name.ends_with(".LIB") {
-            b"license".to_vec()
-        } else {
-            assets::image(machine)
-        };
-        let mut h = tar::Header::new_gnu();
-        h.set_mode(0o755);
-        h.set_uid(0);
-        h.set_gid(0);
-        h.set_mtime(0);
-        h.set_size(bytes.len() as u64);
-        h.set_cksum();
-        archive
-            .append_data(&mut h, format!("seedbox/progress/{name}"), &bytes[..])
-            .unwrap();
-    }
     fs::write(
         directory.path().join("progress.tar"),
-        archive.into_inner().unwrap(),
+        assets::translator_runtime(machine),
     )
     .unwrap();
     let mut factory = Factory::new(Path::new(CHILD), directory.path(), 0).unwrap();

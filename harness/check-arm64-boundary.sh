@@ -84,8 +84,7 @@ fi
 echo "Preparing the ARM64 test guest with $client"
 run=$(mktemp -d)
 trap 'rm -rf "$run"' EXIT
-# Share the asset builder's Linux Nix cache. The guest decoder and kernel
-# probe build without the application runtime or its vendor tree.
+# Share the asset builder's Linux Nix cache.
 image=docker.io/nixos/nix:latest
 "$client" image inspect "$image" >/dev/null 2>&1 || "$client" pull --platform linux/arm64 "$image"
 id=$("$client" image inspect "$image" --format '{{.Id}}')

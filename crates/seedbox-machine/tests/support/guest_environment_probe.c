@@ -195,7 +195,7 @@ int main(int argc,char **argv) {
         if(enabled("drop-source")&&!env.owned_record){free(input);return 2;}
         if(enabled("drop-source")){memset(input,0xa6,input_size);free(input);input=NULL;input_size=input_at=0;puts("source-dropped");}
     }
-    if(result>=0)printf("parsed|%u|%u|%u|%u|%u|%u|%u\n",env.configured,env.control_socket,env.runtime,env.max_map_count,env.nofile,env.volume_count,env.config_count);
+    if(result>=0)printf("parsed|%u|%u|%u|%u|%u|%u\n",env.configured,env.control_socket,env.max_map_count,env.nofile,env.volume_count,env.config_count);
     if(result>=0)printf("control-enabled|%d\n",sbx_env_control_enabled(&env));
     if(result>=0 && strstr(argv[1],"setup")!=NULL) {
         errno=0;result=sbx_env_before_root(&env,enabled("nomanagement")?-1:42);error=errno;

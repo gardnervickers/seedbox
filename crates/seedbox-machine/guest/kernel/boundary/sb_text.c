@@ -32,7 +32,7 @@ static_assert(offsetof(struct sb_invalidation, advance_generation) == 1);
 static_assert(offsetof(struct sb_invalidation, revoke_library) == 2);
 extern struct sb_invalidation sb_invalidate(struct sb_mapping, u64, u64, bool);
 
-/* Only this opt-in, single-CPU kernel grants the boot-file proof. A new
+/* Only this single-CPU kernel grants the boot-file proof. A new
  * writer may belong to a different mm or have no current user mm at all.
  * Revoke before the writer gets access, even if it never changes the file. */
 static atomic64_t sb_file_changes = ATOMIC64_INIT(0);

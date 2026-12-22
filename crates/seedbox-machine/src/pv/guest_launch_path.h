@@ -43,19 +43,17 @@ static char *sbx_executable(const char *name, int search) {
     return NULL;
 }
 
-static char **sbx_script_arguments_open(char **args, int (*open_target)(const char *),
-                                        int *executable_fd) {
+static char **sbx_script_arguments(char **args) {
     for (unsigned depth = 0; depth <= 4; ++depth) {
         char *path = sbx_executable(args[0], depth == 0);
         if (!path) return NULL;
         if (faccessat(AT_FDCWD, path, X_OK, AT_EACCESS)) { free(path); return NULL; }
-        int fd = open_target ? open_target(path) : open(path, O_RDONLY | O_CLOEXEC);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
             int error = errno;
             free(path);
-            /* Executability does not imply permission to inspect bytes. Let
-             * the selected runtime execute this original target; it owns any
-             * additional read requirement imposed by instrumentation. */
+            /* Executability does not imply permission to inspect bytes: exec
+             * the original target and report Linux's own error. */
             if (error == EACCES) return args;
             errno = error; return NULL;
         }
@@ -63,14 +61,12 @@ static char **sbx_script_arguments_open(char **args, int (*open_target)(const ch
         ssize_t size;
         do { size = read(fd, header, 256); } while (size < 0 && errno == EINTR);
         int saved = errno;
-        if (size < 0) close(fd);
+        close(fd);
         if (size < 0) { free(path); errno = saved; return NULL; }
         header[size] = 0;
         if (size >= 4 && !memcmp(header, "\177ELF", 4)) {
-            if (executable_fd) *executable_fd = fd; else close(fd);
             free(path); return args;
         }
-        close(fd);
         if (depth == 4) { free(path); errno = ELOOP; return NULL; }
         char *interpreter = "/bin/sh", *argument = NULL;
         if (size >= 2 && header[0] == '#' && header[1] == '!') {
@@ -111,8 +107,5 @@ static char **sbx_script_arguments_open(char **args, int (*open_target)(const ch
     }
     errno = ELOOP;
     return NULL;
-}
-static char **sbx_script_arguments(char **args) {
-    return sbx_script_arguments_open(args, NULL, NULL);
 }
 #endif
