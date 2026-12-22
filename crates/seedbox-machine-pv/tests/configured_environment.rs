@@ -112,42 +112,11 @@ fn setup(root: &Path, formatter: bool) {
     if formatter {
         fs::write(root.join("mke2fs"), assets::image(MACHINE_ID)).unwrap();
     }
-    #[cfg(target_arch = "x86_64")]
-    let loader = "lib/ld-linux-x86-64.so.2";
-    #[cfg(target_arch = "aarch64")]
-    let loader = "lib/ld-linux-aarch64.so.1";
-    let mut archive = tar::Builder::new(vec![]);
-    for name in [
-        "bin64/drrun",
-        "libseedbox_progress.so",
-        "lib64/release/libdynamorio.so",
-        "lib64/release/libdrpreload.so",
-        "ext/lib64/release/libdrmgr.so",
-        loader,
-        "lib/libc.so.6",
-        "lib/libm.so.6",
-        "lib/libdl.so.2",
-        "lib/libpthread.so.0",
-        "lib/librt.so.1",
-        "DynamoRIO-LICENSE.txt",
-        "DynamoRIO-ACKNOWLEDGEMENTS.txt",
-        "glibc-COPYING.LIB",
-    ] {
-        let data = if name.ends_with(".txt") || name.ends_with(".LIB") {
-            b"license".to_vec()
-        } else {
-            assets::image(MACHINE_ID)
-        };
-        let mut h = tar::Header::new_gnu();
-        h.set_mode(0o755);
-        h.set_uid(0);
-        h.set_gid(0);
-        h.set_size(data.len() as u64);
-        archive
-            .append_data(&mut h, format!("seedbox/progress/{name}"), &data[..])
-            .unwrap();
-    }
-    fs::write(root.join("progress.tar"), archive.into_inner().unwrap()).unwrap();
+    fs::write(
+        root.join("progress.tar"),
+        assets::translator_runtime(MACHINE_ID),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -314,18 +283,19 @@ fn read_u32(bytes: &[u8], at: &mut usize) -> usize {
     *at += 4;
     n
 }
-fn list(bytes: &[u8], at: &mut usize) -> Vec<String> {
-    let n = read_u32(bytes, at);
-    (0..n)
-        .map(|_| {
-            let n = read_u32(bytes, at);
-            let s = std::str::from_utf8(&bytes[*at..*at + n])
-                .unwrap()
-                .to_owned();
-            *at += n;
-            s
-        })
-        .collect()
+/// The launch bytes: a translator record (magic, budget, compiler length),
+/// the compiler image, then the application recipe.
+fn check_launch(launch: &[u8], budget: u32) {
+    let magic: &[u8] = if MACHINE_ID == 62 {
+        b"SBXAMD1\0"
+    } else {
+        b"SBXARM1\0"
+    };
+    assert_eq!(&launch[..8], magic);
+    let mut at = 8;
+    assert_eq!(read_u32(launch, &mut at), budget as usize);
+    let image = read_u32(launch, &mut at);
+    assert_eq!(&launch[at + image..at + image + 8], b"SBXAPP3\0");
 }
 #[test]
 fn explicit_progress_budget_is_in_both_launch_paths_and_retained_after_source_teardown() {
@@ -350,16 +320,7 @@ fn explicit_progress_budget_is_in_both_launch_paths_and_retained_after_source_te
             let snapshot = machine.snapshot().unwrap();
             let bytes = wire(&snapshot);
             let e = entries(&bytes);
-            let recipe = &e["seedbox/application.bin"];
-            assert_eq!(&recipe[..8], b"SBXAPP2\0");
-            let mut at = 8;
-            list(recipe, &mut at);
-            let prefix = list(recipe, &mut at);
-            let i = prefix
-                .iter()
-                .position(|s| s == "--blocks-per-progress-call")
-                .unwrap();
-            assert_eq!(prefix[i + 1], budget.to_string());
+            check_launch(&e["seedbox/application.bin"], budget);
             assert_eq!(e.contains_key("seedbox/environment.bin"), configured);
             records.push(bytes);
         }
@@ -369,14 +330,7 @@ fn explicit_progress_budget_is_in_both_launch_paths_and_retained_after_source_te
             let retained = Snapshot::read_from(&mut &bytes[..], &limits()).unwrap();
             assert_eq!(wire(&retained), bytes);
             let parsed = entries(&bytes);
-            let mut at = 8;
-            list(&parsed["seedbox/application.bin"], &mut at);
-            let prefix = list(&parsed["seedbox/application.bin"], &mut at);
-            let i = prefix
-                .iter()
-                .position(|s| s == "--blocks-per-progress-call")
-                .unwrap();
-            assert_eq!(prefix[i + 1], budget.to_string());
+            check_launch(&parsed["seedbox/application.bin"], budget);
         }
     }
 }

@@ -116,6 +116,13 @@ impl FaultKind {
         ]
     }
 
+    /// The full menu plus the kinds it leaves out: every kind there is.
+    pub fn all() -> Vec<Self> {
+        let mut kinds = Self::with_disk();
+        kinds.extend([Self::Drift, Self::FreezeProcess]);
+        kinds
+    }
+
     /// Zero-EIO database fault menu (no disk corruption or IOERR): curated to
     /// ~13 orthogonal fault families so bandit arms stay dense and high-signal.
     /// Structured crash-disk modes (`crash-prefix`, `crash-tear4k`, etc.) are
@@ -147,8 +154,11 @@ impl FaultKind {
         if trimmed.eq_ignore_ascii_case("clean") || trimmed.eq_ignore_ascii_case("db") {
             return Ok(Self::clean_db());
         }
-        if trimmed.eq_ignore_ascii_case("all") || trimmed.eq_ignore_ascii_case("disk") {
+        if trimmed.eq_ignore_ascii_case("disk") {
             return Ok(Self::with_disk());
+        }
+        if trimmed.eq_ignore_ascii_case("all") {
+            return Ok(Self::all());
         }
         let mut out = Vec::new();
         for item in trimmed.split(',') {
@@ -247,8 +257,10 @@ impl FaultSpan {
 }
 
 /// Build a single targeted [`FaultSpan`] against `target` at `at` lasting
-/// `duration`, given the live peers (and optional live TCP [`Connection`]s for
-/// [`FaultKind::DropConn`]).
+/// `duration`, given the live peers. `None` when they cannot make this fault:
+/// a network fault needs another peer, [`FaultKind::BridgePartition`] two, and
+/// [`FaultKind::DropConn`] a live [`Connection`], which only
+/// [`build_fault_with_connections`] takes.
 pub fn build_fault(
     kind: FaultKind,
     target: MachineId,
@@ -680,7 +692,8 @@ pub fn build_fault_with_connections(
         FaultKind::Throttle => {
             let handle = FaultHandle::named(format!("h-{id}")).ok()?;
             let factor = [2000u32, 4000, 8000][rng.range_usize(3)];
-            let config = ExecutionConfig::new(factor).ok()?;
+            let config =
+                ExecutionConfig::new(factor).expect("every factor is within the Driver's bounds");
             Some(FaultSpan {
                 label: format!("throttle(m{},{factor})", target.index()),
                 start: Input {
@@ -704,8 +717,10 @@ pub fn build_fault_with_connections(
         }
         FaultKind::Drift => {
             let handle = FaultHandle::named(format!("h-{id}")).ok()?;
-            let rates = [-200_000_000i64, -50_000_000, 50_000_000, 200_000_000];
-            let rate = ClockRate::new(rates[rng.range_usize(rates.len())]).ok()?;
+            // The Driver accepts a rate error of at most 10%.
+            let rates = [-100_000_000i64, -50_000_000, 50_000_000, 100_000_000];
+            let rate = ClockRate::new(rates[rng.range_usize(rates.len())])
+                .expect("every rate is within the Driver's bound");
             Some(FaultSpan {
                 label: format!("drift(m{})", target.index()),
                 start: Input {
@@ -947,8 +962,9 @@ pub fn build_fault_with_connections(
         }
         FaultKind::PctPreempt => {
             // Bounded d-point PCT preemption: d in {1, 2, 3} short sharp yield bursts
-            // (250k..500k ppm, 15..45ms each) separated by 30..120ms so thread schedules
-            // flip cleanly without saturating the whole window with uniform noise.
+            // (250k..500k ppm, 15..40ms each) separated by 30..100ms so thread schedules
+            // flip cleanly without saturating the whole window with uniform noise. The
+            // bursts set their own length, whatever `duration` asks for.
             let depth = [1usize, 2, 3][rng.range_usize(3)];
             let ppm = [250_000u32, 400_000, 500_000][rng.range_usize(3)];
             let burst_ms = [15u64, 25, 40][rng.range_usize(3)];

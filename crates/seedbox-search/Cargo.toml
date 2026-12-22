@@ -21,7 +21,6 @@ sha2.workspace = true
 tempfile.workspace = true
 
 [features]
-pv-translator = ["seedbox-machine/pv-translator"]
 test-support = []
 
 [dev-dependencies]

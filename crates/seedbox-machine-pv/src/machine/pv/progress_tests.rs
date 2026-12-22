@@ -1,10 +1,10 @@
-//! Actual private DynamoRIO injection; wrapper-only tests are not this proof.
+//! The translator's charge for real CPU work, against the same guest without it.
 use super::*;
 use crate::{
     clock::{Clock, SimulationClock},
     rng::SeededRng,
 };
-use seedbox_machine::application::{boot_derived, with_runtime, GuestBootstrap, Kernel};
+use seedbox_machine::application::{boot_archive, boot_translated, GuestBootstrap, Kernel};
 use seedbox_machine::definition::{FilesystemArchive, Launch, PreparedApplication};
 use seedbox_machine::execution::ExecutionConfig;
 use seedbox_machine::pv::{Inbox, Outbox, Output, Response, Stream};
@@ -15,8 +15,12 @@ use std::{
 };
 #[cfg(target_arch = "aarch64")]
 const COMMAND_LINE: &str = "console=ttyAMA0 nosmp";
+#[cfg(target_arch = "aarch64")]
+const ELF_MACHINE: u16 = 183;
 #[cfg(target_arch = "x86_64")]
 const COMMAND_LINE: &str = "console=ttyS0";
+#[cfg(target_arch = "x86_64")]
+const ELF_MACHINE: u16 = 62;
 fn input(name: &str) -> PathBuf {
     std::env::var_os(name).expect(name).into()
 }
@@ -51,22 +55,22 @@ fn machine(iterations: u64, instrumented: bool) -> PVMachine {
         epoch_seconds: seedbox_machine::test_support::TEST_EPOCH_SECONDS,
     };
     let archive = if instrumented {
-        let runtime =
-            FilesystemArchive::new(fs::read(input("SEEDBOX_PV_PROGRESS_RUNTIME")).unwrap())
-                .unwrap();
-        let prefix =
-            super::factory::runtime_prefix(seedbox_spec::progress::ProgressBudget::MACHINE_DEFAULT);
-        boot_derived(&with_runtime(&app, &runtime, &prefix).unwrap(), &bootstrap).unwrap()
+        let runtime = fs::read(input("SEEDBOX_PV_PROGRESS_RUNTIME")).unwrap();
+        let translator = super::factory::translator(&runtime, ELF_MACHINE).unwrap();
+        let budget = seedbox_spec::progress::ProgressBudget::MACHINE_DEFAULT.get();
+        boot_translated(&app, &bootstrap, None, None, budget, &translator)
+            .unwrap()
+            .concat()
     } else {
-        seedbox_machine::application::boot_archive(&app, &bootstrap).unwrap()
+        boot_archive(&app, &bootstrap).unwrap()
     };
     PVMachine::from_boot_inputs(&input("SEEDBOX_PV_WORKER"), bootstrap.kernel.image, archive)
         .unwrap()
 }
 fn workload_deadline(iterations: u64, factor: u32) -> Duration {
     // cpu-loop.c executes one two-instruction block per iteration. Upper-bound
-    // it by one PV call per iteration (the client actually batches blocks),
-    // plus a million calls for loader/stdio/exit at the selected ns/call cost.
+    // it by one charge per iteration (a charge actually covers many blocks),
+    // plus a million charges for loader/stdio/exit at the selected cost.
     // Five simulated seconds allow Linux boot/device timer settlement, not
     // application work; the fixture itself has no sleeps or input waits.
     Duration::from_secs(5) + Duration::from_nanos((iterations + 1_000_000) * u64::from(factor))
@@ -193,7 +197,7 @@ impl Session {
     }
 }
 #[test]
-#[ignore = "requires signed native PV worker, ABI3 kernel, isolated progress runtime and CPU fixture"]
+#[ignore = "requires signed native PV worker, translator kernel, init, progress.tar and CPU fixture"]
 fn native_instrumented_cpu_loop_has_work_cost_rate_and_snapshot_continuation() {
     let raw_short = Session::new(machine(200_000, false), 200_000, 1000).finish(1_000_000, 1000);
     let raw_long = Session::new(machine(400_000, false), 400_000, 1000).finish(1_000_000, 1000);
