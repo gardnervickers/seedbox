@@ -2159,11 +2159,13 @@ dependencies = [
 name = "seedbox-search"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "seedbox-branch",
  "seedbox-driver",
  "seedbox-engine-protocol",
  "seedbox-machine",
  "serde",
+ "serde_json",
  "sha2",
 ]
 
