@@ -1152,6 +1152,48 @@ fn an_impossible_fault_does_not_spend_the_probe_budget() {
     }
 }
 
+/// `plain` places faults across a horizon that can be much longer than the
+/// workload. A fault placed after the workload's end is never injected, so a
+/// probe with one is a clean run reported as a survived fault.
+#[test]
+fn plain_places_every_fault_while_the_workload_runs() {
+    use seedbox_search::scout::run_plain;
+    let config = ScoutConfig {
+        // The oracle exits at t=1000, and the run ends at the barrier after.
+        horizon: Duration::from_nanos(10_000),
+        max_probes: 24,
+        // The bridge partition needs a third service, and must cost no probe.
+        ..budget_config(vec![FaultKind::BridgePartition, FaultKind::Pause])
+    };
+    let run = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::default(),
+    )
+    .unwrap();
+    let report = run_plain(run, &mut restore_driver, &config).unwrap();
+    assert_eq!(report.probes.len() - 1, 24);
+    for probe in &report.probes {
+        assert!(probe.rewind_to < at(1010), "{probe:?}");
+    }
+    assert!(
+        report.probes[0].decided,
+        "the clean walk was seen to finish"
+    );
+    assert_eq!(
+        report.decided_probes,
+        report.probes.iter().filter(|p| p.decided).count()
+    );
+
+    // A workload that fails with no fault at all is the clean walk's finding,
+    // reported once however the later faults are placed.
+    let mode = BugMode::NoisyLogThenOracleFailure;
+    let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
+    let report = run_plain(run, &mut restore_driver, &config).unwrap();
+    assert!(report.probes[0].failed);
+    let failed = report.probes.iter().filter(|p| p.failed).count();
+    assert_eq!(report.failures.len(), failed);
+}
+
 fn budget_config(faults: Vec<FaultKind>) -> ScoutConfig {
     ScoutConfig {
         ready_timeout: Duration::from_nanos(50),
