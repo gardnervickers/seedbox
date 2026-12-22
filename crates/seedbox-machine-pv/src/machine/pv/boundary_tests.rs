@@ -14,6 +14,10 @@ fn boot(initrd: Vec<u8>) -> PVMachine {
 }
 
 fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
+    // KASAN's shadow and quarantine take most of a 128 MiB guest. One that
+    // runs out retries its allocations without the clock advancing.
+    let debug = std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_some();
+    let memory = if debug { 256 << 20 } else { 128 << 20 };
     let mut vm = PVMachine::construct_with_memory(
         &guest::input("SEEDBOX_PV_WORKER"),
         fs::read(guest::input("SEEDBOX_BOUNDARY_KERNEL")).unwrap(),
@@ -21,7 +25,7 @@ fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
         args,
         None,
         None,
-        128 << 20,
+        memory,
     )
     .unwrap();
     vm.configure_policy(
@@ -349,6 +353,30 @@ fn dynamic_clones_share_or_rebuild_the_cache() {
     // five times it rewrites and calls a function a hundred times, at least
     // three blocks a round, and it makes 258 refused calls.
     assert_eq!(replay(dynamic("clones", 1, 0), 1_500).output, expected);
+}
+
+/// Checks the exec fixture makes: five exec shapes, the queued signals, exit
+/// while threads are being created, and the seccomp SIGSYS.
+const EXEC_CHECKS: u32 = 8;
+
+#[test]
+#[ignore = "requires a translator kernel, exec fixtures and native PV worker"]
+fn dynamic_exec_starts_a_new_cache() {
+    let expected = format!("DYNAMIC EXEC {EXEC_CHECKS} checks\nDYNAMIC PASS");
+    let exec = |period| {
+        eprintln!("exec period={period}");
+        let vm = boot(dynamic("exec", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // the frames and the seccomp report the fixture expects are Linux's own.
+    assert_eq!(exec(0), expected);
+    assert_eq!(exec(97), expected);
+    // Period one charges every logical block. Compare a restored checkpoint
+    // and another fresh boot. The floor is read off the fixture's structure:
+    // before each of six execs it rewrites and calls a function a thousand
+    // times, at least three blocks a round.
+    assert_eq!(replay(dynamic("exec", 1, 0), 18_000).output, expected);
 }
 
 #[cfg(target_arch = "aarch64")]
