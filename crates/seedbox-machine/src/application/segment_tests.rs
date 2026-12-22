@@ -4,27 +4,21 @@
 //! number entries differently; what Linux unpacks from them must be the same
 //! tree. No guest binary is executed, hashed or translated.
 use super::*;
+use crate::definition::FilesystemArchive;
 // The pre-segment package, minus the formatter checks package still makes.
 fn single_archive(
     application: &PreparedApplication,
     bootstrap: &GuestBootstrap,
-    prefix: &[String],
     environment: Option<&GuestEnvironment>,
     formatter: Option<&[u8]>,
 ) -> Result<Vec<u8>, DefinitionError> {
-    let setup = environment
-        .map(|e| environment::recipe(e, prefix))
-        .transpose()?;
-    let protected_runtime = environment.is_some()
-        && prefix
-            .first()
-            .is_some_and(|p| p == "/seedbox/progress/bin64/drrun");
+    let setup = environment.map(environment::recipe).transpose()?;
     let formatter = formatter.filter(|_| environment.is_some_and(|e| !e.named_volumes.is_empty()));
     if bootstrap.init.is_empty() {
         return Err(invalid("guest bootstrap init is empty"));
     }
     let nodes = filesystem(&application.filesystem.bytes)?;
-    let recipe = recipe(&application.launch, prefix)?;
+    let recipe = recipe(&application.launch)?;
     let mut archive = Newc::new(
         bootstrap.base_initramfs.len().next_multiple_of(4),
         ALIGNED_FILE_BYTES,
@@ -75,21 +69,11 @@ fn single_archive(
     let mut written = BTreeSet::new();
     for name in nodes.keys() {
         let (key, node) = resolve(&nodes, name)?;
-        // Configured PV keeps its protected runtime outside the application
-        // tree until the guest bind-mounts it read-only, after named volumes.
-        // Otherwise a /seedbox volume could hide the instrumented bootstrap.
-        let path = if protected_runtime
-            && (name == b"seedbox/progress" || name.starts_with(b"seedbox/progress/"))
-        {
-            name.clone()
-        } else {
-            let mut path = b"rootfs".to_vec();
-            if !name.is_empty() {
-                path.push(b'/');
-                path.extend(name);
-            }
-            path
-        };
+        let mut path = b"rootfs".to_vec();
+        if !name.is_empty() {
+            path.push(b'/');
+            path.extend(name);
+        }
         let (inode, nlink, data) = match &node.kind {
             Kind::File(data) => {
                 let group = groups.get_mut(key).unwrap();
@@ -267,11 +251,10 @@ fn application() -> PreparedApplication {
             ("sym", Symlink, 0o777, b"", Some("application")),
             ("dev/null", Char, 0o666, b"", None),
             ("fifo", Fifo, 0o644, b"", None),
-            // Shadowed by the protected runtime, as is the first name of
-            // this link group; the surviving names keep one group.
-            ("seedbox/progress/old", Regular, 0o644, b"shadowed", None),
-            ("survivor-a", Link, 0o644, b"", Some("seedbox/progress/old")),
-            ("survivor-b", Link, 0o644, b"", Some("seedbox/progress/old")),
+            // Hard-link groups whose first name is not first in path order.
+            ("z/owner", Regular, 0o644, b"shared", None),
+            ("survivor-a", Link, 0o644, b"", Some("z/owner")),
+            ("survivor-b", Link, 0o644, b"", Some("z/owner")),
         ]),
         launch: Launch {
             argv: vec!["/application".into(), "space argument".into()],
@@ -292,40 +275,6 @@ fn plain_view() -> PreparedApplication {
         ..application()
     }
 }
-fn runtime() -> FilesystemArchive {
-    runtime_with(&[])
-}
-/// The runtime with explicit leading entries, such as its own `seedbox`.
-fn runtime_with(leading: &[Member<'_>]) -> FilesystemArchive {
-    use tar::EntryType::*;
-    let mut members = leading.to_vec();
-    members.extend_from_slice(&[
-        (
-            "seedbox/progress/bin64/drrun",
-            Regular,
-            0o755,
-            b"drrun",
-            None,
-        ),
-        ("seedbox/progress/lib/one", Regular, 0o644, b"one", None),
-        (
-            "seedbox/progress/lib/two",
-            Link,
-            0o644,
-            b"",
-            Some("seedbox/progress/lib/one"),
-        ),
-    ]);
-    tar_of(&members)
-}
-/// The runtime, the runtime with its own `seedbox`, and an empty runtime.
-fn runtimes() -> [FilesystemArchive; 3] {
-    [
-        runtime(),
-        runtime_with(&[("seedbox", tar::EntryType::Directory, 0o700, b"", None)]),
-        tar_of(&[]),
-    ]
-}
 fn bootstrap(base: Vec<u8>) -> GuestBootstrap {
     GuestBootstrap {
         kernel: Kernel {
@@ -345,13 +294,6 @@ fn environment(hostname: &str) -> GuestEnvironment {
     });
     e
 }
-fn drrun(budget: &str) -> Vec<String> {
-    vec![
-        "/seedbox/progress/bin64/drrun".into(),
-        "-blocks".into(),
-        budget.into(),
-    ]
-}
 fn same_tree(segmented: &[u8], single: &[u8], base: &[u8]) {
     assert!(segmented.starts_with(base) && single.starts_with(base));
     let start = (base.len() + 3) & !3;
@@ -364,97 +306,27 @@ fn segments_unpack_to_the_single_archive_tree() {
     let env = environment("db");
     for base in [vec![], vec![91, 0, 92], vec![1, 2, 3, 4]] {
         let boot = bootstrap(base.clone());
-        let single =
-            |app: &PreparedApplication, prefix: &[String], env: Option<&GuestEnvironment>| {
-                single_archive(app, &boot, prefix, env, Some(&formatter)).unwrap()
-            };
         for app in [application(), plain_view()] {
-            same_tree(
-                &boot_archive(&app, &boot).unwrap(),
-                &single(&app, &[], None),
-                &base,
-            );
-            for runtime in runtimes() {
-                for prefix in [vec!["/wrapper".into()], drrun("32")] {
-                    let derived = with_runtime(&app, &runtime, &prefix).unwrap();
-                    same_tree(
-                        &boot_derived(&derived, &boot).unwrap(),
-                        &single(&derived.application, &prefix, None),
-                        &base,
-                    );
-                    let configured =
-                        boot_derived_configured(&derived, &boot, &env, Some(&formatter)).unwrap();
-                    same_tree(
-                        &configured.concat(),
-                        &single(&derived.application, &prefix, Some(&env)),
-                        &base,
-                    );
-                    // Rendering the runtime beside the view, never merged,
-                    // gives the merged path's segments byte for byte.
-                    let separate = boot_runtime_configured(
-                        &app,
-                        &runtime,
-                        &prefix,
-                        &boot,
-                        &env,
-                        Some(&formatter),
-                    )
-                    .unwrap();
-                    assert_eq!(separate, configured);
-                }
-            }
+            let single = |env: Option<&GuestEnvironment>| {
+                single_archive(&app, &boot, env, Some(&formatter)).unwrap()
+            };
+            same_tree(&boot_archive(&app, &boot).unwrap(), &single(None), &base);
             same_tree(
                 &boot_archive_configured(&app, &boot, &env, Some(&formatter))
                     .unwrap()
                     .concat(),
-                &single(&app, &[], Some(&env)),
+                &single(Some(&env)),
                 &base,
             );
         }
     }
 }
 
-/// So one view's image segment differs between runtimes: nothing may reuse
-/// it by view alone.
-#[test]
-fn a_view_without_seedbox_takes_the_runtimes_own() {
-    let boot = bootstrap(vec![]);
-    let env = environment("db");
-    let image = |runtime: &FilesystemArchive| {
-        let segments = boot_runtime_configured(
-            &plain_view(),
-            runtime,
-            &drrun("32"),
-            &boot,
-            &env,
-            Some(&elf(62)),
-        );
-        unpack(&segments.unwrap().image)
-    };
-    let explicit = runtimes()[1].clone();
-    let seedbox = &image(&explicit)[b"rootfs/seedbox".as_slice()];
-    assert_eq!(
-        (seedbox.mode, seedbox.uid, seedbox.gid, seedbox.mtime),
-        (0o40700, 42, 43, 1729)
-    );
-    let implied = &image(&runtime())[b"rootfs/seedbox".as_slice()];
-    assert_eq!((implied.mode, implied.uid, implied.mtime), (0o40755, 0, 0));
-    // A runtime with nothing under /seedbox adds no directory to the view.
-    assert!(!image(&runtimes()[2]).contains_key(b"rootfs/seedbox".as_slice()));
-}
-
 #[test]
 fn segments_are_aligned_whole_archives_whose_links_stay_inside() {
     let boot = bootstrap(vec![]);
-    let segments = boot_runtime_configured(
-        &application(),
-        &runtime(),
-        &drrun("32"),
-        &boot,
-        &environment("db"),
-        Some(&elf(62)),
-    )
-    .unwrap();
+    let segments =
+        boot_archive_configured(&application(), &boot, &environment("db"), Some(&elf(62))).unwrap();
     let mut names = BTreeSet::new();
     for part in segments.parts() {
         // Whole pages, so the next segment starts on a page of the archive.
@@ -488,13 +360,8 @@ fn segments_are_aligned_whole_archives_whose_links_stay_inside() {
     assert!(machine.contains_key(b"seedbox/environment.bin".as_slice()));
     assert!(runtime.contains_key(b"init".as_slice()));
     assert!(runtime.contains_key(b"seedbox/mke2fs".as_slice()));
-    assert_eq!(
-        runtime[b"seedbox/progress/lib/two".as_slice()].group,
-        Some(b"seedbox/progress/lib/one".to_vec())
-    );
     assert!(image.keys().all(|name| name.starts_with(b"rootfs")));
-    assert!(!image.contains_key(b"rootfs/seedbox/progress/old".as_slice()));
-    assert_eq!(image[b"rootfs/survivor-b".as_slice()].data, b"shadowed");
+    assert_eq!(image[b"rootfs/survivor-b".as_slice()].data, b"shared");
     assert_eq!(
         image[b"rootfs/survivor-b".as_slice()].group,
         Some(b"rootfs/survivor-a".to_vec())
@@ -502,45 +369,35 @@ fn segments_are_aligned_whole_archives_whose_links_stay_inside() {
 }
 
 #[test]
-fn machines_of_one_view_and_runtime_share_the_image_segment() {
+fn machines_of_one_view_share_the_image_segment() {
     let app = application();
     let mut other = application();
     other.launch.argv = vec!["/other".into()];
     other.launch.user = "0:0".into();
     let mut later = bootstrap(vec![]);
     later.epoch_seconds = 86400;
-    let first = boot_runtime_configured(
+    let translated = |app: &PreparedApplication,
+                      boot: &GuestBootstrap,
+                      env: GuestEnvironment,
+                      formatter: Option<&[u8]>,
+                      period| {
+        boot_translated(app, boot, Some(&env), formatter, period, &Translator::Amd64).unwrap()
+    };
+    let formatter = elf(62);
+    let first = translated(
         &app,
-        &runtime(),
-        &drrun("32"),
         &bootstrap(vec![]),
-        &environment("db-1"),
-        Some(&elf(62)),
-    )
-    .unwrap();
-    let second = boot_runtime_configured(
-        &other,
-        &runtime(),
-        &drrun("64"),
-        &later,
-        &environment("db-2"),
-        Some(&elf(62)),
-    )
-    .unwrap();
+        environment("db-1"),
+        Some(&formatter),
+        32,
+    );
+    let second = translated(&other, &later, environment("db-2"), Some(&formatter), 64);
     assert_eq!(first.image, second.image);
     assert_eq!(first.runtime, second.runtime);
     assert_ne!(first.machine, second.machine);
     let mut without_volumes = environment("db-1");
     without_volumes.named_volumes.clear();
-    let unformatted = boot_runtime_configured(
-        &app,
-        &runtime(),
-        &drrun("32"),
-        &bootstrap(vec![]),
-        &without_volumes,
-        None,
-    )
-    .unwrap();
+    let unformatted = translated(&app, &bootstrap(vec![]), without_volumes, None, 32);
     assert_eq!(unformatted.image, first.image);
     assert_ne!(unformatted.runtime, first.runtime);
 }
@@ -557,24 +414,19 @@ fn every_segment_is_whole_pages_and_large_files_start_on_a_page_of_the_archive()
     launch
         .environment
         .insert("LARGE".into(), "x".repeat(ALIGNED_FILE_BYTES));
+    // So is the runtime segment's formatter.
+    let mut formatter = elf(62);
+    formatter.resize(ALIGNED_FILE_BYTES, 0);
     for base in [vec![], b"opaque backend archive".to_vec()] {
         let start = base.len().next_multiple_of(4);
-        let segments = boot_runtime_configured(
+        let segments = boot_archive_configured(
             &PreparedApplication {
                 filesystem: view.clone(),
                 launch: launch.clone(),
             },
-            &runtime_with(&[(
-                "seedbox/progress/lib/big",
-                tar::EntryType::Regular,
-                0o644,
-                &large,
-                None,
-            )]),
-            &drrun("32"),
             &bootstrap(base),
             &environment("db"),
-            Some(&elf(62)),
+            Some(&formatter),
         )
         .unwrap();
         let mut at = 0;
@@ -593,62 +445,7 @@ fn every_segment_is_whole_pages_and_large_files_start_on_a_page_of_the_archive()
         }
         assert_eq!(
             aligned,
-            [
-                "seedbox/application.bin",
-                "seedbox/progress/lib/big",
-                "rootfs/big"
-            ]
+            ["seedbox/application.bin", "seedbox/mke2fs", "rootfs/big"]
         );
     }
-}
-
-/// The protected runtime and the image are separate segments, and a hard
-/// link cannot cross a trailer: a derived tree that links across is refused.
-#[test]
-fn a_hard_link_across_the_runtime_and_image_segments_is_refused() {
-    use tar::EntryType::*;
-    let linked = |from: &str, to: &str| DerivedApplication {
-        application: PreparedApplication {
-            filesystem: tar_of(&[
-                (
-                    "seedbox/progress/bin64/drrun",
-                    Regular,
-                    0o755,
-                    b"drrun",
-                    None,
-                ),
-                (to, Regular, 0o644, b"shared", None),
-                (from, Link, 0o644, b"", Some(to)),
-            ]),
-            ..application()
-        },
-        execution_prefix: drrun("32"),
-    };
-    let boot = bootstrap(vec![]);
-    let env = environment("db");
-    for (from, to) in [
-        ("seedbox/progress/lib/shared", "lib/shared"),
-        ("lib/shared", "seedbox/progress/lib/shared"),
-    ] {
-        let error = boot_derived_configured(&linked(from, to), &boot, &env, Some(&elf(62)))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("hard link joins the protected runtime"),
-            "{error}"
-        );
-    }
-    // Links within one side stay one group.
-    let within = boot_derived_configured(
-        &linked("seedbox/progress/lib/two", "seedbox/progress/lib/one"),
-        &boot,
-        &env,
-        Some(&elf(62)),
-    )
-    .unwrap();
-    let runtime = unpack(&within.runtime);
-    assert_eq!(
-        runtime[b"seedbox/progress/lib/two".as_slice()].group,
-        Some(b"seedbox/progress/lib/one".to_vec())
-    );
 }

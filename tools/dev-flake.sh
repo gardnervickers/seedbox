@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Emit a URL-safe local flake reference without fetching or copying submodules.
+# Emit a URL-safe local flake reference to this checkout.
 set -euo pipefail
 
 fail() {
