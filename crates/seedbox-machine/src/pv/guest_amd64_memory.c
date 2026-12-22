@@ -1,5 +1,5 @@
 /* Publication and precise x86 instruction-fetch exceptions. The same
- * assertions run under ordinary Linux execution and the opt-in compiler. */
+ * assertions run under ordinary Linux execution and the translator. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

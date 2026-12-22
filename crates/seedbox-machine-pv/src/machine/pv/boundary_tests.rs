@@ -1,4 +1,4 @@
-//! Boot opt-in PV kernels directly and compare witnesses after restore and fresh boots.
+//! Boot the PV kernels directly and compare witnesses after restore and fresh boots.
 use super::*;
 use seedbox_machine::{
     clock::SimulationClock,

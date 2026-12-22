@@ -125,7 +125,7 @@ impl Factory {
         self.policy = Some(policy);
         Ok(self)
     }
-    /// Derive an instrumented application without changing the supplied workload.
+    /// Derive a translated application without changing the supplied workload.
     /// Construction consumes no clock or RNG and executes no guest instructions.
     /// Unsupported resources or unpackageable launch inputs are errors.
     pub fn create(&mut self, definition: &MachineDefinition) -> io::Result<PVMachine> {
@@ -180,7 +180,8 @@ impl Factory {
     }
     /// Assemble the segments of the configured Linux boot archive that creation
     /// uses (their concatenation), including the factory's translator and
-    /// selected progress budget. This consumes no clock/RNG, starts no process and creates no private files.
+    /// selected progress budget. This consumes no clock/RNG, starts no process
+    /// and creates no private files.
     /// Named-volume prerequisites are checked; native RAM constraints are not.
     /// The returned bytes can therefore be sized before choosing guest RAM.
     // Preparation sizes the exact bytes creation uses; an estimate could not
