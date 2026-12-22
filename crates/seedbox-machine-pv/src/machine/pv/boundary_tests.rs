@@ -426,6 +426,28 @@ fn dynamic_reap_waits_for_an_exiting_thread() {
     assert_eq!(replay(dynamic("reap", 1, 0), 1_280).output, expected);
 }
 
+/// Threads the writers fixture runs, one check each.
+const WRITERS_CHECKS: u32 = 3;
+
+/// Writers that ask for a lock promised to a thread that is not running. The
+/// guest hangs if they spin for it, without an exit that a guard here could
+/// act on.
+#[test]
+#[ignore = "requires a translator kernel, writers fixtures and native PV worker"]
+fn dynamic_writers_wait_for_a_lock_handed_to_another_thread() {
+    let expected = format!("DYNAMIC WRITERS {WRITERS_CHECKS} checks\nDYNAMIC PASS");
+    let writers = |period| {
+        eprintln!("writers period={period}");
+        let vm = boot(dynamic("writers", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    assert_eq!(writers(0), expected);
+    assert_eq!(writers(97), expected);
+    // Compare a restored checkpoint and another fresh boot. The floor is the
+    // fixture's 60000 writes.
+    assert_eq!(replay(dynamic("writers", 1, 0), 60_000).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]

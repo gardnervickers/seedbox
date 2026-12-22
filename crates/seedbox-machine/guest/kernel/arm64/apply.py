@@ -328,6 +328,17 @@ def changes(root):
         return replace(s, "\tread_sysreg_case(SYS_CNTFRQ_EL0);",
                        "\tcase SYS_CNTFRQ_EL0:\n\t\treturn arch_timer_get_cntfrq();")
     edit("arch/arm64/kernel/cpufeature.c", cpufeature)
+    # Kernel relaxation loops make bounded PV progress even without a syscall
+    # or clock read. The vDSO and the early position-independent code keep the
+    # raw instruction.
+    def relax(s):
+        guard = "#if !defined(BUILD_VDSO) && !defined(__DISABLE_EXPORTS)\n"
+        s = replace(s, "static inline void cpu_relax(void)\n",
+                    guard + "extern void seedbox_cpu_relax(void);\n#endif\n\n"
+                    "static inline void cpu_relax(void)\n")
+        return replace(s, '\tasm volatile("yield" ::: "memory");\n',
+                       '\tasm volatile("yield" ::: "memory");\n' + guard + "\tseedbox_cpu_relax();\n#endif\n")
+    edit("arch/arm64/include/asm/vdso/processor.h", relax)
     def delay(s):
         s = body(s, "__delay_cycles", "\treturn seedbox_read();")
         return body(s, "__delay", "\tcycles_t start = __delay_cycles();\n\twhile ((__delay_cycles() - start) < cycles)\n\t\tcpu_relax();")
