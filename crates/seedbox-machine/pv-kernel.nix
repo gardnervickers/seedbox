@@ -109,6 +109,7 @@ let
     fileset = pkgs.lib.fileset.unions [
       ./guest/kernel/boundary/apply.py
       ./guest/kernel/boundary/sb_text.py
+      ./guest/kernel/boundary/dcache.py
       ./guest/kernel/boundary/boundary.h
       ./guest/kernel/boundary/dynamic.h
     ];
@@ -132,6 +133,7 @@ let
       ./guest/kernel/boundary/sb_text.c
       ./guest/kernel/boundary/sb_text.h
       ./guest/kernel/boundary/sb_text.py
+      ./guest/kernel/boundary/dcache.py
     ];
   };
   amd64Policy = pkgs.lib.fileset.toSource {
