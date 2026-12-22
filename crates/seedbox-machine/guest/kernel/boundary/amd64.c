@@ -45,7 +45,7 @@ struct sb_stamp {
 
 enum sb_reason {
 	SB_READY, SB_RETRY, SB_UNMAPPED, SB_INACCESSIBLE, SB_DENIED, SB_TRUNCATED,
-	SB_TOO_LONG, SB_UNSUPPORTED, SB_INVALID, SB_ALLOCATION
+	SB_TOO_LONG, SB_UNSUPPORTED, SB_INVALID, SB_ALLOCATION, SB_PROTECTION
 };
 
 struct sb_outcome {
@@ -373,15 +373,16 @@ bool sb_user_enter(struct pt_regs *regs, unsigned int kind)
 }
 
 /* An unsuccessful instruction fetch is attributed to the application
- * instruction, even when it was the next page that could not be read. */
-static void fetch_fault(struct pt_regs *regs, struct sb_outcome out)
+ * instruction, even when it was the next page that could not be read. So is
+ * an IRETQ whose stack words the processor would refuse. */
+static void raise_fault(struct pt_regs *regs, struct sb_outcome out)
 {
 	void __user *addr = (void __user *)out.address;
 
 	regs->orig_ax = -1;
-	if (out.reason == SB_TOO_LONG) {
+	if (out.reason == SB_TOO_LONG || out.reason == SB_PROTECTION) {
 		current->thread.trap_nr = X86_TRAP_GP;
-		current->thread.error_code = 0;
+		current->thread.error_code = out.reason == SB_PROTECTION ? out.bytes : 0;
 		force_sig(SIGSEGV);
 		return;
 	}
@@ -422,7 +423,8 @@ bool sb_user_return(struct pt_regs *regs)
 	case SB_DENIED:
 	case SB_TRUNCATED:
 	case SB_TOO_LONG:
-		fetch_fault(regs, out);
+	case SB_PROTECTION:
+		raise_fault(regs, out);
 		break;
 	case SB_UNSUPPORTED:
 		failed(out.address, "unsupported instruction (first bytes, little endian)", out.bytes);

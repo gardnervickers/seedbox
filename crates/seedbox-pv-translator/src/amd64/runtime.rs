@@ -17,6 +17,13 @@ pub const LENGTH: usize = PAGE + SLOTS as usize * emit::SIZE;
 const BUCKETS: usize = 4096;
 const PIECE: u64 = 256;
 const ZF: u64 = 1 << 6;
+const NT: u64 = 1 << 14;
+/// The flags IRETQ loads at CPL3: CF, PF, AF, ZF, SF, TF, DF, OF, NT, RF, AC
+/// and ID. IF and IOPL need a privilege Linux never grants, and VM, VIF and
+/// VIP need CPL0. IRETQ ignores those without faulting.
+const RETURNED: u64 = 0x25_4dd5;
+/// Linux's 32-bit user code segment, which exists in every x86-64 kernel.
+const COMPATIBILITY: u16 = 0x23;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +112,8 @@ pub enum Reason {
     Unsupported,
     Invalid,
     Allocation,
+    /// #GP at `address` with `bytes` as its error code.
+    Protection,
 }
 
 #[repr(C)]
@@ -182,6 +191,17 @@ pub struct ThreadState {
     pub remaining: u8,
     restart_left: u8,
     extra: u8,
+    /// Set when the IRETQ at the current PC cannot complete.
+    refused: Refused,
+}
+
+/// Linux allocates this zeroed, so `No` must be zero.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    No,
+    Protection(u16),
+    Segment,
 }
 
 /// Access to the process-wide cache. Every thread of the same `mm_struct`
@@ -207,7 +227,7 @@ pub struct State {
 
 const _: () = {
     assert!(core::mem::size_of::<Frame>() == 168);
-    assert!(core::mem::size_of::<Control>() == 24);
+    assert!(core::mem::size_of::<Control>() == 64);
     assert!(core::mem::size_of::<Stats>() == 64);
     assert!(core::mem::size_of::<Outcome>() == 16);
     assert!(core::mem::align_of::<Shared>() <= 8);
@@ -337,6 +357,7 @@ impl ThreadState {
         self.piece = 0;
         self.tail = 0;
         self.extra = 0;
+        self.refused = Refused::No;
     }
 
     fn pay(&mut self, guest: &mut impl Guest) {
@@ -506,6 +527,16 @@ impl ThreadState {
         frame: &mut Frame,
     ) -> Outcome {
         let pc = frame.ip;
+        let refused = |reason, bytes| Outcome {
+            reason,
+            address: pc,
+            bytes,
+        };
+        match core::mem::replace(&mut self.refused, Refused::No) {
+            Refused::No => (),
+            Refused::Protection(code) => return refused(Reason::Protection, code.into()),
+            Refused::Segment => return refused(Reason::Unsupported, 0xcf48),
+        }
         if self.restart_left != 0 {
             if pc == self.restart {
                 self.remaining = self.restart_left;
@@ -622,6 +653,35 @@ impl ThreadState {
         Some(())
     }
 
+    /// Commit an IRETQ whose five words are all read, or refuse it with the
+    /// frame unchanged. The next dispatch reports a refusal.
+    fn interrupt_return(&mut self, frame: &mut Frame, popped: [u64; 5]) {
+        let [ip, cs, flags, sp, ss] = popped;
+        // Only the low 16 bits of a selector's stack word count.
+        let (cs, ss) = (cs as u16, ss as u16);
+        // The GDT has one other code segment a program can load and no other
+        // stack segment, so the processor refuses the rest. The LDT (bit 2
+        // of a selector) is whatever modify_ldt put there, never 64-bit code.
+        self.refused = if frame.flags & NT != 0 {
+            Refused::Protection(0)
+        } else if cs == COMPATIBILITY || (cs | ss) & 4 != 0 {
+            Refused::Segment
+        } else if cs != frame.cs as u16 {
+            Refused::Protection(cs & !3)
+        } else if ss != frame.ss as u16 {
+            Refused::Protection(ss & !3)
+        } else if ((ip << 16) as i64 >> 16) as u64 != ip {
+            // The guest kernel has no 5-level paging.
+            Refused::Protection(0)
+        } else {
+            frame.ip = ip;
+            frame.sp = sp;
+            frame.flags = (frame.flags & !RETURNED) | (flags & RETURNED);
+            self.remaining = 0;
+            Refused::No
+        };
+    }
+
     /// Recover before Linux can inspect the PC or select a signal. A private
     /// trap is consumed only on an actual INT3 entry. An interrupt at that
     /// same byte precedes the instruction. Returns false for application INT3.
@@ -680,6 +740,12 @@ impl ThreadState {
             emit::INDIRECT => frame.ip = ctl.target,
             emit::PAY => frame.cx = ctl.saved,
             emit::STRING | emit::STRING_DONE => self.recover_string(frame, slot, row)?,
+            emit::INTERRUPT_RETURN => {
+                frame.sp = ctl.saved;
+                if trap {
+                    self.interrupt_return(frame, ctl.popped);
+                }
+            }
             emit::BREAKPOINT if trap => {
                 self.transfer();
                 frame.ip = end;
