@@ -37,7 +37,7 @@ macro_rules! startup {
     };
 }
 
-pub const BENCHES: &[Bench] = &[
+const BENCHES: &[Bench] = &[
     // Small fixed-work windows for local iteration. Keep the argument
     // vectors identical when these are selected for a paired comparison.
     bench!("int-10", &[P], "gpb", ["int", "10"]),
@@ -137,9 +137,18 @@ pub const BENCHES: &[Bench] = &[
     bench!("jvm-work-0", &[J], "jvm-work-0", []),
 ];
 
-pub fn find(name: &str) -> Result<&'static Bench, String> {
+/// Programs written in AArch64 instructions.
+const AARCH64_PROGRAMS: [&str; 2] = ["ret", "flushbench"];
+
+/// The benches this host's guests can run.
+pub fn available() -> impl Iterator<Item = &'static Bench> {
     BENCHES
         .iter()
+        .filter(|b| cfg!(target_arch = "aarch64") || !AARCH64_PROGRAMS.contains(&b.program))
+}
+
+pub fn find(name: &str) -> Result<&'static Bench, String> {
+    available()
         .find(|b| b.name == name)
         .ok_or_else(|| format!("unknown bench {name}; `seedbox-bench list` shows them"))
 }
@@ -175,9 +184,9 @@ mod tests {
 
     #[test]
     fn micro_selects_only_requested_pv_cases_before_launch() {
-        let cases = pv_cases(&["ret-c-1".into(), "indirect-4".into()]).unwrap();
+        let cases = pv_cases(&["fib-50".into(), "indirect-4".into()]).unwrap();
         assert_eq!(cases.len(), 2);
-        assert_eq!(cases[0].args, ["C", "1000000"]);
+        assert_eq!(cases[0].args, ["fib", "50"]);
         assert_eq!(cases[1].args, ["indirect", "4"]);
         assert!(pv_cases(&["int-10".into(), "missing".into()]).is_err());
         assert!(pv_cases(&["jvm-work-0".into()]).is_err());
@@ -191,6 +200,9 @@ mod tests {
         assert_eq!(names.len(), BENCHES.len());
         assert!(BENCHES.iter().all(|b| !b.tiers.is_empty()));
         assert!(find("fib").is_ok() && find("nope").is_err());
+        for name in ["ret-a-1", "flush-empty-1"] {
+            assert_eq!(find(name).is_ok(), cfg!(target_arch = "aarch64"), "{name}");
+        }
     }
 
     #[test]
