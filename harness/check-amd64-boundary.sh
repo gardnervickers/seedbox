@@ -16,39 +16,38 @@ CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-"$PWD/target"}")
 export CARGO_TARGET_DIR
 flake=$(bash tools/dev-flake.sh)
 build_guest() { nix build --no-link --print-out-paths -L "$flake#$1"; }
-assets=$(build_guest machinePvTranslator)
+assets=$(build_guest machinePvAssets)
 probe=$(build_guest machinePvBoundary)
 fixtures=$(build_guest machinePvTestFixtures)
 
 cargo test --locked -p seedbox-pv-translator
-cargo test --locked -p seedbox-machine-pv --features pv-translator --lib machine::pv::factory::tests
-cargo build --locked --release -p seedbox-machine-pv --features pv-translator --bin seedbox-pv-worker
+cargo test --locked -p seedbox-machine-pv --lib machine::pv::factory::tests
+cargo build --locked --release -p seedbox-machine-pv --bin seedbox-pv-worker
 export SEEDBOX_PV_WORKER="$CARGO_TARGET_DIR/release/seedbox-pv-worker"
 export SEEDBOX_PV_ASSETS="$assets" SEEDBOX_PV_PROGRESS_FIXTURE="$fixtures/bin/cpu-loop"
 export SEEDBOX_BOUNDARY_KERNEL="$assets/kernel" SEEDBOX_DYNAMIC_ASSETS="$probe"
 export SEEDBOX_PV_CLANG="$probe/clang" SEEDBOX_PV_LD="$probe/ld.lld"
 
-# A Rust test filter that matches no tests would otherwise pass.
+# seedbox-check owns which native targets the suite runs, and refuses a filter
+# that selects no tests. This script owns only the inputs above.
+bash harness/check.sh pv-translator-x86 --skip-portable
+
+if [[ $suite == native ]]; then exit 0; fi
 run=$(mktemp -d "$CARGO_TARGET_DIR/amd64-boundary.XXXXXX")
-echo "AMD64 test logs in $run"
+echo "AMD64 application logs and SDK in $run"
+# A Rust test filter that matches no tests would otherwise pass.
 check() {
   local log="$run/$1.log"
   shift
   cargo test --locked "$@" --nocapture --test-threads 1 2>&1 | tee "$log"
   grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"
 }
-check boundary -p seedbox-machine-pv --features pv-translator --lib -- \
-  --ignored machine::pv::boundary_tests::
-check progress -p seedbox-machine-pv --features pv-translator --test pv_progress -- --ignored
-check instructions -p seedbox-driver --features seedbox-machine-pv/pv-translator --test pv_instructions -- --ignored
 
-if [[ $suite == native ]]; then exit 0; fi
-
-# Opt-in, PV-only SDK for fresh application runs, replay and checkpoint tests.
+# Private, PV-only SDK for fresh application runs, replay and checkpoint tests.
 unset SEEDBOX_PV_WORKER SEEDBOX_PV_ASSETS SEEDBOX_PV_PROGRESS_FIXTURE \
   SEEDBOX_BOUNDARY_KERNEL SEEDBOX_DYNAMIC_ASSETS SEEDBOX_PV_CLANG SEEDBOX_PV_LD
 feature=application-tests,long-application-tests
-cargo build --release --locked -p seedbox --features "seedbox-machine-pv/pv-translator,$feature"
+cargo build --release --locked -p seedbox --features "$feature"
 export SEEDBOX_TEST_CLI="$CARGO_TARGET_DIR/release/seedbox"
 export SEEDBOX_ASSET_DIR="$run/sdk" SEEDBOX_TEST_REPORT_DIR="$run"
 mkdir -p "$run/pv/x86_64" "$run/sdk/x86_64"

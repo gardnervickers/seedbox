@@ -1,4 +1,4 @@
-//! Size the opt-in ARM64 test run. The harness shares one guest build
+//! Size the ARM64 test run. The harness shares one guest build
 //! across all the suites and keeps timed measurements separate.
 use super::{capture, command, run, Result};
 use std::{env, ffi::OsString, path::Path, thread};

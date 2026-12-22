@@ -1,0 +1,11 @@
+name: js-runtime
+# The oracle is the whole workload: one Node process runs each V8 scenario in
+# its own child process and folds the verdict into its exit status
+# (images/jsruntime/jsruntime.js). Four worker threads and their isolates need
+# more than the default guest RAM.
+machines: {}
+oracle:
+  build:
+    context: "../images/jsruntime"
+    dockerfile: Dockerfile
+  memoryMiB: 2048

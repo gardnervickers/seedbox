@@ -83,7 +83,7 @@ mod tests {
     #[test]
     fn kernel_crash_line_and_invalid_inputs() {
         assert_eq!(decode(b"SBX_OOM1 31 300948 1 707974686f6e"), Ok(None));
-        let line = "libdynamorio.so: keel-watchdog: potentially unexpected fatal signal 6.";
+        let line = "libworker.so: keel-watchdog: potentially unexpected fatal signal 6.";
         assert_eq!(
             decode(format!("SBX_CRASH1 {}", hex(line)).as_bytes()),
             Ok(Some(Report {
