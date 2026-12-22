@@ -1532,6 +1532,34 @@ fn property_violation_reproducer_round_trips_and_replays() {
     assert_eq!(Some(&replayed.kind), loaded.failure_kind.as_ref());
 }
 
+/// A fault this world cannot make — here one that needs a third service — must
+/// not use up either stage's budget.
+#[test]
+fn an_impossible_fault_does_not_spend_a_chains_budget() {
+    for seed in 0..8 {
+        let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
+        let cfg = seedbox_search::chain::ChainConfig {
+            seed,
+            ready_timeout: Duration::from_nanos(50),
+            horizon: Duration::from_nanos(300),
+            checkpoint_interval: Duration::from_nanos(40),
+            lead_time: Duration::from_nanos(10),
+            fault_duration: Duration::from_nanos(20),
+            recovery_window: Duration::from_nanos(120),
+            probe_window: Duration::from_nanos(1_200),
+            stage1_candidates: 1,
+            stage2_probes: 24,
+            faults: vec![FaultKind::BridgePartition, FaultKind::Crash],
+            stop_on_first_failure: false,
+            auto_shrink: false,
+            ..seedbox_search::chain::ChainConfig::default()
+        };
+        let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
+        assert_eq!(report.stage1_screened, 1, "seed {seed}");
+        assert_eq!(report.stage2_probes, 24, "seed {seed}");
+    }
+}
+
 /// A second fault aimed just after the first one's recovery rewinds to before
 /// that recovery is over. The first fault must still finish exactly as its
 /// screen ran it: a preemption burst that lost its heal stays in force for the
