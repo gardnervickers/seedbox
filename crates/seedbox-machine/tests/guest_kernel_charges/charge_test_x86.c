@@ -10,7 +10,6 @@ typedef uint16_t u16;
 #define noinstr
 #define unlikely(x) (x)
 #define SEEDBOX_YIELD_PORT 0x501
-struct pt_regs { unsigned long di; };
 struct clock_event_device { int unused; };
 struct task_struct { int pid; };
 static struct task_struct tasks[2], *current = &tasks[0];
@@ -51,8 +50,6 @@ static void event_signal(u16 port)
 	preempt = 0;
 }
 
-static struct pt_regs regs;
-
 static void reset(u64 cost, u64 bound, u64 next_window)
 {
 	storage = (struct seedbox_page){ .bound = bound, .syscall_ns = cost, .abi = 3 };
@@ -60,7 +57,6 @@ static void reset(u64 cost, u64 bound, u64 next_window)
 	window = next_window;
 	yields = user_ticks = system_ticks = 0;
 	nesting = 0;
-	regs = (struct pt_regs){ 0 };
 }
 
 int main(void)
@@ -69,35 +65,29 @@ int main(void)
 	(void)&event;
 	/* An ordinary syscall charges its price; its ticks are system time. */
 	reset(1000, 300, 300);
-	seedbox_syscall_progress(&regs, 0);
+	seedbox_syscall_progress(0);
 	assert(storage.last == 1000 && yields == 3);
 	assert(user_ticks == 0 && system_ticks == 3);
 
-	/* A marked progress getpid charges the same; its ticks are user time. */
+	/* A block-credit charge costs the same; its ticks are user time. */
 	reset(1000, 300, 300);
-	regs.di = SEEDBOX_PROGRESS_MARK;
-	seedbox_syscall_progress(&regs, SEEDBOX_PROGRESS_NR);
+	sb_boundary_charge();
 	assert(storage.last == 1000 && user_ticks == 3 && system_ticks == 0);
 	/* Only during the charge: a later clock read's tick is system time. */
 	storage.last = storage.bound;
 	(void)seedbox_read();
 	assert(user_ticks == 3 && system_ticks == 1);
-	/* getpid without the mark, and the mark on another syscall, are ordinary. */
-	seedbox_syscall_progress(&(struct pt_regs){ 0 }, SEEDBOX_PROGRESS_NR);
-	seedbox_syscall_progress(&regs, 0);
-	assert(user_ticks == 3);
 	/* Time syscalls charge nothing: only their own clock read costs. */
 	reset(1000, 300, 300);
-	seedbox_syscall_progress(&regs, SEEDBOX_GETTIMEOFDAY_NR);
-	seedbox_syscall_progress(&regs, SEEDBOX_TIME_NR);
-	seedbox_syscall_progress(&regs, SEEDBOX_CLOCK_GETTIME_NR);
-	seedbox_syscall_progress(&regs, SEEDBOX_CLOCK_GETRES_NR);
+	seedbox_syscall_progress(SEEDBOX_GETTIMEOFDAY_NR);
+	seedbox_syscall_progress(SEEDBOX_TIME_NR);
+	seedbox_syscall_progress(SEEDBOX_CLOCK_GETTIME_NR);
+	seedbox_syscall_progress(SEEDBOX_CLOCK_GETRES_NR);
 	assert(storage.last == 0 && yields == 0);
 	/* A tick nested in a softirq is not user time. */
 	reset(1000, 300, 300);
-	regs.di = SEEDBOX_PROGRESS_MARK;
 	nesting = SOFTIRQ_OFFSET;
-	seedbox_syscall_progress(&regs, SEEDBOX_PROGRESS_NR);
+	sb_boundary_charge();
 	assert(user_ticks == 0 && system_ticks == 3);
 	return 0;
 }

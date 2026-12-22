@@ -64,8 +64,10 @@ pub trait Guest: Stopped + Pages {
 }
 
 /// Linux translates fault dispositions to signals or a terminal diagnostic.
+/// Every terminal reason names its own cause: a run that ends in one is
+/// diagnosed from the kernel log alone.
 #[repr(u32)]
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum Reason {
     #[default]
     Handled,
@@ -78,6 +80,34 @@ pub enum Reason {
     Unsupported,
     InvalidBlock,
     CompilerFault,
+    /// Handled, but the published block contains an undefined encoding.
+    UndefinedWord,
+    InvalidWindow,
+    OutOfRange,
+    Overflow,
+    Unpredictable,
+    SystemRegister,
+    UnmodelledAtomic,
+    UnmodelledMemory,
+}
+
+impl Reason {
+    /// Name the compiler's refusal. The status arrives in a register the
+    /// EL0 compiler owns, so an unexpected code stays a fatal refusal.
+    fn compiled(code: u32) -> Self {
+        use crate::aarch64::Family::*;
+        use crate::block::Error;
+        match code {
+            c if c == Error::InvalidWindow.code() => Self::InvalidWindow,
+            c if c == Error::OutOfRange.code() => Self::OutOfRange,
+            c if c == Error::Overflow.code() => Self::Overflow,
+            c if c == Error::Unsupported(Unpredictable).code() => Self::Unpredictable,
+            c if c == Error::Unsupported(System).code() => Self::SystemRegister,
+            c if c == Error::Unsupported(Atomic).code() => Self::UnmodelledAtomic,
+            c if c == Error::Unsupported(Memory).code() => Self::UnmodelledMemory,
+            _ => Self::Unsupported,
+        }
+    }
 }
 
 #[repr(C)]
@@ -574,7 +604,7 @@ impl ThreadState {
             return Outcome {
                 pc: pc.wrapping_add(4 * u64::from(b.count.min(WORDS as u32))),
                 word: b.error,
-                reason: Reason::Unsupported,
+                reason: Reason::compiled(error),
             };
         }
         let invalid = Outcome {
@@ -599,6 +629,19 @@ impl ThreadState {
             .is_none()
         {
             return invalid;
+        }
+        // A decoder that classified a live instruction as undefined would
+        // look like an application bug, so count every undefined word and
+        // report the first one in this block for a rate-limited warning.
+        if b.undefined != 0 {
+            let words = u64::from(b.undefined.min(WORDS as u32));
+            shared.with(|s| s.cache.stats.undefined += words);
+            let at = (b.undefined_at as usize).min(WORDS - 1);
+            return Outcome {
+                pc: pc.wrapping_add(4 * at as u64),
+                word: b.source.get(at).copied().unwrap_or_default(),
+                reason: Reason::UndefinedWord,
+            };
         }
         Outcome::default()
     }

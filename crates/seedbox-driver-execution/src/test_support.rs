@@ -83,70 +83,12 @@ pub fn sdk(
     append(&host("libexec/qemu-system-x86_64"), &host_executable);
     append(&host("lib/loader"), b"cold library");
     append(&host("share/qemu/qboot.rom"), b"cold firmware");
-    let mut progress = tar::Builder::new(Vec::new());
-    for name in [
-        "bin64/drrun",
-        "libseedbox_progress.so",
-        "lib64/release/libdynamorio.so",
-        "lib64/release/libdrpreload.so",
-        "ext/lib64/release/libdrmgr.so",
-        "lib/ld-linux-x86-64.so.2",
-        "lib/libc.so.6",
-        "lib/libm.so.6",
-        "lib/libdl.so.2",
-        "lib/libpthread.so.0",
-        "lib/librt.so.1",
-        "DynamoRIO-LICENSE.txt",
-        "DynamoRIO-ACKNOWLEDGEMENTS.txt",
-        "glibc-COPYING.LIB",
-    ] {
-        let bytes = if name.ends_with(".txt") || name.ends_with(".LIB") {
-            b"cold license".as_slice()
-        } else {
-            elf.as_slice()
-        };
-        let mut header = tar::Header::new_gnu();
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        header.set_mode(0o755);
-        header.set_size(bytes.len() as u64);
-        header.set_cksum();
-        progress
-            .append_data(&mut header, format!("seedbox/progress/{name}"), bytes)
-            .unwrap();
+    for (arch, machine) in [("x86_64", 62), ("aarch64", 183)] {
+        append(
+            &format!("pv/{arch}/progress.tar"),
+            &seedbox_machine::test_support::assets::translator_runtime(machine),
+        );
     }
-    let progress = progress.into_inner().unwrap();
-    append("pv/x86_64/progress.tar", &progress);
-    let mut arm_progress = Vec::new();
-    let mut builder = tar::Builder::new(&mut arm_progress);
-    for entry in tar::Archive::new(progress.as_slice()).entries().unwrap() {
-        let mut entry = entry.unwrap();
-        let mut name = entry.path().unwrap().into_owned();
-        // The aarch64 runtime carries its own ELF loader name.
-        if name.ends_with("lib/ld-linux-x86-64.so.2") {
-            name = "seedbox/progress/lib/ld-linux-aarch64.so.1".into();
-        }
-        let bytes = if name.to_string_lossy().ends_with(".txt")
-            || name.to_string_lossy().ends_with(".LIB")
-        {
-            b"cold license".as_slice()
-        } else {
-            arm_elf.as_slice()
-        };
-        let mut header = tar::Header::new_gnu();
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        header.set_mode(0o755);
-        header.set_size(bytes.len() as u64);
-        header.set_cksum();
-        builder.append_data(&mut header, name, bytes).unwrap();
-        std::io::copy(&mut entry, &mut std::io::sink()).unwrap();
-    }
-    builder.finish().unwrap();
-    drop(builder);
-    append("pv/aarch64/progress.tar", &arm_progress);
     tar.into_inner().unwrap().finish().unwrap();
     let runtime = runtime_assets::Runtime::from_archive(&package, root).unwrap();
     let selected = runtime

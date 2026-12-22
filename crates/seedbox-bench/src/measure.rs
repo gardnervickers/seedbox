@@ -6,14 +6,13 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Measure {
     /// The primary value, in ns: the work window where the fixture marks
-    /// one (C: the fixture's own clock; P: host time between the two
-    /// breakpoint hits), else the whole launch (J: the CLI's wall time).
+    /// one (P: host time between the two breakpoint hits), else the whole launch (J: the CLI's wall time).
     pub value_ns: u64,
     /// Host wall time of the whole launch, start to exit.
     pub whole_ns: u64,
     /// P: host time from the first run to the start marker (boot and start-up).
     pub start_ns: Option<u64>,
-    /// The fixture's own window (C: host clock; P: simulated clock).
+    /// The fixture's own window (P: simulated clock).
     pub fixture_ns: Option<u64>,
     /// Simulated ns of the window (P) or of the run (J).
     pub sim_ns: Option<u64>,

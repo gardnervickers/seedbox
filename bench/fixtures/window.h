@@ -3,8 +3,7 @@
  * Under a PV machine the guest's clock is simulated, so the host times the
  * window: the fixture writes the declared break names `bench.start` and
  * `bench.end` to /dev/seedbox/break, and the machine stops at each write until
- * the host resumes it. Outside PV (drrun in Colima) the device is absent and
- * the fixture's own CLOCK_MONOTONIC window is the measurement. */
+ * the host resumes it. Without the device a mark does nothing. */
 #ifndef SEEDBOX_BENCH_WINDOW_H
 #define SEEDBOX_BENCH_WINDOW_H
 #include <fcntl.h>

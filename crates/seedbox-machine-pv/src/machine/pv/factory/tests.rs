@@ -11,45 +11,11 @@ fn assets(root: &Path) {
     )
     .unwrap();
     fs::write(root.join("command-line"), " console=x\n").unwrap();
-    let files = [
-        "bin64/drrun",
-        "libseedbox_progress.so",
-        "lib64/release/libdynamorio.so",
-        "lib64/release/libdrpreload.so",
-        "ext/lib64/release/libdrmgr.so",
-        guest::LOADER,
-        "lib/libc.so.6",
-        "lib/libm.so.6",
-        "lib/libdl.so.2",
-        "lib/libpthread.so.0",
-        "lib/librt.so.1",
-        "DynamoRIO-LICENSE.txt",
-        "DynamoRIO-ACKNOWLEDGEMENTS.txt",
-        "glibc-COPYING.LIB",
-    ];
-    let mut archive = tar::Builder::new(vec![]);
-    for name in files {
-        let content = if name.ends_with(".txt") || name.ends_with(".LIB") {
-            b"license".to_vec()
-        } else {
-            seedbox_machine::test_support::assets::image(guest::ELF_MACHINE)
-        };
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(0o755);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        header.set_size(content.len() as u64);
-        header.set_cksum();
-        archive
-            .append_data(
-                &mut header,
-                format!("seedbox/progress/{name}"),
-                content.as_slice(),
-            )
-            .unwrap();
-    }
-    fs::write(root.join("progress.tar"), archive.into_inner().unwrap()).unwrap();
+    fs::write(
+        root.join("progress.tar"),
+        seedbox_machine::test_support::assets::translator_runtime(guest::ELF_MACHINE),
+    )
+    .unwrap();
 }
 #[test]
 fn mandatory_runtime_derivation_owns_inputs_and_preserves_original_workload() {
@@ -69,21 +35,11 @@ fn mandatory_runtime_derivation_owns_inputs_and_preserves_original_workload() {
     assert_eq!(definition, original);
     assert_eq!(first.initrd, second.initrd);
     assert_eq!(first.command_line, " console=x\n");
-    for required in [b"seedbox/progress/bin64/drrun".as_slice(), b"SBXAPP2"]
-        .into_iter()
-        .chain(
-            guest::LAUNCHER_OPTIONS
-                .iter()
-                .chain(guest::TRANSLATOR_OPTIONS)
-                .map(|option| option.as_bytes()),
-        )
-    {
-        assert!(first
-            .initrd
-            .bytes()
-            .windows(required.len())
-            .any(|bytes| bytes == required));
-    }
+    assert!(first
+        .initrd
+        .bytes()
+        .windows(8)
+        .any(|bytes| bytes == b"SBXAPP3\0"));
     // A network interface adds the NIC and the guest's static address;
     // the networkless command line above is unchanged.
     let mut networked = definition.clone();
@@ -118,51 +74,6 @@ fn missing_runtime_is_an_error_without_uninstrumented_fallback() {
         crate::machine::TEST_EPOCH_SECONDS
     )
     .is_err());
-}
-#[test]
-fn runtime_preload_and_executable_modes_are_required_at_load() {
-    for broken in ["libdrpreload.so", "bin64/drrun", guest::LOADER] {
-        let directory = tempfile::tempdir().unwrap();
-        assets(directory.path());
-        let bytes = fs::read(directory.path().join("progress.tar")).unwrap();
-        let mut source = tar::Archive::new(bytes.as_slice());
-        let mut changed = tar::Builder::new(vec![]);
-        for entry in source.entries().unwrap() {
-            let mut entry = entry.unwrap();
-            let path = entry.path().unwrap().into_owned();
-            if broken == "libdrpreload.so" && path.ends_with(broken) {
-                continue;
-            }
-            let mut header = entry.header().clone();
-            if broken != "libdrpreload.so" && path.ends_with(broken) {
-                header.set_mode(0o644);
-                header.set_cksum();
-            }
-            changed.append_data(&mut header, &path, &mut entry).unwrap();
-        }
-        fs::write(
-            directory.path().join("progress.tar"),
-            changed.into_inner().unwrap(),
-        )
-        .unwrap();
-        let error = match Factory::new(
-            &std::env::current_exe().unwrap(),
-            directory.path(),
-            crate::machine::TEST_EPOCH_SECONDS,
-        ) {
-            Ok(_) => panic!("broken runtime accepted"),
-            Err(error) => error.to_string(),
-        };
-        assert!(error.contains(broken), "{error}");
-        assert!(
-            error.contains(if broken == "libdrpreload.so" {
-                "missing"
-            } else {
-                "lacks execute permission"
-            }),
-            "{error}"
-        );
-    }
 }
 #[test]
 fn a_retained_boot_archive_file_is_read_in_place_and_only_by_a_whole_capture() {

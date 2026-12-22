@@ -25,10 +25,14 @@ pub struct Block {
     pub fixed: u8,
     pub leaf: u8,
     pub code: [u32; 128],
+    /// Words emitted as the undefined encoding and the index of the first.
+    /// Reported for statistics and one warning, never for a decision.
+    pub undefined: u32,
+    pub undefined_at: u32,
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<Block>() == 1064);
+    assert!(core::mem::size_of::<Block>() == 1072);
     assert!(core::mem::offset_of!(Block, source) == 32);
     assert!(core::mem::offset_of!(Block, steps) == 288);
     assert!(core::mem::offset_of!(Block, code) == 552);
@@ -54,6 +58,8 @@ impl Default for Block {
             fixed: 0,
             leaf: 0,
             code: [0; 128],
+            undefined: 0,
+            undefined_at: 0,
         }
     }
 }
