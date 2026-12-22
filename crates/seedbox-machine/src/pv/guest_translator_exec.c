@@ -243,7 +243,8 @@ static void *spawner(void *argument)
 static int exit_while_creating(void)
 {
     pthread_t thread;
-    pthread_attr_t detached;
+    /* The spawners still read it while this process exits. */
+    static pthread_attr_t detached;
     require(!pthread_attr_init(&detached) &&
             !pthread_attr_setdetachstate(&detached, PTHREAD_CREATE_DETACHED));
     require(!sem_init(&enough, 0, 0) && !sem_init(&slots, 0, LIVE_LEAVES));
