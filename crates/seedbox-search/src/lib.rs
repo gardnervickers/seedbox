@@ -5,8 +5,14 @@
 //! - [`signals`]: purely observational novelty and interesting-event detection
 //!   from [`seedbox_branch::Trace`] and [`seedbox_driver::driver::WorldView`].
 //! - [`faults`]: paired fault span generation with unique keys and handles.
+//!
+//! Judging a world and re-judging a saved one:
+//!
+//! - [`oracles`]: formal consistency checkers for a recorded history
+//!   (linearizability and Elle list-append isolation).
 
 pub mod faults;
+pub mod oracles;
 pub mod signals;
 
 use seedbox_branch::{Entry, Error as BranchError, Program, Run, Stop, What};
