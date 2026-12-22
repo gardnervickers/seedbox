@@ -7,7 +7,7 @@ use crate::{
     add_duration, matches_saved_failure, oracle_failure_tag, repro::Judging, Failure, FailureKind,
     Observation,
 };
-use seedbox_branch::{Branch, Error as BranchError, Input, Restore, What};
+use seedbox_branch::{Branch, Error as BranchError, Input, Program, Restore, What};
 use seedbox_driver::driver::{Action, HealTarget};
 use seedbox_machine::machine::{Machine, Timestamp};
 use std::time::{Duration, Instant};
@@ -145,6 +145,18 @@ fn flatten_units(units: &[Vec<Input>]) -> Vec<Input> {
     flat
 }
 
+/// The inputs that belong to the finding: all but those a judge scheduled for
+/// itself, which every evaluation adds again.
+fn finding_inputs(program: &Program) -> Vec<Input> {
+    program
+        .delivered()
+        .iter()
+        .chain(program.pending())
+        .filter(|input| !crate::is_judge_input(input))
+        .cloned()
+        .collect()
+}
+
 /// Minimize `failure`'s [`Program`] by restoring `anchor` (rewinding in place)
 /// and running pair-aware delta debugging + fault duration tightening.
 pub fn shrink<M>(
@@ -160,14 +172,7 @@ where
 {
     let started = Instant::now();
     let delivered_before = anchor.program().delivered().len();
-    let all_inputs: Vec<Input> = failure
-        .program
-        .delivered()
-        .iter()
-        .chain(failure.program.pending())
-        .filter(|input| !crate::is_judge_input(input))
-        .cloned()
-        .collect();
+    let all_inputs = finding_inputs(&failure.program);
     let original_inputs = all_inputs.len();
 
     let suffix: Vec<Input> = all_inputs
@@ -325,8 +330,7 @@ where
         }
     }
 
-    let minimized_inputs =
-        best_failure.program.delivered().len() + best_failure.program.pending().len();
+    let minimized_inputs = finding_inputs(&best_failure.program).len();
 
     Ok(ShrinkReport {
         original_inputs,
@@ -364,4 +368,30 @@ where
     });
     drop(run);
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seedbox_driver::driver::{InputKey, Target};
+
+    /// A judged failure's program holds the judge's own inputs, one for each
+    /// time it asked. Counting them reports a two-input program as minimized to
+    /// more inputs than it started with.
+    #[test]
+    fn a_judges_own_inputs_are_not_counted() {
+        let at = Timestamp::from_nanos;
+        let key = |k: &str| InputKey::new(k).unwrap();
+        let target = || Target::Name("n1".into());
+        let program = Program::new(vec![
+            Input::action(at(1), key("s1-start"), Action::Crash(target())),
+            Input::action(at(2), key("s1-end"), Action::Reboot(target())),
+            Input::host_break(at(3), key("judge-finish-0"), "finish"),
+            Input::host_break(at(4), key("judge-finish-1"), "finish"),
+        ])
+        .unwrap();
+        let kept = finding_inputs(&program);
+        let keys: Vec<_> = kept.iter().map(|input| input.key.as_str()).collect();
+        assert_eq!(keys, ["s1-start", "s1-end"]);
+    }
 }

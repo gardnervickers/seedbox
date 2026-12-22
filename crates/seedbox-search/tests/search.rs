@@ -1916,6 +1916,79 @@ fn late_panic_reproducer(
     (repro, services, judging)
 }
 
+/// A candidate passes a point by surviving the fault there. One whose fault
+/// never happened has survived nothing, and a clean exit without it must not
+/// confirm a fix.
+#[test]
+fn a_point_whose_fault_never_happened_is_not_a_pass() {
+    use seedbox_search::{
+        repro::{SavedInput, SavedWhat},
+        runner::FixVerdict,
+        test_support::verify_fix_in_worlds,
+    };
+
+    let verify = |repro: &seedbox_search::repro::Reproducer, candidate, range| {
+        verify_fix_in_worlds(
+            &mut ScriptedWorld::new(BugMode::FailsOnCrashAndPanicsLate),
+            &mut ScriptedWorld::new(candidate),
+            repro,
+            0,
+            range,
+            100,
+            false,
+        )
+        .unwrap()
+    };
+    // The crash is at 1s and the finding was observed at 1.1s.
+    let (repro, ..) = late_panic_reproducer(BugMode::FailsOnCrashAndPanicsLate, ms(1_100));
+
+    // This candidate is repaired, and at the saved timing that is confirmed.
+    let report = verify(&repro, BugMode::ParkedAfterCrash, 0);
+    assert_eq!(report.verdict, FixVerdict::Fixed, "{report:?}");
+    // 200ms later the crash falls past the horizon, so nothing was tested there.
+    let report = verify(&repro, BugMode::ParkedAfterCrash, 200);
+    assert_eq!(report.verdict, FixVerdict::Indeterminate, "{report:?}");
+    let undecided: Vec<_> = report
+        .candidate_sweep
+        .points
+        .iter()
+        .filter(|p| !p.decided)
+        .collect();
+    assert_eq!(undecided.len(), 1, "{undecided:?}");
+    assert_eq!(undecided[0].value_ms, 200);
+    let why = undecided[0].undecided_because.as_deref().unwrap();
+    assert!(why.contains("never delivered"), "{why}");
+
+    // This candidate's workload is over long before the crash is due.
+    let report = verify(&repro, BugMode::CrashDuringElection, 0);
+    assert_eq!(report.verdict, FixVerdict::Indeterminate, "{report:?}");
+
+    // A fault the candidate's cluster refuses did not happen either: it has no
+    // such connection to drop.
+    let mut refused = repro.clone();
+    refused.inputs.insert(
+        0,
+        SavedInput {
+            at_ns: ms(990).as_nanos(),
+            key: "d-start".into(),
+            what: SavedWhat::DropConnection {
+                connection: seedbox_driver::driver::Connection {
+                    from: "m1".into(),
+                    src_addr: [10, 0, 0, 2].into(),
+                    src_port: 40_000,
+                    to: "m2".into(),
+                    dst_addr: [10, 0, 0, 3].into(),
+                    dst_port: 80,
+                    incarnation: 1,
+                },
+                handle: Some("h-d".into()),
+            },
+        },
+    );
+    let report = verify(&refused, BugMode::ParkedAfterCrash, 0);
+    assert_eq!(report.verdict, FixVerdict::Indeterminate, "{report:?}");
+}
+
 /// The completion allowance is the execution a candidate is certified by, so a
 /// failure inside it counts. A candidate whose service panics between the saved
 /// horizon and its clean exit is not a fixed candidate.
