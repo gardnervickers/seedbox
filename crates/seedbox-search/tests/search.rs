@@ -1152,6 +1152,34 @@ fn an_impossible_fault_does_not_spend_the_probe_budget() {
     }
 }
 
+/// A budget smaller than the menu must still reach every fault over a few
+/// seeds, and the same seed must probe the same ones in the same order.
+#[test]
+fn scout_reaches_the_whole_menu_across_seeds() {
+    let menu = [FaultKind::Pause, FaultKind::Crash, FaultKind::Partition];
+    let probed = |seed| {
+        let config = ScoutConfig {
+            seed,
+            max_probes: 2,
+            ..budget_config(menu.to_vec())
+        };
+        let driver = make_driver(BugMode::CrashDuringElection, None);
+        let run = Run::new(driver, Program::default()).unwrap();
+        let report = run_scout(run, &mut restore_driver, &config).unwrap();
+        // The clean walk is the first record.
+        report.probes[1..]
+            .iter()
+            .map(|probe| probe.fault_label.clone())
+            .collect::<Vec<_>>()
+    };
+    // A label is the kind, then the machine it drew in parentheses.
+    let first: std::collections::BTreeSet<String> = (0..8)
+        .map(|seed| probed(seed)[0].split('(').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(first.len(), menu.len(), "{first:?}");
+    assert_eq!(probed(3), probed(3));
+}
+
 /// `plain` places faults across a horizon that can be much longer than the
 /// workload. A fault placed after the workload's end is never injected, so a
 /// probe with one is a clean run reported as a survived fault.
