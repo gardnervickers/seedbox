@@ -327,6 +327,30 @@ fn dynamic_signal_frames_rewrites_and_nesting() {
     assert_eq!(replay(dynamic("signals", 1, 0), 20_000).output, expected);
 }
 
+/// Checks the clone fixture makes: seven on tasks that share a cache and on
+/// what their exits leave, and nine on refused creations.
+const CLONE_CHECKS: u32 = 16;
+
+#[test]
+#[ignore = "requires a translator kernel, clone fixtures and native PV worker"]
+fn dynamic_clones_share_or_rebuild_the_cache() {
+    let expected = format!("DYNAMIC CLONES {CLONE_CHECKS} checks\nDYNAMIC PASS");
+    let clones = |period| {
+        eprintln!("clones period={period}");
+        let vm = boot(dynamic("clones", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // Linux alone decides which creations are refused and with what error.
+    assert_eq!(clones(0), expected);
+    assert_eq!(clones(97), expected);
+    // Period one charges every logical block. Compare a restored checkpoint
+    // and another fresh boot. The floor is read off the fixture's structure:
+    // five times it rewrites and calls a function a hundred times, at least
+    // three blocks a round, and it makes 258 refused calls.
+    assert_eq!(replay(dynamic("clones", 1, 0), 1_500).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
