@@ -4,6 +4,7 @@ import sys
 
 from base import changes, replace
 from dcache import dcache_waits
+from io_uring import io_uring_waits
 from sb_text import text_hooks
 
 root = Path(sys.argv[1])
@@ -53,6 +54,7 @@ edit("fs/exec.c", "\texec_mm_release(tsk, old_mm);",
      "\tsb_dynamic_release(old_mm);\n\texec_mm_release(tsk, old_mm);")
 text_hooks(edit)
 dcache_waits(edit)
+io_uring_waits(edit)
 edit("arch/arm64/kernel/vdso.c", "static int __init vdso_init(void)",
      """bool sb_vdso_text(const struct vm_area_struct *vma)
 {

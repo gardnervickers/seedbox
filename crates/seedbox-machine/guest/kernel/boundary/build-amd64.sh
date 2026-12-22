@@ -9,7 +9,7 @@ policy=$4
 mkdir inputs
 cp "$base"/* inputs/
 mv inputs/apply.py inputs/base.py
-cp "$boundary"/{amd64.c,amd64.h,sb_text.c,sb_text.h,sb_text.py,dcache.py} inputs/
+cp "$boundary"/{amd64.c,amd64.h,sb_text.c,sb_text.h,sb_text.py,dcache.py,io_uring.py} inputs/
 cp "$boundary/amd64.py" inputs/apply.py
 
 # This target has the kernel code model, soft-float ABI and no red zone.

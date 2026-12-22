@@ -10,6 +10,10 @@ out-of-memory victim exits, and with the clock stopped neither the tick that sch
 nor the OOM reaper's timer would come.
 For the same reason a task that frees part of the directory cache sleeps while another task holds
 entries there; Linux walks the tree until they are gone.
+io_uring's submission polling thread sleeps, asking to be woken, as soon as it has nothing to
+submit instead of after `sq_thread_idle`: no application can submit while it holds the processor.
+Closing a ring sleeps while a worker runs one of its requests, until the last one is gone or for
+the 50 ms after which Linux retries.
 The [translator](../harness/arm64-boundary.md) documents metering, dispatch and recovery.
 
 A guest loop that waits without a charge stops simulated time, and the run with it. On HVF the
