@@ -57,7 +57,7 @@ impl Project {
         seedbox_exec::output(&mut self.command(args)).map_err(|e| e.to_string())
     }
 
-    pub fn launch(&mut self, bench: &Bench) -> Result<(Measure, Vec<u8>), String> {
+    pub fn launch(&mut self, bench: &Bench) -> Result<Measure, String> {
         let dir = self.projects.join(bench.program);
         let dir = dir.to_str().ok_or("project path is not UTF-8")?;
         let seed = self.seed.to_string();
@@ -111,7 +111,7 @@ impl Project {
         digests.sort();
         digests.dedup();
         m.resolved.insert("images".into(), digests.join(" "));
-        Ok((m, out.stderr))
+        Ok(m)
     }
 }
 

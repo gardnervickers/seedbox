@@ -1,17 +1,15 @@
-/* flushbench THREADS ITERS MODE PARK — price of one application IC IVAU flush under DynamoRIO (measurement only).
- * seedbox-bench fixture, imported from the next-levers campaign's flushbench (skip-empty: 310 -> 0.34 us per
- * empty flush). Changes on import: window.h markers around the loop, and the work line seedbox-bench parses
- * (wall_ns, check). Peer readiness still yields 200 times after the parked count, as recorded; the design's
- * /proc/<tid>/syscall readiness is a stage-3 variant.
- * THREADS peers park in a blocking read; the main thread then invalidates one 64-byte line of a page of
+/* flushbench THREADS ITERS MODE PARK — price of one application IC IVAU flush (measurement only).
+ * window.h markers surround the loop, and seedbox-bench parses the work line (wall_ns, check). Peer
+ * readiness yields 200 times after the parked count.
+ * THREADS peers park; the main thread then invalidates one 64-byte line of a page of
  * generated code ITERS times and prints ns per iteration.
  *   MODE empty : the page's code ran once before the loop, never inside it (after the first flush the page
- *                has no fragments);
- *   MODE live  : the code is called before every invalidation (each flush deletes and rebuilds its block);
+ *                has no translated blocks);
+ *   MODE live  : the code is called before every invalidation (each flush makes the next call translate its block again);
  *   MODE call  : the code is called every iteration, with no invalidation (baseline for live);
  *   MODE none  : an empty loop reading the clock only.
- * PARK read: peers block in read() on an empty pipe (a syscall DynamoRIO runs inside the code cache);
- * PARK futex: peers block in a futex wait (a syscall DynamoRIO's dispatcher makes for them). */
+ * PARK read: peers block in read() on an empty pipe;
+ * PARK futex: peers block in a futex wait. */
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <stdatomic.h>
