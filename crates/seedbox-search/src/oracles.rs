@@ -357,7 +357,8 @@ pub mod elle {
     pub enum IsolationLevel {
         /// Forbids G0, G1a, G1b, G1c.
         ReadCommitted,
-        /// Forbids ReadCommitted anomalies + P4 (lost update) + G-single (anti-dep cycle with 1 rw edge).
+        /// Forbids ReadCommitted anomalies + P4 (lost update) + every cycle without two adjacent
+        /// rw edges: G-single (one rw edge) and long fork.
         SnapshotIsolation,
         /// Forbids all cycles in `ww U wr U rw` (G2 / write skew).
         Serializable,
@@ -374,6 +375,12 @@ pub mod elle {
     pub struct Txn {
         pub id: usize,
         pub committed: bool,
+        /// True if the commit's outcome is unknown, such as after a timeout or
+        /// a lost connection. `committed` is then ignored: the transaction
+        /// counts as committed if something that committed read one of its
+        /// appends, and is left out otherwise.
+        #[serde(default)]
+        pub indeterminate: bool,
         pub ops: Vec<ListOp>,
     }
 
@@ -400,13 +407,14 @@ pub mod elle {
         if txns.is_empty() {
             return Some("history contains no transactions".to_owned());
         }
-        let committed = txns.iter().filter(|t| t.committed).count();
+        let certain = |t: &&Txn| t.committed && !t.indeterminate;
+        let committed = txns.iter().filter(certain).count();
         if committed == 0 {
             return Some(format!("none of the {} transactions committed", txns.len()));
         }
         let reads = txns
             .iter()
-            .filter(|t| t.committed)
+            .filter(certain)
             .flat_map(|t| &t.ops)
             .filter(|op| matches!(op, ListOp::Read { .. }))
             .count();
@@ -418,10 +426,50 @@ pub mod elle {
         None
     }
 
+    /// `txns` with every unknown outcome decided by what was observed: a read
+    /// of a transaction's append by one that committed proves it committed too.
+    fn decide_outcomes(txns: &[Txn]) -> Vec<Txn> {
+        let mut decided: Vec<Txn> = txns
+            .iter()
+            .map(|t| Txn {
+                committed: t.committed && !t.indeterminate,
+                ..t.clone()
+            })
+            .collect();
+        loop {
+            let observed: BTreeSet<(&str, i64)> = decided
+                .iter()
+                .filter(|t| t.committed)
+                .flat_map(|t| &t.ops)
+                .filter_map(|op| match op {
+                    ListOp::Read { key, values } => Some((key, values)),
+                    ListOp::Append { .. } => None,
+                })
+                .flat_map(|(key, values)| values.iter().map(move |v| (key.as_str(), *v)))
+                .collect();
+            let proven: Vec<usize> = (0..decided.len())
+                .filter(|&i| decided[i].indeterminate && !decided[i].committed)
+                .filter(|&i| {
+                    decided[i].ops.iter().any(|op| {
+                        matches!(op, ListOp::Append { key, value }
+                            if observed.contains(&(key.as_str(), *value)))
+                    })
+                })
+                .collect();
+            if proven.is_empty() {
+                return decided;
+            }
+            for i in proven {
+                decided[i].committed = true;
+            }
+        }
+    }
+
     /// Verify that `txns` satisfy `level`, returning all detected anomalies
     /// (empty vector = clean, provided [`nothing_checked`] is `None`).
     pub fn check_list_append(txns: &[Txn], level: IsolationLevel) -> Vec<ElleAnomaly> {
         let mut anomalies = Vec::new();
+        let txns = &decide_outcomes(txns)[..];
 
         // 1. Index every appended value -> (txn_id, key, committed, is_final_write_in_txn_for_key).
         let mut writer_of: BTreeMap<(String, i64), (usize, bool)> = BTreeMap::new();
@@ -446,8 +494,35 @@ pub mod elle {
             if !t.committed {
                 continue;
             }
+            // What this transaction has appended so far, which its reads show.
+            let mut own: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
             for op in &t.ops {
+                if let ListOp::Append { key, value } = op {
+                    own.entry(key).or_default().push(*value);
+                }
                 if let ListOp::Read { key, values } = op {
+                    // The dependency graph has no edge from a transaction to
+                    // itself, so it cannot see one that misses its own writes.
+                    let expected = own.get(key.as_str()).map_or(&[][..], |v| v);
+                    let seen: Vec<i64> = values
+                        .iter()
+                        .copied()
+                        .filter(|v| {
+                            writer_of
+                                .get(&(key.clone(), *v))
+                                .is_some_and(|w| w.0 == t.id)
+                        })
+                        .collect();
+                    if seen != expected {
+                        anomalies.push(ElleAnomaly {
+                            kind: "INTERNAL_OWN_WRITES".into(),
+                            detail: format!(
+                                "txn {} had appended {expected:?} to key `{key}` but read {values:?}",
+                                t.id
+                            ),
+                            cycle: Vec::new(),
+                        });
+                    }
                     // Check duplicate elements inside a single observed list.
                     let mut uniq = BTreeSet::new();
                     for &v in values {
@@ -560,6 +635,54 @@ pub mod elle {
                 add_edge(t1, t2, DepKind::Ww);
             }
 
+            // Every observed list is a prefix of the order, so a committed
+            // append that nobody observed comes after all of `maximal`. The
+            // order among several of those is unknown.
+            let unobserved: Vec<usize> = txns
+                .iter()
+                .filter(|t| t.committed)
+                .flat_map(|t| t.ops.iter().map(move |op| (t.id, op)))
+                .filter_map(|(id, op)| match op {
+                    ListOp::Append { key: k, value } if k == key && !maximal.contains(value) => {
+                        Some(id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let Some(&(last_writer, true)) = maximal
+                .last()
+                .and_then(|last| writer_of.get(&(key.clone(), *last)))
+            {
+                for &writer in &unobserved {
+                    add_edge(last_writer, writer, DepKind::Ww);
+                }
+            }
+
+            // Lost update: two transactions read the same version and both
+            // replaced it. The edges show this only where one of the appends
+            // was observed afterwards.
+            let mut updated: BTreeSet<usize> = BTreeSet::new();
+            for (reader_id, list) in &sorted {
+                if list.len() == maximal.len() {
+                    for &writer in &unobserved {
+                        add_edge(*reader_id, writer, DepKind::Rw);
+                    }
+                    if unobserved.contains(reader_id) {
+                        updated.insert(*reader_id);
+                    }
+                }
+            }
+            if level >= IsolationLevel::SnapshotIsolation && updated.len() > 1 {
+                anomalies.push(ElleAnomaly {
+                    kind: "P4_LOST_UPDATE".into(),
+                    detail: format!(
+                        "txns {:?} read the same version {maximal:?} of key `{key}` and all appended to it",
+                        updated
+                    ),
+                    cycle: Vec::new(),
+                });
+            }
+
             // Infer wr and rw edges for every read of `key`.
             for (reader_id, list) in &sorted {
                 if let Some(&last_val) = list.last() {
@@ -594,12 +717,20 @@ pub mod elle {
             });
         }
         if level >= IsolationLevel::SnapshotIsolation {
-            // G-single: cycle containing exactly 1 rw edge (and any number of ww/wr edges).
-            if let Some(cyc) = find_g_single_cycle(&edges) {
+            // G-single has one rw edge. A cycle with several, none adjacent, is
+            // just as impossible under snapshot isolation: the long fork, where
+            // two readers see two writes in opposite orders.
+            if let Some(cyc) = find_si_cycle(&edges) {
+                let rw = cyc.iter().filter(|(_, k, _)| *k == DepKind::Rw).count();
+                let kind = if rw == 1 {
+                    "G_SINGLE_SI_VIOLATION"
+                } else {
+                    "G_NONADJACENT_SI_VIOLATION"
+                };
                 anomalies.push(ElleAnomaly {
-                    kind: "G_SINGLE_SI_VIOLATION".into(),
+                    kind: kind.into(),
                     detail: format!(
-                        "snapshot-isolation / lost-update cycle (1 rw edge) of length {}",
+                        "snapshot-isolation cycle ({rw} rw edges, none adjacent) of length {}",
                         cyc.len()
                     ),
                     cycle: cyc,
@@ -680,9 +811,10 @@ pub mod elle {
         None
     }
 
-    /// Find a cycle with at most one `Rw` edge (`G-single` / Snapshot Isolation violation):
-    /// for every `Rw` edge `u --rw--> v`, check if `v` can reach `u` using only `Ww`/`Wr` edges.
-    fn find_g_single_cycle(
+    /// Find a cycle snapshot isolation forbids: one where no two `Rw` edges are
+    /// adjacent. The search starts from each `Rw` edge and never follows one
+    /// `Rw` edge with another, including where the cycle closes.
+    fn find_si_cycle(
         edges: &BTreeMap<usize, Vec<(usize, DepKind)>>,
     ) -> Option<Vec<(usize, DepKind, usize)>> {
         for (&u, outs) in edges {
@@ -690,33 +822,32 @@ pub mod elle {
                 if k != DepKind::Rw {
                     continue;
                 }
-                let mut parent: BTreeMap<usize, (usize, DepKind)> = BTreeMap::new();
-                let mut q = VecDeque::new();
-                q.push_back(v);
+                // Nodes are visited once per whether they were entered by `Rw`.
+                let start = (v, true);
+                let mut parent: BTreeMap<(usize, bool), ((usize, bool), DepKind)> = BTreeMap::new();
+                let mut q = VecDeque::from([start]);
                 while let Some(cur) = q.pop_front() {
-                    let Some(nexts) = edges.get(&cur) else {
-                        continue;
-                    };
-                    for &(nxt, nk) in nexts {
-                        if nk == DepKind::Rw {
+                    for &(nxt, nk) in edges.get(&cur.0).into_iter().flatten() {
+                        let rw = nk == DepKind::Rw;
+                        if rw && cur.1 {
                             continue;
                         }
-                        if nxt == u {
-                            let mut cyc = vec![(u, DepKind::Rw, v)];
-                            let mut path = vec![(cur, nk, u)];
+                        if nxt == u && !rw {
+                            let mut cyc = vec![(cur.0, nk, u)];
                             let mut back = cur;
-                            while back != v {
+                            while back != start {
                                 let (p, pk) = parent[&back];
-                                path.push((p, pk, back));
+                                cyc.push((p.0, pk, back.0));
                                 back = p;
                             }
-                            path.reverse();
-                            cyc.extend(path);
+                            cyc.push((u, DepKind::Rw, v));
+                            cyc.reverse();
                             return Some(cyc);
                         }
-                        if nxt != v && !parent.contains_key(&nxt) {
-                            parent.insert(nxt, (cur, nk));
-                            q.push_back(nxt);
+                        let next = (nxt, rw);
+                        if next != start && !parent.contains_key(&next) {
+                            parent.insert(next, (cur, nk));
+                            q.push_back(next);
                         }
                     }
                 }
@@ -901,6 +1032,38 @@ mod tests {
         }
     }
 
+    /// A timed-out commit that took effect is not an aborted read, and one that
+    /// did not is not evidence of anything.
+    #[test]
+    fn elle_decides_an_unknown_commit_by_what_was_observed() {
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "indeterminate": true, "ops": [{"op": "append", "key": "x", "value": 1}]},
+                {"id": 2, "committed": true, "ops": [{"op": "read", "key": "x", "values": [1]}]},
+                {"id": 3, "committed": true, "indeterminate": true, "ops": [{"op": "read", "key": "x", "values": []}, {"op": "append", "key": "y", "value": 2}]}
+            ]"#,
+        )
+        .unwrap();
+        assert!(check_list_append(&txns, IsolationLevel::Serializable).is_empty());
+
+        // Observed, so it committed, and its own stale read counts.
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "ops": [{"op": "append", "key": "x", "value": 1}, {"op": "append", "key": "y", "value": 2}]},
+                {"id": 2, "committed": true, "indeterminate": true, "ops": [{"op": "read", "key": "x", "values": [1]}, {"op": "read", "key": "y", "values": []}, {"op": "append", "key": "z", "value": 3}]},
+                {"id": 3, "committed": true, "ops": [{"op": "read", "key": "z", "values": [3]}, {"op": "read", "key": "y", "values": [2]}]}
+            ]"#,
+        )
+        .unwrap();
+        let found = check_list_append(&txns, IsolationLevel::Serializable);
+        assert!(
+            found.iter().any(|a| a.kind == "G_SINGLE_SI_VIOLATION"),
+            "{found:?}"
+        );
+        assert!(check_list_append(&txns[..2], IsolationLevel::Serializable).is_empty());
+        assert!(super::elle::nothing_checked(&txns[1..2]).is_some());
+    }
+
     #[test]
     fn an_empty_or_wholly_indeterminate_history_checks_nothing() {
         assert!(matches!(check_history(&[]), Verdict::Indeterminate { .. }));
@@ -939,12 +1102,38 @@ mod tests {
     }
 
     #[test]
+    fn elle_reports_a_transaction_that_misses_its_own_append() {
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "ops": [{"op": "append", "key": "x", "value": 1}, {"op": "read", "key": "x", "values": []}]},
+                {"id": 2, "committed": true, "ops": [{"op": "read", "key": "x", "values": [1]}]}
+            ]"#,
+        )
+        .unwrap();
+        let found = check_list_append(&txns, IsolationLevel::ReadCommitted);
+        assert!(
+            found.iter().any(|a| a.kind == "INTERNAL_OWN_WRITES"),
+            "{found:?}"
+        );
+
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "ops": [{"op": "read", "key": "x", "values": []}, {"op": "append", "key": "x", "value": 1}, {"op": "read", "key": "x", "values": [1]}, {"op": "append", "key": "x", "value": 2}, {"op": "read", "key": "x", "values": [1, 2]}]},
+                {"id": 2, "committed": true, "ops": [{"op": "read", "key": "x", "values": [1, 2]}, {"op": "append", "key": "x", "value": 3}, {"op": "read", "key": "x", "values": [1, 2, 3]}]}
+            ]"#,
+        )
+        .unwrap();
+        assert!(check_list_append(&txns, IsolationLevel::Serializable).is_empty());
+    }
+
+    #[test]
     fn elle_says_when_a_history_carries_no_evidence() {
         use super::elle::nothing_checked;
         assert!(nothing_checked(&[]).is_some());
         let uncommitted = vec![Txn {
             id: 1,
             committed: false,
+            indeterminate: false,
             ops: vec![ListOp::Read {
                 key: "x".into(),
                 values: vec![],
@@ -954,6 +1143,7 @@ mod tests {
         let write_only = vec![Txn {
             id: 1,
             committed: true,
+            indeterminate: false,
             ops: vec![ListOp::Append {
                 key: "x".into(),
                 value: 1,
@@ -964,12 +1154,59 @@ mod tests {
         let with_read = vec![Txn {
             id: 2,
             committed: true,
+            indeterminate: false,
             ops: vec![ListOp::Read {
                 key: "x".into(),
                 values: vec![],
             }],
         }];
         assert_eq!(nothing_checked(&with_read), None);
+    }
+
+    /// The lost append is never observed, and says so itself: the order that was
+    /// observed has to continue with it.
+    #[test]
+    fn elle_uses_committed_appends_that_nobody_observed() {
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "ops": [{"op": "read", "key": "x", "values": []}, {"op": "append", "key": "x", "value": 1}]},
+                {"id": 2, "committed": true, "ops": [{"op": "read", "key": "x", "values": []}, {"op": "append", "key": "x", "value": 2}]},
+                {"id": 3, "committed": true, "ops": [{"op": "read", "key": "x", "values": [2]}]}
+            ]"#,
+        )
+        .unwrap();
+        for level in [
+            IsolationLevel::SnapshotIsolation,
+            IsolationLevel::Serializable,
+        ] {
+            let found = check_list_append(&txns, level);
+            let cycle = found
+                .iter()
+                .find(|a| a.kind == "G_SINGLE_SI_VIOLATION")
+                .map(|a| a.cycle.iter().map(|e| (e.0, e.2)).collect::<Vec<_>>());
+            assert_eq!(cycle, Some(vec![(1, 2), (2, 1)]), "{found:?}");
+        }
+        assert!(check_list_append(&txns, IsolationLevel::ReadCommitted).is_empty());
+
+        // Without the last read neither append is ordered, but both replaced
+        // the same version.
+        let found = check_list_append(&txns[..2], IsolationLevel::SnapshotIsolation);
+        assert!(
+            found.iter().any(|a| a.kind == "P4_LOST_UPDATE"),
+            "{found:?}"
+        );
+
+        // Write skew that nothing reads afterwards.
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "ops": [{"op": "read", "key": "x", "values": []}, {"op": "append", "key": "y", "value": 1}]},
+                {"id": 2, "committed": true, "ops": [{"op": "read", "key": "y", "values": []}, {"op": "append", "key": "x", "value": 2}]}
+            ]"#,
+        )
+        .unwrap();
+        assert!(check_list_append(&txns, IsolationLevel::SnapshotIsolation).is_empty());
+        let found = check_list_append(&txns, IsolationLevel::Serializable);
+        assert!(found.iter().any(|a| a.kind == "G2_WRITE_SKEW"), "{found:?}");
     }
 
     #[test]
@@ -983,6 +1220,7 @@ mod tests {
             Txn {
                 id: 1,
                 committed: true,
+                indeterminate: false,
                 ops: vec![
                     ListOp::Read {
                         key: "x".into(),
@@ -997,6 +1235,7 @@ mod tests {
             Txn {
                 id: 2,
                 committed: true,
+                indeterminate: false,
                 ops: vec![
                     ListOp::Read {
                         key: "y".into(),
@@ -1011,6 +1250,7 @@ mod tests {
             Txn {
                 id: 3,
                 committed: true,
+                indeterminate: false,
                 ops: vec![
                     ListOp::Read {
                         key: "x".into(),
@@ -1029,6 +1269,27 @@ mod tests {
     }
 
     #[test]
+    fn elle_reports_a_long_fork_under_snapshot_isolation() {
+        // Two readers see two independent writes in opposite orders, so neither
+        // order of the writers' commits explains both snapshots.
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "ops": [{"op": "append", "key": "x", "value": 1}]},
+                {"id": 2, "committed": true, "ops": [{"op": "append", "key": "y", "value": 2}]},
+                {"id": 3, "committed": true, "ops": [{"op": "read", "key": "x", "values": [1]}, {"op": "read", "key": "y", "values": []}]},
+                {"id": 4, "committed": true, "ops": [{"op": "read", "key": "x", "values": []}, {"op": "read", "key": "y", "values": [2]}]},
+                {"id": 5, "committed": true, "ops": [{"op": "read", "key": "x", "values": [1]}, {"op": "read", "key": "y", "values": [2]}]}
+            ]"#,
+        )
+        .unwrap();
+        let found = check_list_append(&txns, IsolationLevel::SnapshotIsolation);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].kind, "G_NONADJACENT_SI_VIOLATION");
+        assert_eq!(found[0].cycle.len(), 4);
+        assert!(check_list_append(&txns, IsolationLevel::ReadCommitted).is_empty());
+    }
+
+    #[test]
     fn elle_detects_g_single_lost_update_and_aborted_read() {
         // G-single: T1 writes x=1, T2 reads x=[1] and writes y=2, T1 reads y=[] -> T1 --wr--> T2, T1 --rw--> T2?
         // Better: T1 reads x=[] and appends x=1; T2 appends x=2; T1 observes x=[] (T1 --rw--> T2)
@@ -1037,6 +1298,7 @@ mod tests {
             Txn {
                 id: 1,
                 committed: true,
+                indeterminate: false,
                 ops: vec![
                     ListOp::Read {
                         key: "x".into(),
@@ -1051,6 +1313,7 @@ mod tests {
             Txn {
                 id: 2,
                 committed: true,
+                indeterminate: false,
                 ops: vec![ListOp::Append {
                     key: "x".into(),
                     value: 2,
@@ -1059,6 +1322,7 @@ mod tests {
             Txn {
                 id: 3,
                 committed: true,
+                indeterminate: false,
                 ops: vec![ListOp::Read {
                     key: "x".into(),
                     values: vec![2, 1],

@@ -85,7 +85,10 @@ fn report_linearizability(ops: usize, verdict: &linearizability::Verdict) -> Res
 /// Print an Elle verdict and return its exit code. The anomaly list is the
 /// result, so it goes to stdout with the verdict.
 fn report_elle(txns: &[elle::Txn], level: elle::IsolationLevel) -> Result<u8, String> {
-    let committed = txns.iter().filter(|t| t.committed).count();
+    let committed = txns
+        .iter()
+        .filter(|t| t.committed && !t.indeterminate)
+        .count();
     if let Some(detail) = elle::nothing_checked(txns) {
         out!(
             "check-history mode=elle isolation={level:?} txns={} committed={committed} \
@@ -255,6 +258,7 @@ mod tests {
             elle::Txn {
                 id: 1,
                 committed: true,
+                indeterminate: false,
                 ops: vec![elle::ListOp::Append {
                     key: "x".into(),
                     value: 1,
@@ -263,6 +267,7 @@ mod tests {
             elle::Txn {
                 id: 2,
                 committed: true,
+                indeterminate: false,
                 ops: vec![elle::ListOp::Read {
                     key: "x".into(),
                     values: vec![1],
@@ -275,6 +280,7 @@ mod tests {
             elle::Txn {
                 id: 1,
                 committed: false,
+                indeterminate: false,
                 ops: vec![elle::ListOp::Append {
                     key: "x".into(),
                     value: 1,
@@ -283,6 +289,7 @@ mod tests {
             elle::Txn {
                 id: 2,
                 committed: true,
+                indeterminate: false,
                 ops: vec![elle::ListOp::Read {
                     key: "x".into(),
                     values: vec![1],
