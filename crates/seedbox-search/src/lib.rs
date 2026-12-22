@@ -240,6 +240,9 @@ pub fn triage_failure(failure: &Failure) -> FailureTriage {
         || tag_upper.contains("DIVERG")
         || tag_upper.contains("DURABILITY")
         || tag_upper.contains("LOST_")
+        || tag_upper.contains("DATA_LOSS")
+        || tag_upper.contains("LINEARIZ")
+        || tag_upper.contains("CORRUPT")
         || tag_upper.contains("OVERWRITTEN")
         || tag_upper.contains("REUSED")
         || tag_upper.contains("MONOTONIC")
@@ -894,6 +897,26 @@ mod tests {
         );
     }
 
+    /// A database that returns wrong answers after a disk error did not fail
+    /// stop, even if it also logged the error.
+    #[test]
+    fn triage_never_expects_lost_data_or_a_non_linearizable_read() {
+        for tag in [
+            "DATA_LOSS",
+            "NON_LINEARIZABLE",
+            "LINEARIZABILITY",
+            "CORRUPT_READ",
+        ] {
+            let found = triage_failure(&failure(
+                FailureKind::OracleFailed { code: 1 },
+                &[&format!("RESULT fail {tag} key=7")],
+                &["[1.000s m1] error: input/output error on wal"],
+                eio_program(),
+            ));
+            assert_eq!(found.class, FailureClass::ConsistencyOrDataLoss, "{tag}");
+        }
+    }
+
     #[test]
     fn a_signature_separates_kinds_and_normalizes_the_alert() {
         let one = triage_failure(&failure(
@@ -922,6 +945,19 @@ mod tests {
             Program::default(),
         ));
         assert_ne!(one.signature, other_kind.signature);
+    }
+
+    #[test]
+    fn a_long_fatal_line_matches_whatever_its_numbers_width() {
+        let finding = |term: u64| FailureKind::ServiceUnhealthy {
+            machine: "n1".into(),
+            reason: general_oracles::fatal_log_reason(&format!(
+                "panic: raft term {term}: tocommit is out of range, {} was the log corrupted, \
+                 truncated, or lost?",
+                "the follower must not commit past its own log; ".repeat(3)
+            )),
+        };
+        assert!(same_failure_kind(&finding(9), &finding(12_345)));
     }
 
     #[test]

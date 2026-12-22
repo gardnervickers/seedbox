@@ -8,6 +8,25 @@ use seedbox_machine::machine::Timestamp;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The length of the bare hex identifier starting at `start`, if one does: a
+/// whole word of at least four hex digits, one of them decimal. That covers
+/// member and transaction ids, hashes and each group of a UUID, but not words
+/// such as `dead` or names such as `node1`.
+fn bare_hex_len(bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let word = bytes[start..]
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    let word_bytes = &bytes[start..start + word];
+    (word >= 4
+        && word_bytes.iter().all(u8::is_ascii_hexdigit)
+        && word_bytes.iter().any(u8::is_ascii_digit))
+    .then_some(word)
+}
+
 /// Normalize a log line into a stable template by collapsing digits, hex
 /// sequences, and whitespace runs so repeated messages with different IDs or
 /// timestamps map to the same feature.
@@ -29,6 +48,13 @@ pub fn normalize_line(line: &str) -> String {
             while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
                 i += 1;
             }
+            continue;
+        }
+        if let Some(len) = bare_hex_len(bytes, i) {
+            out.push('#');
+            in_num = true;
+            in_space = false;
+            i += len;
             continue;
         }
         if b.is_ascii_digit() {
@@ -419,6 +445,30 @@ mod tests {
             normalize_line("2026-12-19 10:20:31.999 INFO term=99 ptr=0x1234 leader=node3"),
             "#-#-# #:#:#.# info term=# ptr=# leader=node#"
         );
+    }
+
+    /// Without this, etcd's member ids or any UUID make every line its own
+    /// template: one bug fills many buckets and routine lines look novel.
+    #[test]
+    fn normalize_line_collapses_hex_identifiers_without_a_prefix() {
+        for (one, other, template) in [
+            (
+                "panic: member 8e9e05c52164694d lost",
+                "panic: member fd422379fda50e48 lost",
+                "panic: member # lost",
+            ),
+            (
+                "txn 550e8400-e29b-41d4-a716-446655440000 aborted",
+                "txn 6ba7b810-9dad-11d1-80b4-00c04fd430c8 aborted",
+                "txn #-#-#-#-# aborted",
+            ),
+        ] {
+            assert_eq!(normalize_line(one), template);
+            assert_eq!(normalize_line(other), template);
+        }
+        // Words and names that merely contain hex digits stay.
+        assert_eq!(normalize_line("dead node1 added"), "dead node# added");
+        assert_ne!(normalize_line("feed failed"), normalize_line("face failed"));
     }
 
     #[test]
