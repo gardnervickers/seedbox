@@ -426,6 +426,29 @@ fn dynamic_reap_waits_for_an_exiting_thread() {
     assert_eq!(replay(dynamic("reap", 1, 0), 1_280).output, expected);
 }
 
+/// Checks the io_uring fixture makes: four on its polling thread and two on
+/// requests that a worker is still running.
+const URING_CHECKS: u32 = 6;
+
+/// io_uring's kernel threads where Linux lets them wait by looping. As above,
+/// the guest hangs where one of them does not sleep.
+#[test]
+#[ignore = "requires a translator kernel, io_uring fixtures and native PV worker"]
+fn dynamic_uring_threads_sleep() {
+    let expected = format!("DYNAMIC URING {URING_CHECKS} checks\nDYNAMIC PASS");
+    let uring = |period| {
+        eprintln!("uring period={period}");
+        let vm = boot(dynamic("uring", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    assert_eq!(uring(0), expected);
+    assert_eq!(uring(97), expected);
+    // Compare a restored checkpoint and another fresh boot. The floor is read
+    // off the fixture's structure: eight rounds of six cases, at least 16 calls
+    // each.
+    assert_eq!(replay(dynamic("uring", 1, 0), 768).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]

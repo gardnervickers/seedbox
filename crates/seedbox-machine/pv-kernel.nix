@@ -110,6 +110,7 @@ let
       ./guest/kernel/boundary/apply.py
       ./guest/kernel/boundary/sb_text.py
       ./guest/kernel/boundary/dcache.py
+      ./guest/kernel/boundary/io_uring.py
       ./guest/kernel/boundary/boundary.h
       ./guest/kernel/boundary/dynamic.h
     ];
@@ -134,6 +135,7 @@ let
       ./guest/kernel/boundary/sb_text.h
       ./guest/kernel/boundary/sb_text.py
       ./guest/kernel/boundary/dcache.py
+      ./guest/kernel/boundary/io_uring.py
     ];
   };
   amd64Policy = pkgs.lib.fileset.toSource {
