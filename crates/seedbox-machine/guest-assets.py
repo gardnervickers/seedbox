@@ -9,18 +9,11 @@ import tempfile
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("pv", "tcg"))
-    for name in ("kernel", "init", "command-line-file", "output"):
+    for name in ("kernel", "init", "command-line-file", "firmware", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--progress", type=Path)
-    parser.add_argument("--firmware", type=Path)
     args = parser.parse_args()
-    if args.backend == "pv" and (args.progress is None or args.firmware is not None):
-        parser.error("pv requires --progress and does not accept --firmware")
-    if args.backend == "tcg" and (args.firmware is None or args.progress is not None):
-        parser.error("tcg requires --firmware and does not accept --progress")
-    inputs = {"kernel": args.kernel, "init": args.init, "command-line": args.command_line_file}
-    inputs["progress.tar" if args.backend == "pv" else "firmware"] = args.progress if args.backend == "pv" else args.firmware
+    inputs = {"kernel": args.kernel, "init": args.init,
+              "command-line": args.command_line_file, "firmware": args.firmware}
     for name, path in inputs.items():
         if not path.is_file() or (name != "command-line" and path.stat().st_size == 0):
             parser.error(f"{name}: {path}: missing or empty guest input")

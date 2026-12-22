@@ -68,13 +68,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          submodules: true
       - name: Identify Nix cache inputs
         id: sources
         env:
-          NIX_INPUTS: ${{ hashFiles('flake.lock', 'flake.nix', '.gitmodules', 'nix/**', 'Cargo.toml', 'Cargo.lock', 'crates/seedbox-check/**', 'crates/seedbox-exec/**', 'crates/seedbox-test-time/**', 'crates/seedbox-driver/examples/tcg-init', 'crates/seedbox-machine/**/*.nix', 'crates/seedbox-machine/guest-assets.py', 'crates/seedbox-machine/guest-initramfs.py', 'crates/seedbox-machine/guest-static-elf.sh', 'crates/seedbox-machine/guest/**', 'crates/seedbox-machine/src/pv/**', 'crates/seedbox-machine/tests/fixtures/**', 'crates/seedbox-machine/src/machine/disk.rs', 'crates/seedbox-machine/src/machine/disk/**', 'crates/seedbox-machine-tcg/qemu/**', 'crates/seedbox-pv-translator/**', 'examples/minio/inputs.lock.json') }}
+          NIX_INPUTS: ${{ hashFiles('flake.lock', 'flake.nix', 'nix/**', 'Cargo.toml', 'Cargo.lock', 'crates/seedbox-check/**', 'crates/seedbox-exec/**', 'crates/seedbox-test-time/**', 'crates/seedbox-driver/examples/tcg-init', 'crates/seedbox-machine/**/*.nix', 'crates/seedbox-machine/guest-assets.py', 'crates/seedbox-machine/guest-initramfs.py', 'crates/seedbox-machine/guest-static-elf.sh', 'crates/seedbox-machine/guest/**', 'crates/seedbox-machine/src/pv/**', 'crates/seedbox-machine/tests/fixtures/**', 'crates/seedbox-machine/src/machine/disk.rs', 'crates/seedbox-machine/src/machine/disk/**', 'crates/seedbox-machine-tcg/qemu/**', 'crates/seedbox-pv-translator/**', 'examples/minio/inputs.lock.json') }}
         run: |
-          echo "dynamorio=$(git rev-parse HEAD:vendor/dynamorio)" >> "$GITHUB_OUTPUT"
           echo "nix-inputs=$NIX_INPUTS" >> "$GITHUB_OUTPUT"
       - name: Reclaim unused hosted SDK space
         run: |
@@ -120,14 +118,14 @@ jobs:
       - uses: nix-community/cache-nix-action/restore@v7
         id: nix-cache
         with:
-          primary-key: ${{ env.SUITE }}-nix-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.sources.outputs.dynamorio }}-${{ steps.sources.outputs.nix-inputs }}-${{ github.run_id }}-${{ github.run_attempt }}
+          primary-key: ${{ env.SUITE }}-nix-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.sources.outputs.nix-inputs }}-${{ github.run_id }}-${{ github.run_attempt }}
           # Each run saves newly realized derivations, including after an exact
           # input match. The immutable cache can only be written once per key.
           # Both suites realize the same guest assets, so either cache will do.
           restore-prefixes-first-match: |
-            ${{ env.SUITE }}-nix-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.sources.outputs.dynamorio }}-${{ steps.sources.outputs.nix-inputs }}-
+            ${{ env.SUITE }}-nix-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.sources.outputs.nix-inputs }}-
             ${{ env.SUITE }}-nix-v3-${{ runner.os }}-${{ runner.arch }}-
-            pv-nix-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.sources.outputs.dynamorio }}-${{ steps.sources.outputs.nix-inputs }}-
+            pv-nix-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.sources.outputs.nix-inputs }}-
             pv-nix-v3-${{ runner.os }}-${{ runner.arch }}-
             pv-nix-v2-${{ runner.os }}-${{ runner.arch }}-
             pv-nix-${{ runner.os }}-${{ runner.arch }}-
@@ -144,7 +142,7 @@ jobs:
           cache-bin: false
       - name: Build and root guest assets from the checkout
         run: |
-          seedbox_flake="$(bash tools/dev-flake.sh)?submodules=1"
+          seedbox_flake="$(bash tools/dev-flake.sh)"
           nix build "$seedbox_flake#machinePvAssets" "$seedbox_flake#machineTcgAssets" "$seedbox_flake#machineGuestFormatter" "$seedbox_flake#machineGuestFormatterX86" "$seedbox_flake#machineTcgTestFixtures" "$seedbox_flake#machinePvTestFixtures" "$seedbox_flake#machinePvBoundary" --out-link "$RUNNER_TEMP/pv-assets"
       # Save expensive dependencies before tests, so a test failure does not
       # force the next run to rebuild the kernel or download the toolchain.
@@ -170,7 +168,7 @@ jobs:
       - name: Native PV disk faults and block request breakpoints
         if: env.SUITE == 'pv'
         run: |
-          seedbox_flake="$(bash tools/dev-flake.sh)?submodules=1"
+          seedbox_flake="$(bash tools/dev-flake.sh)"
           inputs=$(nix build --impure --no-link --print-out-paths \
             --file nix/build-inputs.nix --argstr flake "$seedbox_flake" \
             --arg names '[ "machinePvAssets" "machinePvTestFixtures" ]')
