@@ -14,6 +14,10 @@ fn boot(initrd: Vec<u8>) -> PVMachine {
 }
 
 fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
+    // KASAN's shadow and quarantine take most of a 128 MiB guest. One that
+    // runs out retries its allocations without the clock advancing.
+    let debug = std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_some();
+    let memory = if debug { 256 << 20 } else { 128 << 20 };
     let mut vm = PVMachine::construct_with_memory(
         &guest::input("SEEDBOX_PV_WORKER"),
         fs::read(guest::input("SEEDBOX_BOUNDARY_KERNEL")).unwrap(),
@@ -21,7 +25,7 @@ fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
         args,
         None,
         None,
-        128 << 20,
+        memory,
     )
     .unwrap();
     vm.configure_policy(
