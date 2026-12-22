@@ -92,6 +92,33 @@ fn absent_features_compile_to_the_faulting_form_and_end_the_slot() {
     }
 }
 
+/// The application stack is only read, and every boundary inside the
+/// sequence recovers the original IRETQ and RSP.
+#[test]
+fn iretq_pops_into_the_control_page_and_traps_once() {
+    let s = compile(&[0x90, 0x48, 0xcf, 0x90], 7);
+    assert_eq!(s.source_len, 3);
+    let code = &s.code[..s.length as usize];
+    assert_eq!(code.len(), 1 + 7 + 5 * 6 + 1);
+    assert_eq!(&code[1..4], &[0x48, 0x89, 0x25]); // mov [saved], rsp
+    let control = |at: usize| {
+        let field = code[at..at + 4].try_into().unwrap();
+        let next = ADDRESS + (ENTRY + at + 4) as u64;
+        next.wrapping_add_signed(i64::from(i32::from_le_bytes(field))) - BASE
+    };
+    assert_eq!(control(4), SAVE as u64);
+    for word in 0..5 {
+        let at = 8 + word * 6;
+        assert_eq!(&code[at..at + 2], &[0x8f, 0x05]); // pop [popped + 8 * word]
+        assert_eq!(control(at + 2), (POPPED + word * 8) as u64);
+    }
+    assert_eq!(code[38], 0xcc);
+    for (at, how) in [(1, ORIGINAL), (8, 5), (37, 5), (38, INTERRUPT_RETURN)] {
+        let row = s.row(at).unwrap();
+        assert_eq!((row.how, row.offset, row.left), (how, 1, 6), "{at}");
+    }
+}
+
 #[test]
 fn short_branches_and_loops_keep_their_original_predicate() {
     for bytes in [&[0x74, 0xfe][..], &[0xe2, 0xfe], &[0x67, 0xe3, 0xfd]] {

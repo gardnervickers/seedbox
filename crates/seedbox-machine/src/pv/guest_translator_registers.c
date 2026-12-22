@@ -14,8 +14,8 @@
  * loop holds all three live. AMD64: the red zone and every general register
  * across translated transfers, RIP-relative accesses including a faulting
  * one, indirect branches through each register and through memory that
- * faults, threads sharing the writable page, and the same asynchronous
- * signal.
+ * faults, an IRETQ that replaces the flags and RSP or cannot complete,
+ * threads sharing the writable page, and the same asynchronous signal.
  *
  * No timing is involved: the signal sender waits for each acknowledgement,
  * and the loop it interrupts yields so that one guest CPU runs both without
@@ -599,6 +599,14 @@ extern uint64_t mem_jump(uint64_t);
 extern uint64_t rip_call(uint64_t);
 extern char fault_access_pc[], rip_fault_pc[], mem_call_pc[], mem_jump_pc[], rip_call_pc[];
 extern char pure_leaf[];
+extern void iretq_round(void);
+extern char iretq_pc[], iretq_landed[];
+
+/* IRETQ's five stack words, and what iretq_round loads and observes. */
+struct iretq_frame {
+    uint64_t rip, cs, flags, rsp, ss;
+} *iretq_frame;
+uint64_t iretq_home, iretq_before, iretq_after, iretq_rsp;
 
 __asm__(".text\n"
         ".globl sweep, sweep_syscall, red_zone, indirect_sweep, rip_relative\n"
@@ -697,13 +705,33 @@ __asm__(".text\n"
         TRANSFER(mem_jump, "jmp *(%rdi)")
         TRANSFER(rip_call, "call *guarded(%rip)")
 
+        /* IRETQ from the stack at iretq_frame, with the flags iretq_before
+         * and a sentinel in every register. Neither MOV nor the RIP-relative
+         * stores change the flags it loaded. */
+        "iretq_round:\n" SAVE
+        " mov %rsp,iretq_home(%rip)\n"
+        " pushq iretq_before(%rip)\n popfq\n"
+        LOAD_SENTINELS
+        " mov iretq_frame(%rip),%rsp\n"
+        "iretq_pc: iretq\n ud2\n"
+        "iretq_landed: mov %rsp,iretq_rsp(%rip)\n"
+        STORE_SENTINELS
+        " mov iretq_home(%rip),%rsp\n"
+        " pushfq\n popq iretq_after(%rip)\n"
+        " pushq $0x202\n popfq\n"
+        RESTORE " ret\n"
+
         /* A loop holding sentinels in the callee-saved registers and its own
          * pattern in the red zone, interrupted by one signal at a time. It
          * makes no call, so only the kernel's signal frame could reach the
-         * red zone, and it yields so the sender gets its turn. It releases
-         * the sender itself, so every signal lands on a loop that already
-         * holds its values. */
+         * red zone, and it yields so the sender gets its turn. Each round
+         * also returns to itself with an IRETQ whose five words lie just
+         * above the red zone and restore the RSP that points at them. It
+         * releases the sender itself, so every signal lands on a loop that
+         * already holds its values. */
         "storm_loop:\n" SAVE
+        " lea -40(%rsp),%rcx\n mov %ss,%eax\n push %rax\n push %rcx\n"
+        " push $0x202\n mov %cs,%eax\n push %rax\n lea 5f(%rip),%rax\n push %rax\n"
         " lea storm_pattern(%rip),%rdi\n"
         " mov $" STR(RED_WORDS) ",%ecx\n"
         "1: mov -8(%rdi,%rcx,8),%rax\n mov %rax,-136(%rsp,%rcx,8)\n"
@@ -714,7 +742,8 @@ __asm__(".text\n"
         " mov $" STR(FUTEX_WAKE_PRIVATE) ",%esi\n mov $1,%edx\n xor %r10d,%r10d\n"
         " mov $202,%eax\n syscall\n"
         "2: mov $24,%eax\n syscall\n"
-        " mov storm_done(%rip),%eax\n test %eax,%eax\n jz 2b\n"
+        " iretq\n ud2\n"
+        "5: mov storm_done(%rip),%eax\n test %eax,%eax\n jz 2b\n"
         " movl $0,storm_live(%rip)\n xor %eax,%eax\n"
         " movabs $" SENT_T(0c) ",%rdx\n cmp %rdx,%r12\n jne 4f\n"
         " movabs $" SENT_T(0d) ",%rdx\n cmp %rdx,%r13\n jne 4f\n"
@@ -723,7 +752,7 @@ __asm__(".text\n"
         " lea storm_pattern(%rip),%rdi\n mov $" STR(RED_WORDS) ",%ecx\n"
         "3: mov -136(%rsp,%rcx,8),%rdx\n cmp -8(%rdi,%rcx,8),%rdx\n jne 4f\n"
         " dec %rcx\n jnz 3b\n inc %eax\n"
-        "4:" RESTORE " ret\n");
+        "4: add $40,%rsp\n" RESTORE " ret\n");
 
 enum { F_RAX = 0, F_RDI = 5, F_R12 = 11 };
 static const int frame_register[] = {REG_RAX, REG_RBX, REG_RCX, REG_RDX, REG_RSI,
@@ -790,6 +819,148 @@ static void faulting_transfer(const char *what, uint64_t (*transfer)(uint64_t), 
                     fault.registers[F_RAX] == SENT_V(01) &&
                     fault.registers[F_RDI] == address && fault.rsp == transfer_rsp &&
                     kept == SENT_V(01));
+}
+
+#define FLAG_NT 0x4000ull
+/* CF, PF, AF, ZF, SF, DF, OF, AC and ID, which IRETQ loads and PUSHFQ shows. */
+#define FLAGS_LOADED 0x240cd5ull
+#define FLAGS_CLEAR 0x202ull /* IF, and the bit that is always set */
+#define IRETQ_POPPED_RSP(page) ((uint64_t)(uintptr_t)(page) + 0x208)
+
+static struct {
+    uint64_t trap, error, flags;
+    unsigned char *guard; /* page to make readable, or repair the frame */
+    struct iretq_frame good;
+} refused;
+
+/* An IRETQ that could not complete. Repair what stopped it and retry. */
+static void on_iretq(int sig, siginfo_t *info, void *context)
+{
+    greg_t *g = ((ucontext_t *)context)->uc_mcontext.gregs;
+    refused.trap = (uint64_t)g[REG_TRAPNO];
+    refused.error = (uint64_t)g[REG_ERR];
+    refused.flags = (uint64_t)g[REG_EFL];
+    if (fault.seen)
+        _exit(97);
+    fault.repair = &datum;
+    on_fault(sig, info, context);
+    g[REG_RDI] = (greg_t)fault.registers[F_RDI];
+    if (refused.guard) {
+        if (mprotect(refused.guard, 4096, PROT_READ | PROT_WRITE))
+            _exit(96);
+    } else {
+        *iretq_frame = refused.good;
+        /* Linux keeps the handler's own NT across sigreturn. */
+        __asm__ volatile("pushfq\n andq $~0x4000,(%%rsp)\n popfq" : : : "cc", "memory");
+    }
+}
+
+/* One iretq_round from `frame`, whose red zone must survive. */
+static int iretq_from(struct iretq_frame *frame, uint64_t before, uint64_t after)
+{
+    uint64_t *red = (uint64_t *)frame - RED_WORDS, want = frame->rsp;
+    for (int i = 0; i < RED_WORDS; i++)
+        red[i] = 0x3a3a000000000000ull + (uint64_t)i;
+    memset(&fault, 0, sizeof(fault));
+    iretq_frame = frame;
+    iretq_before = before;
+    if (refused.guard)
+        require(!mprotect(refused.guard, 4096, PROT_NONE));
+    iretq_round();
+    int ok = iretq_rsp == want && iretq_after == after && sentinels_kept();
+    for (int i = 0; i < RED_WORDS; i++)
+        ok &= red[i] == 0x3a3a000000000000ull + (uint64_t)i;
+    return ok;
+}
+
+/* The frame of an IRETQ that did not complete shows nothing popped. */
+static int iretq_unchanged(const struct iretq_frame *frame, uint64_t before)
+{
+    int ok = fault.seen == 1 && fault.rip == (uint64_t)iretq_pc &&
+        fault.rsp == (uint64_t)frame &&
+        ((refused.flags ^ before) & (FLAGS_LOADED | FLAG_NT)) == 0;
+    for (int i = 0; i < REGISTER_COUNT; i++)
+        ok &= fault.registers[i] == frame_sentinel[i];
+    return ok;
+}
+
+static void interrupt_returns(void)
+{
+    static unsigned char alternate[65536] __attribute__((aligned(16)));
+    stack_t stack = {.ss_sp = alternate, .ss_size = sizeof(alternate)}, old;
+    struct sigaction action, segv, bus;
+    uint16_t cs, ss;
+    unsigned char *page = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(page != MAP_FAILED && !sigaltstack(&stack, &old));
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = on_iretq;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    require(!sigaction(SIGSEGV, &action, &segv) && !sigaction(SIGBUS, &action, &bus));
+    __asm__("mov %%cs,%0\n mov %%ss,%1" : "=rm"(cs), "=rm"(ss));
+
+    /* Unprivileged code cannot change IF or IOPL, so clearing one and
+     * setting the other must have no effect. The upper bits of a selector's
+     * stack word do not count. */
+    struct iretq_frame *frame = (struct iretq_frame *)(page + 0x400);
+    struct iretq_frame good = {.rip = (uint64_t)iretq_landed, .cs = cs, .ss = ss,
+                               .flags = FLAGS_CLEAR, .rsp = IRETQ_POPPED_RSP(page)};
+    *frame = good;
+    frame->flags = FLAGS_LOADED | FLAG_NT | 0x3000;
+    frame->cs |= 0xa5a5a5a5a5a50000;
+    frame->ss |= 0x5a5a5a5a5a5a0000;
+    check("IRETQ sets the flags and replaces RSP",
+          iretq_from(frame, FLAGS_CLEAR, FLAGS_LOADED | FLAG_NT | FLAGS_CLEAR) && !fault.seen);
+    *frame = good;
+    check("IRETQ clears the flags and replaces RSP",
+          iretq_from(frame, FLAGS_LOADED | FLAGS_CLEAR, FLAGS_CLEAR) && !fault.seen);
+
+    int ok = 1;
+    refused.guard = page + 4096;
+    for (int readable = 0; readable < 5; readable++) {
+        frame = (struct iretq_frame *)(refused.guard - 8 * readable);
+        *frame = good;
+        ok &= iretq_from(frame, FLAGS_LOADED | FLAGS_CLEAR, FLAGS_CLEAR);
+        ok &= iretq_unchanged(frame, FLAGS_LOADED) && refused.trap == 14 &&
+            fault.address == (uint64_t)refused.guard;
+    }
+    check("IRETQ faults on each unreadable stack word with nothing popped", ok);
+
+    /* A selector the processor refuses, and NT, which it refuses in long
+     * mode. Each raises #GP naming the selector, or zero. */
+    static const struct {
+        uint16_t cs, ss, error;
+        uint64_t before;
+    } cases[] = {
+        {0x03, 0, 0x00, FLAGS_CLEAR},   /* null */
+        {0x2b, 0, 0x28, FLAGS_CLEAR},   /* the stack segment, not code */
+        {0x30, 0, 0x30, FLAGS_CLEAR},   /* a more privileged RPL */
+        {0, 0x03, 0x00, FLAGS_CLEAR},   /* null */
+        {0, 0x33, 0x30, FLAGS_CLEAR},   /* the code segment, not writable */
+        {0, 0x28, 0x28, FLAGS_CLEAR},   /* an RPL other than CPL */
+        {0, 0, 0x00, FLAGS_CLEAR | FLAG_NT},
+    };
+    ok = cs == 0x33 && ss == 0x2b;
+    refused.guard = NULL;
+    refused.good = good;
+    frame = (struct iretq_frame *)(page + 0x400);
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        *frame = good;
+        if (cases[i].cs)
+            frame->cs = cases[i].cs;
+        if (cases[i].ss)
+            frame->ss = cases[i].ss;
+        int landed_whole = iretq_from(frame, cases[i].before, FLAGS_CLEAR);
+        int whole = landed_whole && iretq_unchanged(frame, cases[i].before) &&
+            refused.trap == 13 && refused.error == cases[i].error && !fault.address;
+        if (!whole)
+            fprintf(stderr, "IRETQ case %u: trap %d error %#x\n", i, (int)refused.trap,
+                    (unsigned)refused.error);
+        ok &= whole;
+    }
+    check("IRETQ raises #GP where the processor refuses it", ok);
+    require(!sigaction(SIGSEGV, &segv, NULL) && !sigaction(SIGBUS, &bus, NULL));
+    require(!sigaltstack(&old, NULL) && !munmap(page, 2 * 4096));
 }
 
 static void *shape_thread(void *argument)
@@ -860,6 +1031,8 @@ static void architecture(void)
     faulting_transfer("a faulting call through RIP-relative memory", rip_call, rip_call_pc,
                       (uint64_t)guarded, NULL);
     require(!sigaction(SIGSEGV, &previous, NULL) && !sigaction(SIGBUS, &previous, NULL));
+
+    interrupt_returns();
 
     pthread_t threads[2];
     int all = 1;

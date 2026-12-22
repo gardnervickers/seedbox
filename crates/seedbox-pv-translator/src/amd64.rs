@@ -16,6 +16,8 @@ pub struct Control {
     pub saved: u64,
     pub target: u64,
     pub credits: u32,
+    /// The words an IRETQ popped: RIP, CS, RFLAGS, RSP and SS.
+    pub popped: [u64; 5],
 }
 
 pub mod runtime;

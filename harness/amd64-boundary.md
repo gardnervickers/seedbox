@@ -66,9 +66,9 @@ have redirected the return to a signal handler, a `sigreturn` frame or an
 `rseq` abort.
 
 Generated code asks the kernel for service with `INT3`: at a direct exit that
-is not yet linked, at an indirect jump, an indirect call or a `RET`, when the
-credit runs out, for a clock or entropy read, and after each piece of a string
-instruction. Recovery tells these from the application's own `INT3` by the
+is not yet linked, at an indirect jump, an indirect call, a `RET` or an
+`IRETQ`, when the credit runs out, for a clock or entropy read, and after each
+piece of a string instruction. Recovery tells these from the application's own `INT3` by the
 recovery row at the trapping byte, so an application breakpoint still reaches
 Linux.
 
@@ -115,7 +115,16 @@ raises a general-protection fault.
 | Emulated or elided | `RDTSC`, `RDTSCP` (read PV time); `RDRAND`, `RDSEED` (a per-thread stream seeded by the guest kernel); `RDPID`, `MONITORX`, `MWAITX` | Their native result depends on the host. |
 | Replaced by `UD2` | XOP, LWP and TBM (the XOP escape), `XBEGIN`, `XABORT`, `XEND`, `XTEST`, `RDPRU`, `UMONITOR`, `UMWAIT`, `TPAUSE` | The guest is not offered the feature, so the application takes `#UD` at the original instruction, as on a processor without it. |
 | Copied, to fault natively | `INT n` other than 3, `SYSENTER`, `SYSEXIT`, `SYSRET`, `RDPMC`, `MONITOR`, `MWAIT` | Each already faults in this guest (no 32-bit entry, ring 0 only, or disabled), so Linux reports its own fault at the original PC. |
-| Fatal | Far control transfers, unknown VEX and EVEX maps | A far transfer needs a code segment this guest cannot have; an unknown map can change instruction length and control flow. |
+| Serviced by the kernel | `IRETQ` | CoreCLR restores a context with it. Generated code pops the five words into the control page; the kernel checks and commits them together. |
+| Fatal | `IRET` without REX.W, `RETF`, far `CALL` and `JMP`, `IRETQ` to 32-bit code or an LDT segment, unknown VEX and EVEX maps | The narrower `IRET`s truncate RIP and RSP; a far transfer is only useful with a code segment this translator does not run; an unknown map can change instruction length and control flow. |
+
+`IRETQ` returns only to the task's own CS and SS. It loads the flags the
+processor loads at user privilege, leaving IF, IOPL and the virtual-8086 bits
+alone, and loads TF as `POPFQ` does, with the same lack of support for
+single-stepping. An unreadable stack word, any other selector, a
+non-canonical RIP or a set NT flag raises the native fault at the `IRETQ` with
+nothing popped. A return to the 32-bit user code segment or through the LDT
+is fatal.
 
 Hiding a feature in CPUID stops a well-behaved program selecting it but does
 not disable its instructions, so [guest CPUID](../crates/seedbox-machine-pv/src/machine/pv/worker/x86_64/backend.rs)

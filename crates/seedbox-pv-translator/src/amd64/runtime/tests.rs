@@ -151,6 +151,7 @@ fn zero_thread() -> ThreadState {
         remaining: 0,
         restart_left: 0,
         extra: 0,
+        refused: Refused::No,
     }
 }
 
@@ -435,6 +436,99 @@ fn interrupted_clock_reads_advance_time_once_without_splitting_a_logical_block()
     t.stop(id, emit::SYSCALL, Entry::Syscall);
     assert_eq!(t.linux.charges, 1);
     assert_eq!(t.state.stats().debits, 1);
+}
+
+/// A task stopped in the IRETQ at PC, with its stack words already popped.
+fn returning(popped: [u64; 5], flags: u64) -> (Task, usize, Frame) {
+    let mut t = Task::new(&[0x48, 0xcf], 1);
+    t.frame.cs = 0x33;
+    t.frame.ss = 0x2b;
+    t.frame.sp = 0x7000;
+    t.frame.flags = flags;
+    t.frame.ax = 77;
+    let before = t.frame;
+    let id = t.enter();
+    t.ctl.set(Control {
+        saved: before.sp,
+        popped,
+        ..t.ctl.get()
+    });
+    t.frame.sp += 40;
+    (t, id, before)
+}
+
+#[test]
+fn iretq_commits_five_words_once_and_only_at_its_trap() {
+    let popped = [PC + 2, !0xffff | 0x33, u64::MAX, 0x1234_5678_9abc, 0x2b];
+    for (at, entry) in [
+        (5, Entry::Interrupt), // a fault or interrupt between two pops
+        (emit::INTERRUPT_RETURN, Entry::Interrupt),
+    ] {
+        let (mut t, id, before) = returning(popped, 0x202);
+        assert!(t.stop(id, at, entry));
+        assert_eq!(t.frame, before);
+        // The retried IRETQ is already paid for.
+        t.enter();
+        assert_eq!(t.linux.charges, 1);
+    }
+    // IF, IOPL, VM, VIF, VIP and the reserved bits keep their values.
+    for (before_flags, flags, after) in [
+        (0x202, u64::MAX, 0x25_4fd7),
+        (0x24_0ed7, 0, 0x202),
+        (0x202, 0x100, 0x302),
+    ] {
+        let mut popped = popped;
+        popped[2] = flags;
+        let (mut t, id, before) = returning(popped, before_flags);
+        assert!(t.stop(id, emit::INTERRUPT_RETURN, Entry::Break));
+        let expected = Frame {
+            ip: PC + 2,
+            sp: 0x1234_5678_9abc,
+            flags: after,
+            ..before
+        };
+        assert_eq!(t.frame, expected);
+        // The target starts a new logical block, as after any transfer.
+        t.enter();
+        assert_eq!(t.linux.charges, 2);
+        assert_eq!(t.state.shared.links, 0);
+    }
+}
+
+#[test]
+fn iretq_reports_what_the_processor_refuses_and_changes_nothing() {
+    let good = [PC + 1, 0x33, 0x202, 0x8000, 0x2b];
+    let with = |word: usize, value| {
+        let mut popped = good;
+        popped[word] = value;
+        popped
+    };
+    for (popped, flags, reason, bytes) in [
+        (with(1, 0x23), 0x202, Reason::Unsupported, 0xcf48),
+        (with(1, 0x03), 0x202, Reason::Protection, 0),
+        (with(1, 0x30), 0x202, Reason::Protection, 0x30),
+        (with(1, 0x0f), 0x202, Reason::Unsupported, 0xcf48),
+        (with(4, 0x07), 0x202, Reason::Unsupported, 0xcf48),
+        (with(4, 0x00), 0x202, Reason::Protection, 0),
+        (with(4, 0x33), 0x202, Reason::Protection, 0x30),
+        (with(0, 1 << 47), 0x202, Reason::Protection, 0),
+        (with(0, !0 << 48), 0x202, Reason::Protection, 0),
+        (good, 0x202 | NT, Reason::Protection, 0),
+    ] {
+        let (mut t, id, before) = returning(popped, flags);
+        assert!(t.stop(id, emit::INTERRUPT_RETURN, Entry::Break));
+        assert_eq!(t.frame, before);
+        let out = t.dispatch();
+        assert_eq!((out.reason, out.address, out.bytes), (reason, PC, bytes));
+        assert_eq!(t.linux.charges, 1);
+        // Handled without moving the PC, it is tried again.
+        t.enter();
+        assert_eq!(t.linux.charges, 1);
+        // A signal that arrives first drops the report with the attempt.
+        t.stop(id, emit::INTERRUPT_RETURN, Entry::Break);
+        t.state.transfer();
+        t.enter();
+    }
 }
 
 #[test]

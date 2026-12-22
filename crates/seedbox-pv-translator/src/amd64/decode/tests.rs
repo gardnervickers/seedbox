@@ -94,14 +94,24 @@ fn transfer_operand_sizes_are_independent_of_stack_and_address_sizes() {
     ] {
         check(copied, Op::Copy);
     }
+    // REX.W wins over the operand-size prefix, but only next to the opcode.
+    for whole in [&[0x48, 0xcf][..], &[0x66, 0x4f, 0xcf], &[0xf3, 0x48, 0xcf]] {
+        check(whole, Op::InterruptReturn);
+    }
+    check(&[0xf0, 0x48, 0xcf], Op::Invalid);
     // A far transfer still has no model: its destination selector is
-    // outside the translation model entirely.
+    // outside the translation model entirely. Nor has an IRET that
+    // truncates RIP and RSP.
     for far in [
         &[0xff, 0x1c, 0x24][..],
         &[0xff, 0x2c, 0x24],
         &[0xca, 0x34, 0x12],
         &[0xcb],
+        &[0x48, 0xcb],
         &[0xcf],
+        &[0x66, 0xcf],
+        &[0x48, 0x66, 0xcf],
+        &[0x47, 0xcf],
     ] {
         assert_eq!(decode(far), Err(Error::Unsupported), "{far:x?}");
     }
