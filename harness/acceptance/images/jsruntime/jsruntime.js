@@ -1,6 +1,5 @@
 'use strict';
-// V8 probes for the PV translator, ported from the retired DynamoRIO language
-// corpus: WebAssembly out-of-bounds traps (the trap handler turns a
+// V8 probes for the PV translator: WebAssembly out-of-bounds traps (the trap handler turns a
 // guard-region SIGSEGV into a RuntimeError) from Liftoff and TurboFan code, a
 // JIT-heavy JavaScript workload (inline caches, deoptimization, on-stack
 // replacement, regexp tier-up, code churn) and worker threads passing a token
