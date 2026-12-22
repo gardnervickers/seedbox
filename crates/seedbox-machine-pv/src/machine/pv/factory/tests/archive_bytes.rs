@@ -65,7 +65,6 @@ fn pure_configured_assembly_is_exact_creation_input_including_the_pv_budget() {
     );
 }
 
-#[cfg(feature = "pv-translator")]
 fn compiler(name: &str, bytes: &[u8], extra: bool) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
     for path in [name, "extra"] {
@@ -81,7 +80,6 @@ fn compiler(name: &str, bytes: &[u8], extra: bool) -> Vec<u8> {
     tar.into_inner().unwrap()
 }
 
-#[cfg(feature = "pv-translator")]
 #[test]
 fn translator_input_is_specific_to_one_architecture_and_one_entry() {
     let arm = |data: &[u8], extra| compiler("arm64-compiler", data, extra);
@@ -93,25 +91,28 @@ fn translator_input_is_specific_to_one_architecture_and_one_entry() {
         arm(&[0; 1024], true),
         amd(&[], false),
     ] {
-        assert!(Runtime::translator(&input, 183).is_err());
+        assert!(translator(&input, 183).is_err());
     }
     for size in [516, 40960] {
         let input = arm(&vec![0; size], false);
         assert!(
-            matches!(Runtime::translator(&input, 183), Ok(Some(Translator::Arm64(data))) if data.len() == size)
+            matches!(translator(&input, 183), Ok(Translator::Arm64(data)) if data.len() == size)
         );
-        assert!(Runtime::translator(&input, 62).is_err());
+        assert!(translator(&input, 62).is_err());
     }
     for input in [amd(&[1], false), amd(&[], true)] {
-        assert!(Runtime::translator(&input, 62).is_err());
+        assert!(translator(&input, 62).is_err());
     }
     assert!(matches!(
-        Runtime::translator(&amd(&[], false), 62),
-        Ok(Some(Translator::Amd64))
+        translator(&amd(&[], false), 62),
+        Ok(Translator::Amd64)
     ));
     let empty_tar = tar::Builder::new(Vec::new()).into_inner().unwrap();
-    assert!(matches!(Runtime::translator(&empty_tar, 62), Ok(None)));
-    assert!(matches!(Runtime::translator(&empty_tar, 183), Ok(None)));
+    let unknown = compiler("seedbox/progress/lib", b"", false);
+    for input in [empty_tar, unknown] {
+        assert!(translator(&input, 62).is_err());
+        assert!(translator(&input, 183).is_err());
+    }
     for (name, machine) in [("amd64-kernel", 62), ("arm64-compiler", 183)] {
         let mut tar = tar::Builder::new(Vec::new());
         let mut h = tar::Header::new_ustar();
@@ -121,25 +122,19 @@ fn translator_input_is_specific_to_one_architecture_and_one_entry() {
         h.set_cksum();
         tar.append_data(&mut h, name, std::io::empty()).unwrap();
         let bytes = tar.into_inner().unwrap();
-        assert!(Runtime::translator(&bytes, machine).is_err());
+        assert!(translator(&bytes, machine).is_err());
     }
 }
 
-#[cfg(feature = "pv-translator")]
 #[test]
-fn translated_launch_retains_image_and_period_without_a_filesystem_overlay() {
-    let (name, magic, image) = if guest::ELF_MACHINE == 62 {
-        ("amd64-kernel", b"SBXAMD1\0", Vec::new())
+fn translated_launch_retains_image_and_period_outside_the_application_filesystem() {
+    let (magic, image) = if guest::ELF_MACHINE == 62 {
+        (b"SBXAMD1\0", Vec::new())
     } else {
-        ("arm64-compiler", b"SBXARM1\0", vec![0x53; 1024])
+        (b"SBXARM1\0", vec![0x53; 1024])
     };
     let directory = tempfile::tempdir().unwrap();
     assets(directory.path());
-    fs::write(
-        directory.path().join("progress.tar"),
-        compiler(name, &image, false),
-    )
-    .unwrap();
     let mut factory = Factory::new(
         &std::env::current_exe().unwrap(),
         directory.path(),
@@ -155,7 +150,7 @@ fn translated_launch_retains_image_and_period_without_a_filesystem_overlay() {
         &u32::MAX.to_le_bytes(),
         &(image.len() as u32).to_le_bytes(),
         &image,
-        b"SBXAPP2\0",
+        b"SBXAPP3\0",
     ]
     .concat();
     assert!(segments.machine.windows(prefix.len()).any(|v| v == prefix));

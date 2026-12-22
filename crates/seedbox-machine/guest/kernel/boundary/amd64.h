@@ -2,7 +2,7 @@
 #ifndef SB_AMD64_H
 #define SB_AMD64_H
 
-/* Private ABI of the opt-in AMD64 PV guest. */
+/* Private ABI of the AMD64 PV guest. */
 #define SB_ARM_AMD64 0x53420200
 #define SB_AMD64_STATS 0x53420201
 #define SB_AMD64_STATS_BYTES 64

@@ -19,3 +19,6 @@ tempfile.workspace = true
 [[bin]]
 name = "seedbox-search"
 path = "src/bin/seedbox-search.rs"
+
+[dev-dependencies]
+seedbox-driver = { workspace = true, features = ["test-support"] }

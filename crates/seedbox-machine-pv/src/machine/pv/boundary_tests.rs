@@ -1,8 +1,10 @@
-//! Boot opt-in PV kernels directly and compare witnesses after restore and fresh boots.
+//! Boot the PV kernels directly and compare witnesses after restore and fresh boots.
 use super::*;
 use seedbox_machine::{
-    clock::SimulationClock, machine::ExecutionEvidence, rng::SeededRng,
-    test_support::test_environment::Environment,
+    clock::SimulationClock,
+    machine::{ExecutionEvidence, StateEvidence},
+    rng::SeededRng,
+    test_support::{stop_scenario, test_environment::Environment},
 };
 use seedbox_test_time::HangGuard;
 use std::time::Duration;
@@ -12,6 +14,10 @@ fn boot(initrd: Vec<u8>) -> PVMachine {
 }
 
 fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
+    // KASAN's shadow and quarantine take most of a 128 MiB guest. One that
+    // runs out retries its allocations without the clock advancing.
+    let debug = std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_some();
+    let memory = if debug { 256 << 20 } else { 128 << 20 };
     let mut vm = PVMachine::construct_with_memory(
         &guest::input("SEEDBOX_PV_WORKER"),
         fs::read(guest::input("SEEDBOX_BOUNDARY_KERNEL")).unwrap(),
@@ -19,7 +25,7 @@ fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
         args,
         None,
         None,
-        128 << 20,
+        memory,
     )
     .unwrap();
     vm.configure_policy(
@@ -39,12 +45,27 @@ fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
     vm
 }
 
-#[derive(Debug, PartialEq)]
+/// What one run of a fixture ended with. Deliberately neither `Debug` nor
+/// `PartialEq`: a whole state's page hashes are hundreds of kilobytes, so a
+/// comparison names the fields it compares and reports the rest through
+/// [`look`].
 struct Outcome {
     reached: Timestamp,
     execution: ExecutionEvidence,
-    state: String,
+    state: StateEvidence,
     output: String,
+}
+
+/// One capture as the shared stop scenario's difference report reads it, so a
+/// full-state mismatch names the evidence parts and the guest physical pages
+/// that differ instead of two combined digests.
+fn look(outcome: &Outcome) -> stop_scenario::Look {
+    stop_scenario::Look {
+        at: outcome.reached.as_nanos(),
+        console: outcome.output.clone().into_bytes(),
+        witness: Some(outcome.execution.clone()),
+        state: Some(outcome.state.clone()),
+    }
 }
 
 type Checkpoint = (Snapshot, u64, SeededRng);
@@ -101,7 +122,7 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
         .collect::<Vec<_>>()
         .join("\n");
     let execution = PVMachine::execution_evidence(&mut env).unwrap().unwrap();
-    let state = PVMachine::state_evidence(&mut env).unwrap().unwrap().digest;
+    let state = PVMachine::state_evidence(&mut env).unwrap().unwrap();
     (
         Outcome {
             reached,
@@ -207,6 +228,182 @@ fn dynamic_transitions() {
     }
 }
 
+/// Shapes the register fixture checks: 65 per ARM64 reserved register plus
+/// its thread and signal cases, and the AMD64 analogue's own set. A shape set
+/// that silently stops running changes this line.
+#[cfg(target_arch = "aarch64")]
+const REGISTER_CHECKS: u32 = 197;
+#[cfg(target_arch = "x86_64")]
+const REGISTER_CHECKS: u32 = 13;
+
+/// A floor on the charges the fixture's metered work takes at period one,
+/// read off the fixture's own loop sizes rather than measured: the restore
+/// checkpoint has to land before nearly all of them. Each ARM64 reserved
+/// register has two 20000-iteration loops of its own. The AMD64 half has no
+/// loop that long: its two shape threads each run 64 rounds of an indirect
+/// jump and call through all fifteen general registers, four blocks apiece,
+/// and of a red-zone fill and compare over sixteen words, one and two blocks
+/// an iteration, which is 13824 logical blocks before the rounds' remaining
+/// transfers, the main thread's own shapes and libc.
+#[cfg(target_arch = "aarch64")]
+const REGISTER_CHARGES: u64 = 60_000;
+#[cfg(target_arch = "x86_64")]
+const REGISTER_CHARGES: u64 = 10_000;
+
+#[test]
+#[ignore = "requires a translator kernel, register fixtures and native PV worker"]
+fn dynamic_reserved_registers() {
+    let expected = format!("DYNAMIC REGISTERS {REGISTER_CHECKS} checks\nDYNAMIC PASS");
+    let registers = |period| {
+        eprintln!("registers period={period}");
+        let vm = boot(dynamic("registers", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest: the
+    // differential oracle for every shape the fixture checks. The fixture's
+    // own counter oracle refuses a translated run that was never armed.
+    assert_eq!(registers(0), expected);
+    assert_eq!(registers(97), expected);
+    // Period one charges every logical block, so the metered work spans stop
+    // intervals. Compare a restored checkpoint and another fresh boot.
+    assert_eq!(
+        replay(dynamic("registers", 1, 0), REGISTER_CHARGES).output,
+        expected
+    );
+}
+
+/// What the restart fixture reports: for each kind of handler, one letter per
+/// interrupted call in the fixture's order, E where Linux returns EINTR and R
+/// where it restarts the call. The letters are Linux ABI facts (signal(7)) and
+/// the same on both architectures. The last line counts the fixture's checks.
+const RESTART_REPORT: &str = "DYNAMIC RESTART EINTR EEEEEEEE
+DYNAMIC RESTART RESTART RREEREEE
+DYNAMIC RESTART NESTED RREEREEE
+DYNAMIC RESTART 142 checks";
+
+#[test]
+#[ignore = "requires a translator kernel, restart fixtures and native PV worker"]
+fn dynamic_syscall_restart() {
+    let expected = format!("{RESTART_REPORT}\nDYNAMIC PASS");
+    let restart = |period| {
+        eprintln!("restart period={period}");
+        let vm = boot(dynamic("restart", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // every frame, every result and the whole table come from Linux alone.
+    assert_eq!(restart(0), expected);
+    assert_eq!(restart(97), expected);
+    // Period one charges every logical block, so an interrupted call and its
+    // restart can fall on either side of a metering barrier. Compare a
+    // restored checkpoint and another fresh boot. The floor puts that
+    // checkpoint well before the end: this guest runs for about 190 ms of its
+    // own time on ARM64, and the floor asks for 40 ms after the checkpoint.
+    assert_eq!(replay(dynamic("restart", 1, 0), 40_000).output, expected);
+}
+
+/// Checks the signal fixture makes: seven frame shapes with and without an
+/// alternate stack, where the timer's expiries landed in each, three rewrite
+/// modes with two checks each, nine nesting invariants and the siglongjmp
+/// loop. Both architectures make the same ones, and a group that silently
+/// stops running changes this line.
+const SIGNAL_CHECKS: u32 = 32;
+
+#[test]
+#[ignore = "requires a translator kernel, signal fixtures and native PV worker"]
+fn dynamic_signal_frames_rewrites_and_nesting() {
+    let expected = format!("DYNAMIC SIGNALS {SIGNAL_CHECKS} checks\nDYNAMIC PASS");
+    let signals = |period| {
+        eprintln!("signals period={period}");
+        let vm = boot(dynamic("signals", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // the frames the fixture expects are the ones Linux builds by itself.
+    assert_eq!(signals(0), expected);
+    assert_eq!(signals(97), expected);
+    // Period one charges every logical block, so nesting and the signal
+    // sender span stop intervals. Compare a restored checkpoint and another
+    // fresh boot. The floor is read off the fixture's structure: 2200 nested
+    // deliveries, each at least ten logical blocks between its system calls,
+    // branches and returns.
+    assert_eq!(replay(dynamic("signals", 1, 0), 20_000).output, expected);
+}
+
+/// Checks the clone fixture makes: seven on tasks that share a cache and on
+/// what their exits leave, and nine on refused creations.
+const CLONE_CHECKS: u32 = 16;
+
+#[test]
+#[ignore = "requires a translator kernel, clone fixtures and native PV worker"]
+fn dynamic_clones_share_or_rebuild_the_cache() {
+    let expected = format!("DYNAMIC CLONES {CLONE_CHECKS} checks\nDYNAMIC PASS");
+    let clones = |period| {
+        eprintln!("clones period={period}");
+        let vm = boot(dynamic("clones", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // Linux alone decides which creations are refused and with what error.
+    assert_eq!(clones(0), expected);
+    assert_eq!(clones(97), expected);
+    // Period one charges every logical block. Compare a restored checkpoint
+    // and another fresh boot. The floor is read off the fixture's structure:
+    // five times it rewrites and calls a function a hundred times, at least
+    // three blocks a round, and it makes 258 refused calls.
+    assert_eq!(replay(dynamic("clones", 1, 0), 1_500).output, expected);
+}
+
+/// Checks the exec fixture makes: five exec shapes, the queued signals, exit
+/// while threads are being created, and the seccomp SIGSYS.
+const EXEC_CHECKS: u32 = 8;
+
+#[test]
+#[ignore = "requires a translator kernel, exec fixtures and native PV worker"]
+fn dynamic_exec_starts_a_new_cache() {
+    let expected = format!("DYNAMIC EXEC {EXEC_CHECKS} checks\nDYNAMIC PASS");
+    let exec = |period| {
+        eprintln!("exec period={period}");
+        let vm = boot(dynamic("exec", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // the frames and the seccomp report the fixture expects are Linux's own.
+    assert_eq!(exec(0), expected);
+    assert_eq!(exec(97), expected);
+    // Period one charges every logical block. Compare a restored checkpoint
+    // and another fresh boot. The floor is read off the fixture's structure:
+    // before each of six execs it rewrites and calls a function a thousand
+    // times, at least three blocks a round.
+    assert_eq!(replay(dynamic("exec", 1, 0), 18_000).output, expected);
+}
+
+/// Checks the publication fixture makes: nine on code that one writer and one
+/// executor take turns on, and two on code that other threads are running.
+const PUBLISH_CHECKS: u32 = 11;
+
+#[test]
+#[ignore = "requires a translator kernel, publication fixtures and native PV worker"]
+fn dynamic_republished_code() {
+    let expected = format!("DYNAMIC PUBLISH {PUBLISH_CHECKS} checks\nDYNAMIC PASS");
+    let publish = |period| {
+        eprintln!("publish period={period}");
+        let vm = boot(dynamic("publish", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest. The
+    // others move the charges, and with them the points where a thread can
+    // lose the processor between a publication and the next call.
+    for period in [0, 2, 97, u32::MAX] {
+        assert_eq!(publish(period), expected, "period {period}");
+    }
+    // Period one charges every logical block. Compare a restored checkpoint
+    // and another fresh boot. The floor is read off the fixture's structure:
+    // five times it publishes 1024 functions, at least three blocks each for
+    // the call, the function and its return.
+    assert_eq!(replay(dynamic("publish", 1, 0), 15_000).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
@@ -251,17 +448,28 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
     let (snapshot, now, rng) = saved.expect("capture in the metered loop");
     // At most one stop interval of the metered work can have completed.
     assert!(reference.reached.as_nanos() - now >= charges * priced_syscall_ns(1000) - 500_000);
-    let check = |other: Outcome| {
-        if std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_some() {
-            // KASAN/lockdep debug kernels can record different kernel-internal
-            // timestamps in RAM across different BoundaryReached intervals; check
-            // exact architectural determinism (reached, witness, output).
-            assert_eq!(
-                (reference.reached, &reference.execution, &reference.output),
-                (other.reached, &other.execution, &other.output)
-            );
-        } else {
-            assert_eq!(reference, other);
+    // Which legs differ in full state is itself evidence, so every leg runs
+    // and they are reported together: a restore that loses something shows up
+    // in the restored legs alone, while a stop interval that changes what the
+    // machine keeps shows up in the fresh boot as well.
+    let mut differences = Vec::new();
+    let mut check = |leg: &str, other: Outcome| {
+        // Exact architectural determinism: reached, witness and output.
+        assert_eq!(
+            (reference.reached, &reference.execution, &reference.output),
+            (other.reached, &other.execution, &other.output),
+            "{leg}"
+        );
+        // KASAN/lockdep debug kernels can record different kernel-internal
+        // timestamps in RAM across different BoundaryReached intervals, so
+        // only the comparison above applies to them.
+        if std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_none() && reference.state != other.state {
+            differences.push(format!(
+                "{leg} is {} against the reference's {}:\n{}",
+                other.state.digest,
+                reference.state.digest,
+                stop_scenario::differences(&look(&reference), &look(&other))
+            ));
         }
     };
     let branch = PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
@@ -272,20 +480,31 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
             branch.restored()
         );
     }
-    check(run(branch, now, rng.clone(), false).0);
+    check(
+        "the restored branch",
+        run(branch, now, rng.clone(), false).0,
+    );
     if RETAINS {
         // Rewind a second time in the same parked worker to verify repeated reuse.
         let second =
             PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
         assert!(matches!(second.restored(), Some(Restored::Rewound { .. })));
-        check(run(second, now, rng, false).0);
+        check("the second rewind", run(second, now, rng, false).0);
     }
-    check(run(boot(initrd), 0, SeededRng::new(17), false).0);
+    check(
+        "a fresh boot",
+        run(boot(initrd), 0, SeededRng::new(17), false).0,
+    );
+    assert!(
+        differences.is_empty(),
+        "full state differs:\n{}",
+        differences.join("\n")
+    );
     eprintln!(
         "boundary reached={}ns witness={} full_state={}",
         reference.reached.as_nanos(),
         reference.execution.witness,
-        reference.state
+        reference.state.digest
     );
     reference
 }
@@ -348,6 +567,25 @@ fn amd64_architectural_state_at_transfers_and_partial_string_faults() {
     };
     let native = instructions(0);
     assert!(native.starts_with("DYNAMIC INSTRUCTIONS ") && native.ends_with("\nDYNAMIC PASS"));
+    // The guest is offered no XOP, LWP, FMA4, TBM or RTM, whichever processor
+    // runs it. Only the translated legs below hold those encodings to #UD:
+    // untranslated they are whatever this processor does with them, which a
+    // guest CPUID cannot change. VEX-encoded FMA4 is copied, so its line is
+    // only compared between runs.
+    assert!(native.contains("\nDYNAMIC ABSENT 0 0\n"), "{native}");
+    assert!(native.contains("\nDYNAMIC VEX fma4 "), "{native}");
+    // A compatibility-mode or fast system call is copied, so it must fault
+    // exactly as it does without translation. The untranslated run decides
+    // which signal that is; only "it faulted" is assumed here.
+    let copied: Vec<&str> = native
+        .lines()
+        .filter(|line| line.starts_with("DYNAMIC COPIED "))
+        .collect();
+    assert_eq!(copied.len(), 4, "{native}");
+    for line in copied {
+        let signal = line.split_whitespace().nth(3).unwrap();
+        assert_ne!(signal, "0", "{line}");
+    }
     for period in [1, 97] {
         assert_eq!(instructions(period), native, "period {period}");
     }
@@ -358,9 +596,9 @@ fn amd64_architectural_state_at_transfers_and_partial_string_faults() {
 #[ignore = "requires the AMD64 translator kernel, fixtures and KVM worker"]
 fn amd64_rseq_and_interrupted_syscall_frames() {
     for period in [0, 1, 97] {
-        eprintln!("signals period={period}");
-        let vm = boot(dynamic("signals", period, 0));
+        eprintln!("rseq period={period}");
+        let vm = boot(dynamic("rseq", period, 0));
         let (result, _) = run(vm, 0, SeededRng::new(17), false);
-        assert_eq!(result.output, "DYNAMIC SIGNALS\nDYNAMIC PASS");
+        assert_eq!(result.output, "DYNAMIC RSEQ\nDYNAMIC PASS");
     }
 }

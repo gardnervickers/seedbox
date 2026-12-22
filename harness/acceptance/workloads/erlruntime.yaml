@@ -1,0 +1,9 @@
+name: erl-runtime
+# The oracle is the whole workload: one BEAM process runs each scenario in its
+# own emulator, with the flags that scenario needs, and folds the verdict into
+# its exit status (images/erlruntime/erlruntime.erl).
+machines: {}
+oracle:
+  build:
+    context: "../images/erlruntime"
+    dockerfile: Dockerfile

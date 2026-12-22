@@ -19,11 +19,6 @@ pub struct Variant {
     pub worker: Option<PathBuf>,
     /// P: kernel, init, command-line and progress.tar, as Factory::new loads them.
     pub pv_assets: Option<PathBuf>,
-    /// C: the guest runtime run under drrun; defaults to pv-assets/progress.tar.
-    pub progress_tar: Option<PathBuf>,
-    /// C: the Colima image the static fixtures run in (any image works).
-    #[serde(default = "default_image")]
-    pub image: String,
     /// J: the `seedbox` executable whose server runs the project.
     pub seedbox: Option<PathBuf>,
     /// J: the server's SEEDBOX_ASSET_DIR (`<host arch>/driver-runtime.tar.gz`).
@@ -31,18 +26,12 @@ pub struct Variant {
     /// P and G1: the progress budget; projects use 10,000.
     #[serde(default = "default_budget")]
     pub budget: u32,
-    /// P and C: translator options added after the production ones.
-    #[serde(default)]
-    pub translator_options: Vec<String>,
     /// P: the realtime epoch every machine boots with.
     #[serde(default = "default_epoch")]
     pub epoch: u32,
     /// P: the CPU pricing factor (permille, 1000 nominal).
     #[serde(default = "default_factor")]
     pub factor: u32,
-}
-fn default_image() -> String {
-    "cbench-steady:1".into()
 }
 fn default_budget() -> u32 {
     10_000
@@ -56,7 +45,6 @@ fn default_factor() -> u32 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Tier {
-    C,
     P,
     J,
 }
@@ -71,28 +59,11 @@ impl Variant {
             .as_deref()
             .ok_or_else(|| format!("variant {}: {name} is required for this tier", self.name))
     }
-    pub fn progress(&self) -> Result<PathBuf, String> {
-        match (&self.progress_tar, &self.pv_assets) {
-            (Some(path), _) => Ok(path.clone()),
-            (None, Some(assets)) => Ok(assets.join("progress.tar")),
-            _ => Err(format!(
-                "variant {}: progress-tar or pv-assets is required",
-                self.name
-            )),
-        }
-    }
     /// Digests of every declared input the given tiers read, keyed by
-    /// `tier/name`; `options`, `budget`, `epoch` and `factor` are plain values.
+    /// `tier/name`; `budget`, `epoch` and `factor` are plain values.
     pub fn identity(&self, tiers: &[Tier]) -> Result<BTreeMap<String, String>, String> {
         let mut id = BTreeMap::new();
         let file = |path: &Path| sha256_file(path).map_err(|e| format!("{}: {e}", path.display()));
-        if tiers.contains(&Tier::C) || tiers.contains(&Tier::P) {
-            id.insert("options".into(), self.translator_options.join(" "));
-        }
-        if tiers.contains(&Tier::C) {
-            id.insert("c/progress.tar".into(), file(&self.progress()?)?);
-            id.insert("c/image".into(), self.image.clone());
-        }
         if tiers.contains(&Tier::P) {
             id.insert(
                 "pv/worker".into(),
@@ -171,7 +142,7 @@ fn tar_members(path: &Path) -> io::Result<Vec<(String, String)>> {
 }
 
 /// A key is covered by a subject entry when it is that entry or ends in
-/// `/entry`: subject `progress.tar` covers `c/progress.tar`,
+/// `/entry`: subject `progress.tar` covers
 /// `pv/progress.tar` and `j/runtime/pv/aarch64/progress.tar`.
 fn covered(key: &str, subject: &[String]) -> bool {
     subject
@@ -235,12 +206,9 @@ mod tests {
             name: root.display().to_string(),
             worker: Some(root.join("worker")),
             pv_assets: Some(root.to_owned()),
-            progress_tar: None,
-            image: default_image(),
             seedbox: None,
             asset_dir: None,
             budget: 10_000,
-            translator_options: vec![],
             epoch: default_epoch(),
             factor: 1000,
         }
@@ -248,8 +216,8 @@ mod tests {
 
     fn ids(a: &Variant, b: &Variant) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
         (
-            a.identity(&[Tier::C, Tier::P]).unwrap(),
-            b.identity(&[Tier::C, Tier::P]).unwrap(),
+            a.identity(&[Tier::P]).unwrap(),
+            b.identity(&[Tier::P]).unwrap(),
         )
     }
 
@@ -260,7 +228,7 @@ mod tests {
         let b = assets(&dir.path().join("b"), b"kernel", b"progress-b");
         let (ia, ib) = ids(&a, &b);
         let diff = gate(&ia, &ib, &["progress.tar".into()]).unwrap();
-        assert_eq!(diff, ["c/progress.tar", "pv/progress.tar"]);
+        assert_eq!(diff, ["pv/progress.tar"]);
     }
 
     #[test]
@@ -276,21 +244,21 @@ mod tests {
     }
 
     #[test]
-    fn options_budget_and_epoch_are_inputs_too() {
+    fn budget_and_epoch_are_inputs_too() {
         let dir = tempfile::tempdir().unwrap();
         let a = assets(&dir.path().join("a"), b"k", b"p");
         let mut b = assets(&dir.path().join("b"), b"k", b"p");
-        b.translator_options = vec!["-vr".into()];
+        b.budget += 1;
         b.epoch += 1;
         let (ia, ib) = ids(&a, &b);
-        let error = gate(&ia, &ib, &["options".into()]).unwrap_err();
+        let error = gate(&ia, &ib, &["budget".into()]).unwrap_err();
         assert!(
-            error.contains("epoch") && !error.contains("options ("),
+            error.contains("epoch") && !error.contains("budget ("),
             "{error}"
         );
         b.epoch = a.epoch;
         let (ia, ib) = ids(&a, &b);
-        assert_eq!(gate(&ia, &ib, &["options".into()]).unwrap(), ["options"]);
+        assert_eq!(gate(&ia, &ib, &["budget".into()]).unwrap(), ["budget"]);
     }
 
     #[test]

@@ -1,0 +1,10 @@
+name: lua-runtime
+# The oracle is the whole workload: one LuaJIT process runs each scenario in its
+# own child process, each scenario runs its suite in four compiler modes and
+# requires every mode to agree with the interpreter, and the driver folds the
+# verdict into its exit status (images/luaruntime/luaruntime.lua).
+machines: {}
+oracle:
+  build:
+    context: "../images/luaruntime"
+    dockerfile: Dockerfile

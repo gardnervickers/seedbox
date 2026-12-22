@@ -8,8 +8,8 @@ def archive(init: bytes, application: bytes) -> bytes:
     def text(value: bytes) -> bytes:
         return len(value).to_bytes(4, "little") + value
     # Same private counted recipe consumed by the shared PID 1 helper.
-    recipe = (b"SBXAPP2\0" + (1).to_bytes(4, "little") + text(b"/application")
-              + (0).to_bytes(4, "little") + (0).to_bytes(4, "little") + text(b"/") + text(b""))
+    recipe = (b"SBXAPP3\0" + (1).to_bytes(4, "little") + text(b"/application")
+              + (0).to_bytes(4, "little") + text(b"/") + text(b""))
     result = bytearray()
     entries = [
         ("dev", 0o040755, b"", 0, 0),

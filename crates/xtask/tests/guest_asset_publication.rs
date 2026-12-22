@@ -88,7 +88,6 @@ impl Fixture {
         };
         let argv = json!([
             "guest-assets.py",
-            "tcg",
             "--kernel",
             path("kernel"),
             "--init",
