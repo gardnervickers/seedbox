@@ -376,6 +376,13 @@ pub fn is_fatal_service_log(line: &str) -> bool {
         || lower.contains("abort trap")
 }
 
+/// Why a service that logged fatal `line` is unhealthy. The line is kept
+/// whole: findings are compared with its numbers normalized away, and cutting
+/// it first would cut two runs' lines at different words.
+pub(crate) fn fatal_log_reason(line: &str) -> String {
+    format!("fatal log: {line}")
+}
+
 /// Check a run's [`Trace`](seedbox_branch::Trace) for silent non-oracle service
 /// failures: unexpected non-zero exits (without a requested shutdown) or fatal
 /// panic/assertion/sanitizer output.
@@ -442,16 +449,16 @@ where
                 if !trimmed.is_empty() && is_fatal_service_log(trimmed) {
                     let mname = name_of(machine);
                     let diagnostics = collect_diagnostics(run.trace());
-                    let snippet: String = trimmed.chars().take(160).collect();
-                    let reason = format!("fatal log: {snippet}");
+                    let reason = fatal_log_reason(trimmed);
+                    let snippet: String = reason.chars().take(170).collect();
                     return Some(Failure {
                         at: record.at,
                         kind: FailureKind::ServiceUnhealthy {
                             machine: mname.clone(),
-                            reason: reason.clone(),
+                            reason,
                         },
                         program: run.program().clone(),
-                        detail: format!("service `{mname}` unhealthy: {reason}"),
+                        detail: format!("service `{mname}` unhealthy: {snippet}"),
                         oracle_tail: diagnostics.oracle_tail,
                         service_alerts: diagnostics.service_alerts,
                         oracle_class: diagnostics.oracle_class,

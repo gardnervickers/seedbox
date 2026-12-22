@@ -904,6 +904,19 @@ mod tests {
     }
 
     #[test]
+    fn a_long_fatal_line_matches_whatever_its_numbers_width() {
+        let finding = |term: u64| FailureKind::ServiceUnhealthy {
+            machine: "n1".into(),
+            reason: general_oracles::fatal_log_reason(&format!(
+                "panic: raft term {term}: tocommit is out of range, {} was the log corrupted, \
+                 truncated, or lost?",
+                "the follower must not commit past its own log; ".repeat(3)
+            )),
+        };
+        assert!(same_failure_kind(&finding(9), &finding(12_345)));
+    }
+
+    #[test]
     fn a_replayed_runtime_oracle_finding_matches_on_its_service() {
         let busy = |pct| FailureKind::BusySpin {
             machine: "n1".into(),
