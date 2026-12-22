@@ -238,6 +238,15 @@ def changes(root):
     def edit(path, fn):
         edits[path] = fn((root / path).read_text())
     edit("arch/arm64/Kconfig", lambda s: replace(s, "\tselect ARM_ARCH_TIMER\n", "\t# Seedbox uses its dedicated PV clocksource.\n"))
+    # Spinning for a lock's owner cannot help on one processor: the owner is not
+    # running. It is also where the clock would crawl to the next tick, one
+    # relaxation at a time, before a task the lock was handed to could run.
+    def owner_spinning(s):
+        for lock, indent in [("MUTEX", "\t"), ("RWSEM", "       ")]:
+            symbol = f"config {lock}_SPIN_ON_OWNER\n{indent}def_bool "
+            s = replace(s, symbol + "y\n", symbol + "n\n")
+        return s
+    edit("kernel/Kconfig.locks", owner_spinning)
     edit("arch/arm64/kernel/Makefile", lambda s: s + "\n# Dedicated deterministic guest input.\nobj-y += seedbox.o\n# EL0 clock fast path, linked after it (code only in .seedbox.text).\nobj-y += seedbox_vector.o seedbox_fast.o\n")
     def time(s):
         s = replace(s, "#include <asm/paravirt.h>", "#include <asm/paravirt.h>\n#include <asm/seedbox.h>")
