@@ -2156,6 +2156,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "seedbox-search"
+version = "0.1.0"
+dependencies = [
+ "seedbox-branch",
+ "seedbox-driver",
+ "seedbox-engine-protocol",
+ "seedbox-machine",
+ "serde",
+ "sha2",
+]
+
+[[package]]
 name = "seedbox-server"
 version = "0.1.0"
 dependencies = [

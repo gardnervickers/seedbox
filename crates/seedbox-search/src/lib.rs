@@ -1,0 +1,645 @@
+//! Deterministic fault exploration over [`seedbox_branch`].
+//!
+//! Observation and fault generation:
+//!
+//! - [`signals`]: purely observational novelty and interesting-event detection
+//!   from [`seedbox_branch::Trace`] and [`seedbox_driver::driver::WorldView`].
+//! - [`faults`]: paired fault span generation with unique keys and handles.
+
+pub mod faults;
+pub mod signals;
+
+use seedbox_branch::{Entry, Error as BranchError, Program, Run, Stop, What};
+use seedbox_driver::{
+    driver::{Action, MachineId},
+    pv::DeviceFault,
+};
+use seedbox_engine_protocol::{control::DiskEffect, property::Assessment};
+use seedbox_machine::machine::{ExitReason, Machine, Timestamp};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// Deterministic SplitMix64 PRNG for host-side search decisions.
+#[derive(Clone, Debug)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn range_usize(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            return 0;
+        }
+        (self.next_u64() as usize) % upper
+    }
+
+    pub fn range_u64(&mut self, lo: u64, hi: u64) -> u64 {
+        if hi <= lo {
+            return lo;
+        }
+        lo + (self.next_u64() % (hi - lo + 1))
+    }
+
+    pub fn chance(&mut self, num: u64, den: u64) -> bool {
+        den > 0 && (self.next_u64() % den) < num
+    }
+}
+
+/// Classification of a failure observed on a [`Run`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FailureKind {
+    /// The oracle exited with a non-zero status code (excluding 3 = incomplete).
+    OracleFailed { code: i32 },
+    /// The oracle crashed or shut down unexpectedly.
+    OracleExited(String),
+    /// A guest property (`always` / `never`, OOM kill, or unallowed crash) was violated.
+    PropertyViolated { property: String },
+    /// A required guest property was never evaluated before completion.
+    RequirementUnmet { property: String },
+}
+
+/// High-level triage classification of a discovered failure so campaigns can
+/// separate genuine data/concurrency bugs from expected fail-stop on EIO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    /// Data loss, replica divergence, hash mismatch, stale/non-linearizable read, or integrity check failure.
+    ConsistencyOrDataLoss,
+    /// Guest `always`/`never` property violation or unallowed crash/OOM.
+    PropertyViolation,
+    /// General-purpose runtime oracle violation (silent follower crash/panic, busy-spin, or network storm).
+    ResourceOrHealthAnomaly,
+    /// Service crashed or failed to recover under zero-EIO faults (likely real concurrency/recovery bug).
+    ZeroEioCrashOrUnavailable,
+    /// Service fail-stopped after injected disk EIO (usually expected fail-stop behavior).
+    ExpectedFailStopOnEio,
+    /// Unclassified oracle failure.
+    Other,
+}
+
+/// Normalized signature and classification for deduplicating failures across probes and lanes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureTriage {
+    pub class: FailureClass,
+    pub oracle_tag: Option<String>,
+    pub alert_template: Option<String>,
+    pub injected_eio: bool,
+    pub signature: String,
+}
+
+/// The failure class token in an oracle's `RESULT fail <CLASS> ...` line.
+pub fn result_fail_class(line: &str) -> Option<String> {
+    let (_, rest) = line.split_once("RESULT fail ")?;
+    let mut tokens = rest.split_whitespace();
+    let first = tokens.next()?;
+    if first.starts_with("acked=") {
+        if let Some(second) = tokens.next() {
+            return Some(second.to_owned());
+        }
+    }
+    Some(first.to_owned())
+}
+
+/// The failure class the oracle reported, if it reported one.
+///
+/// The class is read while the oracle's output is collected, because the lines
+/// kept for display are only the last of them: a `RESULT fail LOST_WRITE`
+/// followed by twenty-six lines of cleanup would otherwise lose its identity,
+/// and a replay that failed with a different class would then match it.
+pub fn oracle_failure_tag(failure: &Failure) -> Option<String> {
+    if failure.oracle_class.is_some() {
+        return failure.oracle_class.clone();
+    }
+    failure
+        .oracle_tail
+        .iter()
+        .rev()
+        .find_map(|l| result_fail_class(l))
+}
+
+/// Classify and compute a stable deduplication signature for `failure`.
+pub fn triage_failure(failure: &Failure) -> FailureTriage {
+    let injected_eio = failure
+        .program
+        .delivered()
+        .iter()
+        .chain(failure.program.pending())
+        .any(|input| {
+            matches!(
+                &input.what,
+                What::Action {
+                    action: Action::DeviceFault {
+                        fault: DeviceFault::DiskError {
+                            effect: DiskEffect::Eio,
+                            ..
+                        },
+                        ..
+                    },
+                    ..
+                }
+            )
+        });
+
+    let oracle_tag = oracle_failure_tag(failure);
+    let alert_line = failure.service_alerts.iter().rev().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("exiting process")
+            || lower.contains("panic")
+            || lower.contains("fatal")
+            || lower.contains("corrupt")
+            || lower.contains("no such file")
+            || lower.contains("input/output error")
+            || lower.contains("i/o error")
+            || lower.contains("can't persist")
+    });
+    let alert_template = alert_line.map(|line| {
+        // Strip leading "[1.234s m2] " prefix before normalizing so identical
+        // bugs on different nodes or timestamps bucket together.
+        let body = line
+            .split_once("] ")
+            .map(|(_, rest)| rest)
+            .unwrap_or(line.as_str());
+        signals::normalize_line(body)
+    });
+
+    let tag_upper = oracle_tag
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let alert_lower = alert_template
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let oracle_lower = failure
+        .oracle_tail
+        .last()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_data_bug = tag_upper.contains("HASHKV")
+        || tag_upper.contains("DIVERG")
+        || tag_upper.contains("DURABILITY")
+        || tag_upper.contains("LOST_")
+        || tag_upper.contains("OVERWRITTEN")
+        || tag_upper.contains("REUSED")
+        || tag_upper.contains("MONOTONIC")
+        || tag_upper.contains("TORN")
+        || tag_upper.contains("INTEGRITY")
+        || tag_upper.contains("STALE")
+        || tag_upper.contains("MISMATCH")
+        || oracle_lower.contains("stream ") && oracle_lower.contains("not found")
+        || oracle_lower.contains("missing ") && oracle_lower.contains("acknowledged");
+
+    let is_eio_alert = alert_lower.contains("input/output error")
+        || alert_lower.contains("i/o error")
+        || alert_lower.contains("fsync error");
+
+    let class = match &failure.kind {
+        FailureKind::PropertyViolated { .. } | FailureKind::RequirementUnmet { .. } => {
+            FailureClass::PropertyViolation
+        }
+        _ if is_data_bug => FailureClass::ConsistencyOrDataLoss,
+        _ if injected_eio && is_eio_alert => FailureClass::ExpectedFailStopOnEio,
+        _ if !injected_eio => FailureClass::ZeroEioCrashOrUnavailable,
+        _ => FailureClass::Other,
+    };
+
+    let kind_label = match &failure.kind {
+        FailureKind::OracleFailed { code } => format!("oracle({code})"),
+        FailureKind::OracleExited(s) => format!("oracle_exit({s})"),
+        FailureKind::PropertyViolated { property } => format!("prop({property})"),
+        FailureKind::RequirementUnmet { property } => format!("req({property})"),
+    };
+    let signature = format!(
+        "{kind_label}::{}::{}",
+        oracle_tag.as_deref().unwrap_or("-"),
+        alert_template.as_deref().unwrap_or("-")
+    );
+
+    FailureTriage {
+        class,
+        oracle_tag,
+        alert_template,
+        injected_eio,
+        signature,
+    }
+}
+
+/// Where a finding was observed: the simulated time the run had been advanced
+/// to before any finish-break judge, and whether that judge then ran.
+///
+/// A replay has to stop where the search stopped. A horizon recomputed from the
+/// failure's own timestamp moves the window every runtime oracle measures over
+/// and the point every finish-break judge is called at, so a finding made at
+/// one horizon can simply be absent at another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Observation {
+    /// Horizon the run was advanced to before judging.
+    pub until: Timestamp,
+    /// Whether the finish-break judge was then invoked.
+    pub judged: bool,
+}
+
+impl Observation {
+    /// A run's current position, with no judge invoked.
+    pub fn at(until: Timestamp) -> Self {
+        Self {
+            until,
+            judged: false,
+        }
+    }
+}
+
+/// A discovered failure together with the exact [`Program`] that reproduces it
+/// from boot.
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub at: Timestamp,
+    pub kind: FailureKind,
+    pub program: Program,
+    pub detail: String,
+    /// Trailing stdout/stderr lines emitted by the oracle machine.
+    pub oracle_tail: Vec<String>,
+    /// Recent service lines containing alert keywords (panic/fatal/corrupt/error).
+    pub service_alerts: Vec<String>,
+    /// The class the oracle reported in its last `RESULT fail <CLASS>` line,
+    /// read from the whole of its output rather than from the tail kept for
+    /// display.
+    pub oracle_class: Option<String>,
+    /// The point this failure was observed at, carried into its reproducer so
+    /// every later tool asks the same question at the same place.
+    pub observed: Observation,
+}
+
+/// What one run's output says about it: the oracle's trailing lines, the
+/// services' alert lines, and the class the oracle reported.
+pub(crate) struct Diagnostics {
+    pub oracle_tail: Vec<String>,
+    pub service_alerts: Vec<String>,
+    pub oracle_class: Option<String>,
+}
+
+pub(crate) fn collect_diagnostics(trace: &seedbox_branch::Trace) -> Diagnostics {
+    let mut oracle_class = None;
+    let mut oracle_lines = Vec::new();
+    let mut alerts = Vec::new();
+    let mut alerted_machines = std::collections::BTreeSet::new();
+    let mut per_machine: std::collections::BTreeMap<u32, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for record in trace.records() {
+        if let Entry::Exit { code } = &record.entry {
+            if *code != 0 {
+                if let Some(m) = record.machine {
+                    if m != seedbox_driver::driver::MachineId::ORACLE {
+                        alerted_machines.insert(m.index() as u32);
+                    }
+                }
+            }
+            continue;
+        }
+        let Entry::Line { text, .. } = &record.entry else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if record.machine == Some(seedbox_driver::driver::MachineId::ORACLE) {
+            if let Some(class) = result_fail_class(trimmed) {
+                oracle_class = Some(class);
+            }
+            oracle_lines.push(format!(
+                "[{:.3}s] {trimmed}",
+                record.at.as_nanos() as f64 / 1e9
+            ));
+        } else {
+            let m_idx = record.machine.map(|m| m.index() as u32).unwrap_or(u32::MAX);
+            let who = record
+                .machine
+                .map(|m| format!("m{}", m.index()))
+                .unwrap_or_else(|| "sys".into());
+            let formatted = format!(
+                "[{:.3}s {who}] {trimmed}",
+                record.at.as_nanos() as f64 / 1e9
+            );
+            let buf = per_machine.entry(m_idx).or_default();
+            buf.push(formatted.clone());
+            if buf.len() > 25 {
+                buf.remove(0);
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("panic")
+                || lower.contains("fatal")
+                || lower.contains("corrupt")
+                || lower.contains("inconsist")
+                || lower.contains("mismatch")
+                || lower.contains("assert")
+                || lower.contains("i/o error")
+                || lower.contains("input/output error")
+                || lower.contains("read-only")
+                || lower.contains("exiting process")
+            {
+                alerted_machines.insert(m_idx);
+                alerts.push(formatted);
+            }
+        }
+    }
+    if oracle_lines.len() > 25 {
+        oracle_lines.drain(..oracle_lines.len() - 25);
+    }
+    if !alerted_machines.is_empty() {
+        let mut ctx = Vec::new();
+        for m_idx in alerted_machines {
+            if let Some(lines) = per_machine.get(&m_idx) {
+                ctx.extend(lines.iter().cloned());
+            }
+        }
+        alerts = ctx;
+    }
+    if alerts.len() > 40 {
+        alerts.drain(..alerts.len() - 40);
+    }
+    Diagnostics {
+        oracle_tail: oracle_lines,
+        service_alerts: alerts,
+        oracle_class,
+    }
+}
+
+/// Inspect a [`Run`]'s exit status and property assessment for a concrete failure.
+///
+/// Oracle exit code `3` (incomplete) is not treated as a failure unless a
+/// property violation is also recorded.
+pub fn detect_failure<M>(run: &Run<M>) -> Option<Failure>
+where
+    M: Machine + Send + 'static,
+    M::Context: 'static,
+    M::Error: Send + 'static,
+{
+    if let Some(assessment) = run.properties() {
+        if let Some(failure) = failure_from_properties(run, &assessment) {
+            return Some(failure);
+        }
+    }
+    match run.finished() {
+        Some(ExitReason::ProgramExit { code }) if code != 0 && code != 3 => {
+            let diagnostics = collect_diagnostics(run.trace());
+            Some(Failure {
+                at: run.now(),
+                kind: FailureKind::OracleFailed { code },
+                program: run.program().clone(),
+                detail: format!("oracle exited with code {code}"),
+                oracle_tail: diagnostics.oracle_tail,
+                service_alerts: diagnostics.service_alerts,
+                oracle_class: diagnostics.oracle_class,
+                observed: Observation::at(run.now()),
+            })
+        }
+        Some(ExitReason::Crashed) => {
+            let diagnostics = collect_diagnostics(run.trace());
+            Some(Failure {
+                at: run.now(),
+                kind: FailureKind::OracleExited("crashed".into()),
+                program: run.program().clone(),
+                detail: "oracle machine crashed".into(),
+                oracle_tail: diagnostics.oracle_tail,
+                service_alerts: diagnostics.service_alerts,
+                oracle_class: diagnostics.oracle_class,
+                observed: Observation::at(run.now()),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn failure_from_properties<M>(run: &Run<M>, assessment: &Assessment) -> Option<Failure>
+where
+    M: Machine + Send + 'static,
+    M::Context: 'static,
+    M::Error: Send + 'static,
+{
+    if let Some(v) = assessment.violations.first() {
+        let diagnostics = collect_diagnostics(run.trace());
+        return Some(Failure {
+            at: Timestamp::from_nanos(v.example.origin.time_ns),
+            kind: FailureKind::PropertyViolated {
+                property: v.id.clone(),
+            },
+            program: run.program().clone(),
+            detail: format!(
+                "property `{}` violated on {} at {}ns: {}",
+                v.id,
+                v.example.origin.machine,
+                v.example.origin.time_ns,
+                v.example
+                    .details
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "(no details)".into())
+            ),
+            oracle_tail: diagnostics.oracle_tail,
+            service_alerts: diagnostics.service_alerts,
+            oracle_class: diagnostics.oracle_class,
+            observed: Observation::at(run.now()),
+        });
+    }
+    if run.finished().is_some() {
+        if let Some(id) = assessment.unmet_requirements.first() {
+            let diagnostics = collect_diagnostics(run.trace());
+            return Some(Failure {
+                at: run.now(),
+                kind: FailureKind::RequirementUnmet {
+                    property: id.clone(),
+                },
+                program: run.program().clone(),
+                detail: format!("required property `{id}` was never evaluated"),
+                oracle_tail: diagnostics.oracle_tail,
+                service_alerts: diagnostics.service_alerts,
+                oracle_class: diagnostics.oracle_class,
+                observed: Observation::at(run.now()),
+            });
+        }
+    }
+    None
+}
+
+/// Polling stride for readiness waits. One stride for every arm and every tool,
+/// so two runs of the same world that wait with the same timeout take their
+/// `ready` mark at the same simulated point.
+pub const READY_STRIDE: Duration = Duration::from_millis(50);
+
+/// How a readiness wait ended.
+///
+/// A run that finished or timed out before its services signalled ready has no
+/// trustworthy measurement boundary, which the baseline-backed oracles need:
+/// "the workload is over" is not "the services are up".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readiness {
+    /// Every non-oracle service signalled ready.
+    Ready,
+    /// The run finished before all of them did.
+    Finished,
+    /// The timeout passed first.
+    TimedOut,
+}
+
+/// Advance `run` until all non-oracle service machines have emitted
+/// [`Entry::Ready`], the run finishes, or `timeout` passes.
+///
+/// The verdict is read from the trace at the end rather than from whichever
+/// stride boundary the watch happened to fire on, so a coarse stride can delay
+/// the stop but cannot change the answer.
+pub fn wait_ready<M>(
+    run: &mut Run<M>,
+    timeout: Duration,
+) -> Result<Readiness, BranchError<M::Error>>
+where
+    M: Machine + Send + 'static,
+    M::Context: 'static,
+    M::Error: Send + 'static,
+{
+    let expected = run
+        .barrier(|barrier| Ok(barrier.view()?.machines.len()))?
+        .saturating_sub(1);
+    if expected == 0 {
+        return Ok(Readiness::Ready);
+    }
+    // Start from the services that have already reported. The watch only sees
+    // records added after it starts, so beginning with an empty set means a
+    // world where one service was ready before the wait never satisfies the
+    // predicate: the wait then runs to its deadline or to the end of the
+    // workload, and the mark taken afterwards is nowhere near readiness.
+    let mut ready = ready_services(run.trace());
+    if ready.len() >= expected {
+        return Ok(Readiness::Ready);
+    }
+    let deadline = add_duration(run.now(), timeout);
+    // A stride longer than the whole wait would never let the watch run.
+    let stride = READY_STRIDE.min(timeout).max(Duration::from_nanos(1));
+    let stop = run.advance_watching(deadline, Some(stride), |trace, from| {
+        for record in trace.since(from) {
+            if matches!(record.entry, Entry::Ready) {
+                if let Some(machine) = record.machine {
+                    if machine != seedbox_driver::driver::MachineId::ORACLE {
+                        ready.insert(machine);
+                    }
+                }
+            }
+        }
+        ready.len() >= expected
+    })?;
+    if ready_services(run.trace()).len() >= expected {
+        Ok(Readiness::Ready)
+    } else if matches!(stop, Stop::Finished(_)) {
+        Ok(Readiness::Finished)
+    } else {
+        Ok(Readiness::TimedOut)
+    }
+}
+
+/// The non-oracle services that have reported [`Entry::Ready`] in `trace`.
+pub(crate) fn ready_services(
+    trace: &seedbox_branch::Trace,
+) -> std::collections::BTreeSet<MachineId> {
+    let mut seen = std::collections::BTreeSet::new();
+    for record in trace.records() {
+        if matches!(record.entry, Entry::Ready) {
+            if let Some(machine) = record.machine {
+                if machine != MachineId::ORACLE {
+                    seen.insert(machine);
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// Add a `Duration` to a `Timestamp` with saturation.
+pub fn add_duration(ts: Timestamp, duration: Duration) -> Timestamp {
+    let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+    Timestamp::from_nanos(ts.as_nanos().saturating_add(nanos))
+}
+
+/// Subtract a `Duration` from a `Timestamp` with saturation.
+pub fn sub_duration(ts: Timestamp, duration: Duration) -> Timestamp {
+    let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+    Timestamp::from_nanos(ts.as_nanos().saturating_sub(nanos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure(
+        kind: FailureKind,
+        oracle_tail: &[&str],
+        alerts: &[&str],
+        program: Program,
+    ) -> Failure {
+        Failure {
+            at: Timestamp::from_nanos(1),
+            kind,
+            program,
+            detail: "d".into(),
+            oracle_tail: oracle_tail.iter().map(|s| (*s).to_owned()).collect(),
+            service_alerts: alerts.iter().map(|s| (*s).to_owned()).collect(),
+            oracle_class: None,
+            observed: Observation::at(Timestamp::from_nanos(1)),
+        }
+    }
+
+    #[test]
+    fn an_oracle_result_line_yields_its_failure_class_token() {
+        assert_eq!(
+            oracle_failure_tag(&failure(
+                FailureKind::OracleFailed { code: 1 },
+                &["RESULT fail HASHKV_MISMATCH node=n2"],
+                &[],
+                Program::default(),
+            ))
+            .as_deref(),
+            Some("HASHKV_MISMATCH")
+        );
+        // An acked= prefix is a count, not the class.
+        assert_eq!(
+            oracle_failure_tag(&failure(
+                FailureKind::OracleFailed { code: 1 },
+                &["RESULT fail acked=120 LOST_WRITE key=7"],
+                &[],
+                Program::default(),
+            ))
+            .as_deref(),
+            Some("LOST_WRITE")
+        );
+        // The last RESULT line wins, and a run without one has no tag.
+        assert_eq!(
+            oracle_failure_tag(&failure(
+                FailureKind::OracleFailed { code: 1 },
+                &["RESULT fail EARLY", "RESULT fail LATE"],
+                &[],
+                Program::default(),
+            ))
+            .as_deref(),
+            Some("LATE")
+        );
+        assert_eq!(
+            oracle_failure_tag(&failure(
+                FailureKind::OracleFailed { code: 1 },
+                &["all good"],
+                &[],
+                Program::default(),
+            )),
+            None
+        );
+    }
+}
