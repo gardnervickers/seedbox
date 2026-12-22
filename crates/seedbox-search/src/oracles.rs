@@ -560,6 +560,54 @@ pub mod elle {
                 add_edge(t1, t2, DepKind::Ww);
             }
 
+            // Every observed list is a prefix of the order, so a committed
+            // append that nobody observed comes after all of `maximal`. The
+            // order among several of those is unknown.
+            let unobserved: Vec<usize> = txns
+                .iter()
+                .filter(|t| t.committed)
+                .flat_map(|t| t.ops.iter().map(move |op| (t.id, op)))
+                .filter_map(|(id, op)| match op {
+                    ListOp::Append { key: k, value } if k == key && !maximal.contains(value) => {
+                        Some(id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let Some(&(last_writer, true)) = maximal
+                .last()
+                .and_then(|last| writer_of.get(&(key.clone(), *last)))
+            {
+                for &writer in &unobserved {
+                    add_edge(last_writer, writer, DepKind::Ww);
+                }
+            }
+
+            // Lost update: two transactions read the same version and both
+            // replaced it. The edges show this only where one of the appends
+            // was observed afterwards.
+            let mut updated: BTreeSet<usize> = BTreeSet::new();
+            for (reader_id, list) in &sorted {
+                if list.len() == maximal.len() {
+                    for &writer in &unobserved {
+                        add_edge(*reader_id, writer, DepKind::Rw);
+                    }
+                    if unobserved.contains(reader_id) {
+                        updated.insert(*reader_id);
+                    }
+                }
+            }
+            if level >= IsolationLevel::SnapshotIsolation && updated.len() > 1 {
+                anomalies.push(ElleAnomaly {
+                    kind: "P4_LOST_UPDATE".into(),
+                    detail: format!(
+                        "txns {:?} read the same version {maximal:?} of key `{key}` and all appended to it",
+                        updated
+                    ),
+                    cycle: Vec::new(),
+                });
+            }
+
             // Infer wr and rw edges for every read of `key`.
             for (reader_id, list) in &sorted {
                 if let Some(&last_val) = list.last() {
@@ -970,6 +1018,52 @@ mod tests {
             }],
         }];
         assert_eq!(nothing_checked(&with_read), None);
+    }
+
+    /// The lost append is never observed, and says so itself: the order that was
+    /// observed has to continue with it.
+    #[test]
+    fn elle_uses_committed_appends_that_nobody_observed() {
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "ops": [{"op": "read", "key": "x", "values": []}, {"op": "append", "key": "x", "value": 1}]},
+                {"id": 2, "committed": true, "ops": [{"op": "read", "key": "x", "values": []}, {"op": "append", "key": "x", "value": 2}]},
+                {"id": 3, "committed": true, "ops": [{"op": "read", "key": "x", "values": [2]}]}
+            ]"#,
+        )
+        .unwrap();
+        for level in [
+            IsolationLevel::SnapshotIsolation,
+            IsolationLevel::Serializable,
+        ] {
+            let found = check_list_append(&txns, level);
+            let cycle = found
+                .iter()
+                .find(|a| a.kind == "G_SINGLE_SI_VIOLATION")
+                .map(|a| a.cycle.iter().map(|e| (e.0, e.2)).collect::<Vec<_>>());
+            assert_eq!(cycle, Some(vec![(1, 2), (2, 1)]), "{found:?}");
+        }
+        assert!(check_list_append(&txns, IsolationLevel::ReadCommitted).is_empty());
+
+        // Without the last read neither append is ordered, but both replaced
+        // the same version.
+        let found = check_list_append(&txns[..2], IsolationLevel::SnapshotIsolation);
+        assert!(
+            found.iter().any(|a| a.kind == "P4_LOST_UPDATE"),
+            "{found:?}"
+        );
+
+        // Write skew that nothing reads afterwards.
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "ops": [{"op": "read", "key": "x", "values": []}, {"op": "append", "key": "y", "value": 1}]},
+                {"id": 2, "committed": true, "ops": [{"op": "read", "key": "y", "values": []}, {"op": "append", "key": "x", "value": 2}]}
+            ]"#,
+        )
+        .unwrap();
+        assert!(check_list_append(&txns, IsolationLevel::SnapshotIsolation).is_empty());
+        let found = check_list_append(&txns, IsolationLevel::Serializable);
+        assert!(found.iter().any(|a| a.kind == "G2_WRITE_SKEW"), "{found:?}");
     }
 
     #[test]
