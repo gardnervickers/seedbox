@@ -372,6 +372,10 @@ const FRESH: u32 = 64;
 /// Runs this program again as [`stopped_process`], and stops and continues it
 /// whenever it writes a byte. Only its parent can observe that every thread
 /// has stopped.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a guest fixture; nothing here writes an executable"
+)]
 fn stop_and_continue() {
     let mut child = Command::new("/proc/self/exe")
         .arg("stopped")
