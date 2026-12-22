@@ -95,6 +95,18 @@ def changes(root):
             "\t/* Try direct reclaim and then allocating */\n")
     edit("mm/page_alloc.c", reclaim_progress)
 
+    # x86 Linux makes an entry more permissive without a TLB flush and accepts
+    # a second fault from a processor that still holds the old translation.
+    # Whether it does depends on the host, and Linux counts the fault in guest
+    # RAM. Flush, as the ARM guest's version of this function does. mprotect
+    # already flushes every entry whose permissions change.
+    edit("arch/x86/mm/pgtable.c", lambda s: replace(s,
+        "\tint changed = !pte_same(*ptep, entry);\n\n"
+        "\tif (changed && dirty)\n\t\tset_pte(ptep, entry);\n",
+        "\tint changed = !pte_same(*ptep, entry);\n\n"
+        "\tif (changed && dirty) {\n\t\tset_pte(ptep, entry);\n"
+        "\t\tflush_tlb_page(vma, address);\n\t}\n"))
+
     # Fixed 1 GHz TSC and the PV timer instead of HPET/PIT calibration and ticks.
     def x86_init(s):
         s = replace(s, "#include <asm/iommu.h>\n", "#include <asm/iommu.h>\n#include <asm/seedbox.h>\n")

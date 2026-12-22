@@ -426,6 +426,28 @@ fn dynamic_reap_waits_for_an_exiting_thread() {
     assert_eq!(replay(dynamic("reap", 1, 0), 1_280).output, expected);
 }
 
+/// Checks the fault fixture makes: four rounds of three ways an entry the
+/// processor has used becomes writable.
+const FAULT_CHECKS: u32 = 12;
+
+/// Linux counts minor faults in guest RAM, so a processor that faults on a
+/// translation Linux has already replaced would change a run's final state.
+#[test]
+#[ignore = "requires a translator kernel, fault fixtures and native PV worker"]
+fn dynamic_takes_only_the_faults_its_page_tables_require() {
+    let expected = format!("DYNAMIC FAULTS {FAULT_CHECKS} checks\nDYNAMIC PASS");
+    let faults = |period| {
+        eprintln!("faults period={period}");
+        let vm = boot(dynamic("faults", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    assert_eq!(faults(0), expected);
+    assert_eq!(faults(97), expected);
+    // Compare a restored checkpoint and another fresh boot. The floor is read
+    // off the fixture's structure: twelve measured rounds write 64 pages.
+    assert_eq!(replay(dynamic("faults", 1, 0), 768).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
