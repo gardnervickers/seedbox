@@ -5,6 +5,9 @@
 PV clock reads charge time but yield before crossing the VMM's published bound.
 A computation-only loop instead advances through DynamoRIO block-entry budgets and charged syscalls.
 x86 kernel cpu_relax hooks also charge bounded reads with interrupts masked; arbitrary assembly loops do not.
+Each direct reclaim attempt in the page allocator costs 100 us. Allocators retry there until an
+out-of-memory victim exits, and with the clock stopped neither the tick that schedules the victim
+nor the OOM reaper's timer would come.
 The [client](../crates/seedbox-machine/guest/progress/progress.c) also replaces x86 RDRAND/RDSEED with guest entropy.
 
 Syscall charges sample their price once. Each segment keeps its first clock read
