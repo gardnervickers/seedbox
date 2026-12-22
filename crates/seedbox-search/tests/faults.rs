@@ -194,3 +194,13 @@ fn a_fault_its_peers_cannot_make_is_refused() {
             if *dropped == connection
     ));
 }
+
+#[test]
+fn all_names_every_kind_once() {
+    let all = FaultKind::parse_list("all").unwrap();
+    assert_eq!(all.len(), KINDS.len() + 1);
+    assert!(KINDS
+        .iter()
+        .chain([&DropConn])
+        .all(|kind| all.contains(kind)));
+}

@@ -310,6 +310,8 @@ seedbox-bench ab --tier p --a A.json --b B.json --subject progress.tar \
   --bench fib,exec,flush-empty-1 --fixtures <benchFixtures> --out <dir>
 ```
 
+The `ret-*` and `flush-*` benches are written in ARM64 instructions and exist only there.
+
 ## ARM idle rendezvous
 
 Making an interrupt pending while idle has interrupts masked can slide delivery past a later unmask.
