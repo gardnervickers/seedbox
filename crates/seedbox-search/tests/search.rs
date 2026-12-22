@@ -135,6 +135,11 @@ enum BugMode {
     /// The oracle exits 1 at 500ms, before `m2` ever reports ready: a boot that
     /// cannot be measured and has already failed.
     OracleFailsBeforeReady,
+    /// `m1` logs that it is recovering every 10ms from 200ms. `m2` violates a
+    /// property once it is rebooted.
+    RecoversWhilePeerIsFragile,
+    /// `m1` violates a property at t=600 if it has been rebooted by then.
+    FailsLateAfterCrash,
     /// Every machine parks until it is woken, so a clean run charges almost no
     /// machine time; once `m1` has been crashed and rebooted it spins for the
     /// rest of the run while the oracle still exits 0. Only the run-wide busy
@@ -326,6 +331,39 @@ impl Machine for BuggyNode {
                         },
                     );
                 }
+            }
+            (Role::Service(1), BugMode::RecoversWhilePeerIsFragile) => {
+                let first = now.max(200_000_000).next_multiple_of(10_000_000);
+                for time in (first..upto.as_nanos()).step_by(10_000_000) {
+                    let bytes = b"recovering replica log\n".to_vec();
+                    let stream = Stream::Stdout;
+                    emit(time, Response::ApplicationOutput { stream, bytes });
+                }
+            }
+            (Role::Service(1), BugMode::FailsLateAfterCrash)
+                if self.boot >= 1 && !self.emitted_rare && now >= 600 =>
+            {
+                self.emitted_rare = true;
+                let payload = br#"{"assert":{"id":"late","kind":"never","condition":true}}"#;
+                let frame = seedbox_engine_protocol::property::Frame {
+                    session: 1,
+                    seq: 1,
+                    payload: payload.to_vec(),
+                };
+                emit(now, Response::Property { frame });
+            }
+            (Role::Service(2), BugMode::RecoversWhilePeerIsFragile)
+                if self.boot >= 1 && !self.emitted_rare =>
+            {
+                self.emitted_rare = true;
+                let payload =
+                    br#"{"assert":{"id":"fragile_peer","kind":"never","condition":true}}"#;
+                let frame = seedbox_engine_protocol::property::Frame {
+                    session: 1,
+                    seq: 1,
+                    payload: payload.to_vec(),
+                };
+                emit(now, Response::Property { frame });
             }
             (
                 Role::Oracle,
@@ -1436,6 +1474,87 @@ fn a_client_minority_reproducer_resolves_the_oracle_and_replays() {
     cold.advance(loaded.until()).expect("decoded program runs");
 }
 
+/// A fault this world cannot make — here one that needs a third service — must
+/// not use up the budget: every probe asked for is still run, with faults the
+/// world can make.
+#[test]
+fn an_impossible_fault_does_not_spend_the_probe_budget() {
+    // The clean run has one event, so there are two pairs and one is possible.
+    for (reallocate, probes) in [(false, 1), (true, 24)] {
+        for seed in 0..8 {
+            let config = ScoutConfig {
+                seed,
+                reallocate,
+                horizon: Duration::from_nanos(900),
+                max_probes: probes,
+                ..budget_config(vec![FaultKind::BridgePartition, FaultKind::Pause])
+            };
+            let driver = make_driver(BugMode::CrashDuringElection, None);
+            let run = Run::new(driver, Program::default()).unwrap();
+            let report = run_scout(run, &mut restore_driver, &config).unwrap();
+            assert_eq!(report.events_detected, 1);
+            // The clean walk is the first record.
+            assert_eq!(report.probes.len() - 1, probes, "seed {seed}");
+        }
+    }
+}
+
+/// `plain` places faults across a horizon that can be much longer than the
+/// workload. A fault placed after the workload's end is never injected, so a
+/// probe with one is a clean run reported as a survived fault.
+#[test]
+fn plain_places_every_fault_while_the_workload_runs() {
+    use seedbox_search::scout::run_plain;
+    let config = ScoutConfig {
+        // The oracle exits at t=1000, and the run ends at the barrier after.
+        horizon: Duration::from_nanos(10_000),
+        max_probes: 24,
+        // The bridge partition needs a third service, and must cost no probe.
+        ..budget_config(vec![FaultKind::BridgePartition, FaultKind::Pause])
+    };
+    let run = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::default(),
+    )
+    .unwrap();
+    let report = run_plain(run, &mut restore_driver, &config).unwrap();
+    assert_eq!(report.probes.len() - 1, 24);
+    for probe in &report.probes {
+        assert!(probe.rewind_to < at(1010), "{probe:?}");
+    }
+    assert!(
+        report.probes[0].decided,
+        "the clean walk was seen to finish"
+    );
+    assert_eq!(
+        report.decided_probes,
+        report.probes.iter().filter(|p| p.decided).count()
+    );
+
+    // A workload that fails with no fault at all is the clean walk's finding,
+    // reported once however the later faults are placed.
+    let mode = BugMode::NoisyLogThenOracleFailure;
+    let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
+    let report = run_plain(run, &mut restore_driver, &config).unwrap();
+    assert!(report.probes[0].failed);
+    let failed = report.probes.iter().filter(|p| p.failed).count();
+    assert_eq!(report.failures.len(), failed);
+}
+
+fn budget_config(faults: Vec<FaultKind>) -> ScoutConfig {
+    ScoutConfig {
+        ready_timeout: Duration::from_nanos(50),
+        checkpoint_interval: Duration::from_nanos(100),
+        lead_time: Duration::from_nanos(20),
+        fault_duration: Duration::from_nanos(40),
+        probe_window: Duration::from_nanos(2_000),
+        faults,
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        ..ScoutConfig::default()
+    }
+}
+
 /// A document from another reproducer version is refused by its version, not by
 /// whichever field a later version happened to add.
 #[test]
@@ -1517,6 +1636,155 @@ fn property_violation_reproducer_round_trips_and_replays() {
         .failure
         .expect("replays");
     assert_eq!(Some(&replayed.kind), loaded.failure_kind.as_ref());
+}
+
+/// A fault this world cannot make — here one that needs a third service — must
+/// not use up either stage's budget.
+#[test]
+fn an_impossible_fault_does_not_spend_a_chains_budget() {
+    for seed in 0..8 {
+        let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
+        let cfg = seedbox_search::chain::ChainConfig {
+            seed,
+            ready_timeout: Duration::from_nanos(50),
+            horizon: Duration::from_nanos(300),
+            checkpoint_interval: Duration::from_nanos(40),
+            lead_time: Duration::from_nanos(10),
+            fault_duration: Duration::from_nanos(20),
+            recovery_window: Duration::from_nanos(120),
+            probe_window: Duration::from_nanos(1_200),
+            stage1_candidates: 1,
+            stage2_probes: 24,
+            faults: vec![FaultKind::BridgePartition, FaultKind::Crash],
+            stop_on_first_failure: false,
+            auto_shrink: false,
+            ..seedbox_search::chain::ChainConfig::default()
+        };
+        let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
+        assert_eq!(report.stage1_screened, 1, "seed {seed}");
+        assert_eq!(report.stage2_probes, 24, "seed {seed}");
+    }
+}
+
+/// A step whose first draw is a fault this world cannot make — here one that
+/// needs a third service — still injects one it can.
+#[test]
+fn every_explore_step_injects_a_fault() {
+    for seed in 0..8 {
+        // The oracle fails in every run, so every step reports its program.
+        let mode = BugMode::NoisyLogThenOracleFailure;
+        let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
+        let cfg = ExploreConfig {
+            seed,
+            ready_timeout: Duration::from_nanos(50),
+            budget: 12,
+            step_window: Duration::from_nanos(1_200),
+            fault_duration_min: Duration::from_nanos(20),
+            fault_duration_max: Duration::from_nanos(60),
+            faults: vec![FaultKind::BridgePartition, FaultKind::Pause],
+            stop_on_first_failure: false,
+            auto_shrink: false,
+            ..ExploreConfig::default()
+        };
+        let report = explore(run, &mut restore_driver, &cfg).unwrap();
+        assert_eq!(report.failures.len(), 12);
+        for failure in &report.failures {
+            assert!(!failure.program.delivered().is_empty(), "seed {seed}");
+        }
+    }
+}
+
+/// A step can look healthy at its own horizon and fail when it is judged.
+/// Extending it would spend the rest of the budget finding that failure again.
+#[test]
+fn explore_does_not_extend_a_child_that_failed_when_judged() {
+    let mode = BugMode::FailsLateAfterCrash;
+    let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
+    let cfg = ExploreConfig {
+        ready_timeout: Duration::from_nanos(50),
+        budget: 24,
+        step_window: Duration::from_nanos(100),
+        fault_duration_min: Duration::from_nanos(20),
+        fault_duration_max: Duration::from_nanos(60),
+        judge_every: 1,
+        no_break_window: Duration::from_nanos(1_000),
+        faults: vec![FaultKind::Crash],
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        ..ExploreConfig::default()
+    };
+    let report = explore(run, &mut restore_driver, &cfg).unwrap();
+    assert!(report.failures.len() > 1);
+    // An input's key names the step that placed it: `e<step>-...`.
+    let mut failed = std::collections::BTreeSet::new();
+    for failure in &report.failures {
+        let inputs = failure.program.delivered().iter();
+        let steps = inputs.map(|input| input.key.as_str().split('-').next().unwrap().to_owned());
+        let steps: std::collections::BTreeSet<String> = steps.collect();
+        let again: Vec<_> = steps.intersection(&failed).cloned().collect();
+        assert!(again.is_empty(), "extended the failed step {again:?}");
+        failed.extend(
+            failure
+                .program
+                .delivered()
+                .last()
+                .map(|input| input.key.as_str().split('-').next().unwrap().to_owned()),
+        );
+    }
+}
+
+/// A second fault aimed just after the first one's recovery rewinds to before
+/// that recovery is over. The first fault must still finish exactly as its
+/// screen ran it: a preemption burst that lost its heal stays in force for the
+/// rest of the probe, and what it causes is reported as a two-fault bug.
+#[test]
+fn a_second_fault_inside_the_recovery_does_not_cut_the_first_one_short() {
+    use seedbox_branch::What;
+    use seedbox_driver::driver::HealTarget;
+    let mut preempted = 0;
+    for seed in 0..20 {
+        let slice = Duration::from_millis(5);
+        let mode = BugMode::RecoversWhilePeerIsFragile;
+        let driver = make_driver_with_slice(mode, None, slice);
+        let run = Run::new(driver, Program::default()).unwrap();
+        let cfg = seedbox_search::chain::ChainConfig {
+            seed,
+            horizon: Duration::from_millis(300),
+            checkpoint_interval: Duration::from_millis(10),
+            lead_time: Duration::from_millis(50),
+            recovery_window: Duration::from_millis(100),
+            probe_window: Duration::from_millis(500),
+            fault_duration: Duration::from_millis(40),
+            stage1_candidates: 2,
+            stage2_probes: 12,
+            faults: vec![FaultKind::PctPreempt, FaultKind::Crash],
+            stop_on_first_failure: false,
+            auto_shrink: false,
+            ..seedbox_search::chain::ChainConfig::default()
+        };
+        let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
+        for failure in &report.failures {
+            let (mut begun, mut ended) = (Vec::new(), Vec::new());
+            let inputs = failure.program.delivered().iter();
+            let inputs = inputs.chain(failure.program.pending());
+            for input in inputs.filter(|input| input.key.as_str().starts_with("c1-")) {
+                match &input.what {
+                    What::Action {
+                        action: Action::Heal(HealTarget::Handle(handle)),
+                        ..
+                    } => ended.push(handle.clone()),
+                    What::Action {
+                        handle: Some(handle),
+                        ..
+                    } => begun.push(handle.clone()),
+                    _ => {}
+                }
+            }
+            preempted += usize::from(!begun.is_empty());
+            assert_eq!(begun, ended, "seed {seed}: {:?}", failure.program);
+        }
+    }
+    assert!(preempted > 0, "no preemption was followed by a failure");
 }
 
 /// A Stage-1 screen that neither fails nor finishes decides nothing, and chain
@@ -2762,6 +3030,56 @@ fn bisect_confirms_a_target_whose_faults_start_at_readiness() {
     }
 }
 
+/// A judged finding is seen after its horizon, once the judge has healed the
+/// cluster and waited. The cuts still belong before the horizon: past it, the
+/// history already holds the judge's inputs and cannot be judged again.
+#[test]
+fn bisect_cuts_a_judged_finding_before_its_horizon() {
+    use seedbox_search::bisect::{bisect_point_of_no_return, BisectConfig, Window};
+
+    let (_, judging) = busy_control();
+    let mut judging = Judging {
+        finish_break: Some("never-declared".to_owned()),
+        settle: Duration::from_millis(100),
+        patience: Duration::from_millis(1_200),
+        ..judging
+    };
+    let observation = Observation {
+        until: ms(1_900),
+        judged: true,
+    };
+    let mut run = Run::new(busy_driver(), busy_program()).unwrap();
+    judging.ready = judging.acquire_ready(&mut run).unwrap().1;
+    let failure = judging.observe(&mut run, observation).unwrap().failure;
+    let failure = failure.expect("m1 spins after its crash");
+    assert!(failure.at > observation.until, "{:?}", failure.at);
+
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let run = Run::new(busy_driver(), busy_program()).unwrap();
+    let report = bisect_point_of_no_return(
+        run,
+        &mut restore_driver,
+        &services,
+        &BisectConfig {
+            target: observation,
+            checkpoint_interval: Duration::from_millis(250),
+            resolution: Duration::from_millis(20),
+            recover_settle: Duration::from_millis(10),
+            judging,
+            expect_kind: Some(failure.kind),
+            ..BisectConfig::default()
+        },
+    )
+    .expect("a judged finding is bisected like any other");
+    assert_eq!(report.window, Window::Measured, "{:?}", report.steps);
+    assert!(
+        report.safe_at < ms(1_000) && report.broken_at >= ms(1_000),
+        "the crash is the point of no return: [{:?}, {:?}]",
+        report.safe_at,
+        report.broken_at
+    );
+}
+
 /// A reproducer judged with the service-health check, saved from a world whose
 /// property breaks after a crash.
 fn late_panic_reproducer(
@@ -2804,6 +3122,79 @@ fn late_panic_reproducer(
             .round_trip()
             .unwrap();
     (repro, services, judging)
+}
+
+/// A candidate passes a point by surviving the fault there. One whose fault
+/// never happened has survived nothing, and a clean exit without it must not
+/// confirm a fix.
+#[test]
+fn a_point_whose_fault_never_happened_is_not_a_pass() {
+    use seedbox_search::{
+        repro::{SavedInput, SavedWhat},
+        runner::FixVerdict,
+        test_support::verify_fix_in_worlds,
+    };
+
+    let verify = |repro: &seedbox_search::repro::Reproducer, candidate, range| {
+        verify_fix_in_worlds(
+            &mut ScriptedWorld::new(BugMode::FailsOnCrashAndPanicsLate),
+            &mut ScriptedWorld::new(candidate),
+            repro,
+            0,
+            range,
+            100,
+            false,
+        )
+        .unwrap()
+    };
+    // The crash is at 1s and the finding was observed at 1.1s.
+    let (repro, ..) = late_panic_reproducer(BugMode::FailsOnCrashAndPanicsLate, ms(1_100));
+
+    // This candidate is repaired, and at the saved timing that is confirmed.
+    let report = verify(&repro, BugMode::ParkedAfterCrash, 0);
+    assert_eq!(report.verdict, FixVerdict::Fixed, "{report:?}");
+    // 200ms later the crash falls past the horizon, so nothing was tested there.
+    let report = verify(&repro, BugMode::ParkedAfterCrash, 200);
+    assert_eq!(report.verdict, FixVerdict::Indeterminate, "{report:?}");
+    let undecided: Vec<_> = report
+        .candidate_sweep
+        .points
+        .iter()
+        .filter(|p| !p.decided)
+        .collect();
+    assert_eq!(undecided.len(), 1, "{undecided:?}");
+    assert_eq!(undecided[0].value_ms, 200);
+    let why = undecided[0].undecided_because.as_deref().unwrap();
+    assert!(why.contains("never delivered"), "{why}");
+
+    // This candidate's workload is over long before the crash is due.
+    let report = verify(&repro, BugMode::CrashDuringElection, 0);
+    assert_eq!(report.verdict, FixVerdict::Indeterminate, "{report:?}");
+
+    // A fault the candidate's cluster refuses did not happen either: it has no
+    // such connection to drop.
+    let mut refused = repro.clone();
+    refused.inputs.insert(
+        0,
+        SavedInput {
+            at_ns: ms(990).as_nanos(),
+            key: "d-start".into(),
+            what: SavedWhat::DropConnection {
+                connection: seedbox_driver::driver::Connection {
+                    from: "m1".into(),
+                    src_addr: [10, 0, 0, 2].into(),
+                    src_port: 40_000,
+                    to: "m2".into(),
+                    dst_addr: [10, 0, 0, 3].into(),
+                    dst_port: 80,
+                    incarnation: 1,
+                },
+                handle: Some("h-d".into()),
+            },
+        },
+    );
+    let report = verify(&refused, BugMode::ParkedAfterCrash, 0);
+    assert_eq!(report.verdict, FixVerdict::Indeterminate, "{report:?}");
 }
 
 /// The completion allowance is the execution a candidate is certified by, so a
