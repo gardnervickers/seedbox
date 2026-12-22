@@ -2147,7 +2147,10 @@ fn application_suites_stream_and_have_no_target_timeout() {
     )
     .unwrap();
     for job in &c.commands.jobs[1..] {
-        assert!(job.args.contains(&"--test-threads=1".into()));
+        // Applications run in parallel on hosts with room for it.
+        let target = job.name.strip_prefix("seedbox/").unwrap();
+        let threads = native_test_threads("seedbox", target);
+        assert!(job.args.contains(&format!("--test-threads={threads}")));
         assert_eq!(
             job.args.contains(&"--nocapture".into()),
             !job.name.ends_with("/ordinary")

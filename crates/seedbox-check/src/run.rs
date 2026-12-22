@@ -694,7 +694,7 @@ fn application_threads(cpus: usize, memory_bytes: u64) -> usize {
     }
 }
 
-fn native_test_threads(package: &str, target: &str) -> usize {
+pub(crate) fn native_test_threads(package: &str, target: &str) -> usize {
     if cfg!(target_os = "linux") && package == "seedbox" && target == "applications" {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
         // SAFETY: sysconf queries have no pointer arguments or mutable state.
