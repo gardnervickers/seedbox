@@ -2325,6 +2325,26 @@ fn crash_sweep_forks_every_mode_at_every_sampled_point() {
     }
 }
 
+/// A workload that fails on its own fails in every fork too. Reporting those
+/// as hits blames each power-loss mode for a bug that needs no crash.
+#[test]
+fn crash_sweep_refuses_a_workload_that_fails_without_a_crash() {
+    use seedbox_search::crash_sweep::{crash_sweep, CrashSweepConfig};
+    let mode = BugMode::NoisyLogThenOracleFailure;
+    let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
+    let cfg = CrashSweepConfig {
+        ready_timeout: Duration::from_nanos(50),
+        horizon: Duration::from_nanos(2_000),
+        probe_window: Duration::from_nanos(2_000),
+        checkpoint_interval: Duration::from_nanos(200),
+        ..CrashSweepConfig::default()
+    };
+    match crash_sweep(run, &mut restore_driver, &cfg) {
+        Err(error) => assert!(error.to_string().contains("no crash"), "{error}"),
+        Ok(report) => panic!("blamed the modes: {:?}", report.hits_by_mode),
+    }
+}
+
 /// The service-health oracle must not call a requested shutdown a failure. A
 /// `Stop`/`Shutdown` fault is exactly how the search asks a service to exit, so
 /// charging its non-zero exit to the service would report every such probe.

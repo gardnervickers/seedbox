@@ -215,6 +215,15 @@ where
             checkpoints.push(cp);
         }
     }
+    // Without a crash the workload has to pass, or every fork fails the same way
+    // and the sweep names the mode it happened to be trying.
+    if let Some(failure) = judging.detect(&mut scout)?.0 {
+        return Err(BranchError::Held(format!(
+            "the workload fails with no crash at all, so a crash sweep cannot tell what a crash \
+             broke: {}",
+            failure.detail
+        )));
+    }
     let scout_end = scout.now();
     let scout_wall = scout_started.elapsed();
     let (scout_program, scout_trace) = scout.into_parts();
