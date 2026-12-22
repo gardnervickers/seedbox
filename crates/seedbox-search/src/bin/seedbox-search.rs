@@ -229,6 +229,18 @@ fn print_shrunk(s: &ShrinkReport) -> Result<(), String> {
     print_failure("MINIMAL", &s.failure)
 }
 
+/// What a replay could not measure, for the line under its result. A finding a
+/// runtime oracle made cannot recur where that oracle had nothing to measure, so
+/// `reproduced=false` alone would read as the finding being gone.
+fn unmeasured_line(reproduced: bool, unmeasured: Option<&str>) -> Option<String> {
+    let gap = unmeasured?;
+    Some(if reproduced {
+        format!("  unmeasured: {gap}")
+    } else {
+        format!("  unmeasured: {gap}; this does not show the finding is gone")
+    })
+}
+
 fn print_cold(cold: Option<&ColdReplayResult>) -> Result<(), String> {
     if let Some(c) = cold {
         out!(
@@ -237,6 +249,9 @@ fn print_cold(cold: Option<&ColdReplayResult>) -> Result<(), String> {
             c.matched_kind,
             c.elapsed.as_secs_f64() * 1e3
         );
+        if let Some(line) = unmeasured_line(c.reproduced, c.unmeasured.as_deref()) {
+            out!("{line}");
+        }
         if let Some(f) = &c.failure {
             for line in f.oracle_tail.iter().rev().take(5).rev() {
                 out!("    cold_oracle: {line}");
@@ -383,6 +398,9 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     r.reproduced,
                     r.matched_kind,
                 );
+                if let Some(line) = unmeasured_line(r.reproduced, r.unmeasured.as_deref()) {
+                    out!("{line}");
+                }
                 if let Some(f) = &r.failure {
                     print_failure("REPLAYED", f)?;
                 }
@@ -453,6 +471,16 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replay_that_could_not_measure_says_so() {
+        assert_eq!(unmeasured_line(false, None), None);
+        let line = unmeasured_line(false, Some("m2 never reported ready")).unwrap();
+        assert!(line.contains("m2 never reported ready"), "{line}");
+        assert!(line.contains("does not show the finding is gone"), "{line}");
+        let line = unmeasured_line(true, Some("m2 never reported ready")).unwrap();
+        assert!(!line.contains("does not show"), "{line}");
+    }
 
     #[test]
     fn check_history_verdicts_get_distinct_exit_codes() {
