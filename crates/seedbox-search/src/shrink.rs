@@ -1,0 +1,397 @@
+//! Automatic fault minimization (delta debugging + duration tightening).
+//!
+//! Given a failing [`Program`] and a post-boot [`Branch`], repeatedly rewinds
+//! in place to find a minimal subset of fault spans (and shorter fault
+//! durations) that still reproduces the failure.
+use crate::{
+    add_duration, matches_saved_failure, oracle_failure_tag, repro::Judging, Failure, FailureKind,
+    Observation,
+};
+use seedbox_branch::{Branch, Error as BranchError, Input, Program, Restore, What};
+use seedbox_driver::driver::{Action, HealTarget};
+use seedbox_machine::machine::{Machine, Timestamp};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct ShrinkConfig {
+    /// Where each candidate is evaluated: the horizon the original failure was
+    /// observed at, and whether the finish-break judge ran there. Shrinking at
+    /// another point minimizes against another question.
+    pub observation: Observation,
+    /// How each candidate is taken to a verdict. Must be the judging that found
+    /// the failure, or shrinking minimizes against a different question.
+    pub judging: Judging,
+    /// If `true`, only accept candidates that trigger the same [`FailureKind`]
+    /// (and same `RESULT fail <CLASS>` tag if emitted by the oracle).
+    pub preserve_kind: bool,
+    /// If `true`, allow Phase 3 to drop the recovery half (`Reboot`/`Heal`/
+    /// `Resume`/`Restart`) of a paired fault. Defaults to `false` so shrinking
+    /// never turns a real recovery/consistency bug into an unhealed outage.
+    pub allow_drop_recovery: bool,
+    /// Maximum number of candidate evaluations before stopping.
+    pub max_evaluations: usize,
+    /// Minimum fault duration when tightening paired faults.
+    pub min_duration: Duration,
+}
+
+impl Default for ShrinkConfig {
+    fn default() -> Self {
+        Self {
+            observation: Observation::at(Timestamp::from_nanos(60_000_000_000)),
+            judging: Judging::default(),
+            preserve_kind: true,
+            allow_drop_recovery: false,
+            max_evaluations: 64,
+            min_duration: Duration::from_millis(10),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ShrinkReport {
+    pub original_inputs: usize,
+    pub minimized_inputs: usize,
+    pub evaluations: usize,
+    pub failure: Failure,
+    pub elapsed: Duration,
+    /// Which of the arm's failures this result minimized, filled in by the arm.
+    /// A shrink result belongs to one finding; a campaign that pairs it with
+    /// another reports the minimized program under the wrong failure.
+    pub source_index: Option<usize>,
+}
+
+/// Group inputs into atomic fault units (pairing a fault with its matching
+/// heal/resume/reboot/thaw when present) so ddmin never leaves dangling faults.
+fn group_units(inputs: &[Input]) -> Vec<Vec<Input>> {
+    let mut used = vec![false; inputs.len()];
+    let mut units = Vec::new();
+    for i in 0..inputs.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let first = inputs[i].clone();
+        let partner = find_partner(i, &first, inputs, &used);
+        if let Some(j) = partner {
+            used[j] = true;
+            units.push(vec![first, inputs[j].clone()]);
+        } else {
+            units.push(vec![first]);
+        }
+    }
+    units
+}
+
+fn find_partner(start_idx: usize, first: &Input, inputs: &[Input], used: &[bool]) -> Option<usize> {
+    let What::Action { action, handle } = &first.what else {
+        return None;
+    };
+    // 1. Match by explicit FaultHandle -> Action::Heal(HealTarget::Handle(h)).
+    if let Some(h) = handle {
+        for (j, cand) in inputs.iter().enumerate().skip(start_idx + 1) {
+            if used[j] {
+                continue;
+            }
+            if matches!(
+                &cand.what,
+                What::Action {
+                    action: Action::Heal(HealTarget::Handle(ch)),
+                    ..
+                } if ch == h
+            ) {
+                return Some(j);
+            }
+        }
+    }
+    // 2. Match lifecycle counterparts by target (Crash->Reboot, Pause->Resume,
+    //    PauseProcess->ResumeProcess, Stop->Restart).
+    for (j, cand) in inputs.iter().enumerate().skip(start_idx + 1) {
+        if used[j] {
+            continue;
+        }
+        let What::Action {
+            action: next_action,
+            ..
+        } = &cand.what
+        else {
+            continue;
+        };
+        let matched = match (action, next_action) {
+            (Action::Crash(a), Action::Reboot(b))
+            | (Action::Pause(a), Action::Resume(b))
+            | (Action::PauseProcess { target: a, .. }, Action::ResumeProcess { target: b, .. })
+            | (Action::Stop { target: a, .. }, Action::Restart { target: b, .. }) => a == b,
+            _ => false,
+        };
+        if matched {
+            return Some(j);
+        }
+    }
+    // 3. Match by "<prefix>-start" / "<prefix>-end" key convention.
+    if let Some(prefix) = first.key.as_str().strip_suffix("-start") {
+        let expected = format!("{prefix}-end");
+        for (j, cand) in inputs.iter().enumerate().skip(start_idx + 1) {
+            if !used[j] && cand.key.as_str() == expected {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+fn flatten_units(units: &[Vec<Input>]) -> Vec<Input> {
+    let mut flat: Vec<Input> = units.iter().flatten().cloned().collect();
+    flat.sort_by_key(|i| i.at);
+    flat
+}
+
+/// The inputs that belong to the finding: all but those a judge scheduled for
+/// itself, which every evaluation adds again.
+fn finding_inputs(program: &Program) -> Vec<Input> {
+    program
+        .delivered()
+        .iter()
+        .chain(program.pending())
+        .filter(|input| !crate::is_judge_input(input))
+        .cloned()
+        .collect()
+}
+
+/// Minimize `failure`'s [`Program`] by restoring `anchor` (rewinding in place)
+/// and running pair-aware delta debugging + fault duration tightening.
+pub fn shrink<M>(
+    anchor: &Branch<M::Snapshot>,
+    failure: &Failure,
+    world: &mut impl Restore<M>,
+    config: &ShrinkConfig,
+) -> Result<ShrinkReport, BranchError<M::Error>>
+where
+    M: Machine + Send + 'static,
+    M::Context: 'static,
+    M::Error: Send + 'static,
+{
+    let started = Instant::now();
+    let delivered_before = anchor.program().delivered().len();
+    let all_inputs = finding_inputs(&failure.program);
+    let original_inputs = all_inputs.len();
+
+    let suffix: Vec<Input> = all_inputs
+        .into_iter()
+        .skip(delivered_before)
+        .filter(|input| input.at >= anchor.at())
+        .collect();
+
+    let mut units = group_units(&suffix);
+    let mut best_failure = failure.clone();
+    let target_kind: Option<FailureKind> = config.preserve_kind.then(|| failure.kind.clone());
+    let target_tag: Option<String> = config
+        .preserve_kind
+        .then(|| oracle_failure_tag(failure))
+        .flatten();
+    let mut evaluations = 0usize;
+
+    // Phase 1: check if zero faults already fail.
+    if !units.is_empty() {
+        if let Some(found) = eval_candidate(
+            anchor,
+            world,
+            config,
+            target_kind.as_ref(),
+            target_tag.as_deref(),
+            &mut evaluations,
+            Vec::new(),
+        )? {
+            units.clear();
+            best_failure = found;
+        }
+    }
+
+    // Phase 2: pair-aware ddmin.
+    let mut granularity = 2usize;
+    while units.len() > 1 && evaluations < config.max_evaluations {
+        let chunk_size = units.len().div_ceil(granularity);
+        let mut reduced = false;
+
+        // First try keeping only a single chunk.
+        let mut start = 0;
+        while start < units.len() && evaluations < config.max_evaluations {
+            let end = (start + chunk_size).min(units.len());
+            let subset = units[start..end].to_vec();
+            if subset.len() < units.len() {
+                if let Some(found) = eval_candidate(
+                    anchor,
+                    world,
+                    config,
+                    target_kind.as_ref(),
+                    target_tag.as_deref(),
+                    &mut evaluations,
+                    flatten_units(&subset),
+                )? {
+                    units = subset;
+                    best_failure = found;
+                    granularity = 2;
+                    reduced = true;
+                    break;
+                }
+            }
+            start = end;
+        }
+        if reduced {
+            continue;
+        }
+
+        // Next try removing one chunk at a time (complements).
+        let mut start = 0;
+        while start < units.len() && evaluations < config.max_evaluations {
+            let end = (start + chunk_size).min(units.len());
+            let mut complement = Vec::with_capacity(units.len() - (end - start));
+            complement.extend_from_slice(&units[..start]);
+            complement.extend_from_slice(&units[end..]);
+            if !complement.is_empty() {
+                if let Some(found) = eval_candidate(
+                    anchor,
+                    world,
+                    config,
+                    target_kind.as_ref(),
+                    target_tag.as_deref(),
+                    &mut evaluations,
+                    flatten_units(&complement),
+                )? {
+                    units = complement;
+                    best_failure = found;
+                    granularity = (granularity - 1).max(2);
+                    reduced = true;
+                    break;
+                }
+            }
+            start = end;
+        }
+        if !reduced {
+            if granularity >= units.len() {
+                break;
+            }
+            granularity = (granularity * 2).min(units.len());
+        }
+    }
+
+    // Phase 3: binary-search shorter durations for surviving 2-input units
+    // (optionally dropping the recovery half only if `allow_drop_recovery`).
+    let min_ns = u64::try_from(config.min_duration.as_nanos()).unwrap_or(1);
+    for idx in 0..units.len() {
+        if evaluations >= config.max_evaluations {
+            break;
+        }
+        if units[idx].len() != 2 {
+            continue;
+        }
+        if config.allow_drop_recovery {
+            let mut without_end = units.clone();
+            without_end[idx].truncate(1);
+            if let Some(found) = eval_candidate(
+                anchor,
+                world,
+                config,
+                target_kind.as_ref(),
+                target_tag.as_deref(),
+                &mut evaluations,
+                flatten_units(&without_end),
+            )? {
+                units = without_end;
+                best_failure = found;
+                continue;
+            }
+        }
+        // Binary-search shorter duration while keeping start+end paired.
+        let t_start = units[idx][0].at;
+        let mut hi = units[idx][1]
+            .at
+            .as_nanos()
+            .saturating_sub(t_start.as_nanos());
+        let mut lo = min_ns.min(hi);
+        while hi > lo.saturating_add(min_ns) && evaluations < config.max_evaluations {
+            let mid = lo + (hi - lo) / 2;
+            let mut trial = units.clone();
+            trial[idx][1].at = add_duration(t_start, Duration::from_nanos(mid));
+            if let Some(found) = eval_candidate(
+                anchor,
+                world,
+                config,
+                target_kind.as_ref(),
+                target_tag.as_deref(),
+                &mut evaluations,
+                flatten_units(&trial),
+            )? {
+                units = trial;
+                best_failure = found;
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+    }
+
+    let minimized_inputs = finding_inputs(&best_failure.program).len();
+
+    Ok(ShrinkReport {
+        original_inputs,
+        minimized_inputs,
+        evaluations,
+        failure: best_failure,
+        elapsed: started.elapsed(),
+        source_index: None,
+    })
+}
+
+fn eval_candidate<M>(
+    anchor: &Branch<M::Snapshot>,
+    world: &mut impl Restore<M>,
+    config: &ShrinkConfig,
+    target_kind: Option<&FailureKind>,
+    target_tag: Option<&str>,
+    evaluations: &mut usize,
+    candidate: Vec<Input>,
+) -> Result<Option<Failure>, BranchError<M::Error>>
+where
+    M: Machine + Send + 'static,
+    M::Context: 'static,
+    M::Error: Send + 'static,
+{
+    if *evaluations >= config.max_evaluations {
+        return Ok(None);
+    }
+    *evaluations += 1;
+    let mut run = anchor.restore(world)?;
+    run.replace_pending(candidate)?;
+    let evaluation = config.judging.observe(&mut run, config.observation)?;
+    let found = evaluation.failure.filter(|f| {
+        target_kind.is_none_or(|expected| matches_saved_failure(f, expected, target_tag))
+    });
+    drop(run);
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seedbox_driver::driver::{InputKey, Target};
+
+    /// A judged failure's program holds the judge's own inputs, one for each
+    /// time it asked. Counting them reports a two-input program as minimized to
+    /// more inputs than it started with.
+    #[test]
+    fn a_judges_own_inputs_are_not_counted() {
+        let at = Timestamp::from_nanos;
+        let key = |k: &str| InputKey::new(k).unwrap();
+        let target = || Target::Name("n1".into());
+        let program = Program::new(vec![
+            Input::action(at(1), key("s1-start"), Action::Crash(target())),
+            Input::action(at(2), key("s1-end"), Action::Reboot(target())),
+            Input::host_break(at(3), key("judge-finish-0"), "finish"),
+            Input::host_break(at(4), key("judge-finish-1"), "finish"),
+        ])
+        .unwrap();
+        let kept = finding_inputs(&program);
+        let keys: Vec<_> = kept.iter().map(|input| input.key.as_str()).collect();
+        assert_eq!(keys, ["s1-start", "s1-end"]);
+    }
+}

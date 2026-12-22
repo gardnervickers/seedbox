@@ -6,12 +6,28 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+bollard.workspace = true
+clap.workspace = true
+seedbox-application.workspace = true
 seedbox-branch.workspace = true
 seedbox-driver.workspace = true
+seedbox-driver-execution.workspace = true
 seedbox-engine-protocol.workspace = true
 seedbox-machine.workspace = true
+seedbox-spec.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
+
+[features]
+test-support = []
 
 [dev-dependencies]
+# Integration tests drive this crate's own evaluation plumbing.
+seedbox-search = { workspace = true, features = ["test-support"] }
 seedbox-driver = { workspace = true, features = ["test-support"] }
+
+[[bin]]
+name = "seedbox-search"
+path = "src/bin/seedbox-search.rs"
