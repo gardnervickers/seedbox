@@ -74,6 +74,8 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
     let clock = Arc::new(SimulationClock::new(now));
     let mut env = Environment::configured(vm, rng, clock.clone());
     let mut snapshot = None;
+    // Looked at only between runs. A guest that never leaves one is failed by
+    // the HVF worker's stall guard; a KVM guest is not.
     let guard = HangGuard::new("boundary probe", Duration::from_secs(120));
     let reached = loop {
         guard.remaining().unwrap();
@@ -408,8 +410,8 @@ fn dynamic_republished_code() {
 const REAP_CHECKS: u32 = 64;
 
 /// A reaper that has to wait for the last thread of the process to finish
-/// freeing its /proc entries. The guest hangs where it does not sleep for
-/// that, without an exit that a guard here could act on.
+/// freeing its /proc entries. Where it does not sleep for that, the guest
+/// spins with its clock stopped.
 #[test]
 #[ignore = "requires a translator kernel, reap fixtures and native PV worker"]
 fn dynamic_reap_waits_for_an_exiting_thread() {
@@ -449,6 +451,27 @@ fn dynamic_uring_threads_sleep() {
     assert_eq!(replay(dynamic("uring", 1, 0), 768).output, expected);
 }
 
+/// Threads the writers fixture runs, one check each.
+const WRITERS_CHECKS: u32 = 3;
+
+/// Writers that ask for a lock promised to a thread that is not running. If
+/// they spin for it without a charge, the guest's clock stops.
+#[test]
+#[ignore = "requires a translator kernel, writers fixtures and native PV worker"]
+fn dynamic_writers_wait_for_a_lock_handed_to_another_thread() {
+    let expected = format!("DYNAMIC WRITERS {WRITERS_CHECKS} checks\nDYNAMIC PASS");
+    let writers = |period| {
+        eprintln!("writers period={period}");
+        let vm = boot(dynamic("writers", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    assert_eq!(writers(0), expected);
+    assert_eq!(writers(97), expected);
+    // Compare a restored checkpoint and another fresh boot. The floor is the
+    // fixture's 60000 writes.
+    assert_eq!(replay(dynamic("writers", 1, 0), 60_000).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
@@ -479,6 +502,32 @@ fn arm64_dynamic_publication() {
             }
         }
     }
+}
+
+/// A guest that branches to itself, with no exit and no charge. The run fails
+/// after 20 s of the worker's CPU time, and says where the guest was.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a signed native PV worker"]
+fn a_guest_that_stops_its_clock_fails_the_run() {
+    use super::test_image::{program, Op};
+    let vm = PVMachine::from_boot_inputs(
+        &guest::input("SEEDBOX_PV_WORKER"),
+        program(&[Op::Ready, Op::Spin]),
+        b"initrd".to_vec(),
+    )
+    .unwrap();
+    let clock = Arc::new(SimulationClock::new(0));
+    let mut env = Environment::configured(vm, SeededRng::new(17), clock);
+    let error = env
+        .run(&mut (), Timestamp::from_nanos(1_000_000))
+        .unwrap_err()
+        .to_string();
+    eprintln!("{error}");
+    assert!(
+        error.contains("PV guest stopped advancing its clock: ") && error.contains(" at EL1 pc 0x"),
+        "{error}"
+    );
 }
 
 fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {

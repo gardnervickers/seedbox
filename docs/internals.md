@@ -4,7 +4,7 @@
 
 PV clock reads charge time but yield before crossing the VMM's published bound.
 A computation-only loop instead advances through the translator's block-entry credit and charged syscalls.
-x86 kernel cpu_relax hooks also charge bounded reads with interrupts masked; arbitrary assembly loops do not.
+Both kernels' cpu_relax hooks also charge bounded reads with interrupts masked; arbitrary assembly loops do not.
 Each direct reclaim attempt in the page allocator costs 100 us. Allocators retry there until an
 out-of-memory victim exits, and with the clock stopped neither the tick that schedules the victim
 nor the OOM reaper's timer would come.
@@ -15,6 +15,13 @@ submit instead of after `sq_thread_idle`: no application can submit while it hol
 Closing a ring sleeps while a worker runs one of its requests, until the last one is gone or for
 the 50 ms after which Linux retries.
 The [translator](../harness/arm64-boundary.md) documents metering, dispatch and recovery.
+
+A guest loop that waits without a charge stops simulated time, and the run with it. On HVF the
+[worker](../crates/seedbox-machine-pv/src/machine/pv/worker/stall.rs) then fails the run. It interrupts the
+vCPU about once a second, which leaves no trace, and gives up once the vCPU thread has used 20 seconds of
+CPU time while the guest clock stood still. The error names the guest's exception level, PC and link register.
+A busy or suspended host uses up no CPU time. Translated application code charges as it runs; an untranslated
+test guest that computes for that long without a system call fails too. KVM guests have no such guard.
 
 Syscall charges sample their price once. Each segment keeps its first clock read
 and interrupt unmask, then charges the remaining ticks together up to the published

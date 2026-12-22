@@ -303,6 +303,47 @@ fn host_interruptions_neither_consume_time_nor_invalidate_exclusives() {
     assert_eq!(vm.native.entries, entries);
     assert_eq!(vm.page.word(NOW), 25);
 }
+/// The limit is zero here, so an interruption that finds the clock where the
+/// one before it did reaches it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_run_fails_once_the_guests_clock_stands_still_for_the_limit() {
+    use Step::{Clock, Exit as Leave};
+    // A clock that has moved between interruptions, however little, is no
+    // stall, and nor is one at the same time in the next run.
+    let mut vm = machine();
+    vm.stall.limit_ns = 0;
+    vm.native.exits.push_back(ready());
+    vm.native.program.extend([
+        Leave(Exit::Interrupted),
+        Clock(1),
+        Leave(Exit::Interrupted),
+        Clock(2),
+        Leave(Exit::Interrupted),
+        Leave(idle()),
+    ]);
+    let run = |vm: &mut Machine<Scripted>, now| vm.run(now, 10, 1000, false, &[], Vec::new(), &[]);
+    assert!(matches!(run(&mut vm, 0).unwrap(), Stop::Blocked(None)));
+    vm.native
+        .program
+        .extend([Leave(Exit::Interrupted), Leave(idle())]);
+    vm.state.idle = false;
+    assert!(matches!(run(&mut vm, 2).unwrap(), Stop::Blocked(None)));
+
+    vm.native
+        .program
+        .extend([Leave(Exit::Interrupted), Leave(Exit::Interrupted)]);
+    vm.native.core[PSTATE as usize] = 0x3c5;
+    vm.native.core[32] = 0x4000_1234;
+    vm.state.idle = false;
+    let error = run(&mut vm, 2).unwrap_err();
+    assert_eq!(
+        error,
+        "PV guest stopped advancing its clock: 0 ms of CPU time at 2 ns, \
+         now at EL1 pc 0x40001234 lr 0x0"
+    );
+    assert_eq!((vm.state.now, vm.page.word(LAST)), (2, 2));
+}
 fn clock_yield() -> Exit {
     Exit::Mmio {
         address: EVENT_MMIO + 24,

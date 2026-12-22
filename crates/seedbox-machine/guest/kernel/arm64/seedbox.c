@@ -40,12 +40,14 @@ static u64 early_last;
 u64 *seedbox_exclusive_epoch;
 static struct clock_event_device ce;
 
-u64 notrace seedbox_read(void)
+/* noinstr, with the bare interrupt primitives: cpu_relax() reaches it with locks
+ * held and interrupts masked, also from code that must not be traced. */
+u64 noinstr seedbox_read(void)
 {
 	unsigned long flags;
 	u64 value, last;
 	/* Serialize reads against IRQ clock reads on the one guest CPU. */
-	local_irq_save(flags);
+	flags = arch_local_irq_save();
 	if (unlikely(!page)) {
 		value = ++early_last;
 		goto out;
@@ -56,21 +58,21 @@ again:
 	if (value <= last)
 		value = last + 1;
 	if (unlikely(!value))
-		panic("seedbox: clock overflow");
+		__builtin_trap();
 	if (value > READ_ONCE(page->bound) ||
-	    (!irqs_disabled_flags(flags) && READ_ONCE(page->deferred_irq_pending))) {
+	    (!arch_irqs_disabled_flags(flags) && READ_ONCE(page->deferred_irq_pending))) {
 		/* Deliver at the yield when the caller permits IRQs. Restore the
 		 * caller's state before the unmasked rendezvous, then serialize
 		 * the retry against IRQ clock reads again. Masked callers leave
 		 * the level pending; the page word makes the next unmasked read
 		 * rendezvous even when no deadline remains armed.
 		 */
-		if (!irqs_disabled_flags(flags)) {
-			local_irq_restore(flags);
-			local_irq_enable();
+		if (!arch_irqs_disabled_flags(flags)) {
+			arch_local_irq_restore(flags);
+			arch_local_irq_enable();
 			isb();
 			writeq(1, event + 24);
-			local_irq_disable();
+			arch_local_irq_disable();
 		} else {
 			writeq(1, event + 24);
 		}
@@ -78,8 +80,18 @@ again:
 	}
 	WRITE_ONCE(page->last, value);
 out:
-	local_irq_restore(flags);
+	arch_local_irq_restore(flags);
 	return value;
+}
+
+/* One turn of a kernel relaxation loop. The loop may be waiting for a tick, or
+ * for a task that only a tick would schedule, so it must advance the clock. The
+ * bounded read neither sleeps, takes a lock nor unmasks interrupts. Before the
+ * page is mapped there is no clock to advance. */
+void noinstr seedbox_cpu_relax(void)
+{
+	if (READ_ONCE(page))
+		(void)seedbox_read();
 }
 
 /* Reads before the page was mapped advanced early_last, which no bound could

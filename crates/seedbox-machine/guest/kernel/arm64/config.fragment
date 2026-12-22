@@ -4,6 +4,10 @@ CONFIG_ARM64=y
 CONFIG_SMP=y
 # arm64 Kconfig minimum is 2; FDT/nosmp still expose exactly one CPU.
 CONFIG_NR_CPUS=2
+# Off by default in the patched kernel/Kconfig.locks; checked here.
+CONFIG_MUTEX_SPIN_ON_OWNER=n
+CONFIG_RWSEM_SPIN_ON_OWNER=n
+CONFIG_LOCK_SPIN_ON_OWNER=n
 CONFIG_ARM64_4K_PAGES=y
 CONFIG_PRINTK=y
 CONFIG_BUG=y
