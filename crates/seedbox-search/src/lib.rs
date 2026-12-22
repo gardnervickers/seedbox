@@ -11,6 +11,10 @@
 //! - [`scout`]: Scout-and-Rewind and its informed-plain and reallocating
 //!   variants — run a baseline with sparse checkpoints, rewind to just before
 //!   interesting events, inject targeted faults, and judge.
+//! - [`chain`]: depth-2 look-back — screen a healthy depth-1 root, then look
+//!   back into the recovery that follows it.
+//! - [`explore`]: novelty-guided multiverse tree search with memory-budgeted
+//!   branch eviction.
 //! - `bandit` (crate-private): the UCB1 bookkeeping the look-back arms share.
 //!
 //! Judging a world and re-judging a saved one:
@@ -29,6 +33,8 @@
 
 pub(crate) mod bandit;
 pub mod bisect;
+pub mod chain;
+pub mod explore;
 pub mod faults;
 pub mod general_oracles;
 pub mod oracles;
