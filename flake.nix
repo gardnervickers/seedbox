@@ -53,13 +53,9 @@
           pkgs = import nixpkgs { inherit system; };
           # The ARM64 benchmark can rebuild the dispatcher and compiler
           # independently of the test launchers and kernel.
-          boundaryKernel = import ./crates/seedbox-machine/pv-kernel.nix {
-            inherit pkgs;
-            boundary = true;
-          };
+          boundaryKernel = import ./crates/seedbox-machine/pv-kernel.nix { inherit pkgs; };
           boundaryKernelDebug = import ./crates/seedbox-machine/pv-kernel.nix {
             inherit pkgs;
-            boundary = true;
             debugSanitizers = true;
           };
           boundaryHeaders = pkgs.lib.fileset.toSource {
@@ -128,10 +124,7 @@
           };
           amd64Pkgs = if pkgs.stdenv.hostPlatform.isx86_64 then pkgs else pkgs.pkgsCross.gnu64;
           amd64CommandLine = "console=ttyS0 rdinit=/init rootfstype=ramfs random.trust_cpu=off random.trust_bootloader=on panic=-1 loglevel=4";
-          amd64TranslatorKernel = import ./crates/seedbox-machine/pv-kernel.nix {
-            pkgs = amd64Pkgs;
-            boundary = true;
-          };
+          amd64TranslatorKernel = import ./crates/seedbox-machine/pv-kernel.nix { pkgs = amd64Pkgs; };
           guestFormatter = (import ./nix/filesystem-tools.nix {
             inherit pkgs;
           }).filesystemTools.bin;
@@ -203,9 +196,7 @@
           machinePv = rec {
             arm = pkgs.stdenv.hostPlatform.isAarch64;
             kernel = boundaryKernel;
-            # Host-side inspection only: never part of the guest assets. It
-            # builds the kernel without the translator, so it does not yet
-            # describe the shipped image.
+            # Host-side inspection only: never part of the guest assets.
             kernelDebug = import ./crates/seedbox-machine/pv-kernel.nix { inherit pkgs; debug = true; };
             guest = pvGuest.${if arm then "aarch64" else "x86_64"};
             # Avoid a second, smaller tmpfs quota during initramfs unpacking;
@@ -258,7 +249,7 @@
             commandLine = machinePv.commandLine;
             compiler = arm64Compiler;
           };
-          # Test-only kernel, launcher and template, separate from normal PV assets.
+          # Test launcher, programs and template, separate from normal PV assets.
           machinePvBoundary = let
             probe = pkgs.runCommand "seedbox-arm64-probe" {
               nativeBuildInputs = [ pkgs.stdenv.cc pkgs.rustc ];

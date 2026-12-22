@@ -1,4 +1,4 @@
-"""Apply the test-only transition hooks to the normal ARM64 PV kernel."""
+"""Add ARM64 translation to the pinned PV kernel."""
 from pathlib import Path
 import sys
 

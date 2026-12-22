@@ -1,4 +1,4 @@
-"""Add AMD64 translation to the pinned PV kernel only in the opt-in build."""
+"""Add AMD64 translation to the pinned PV kernel."""
 from pathlib import Path
 import shutil
 import sys
