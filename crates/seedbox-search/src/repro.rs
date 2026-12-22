@@ -184,8 +184,24 @@ pub enum SavedWhat {
     },
 }
 
+impl SavedWhat {
+    /// Whether this ends an earlier fault rather than starting one.
+    pub fn is_recovery(&self) -> bool {
+        matches!(
+            self,
+            Self::Reboot { .. }
+                | Self::Resume { .. }
+                | Self::Restart { .. }
+                | Self::ResumeProcess { .. }
+                | Self::HealHandle { .. }
+                | Self::HealInput { .. }
+        )
+    }
+}
+
 /// One timed input inside a [`Reproducer`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SavedInput {
     pub at_ns: u64,
     pub key: String,
@@ -829,6 +845,7 @@ impl Evaluation {
 
 /// Complete, deterministically replayable reproducer file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Reproducer {
     pub version: u32,
     pub seed: u64,
@@ -984,7 +1001,14 @@ impl Reproducer {
                 Self::CURRENT_VERSION
             ));
         }
-        serde_json::from_str(text).map_err(|e| format!("parse {origin}: {e}"))
+        let repro: Self = serde_json::from_str(text).map_err(|e| format!("parse {origin}: {e}"))?;
+        if repro.judge_invoked && repro.finish_break.is_none() {
+            return Err(format!(
+                "{origin}: the finding was judged at a finish breakpoint, but `finish_break` does \
+                 not name one"
+            ));
+        }
+        Ok(repro)
     }
 
     /// Encode and decode this reproducer the way a saved file is, so a
@@ -1026,7 +1050,7 @@ fn nanos(duration: Duration) -> u64 {
 /// Parameter axis for [`mutate_for_sweep`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SweepParam {
-    /// Shift start+end times of `fault_index` by signed milliseconds (`delta_ms`).
+    /// Shift every input of the fault `fault_index` belongs to by signed milliseconds (`delta_ms`).
     OffsetMs,
     /// Set duration (`end - start`) of `fault_index` to `value_ms` (milliseconds).
     DurationMs,
@@ -1047,7 +1071,9 @@ impl SweepParam {
     }
 }
 
-/// Find the paired end input index (matching `-start`/`-end` key or handle) for `start_idx`.
+/// The input that ends the one at `start_idx`, paired as the shrinker pairs
+/// them: the heal of its handle, the lifecycle action that undoes it on the
+/// same target, or its `-start`/`-end` key.
 fn find_saved_partner(inputs: &[SavedInput], start_idx: usize) -> Option<usize> {
     let first = &inputs[start_idx];
     let handle = match &first.what {
@@ -1060,22 +1086,50 @@ fn find_saved_partner(inputs: &[SavedInput], start_idx: usize) -> Option<usize> 
         | SavedWhat::DeviceFault { handle, .. } => handle.as_deref(),
         _ => None,
     };
-    if let Some(h) = handle {
-        for (j, cand) in inputs.iter().enumerate().skip(start_idx + 1) {
-            if matches!(&cand.what, SavedWhat::HealHandle { handle: ch } if ch == h) {
-                return Some(j);
-            }
+    let undoes = |next: &SavedWhat| match (&first.what, next) {
+        (_, SavedWhat::HealHandle { handle: healed }) => handle == Some(healed.as_str()),
+        (SavedWhat::Crash { target: a }, SavedWhat::Reboot { target: b })
+        | (SavedWhat::Pause { target: a }, SavedWhat::Resume { target: b })
+        | (SavedWhat::Stop { target: a, .. }, SavedWhat::Restart { target: b, .. })
+        | (SavedWhat::PauseProcess { target: a, .. }, SavedWhat::ResumeProcess { target: b, .. }) => {
+            a == b
         }
+        _ => false,
+    };
+    let after = start_idx + 1;
+    if let Some(found) = inputs[after..].iter().position(|next| undoes(&next.what)) {
+        return Some(after + found);
     }
-    if let Some(prefix) = first.key.strip_suffix("-start") {
-        let expected = format!("{prefix}-end");
-        for (j, cand) in inputs.iter().enumerate().skip(start_idx + 1) {
-            if cand.key == expected {
-                return Some(j);
-            }
-        }
-    }
-    None
+    let expected = format!("{}-end", first.key.strip_suffix("-start")?);
+    let found = inputs[after..]
+        .iter()
+        .position(|next| next.key == expected)?;
+    Some(after + found)
+}
+
+/// The fault an input belongs to, from the keys [`crate::faults`] gives a
+/// fault's inputs: `<id>-start`, `<id>-end`, and `<id>-m1`, `<id>-m1s` or
+/// `<id>-m1e` for the steps between them.
+fn fault_id(key: &str) -> Option<&str> {
+    let (id, step) = key.rsplit_once('-')?;
+    let middle = step.strip_prefix('m').is_some_and(|step| {
+        let digits = step.strip_suffix(['s', 'e']).unwrap_or(step);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    });
+    (step == "start" || step == "end" || middle).then_some(id)
+}
+
+/// Every input of the fault the one at `idx` belongs to, itself included. A
+/// crash during recovery or a structured crash is more than a start and an end,
+/// and moving only those two leaves its other crashes where they were.
+fn whole_fault(inputs: &[SavedInput], idx: usize) -> Vec<usize> {
+    let id = fault_id(&inputs[idx].key);
+    let partner = find_saved_partner(inputs, idx);
+    (0..inputs.len())
+        .filter(|&i| {
+            i == idx || Some(i) == partner || (id.is_some() && fault_id(&inputs[i].key) == id)
+        })
+        .collect()
 }
 
 /// Produce a mutated copy of `base` for a single sweep point `value` (ms, signed for `OffsetMs`).
@@ -1109,9 +1163,8 @@ pub fn mutate_for_sweep(
                     t.saturating_sub(delta_ns.unsigned_abs())
                 }
             };
-            copy.inputs[fault_idx].at_ns = shift(copy.inputs[fault_idx].at_ns);
-            if let Some(j) = partner {
-                copy.inputs[j].at_ns = shift(copy.inputs[j].at_ns);
+            for i in whole_fault(&copy.inputs, fault_idx) {
+                copy.inputs[i].at_ns = shift(copy.inputs[i].at_ns);
             }
         }
         SweepParam::DurationMs => {
@@ -1241,6 +1294,90 @@ mod tests {
         assert_eq!(swept_dur.inputs[1].at_ns, 2_109_000_000);
     }
 
+    /// An offset asks what the same fault does a little earlier or later, so
+    /// every input of it moves: with a crash left behind, each neighbouring
+    /// point of a verify-fix crashes the node at the saved time again, and a
+    /// candidate that only moved the race reads as fixed.
+    #[test]
+    fn an_offset_moves_every_input_of_the_fault() {
+        use crate::faults::{build_fault, FaultKind};
+
+        let services = vec!["n1".to_owned(), "n2".to_owned()];
+        let saved = |inputs: Vec<Input>| Reproducer {
+            inputs: inputs
+                .iter()
+                .map(|i| SavedInput::from_input(i, &services).unwrap())
+                .collect(),
+            ..Reproducer::from_failure(
+                1,
+                false,
+                &Judging::default(),
+                &services,
+                &Failure {
+                    at: Timestamp::from_nanos(1),
+                    kind: FailureKind::OracleFailed { code: 1 },
+                    program: Program::default(),
+                    detail: String::new(),
+                    oracle_tail: Vec::new(),
+                    service_alerts: Vec::new(),
+                    oracle_class: None,
+                    observed: Observation::at(Timestamp::from_nanos(1)),
+                },
+            )
+            .unwrap()
+        };
+        let times = |r: &Reproducer| -> std::collections::BTreeMap<String, u64> {
+            r.inputs.iter().map(|i| (i.key.clone(), i.at_ns)).collect()
+        };
+        let build = |kind, id: &str, seed| {
+            build_fault(
+                kind,
+                MachineId::ORACLE,
+                &[],
+                Timestamp::from_nanos(1_000_000_000),
+                Duration::from_millis(500),
+                id,
+                &mut crate::Rng::new(seed),
+            )
+            .unwrap()
+            .into_inputs()
+        };
+        for kind in [
+            FaultKind::Crash,
+            FaultKind::CrashRecovery,
+            FaultKind::PctPreempt,
+        ] {
+            for seed in 0..20 {
+                let fault = build(kind, "c1-0", seed);
+                let count = fault.len();
+                let mut inputs = fault;
+                // Another fault stays where it is.
+                inputs.extend(build(FaultKind::Pause, "c1-1", seed));
+                let base = saved(inputs);
+                for idx in 0..count {
+                    for offset in [-50i64, 50] {
+                        let moved =
+                            mutate_for_sweep(&base, SweepParam::OffsetMs, idx, offset).unwrap();
+                        let (before, after) = (times(&base), times(&moved));
+                        for (key, at) in &before {
+                            let by = if key.starts_with("c1-0") { offset } else { 0 };
+                            let expected = at.checked_add_signed(by * 1_000_000).unwrap();
+                            assert_eq!(after[key], expected, "{kind:?} #{idx} {offset}: {key}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // What shrinking a crash during recovery to its first crash leaves: a
+        // start whose recovery is not called `-end`.
+        let mut pair = build(FaultKind::CrashRecovery, "s3", 1);
+        pair.truncate(2);
+        let pair = saved(pair);
+        let down = mutate_for_sweep(&pair, SweepParam::DurationMs, 0, 30).unwrap();
+        assert_eq!(down.inputs[1].at_ns - down.inputs[0].at_ns, 30_000_000);
+    }
+
     /// A reproducer whose failure needed no faults at all still has one point
     /// worth evaluating: the program exactly as it was saved.
     #[test]
@@ -1335,6 +1472,19 @@ mod tests {
         assert_eq!(base.sent_since_ready(1), 100);
         assert_eq!(base.sent_since_ready(2), 0);
         assert_eq!(base.total_service_sent, 100);
+
+        // An edited file that lost what judged the finding is refused, rather
+        // than replayed without it and reported as no longer reproducing.
+        let text = repro.to_json().unwrap();
+        for (from, to, expected) in [
+            ("\"finish_break\"", "\"finish_brake\"", "finish_brake"),
+            ("\"baseline\"", "\"base_line\"", "base_line"),
+            ("\"finish_break\": \"finish\",", "", "does not name one"),
+        ] {
+            assert!(text.contains(from), "{from}");
+            let err = Reproducer::from_json(&text.replace(from, to), "edited").unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.json");
