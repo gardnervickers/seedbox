@@ -24,3 +24,21 @@ pub fn bzimage_header() -> Vec<u8> {
     bytes[0x236..0x238].copy_from_slice(&1_u16.to_le_bytes());
     bytes
 }
+/// A `progress.tar` naming the translator of the guest architecture `machine`
+/// (an ELF machine number), with placeholder compiler bytes where it has any.
+pub fn translator_runtime(machine: u16) -> Vec<u8> {
+    let (name, image): (_, &[u8]) = match machine {
+        62 => ("amd64-kernel", &[]),
+        183 => ("arm64-compiler", &[0x53; 1024]),
+        _ => panic!("no PV translator for ELF machine {machine}"),
+    };
+    let mut archive = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_ustar();
+    header.set_mode(0o444);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_size(image.len() as u64);
+    archive.append_data(&mut header, name, image).unwrap();
+    archive.into_inner().unwrap()
+}

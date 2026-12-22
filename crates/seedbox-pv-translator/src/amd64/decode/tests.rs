@@ -82,8 +82,57 @@ fn transfer_operand_sizes_are_independent_of_stack_and_address_sizes() {
     check(&[0x0f, 5], Op::Syscall);
     check(&[0xcd, 3], Op::Breakpoint);
     check(&[0xf0, 0x0f, 5], Op::Invalid);
-    assert_eq!(decode(&[0xcd, 0x80]), Err(Error::Unsupported));
-    assert_eq!(decode(&[0x0f, 0x34]), Err(Error::Unsupported));
+    // These fault on the processor and kernel the guest actually has, so
+    // they are copied and the fault is reported at the original PC: vector
+    // 0x80 has no gate, SYSENTER_CS is invalid, and SYSEXIT and SYSRET are
+    // ring-0 instructions.
+    for copied in [
+        &[0xcd, 0x80][..],
+        &[0x0f, 0x34],
+        &[0x0f, 0x35],
+        &[0x0f, 0x07],
+    ] {
+        check(copied, Op::Copy);
+    }
+    // A far transfer still has no model: its destination selector is
+    // outside the translation model entirely.
+    for far in [
+        &[0xff, 0x1c, 0x24][..],
+        &[0xff, 0x2c, 0x24],
+        &[0xca, 0x34, 0x12],
+        &[0xcb],
+        &[0xcf],
+    ] {
+        assert_eq!(decode(far), Err(Error::Unsupported), "{far:x?}");
+    }
+}
+
+/// An instruction belonging to a feature the guest is not offered must
+/// raise #UD where it stands instead of ending the thread group.
+#[test]
+fn absent_feature_encodings_take_the_faulting_form() {
+    // AMD XOP. Only the escape byte and its map selector are consumed: the
+    // faulting form ends the slot, so the operands are never reached.
+    for selector in [0x48, 0xc8, 0xe8, 0xe9, 0xea, 0xff] {
+        check(&[0x8f, selector], Op::Invalid);
+    }
+    // POP with the same escape byte keeps its ModRM and displacement.
+    check(&[0x8f, 0xc0], Op::Copy);
+    check(&[0x8f, 0x45, 0x08], Op::Copy);
+    check(&[0x8f, 0x04, 0x25, 1, 2, 3, 4], Op::Copy);
+    // Transactional memory: all four forms, including the 16-bit fallback
+    // displacement and the REX.W override of the operand-size prefix.
+    check(&[0xc6, 0xf8, 0x11], Op::Invalid);
+    check(&[0xc7, 0xf8, 1, 2, 3, 4], Op::Invalid);
+    check(&[0x66, 0xc7, 0xf8, 1, 2], Op::Invalid);
+    check(&[0x66, 0x48, 0xc7, 0xf8, 1, 2, 3, 4], Op::Invalid);
+    check(&[0x48, 0xc7, 0xf8, 1, 2, 3, 4], Op::Invalid);
+    check(&[0x0f, 0x01, 0xd5], Op::Invalid);
+    check(&[0x0f, 0x01, 0xd6], Op::Invalid);
+    // The same opcodes with any other ModRM are ordinary stores.
+    check(&[0xc6, 0x00, 0x11], Op::Copy);
+    check(&[0xc7, 0x00, 1, 2, 3, 4], Op::Copy);
+    check(&[0x66, 0xc7, 0x00, 1, 2], Op::Copy);
 }
 
 #[test]

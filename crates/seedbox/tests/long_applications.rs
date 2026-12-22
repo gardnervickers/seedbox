@@ -36,6 +36,7 @@ long_applications! {
     disk_rebuild => "disk-rebuild",
     durability => "durability",
     etcd_lease => "etcd-lease",
+    jitstress => "jitstress",
     kafka_idempotent_retry => "kafka-idempotent-retry",
     kafka_startup_crash => "kafka-startup-crash",
     large_volume => "large-volume",
@@ -147,6 +148,22 @@ fn long_application(name: &str) {
             "long application: {name} replay {repeated} matched in {:.0}s",
             started.elapsed().as_secs_f64()
         );
-        compare(cli, directory, state, "compare", &first, &repeated)
+        compare(cli, directory, state, "compare", &first, &repeated)?;
+        if name == "jitstress" {
+            // The oracle's exit status decides the verdict, but only its own
+            // output says how much it checked. Four scenarios, each in two
+            // compiled modes and one interpreted one, is the workload.
+            let logs = invoke(
+                cli,
+                directory,
+                state,
+                "oracle",
+                &["logs", &first, "oracle", "--tail", "400"],
+            )?;
+            if !logs.contains("RESULT pass jitstress: 4 of 4 scenarios") {
+                return Err(format!("jitstress checked less than its whole set: {logs}"));
+            }
+        }
+        Ok(())
     });
 }

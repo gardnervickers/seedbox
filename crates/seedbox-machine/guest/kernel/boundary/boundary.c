@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* ARM64 test kernel only. Copy immutable rows at arm time so return work
+/* Static maps for the boundary tests. Copy immutable rows at arm time so return work
  * can recover and dispatch with IRQs masked and no user memory accesses. */
 #include <linux/file.h>
 #include <linux/mm.h>

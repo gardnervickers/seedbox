@@ -1,8 +1,8 @@
 """ARM progress charges across throttle, heal, reboot and a checkpoint branch.
 
 The worker runs pure-Python compute: no syscalls, so its simulated time is the
-progress calls the translator makes every progress budget of blocks, each
-charged at the throttle factor the kernel loads when the call starts.
+charges the translator makes every progress budget of blocks, each priced at
+the throttle factor the kernel loads when the charge starts.
 
 The oracle measures compute rates per phase: before; throttled by a factor of
 4 (this throttle also marks the checkpoint capture point); healed; throttled

@@ -20,9 +20,9 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 
-[features]
-pv-translator = ["seedbox-machine/pv-translator"]
-
 [[bin]]
 name = "seedbox-search"
 path = "src/bin/seedbox-search.rs"
+
+[dev-dependencies]
+seedbox-driver = { workspace = true, features = ["test-support"] }

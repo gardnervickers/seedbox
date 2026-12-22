@@ -86,21 +86,28 @@ pub fn differences(own: &Look, other: &Look) -> String {
             }
         }
         let mut pages = Vec::new();
+        let mut differing = 0;
         let mut index = 0;
         for region in &a.regions {
-            for page in 0..region.length / 4096 {
+            // A region's last chunk is a record of its own even when it is
+            // shorter than a page, as the evidence layout defines.
+            for page in 0..region.length.div_ceil(4096) {
                 let (x, y) = (
                     a.page_hashes.get(index * 8..index * 8 + 8),
                     b.page_hashes.get(index * 8..index * 8 + 8),
                 );
                 if x != y {
-                    pages.push(format!("{:#x}", region.base + page * 4096));
+                    differing += 1;
+                    // Name the first few: a whole-RAM difference is one line.
+                    if pages.len() < 16 {
+                        pages.push(format!("{:#x}", region.base + page * 4096));
+                    }
                 }
                 index += 1;
             }
         }
-        if !pages.is_empty() {
-            found.push(format!("{} pages: {}", pages.len(), pages.join(" ")));
+        if differing != 0 {
+            found.push(format!("{differing} pages: {}", pages.join(" ")));
         }
     }
     found.join("\n")
