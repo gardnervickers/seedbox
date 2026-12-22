@@ -230,7 +230,6 @@ fn dynamic_transitions() {
 #[cfg(target_arch = "aarch64")]
 const REGISTER_CHECKS: u32 = 197;
 #[cfg(target_arch = "x86_64")]
-#[allow(dead_code, reason = "the AMD64 lane is enabled separately")]
 const REGISTER_CHECKS: u32 = 10;
 
 /// A floor on the charges the fixture's metered work takes at period one,
@@ -245,12 +244,8 @@ const REGISTER_CHECKS: u32 = 10;
 #[cfg(target_arch = "aarch64")]
 const REGISTER_CHARGES: u64 = 60_000;
 #[cfg(target_arch = "x86_64")]
-#[allow(dead_code, reason = "the AMD64 lane is enabled separately")]
 const REGISTER_CHARGES: u64 = 10_000;
 
-// The AMD64 half of this fixture compiles in the AMD64 boundary build but has
-// never run; that lane is enabled separately.
-#[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires a translator kernel, register fixtures and native PV worker"]
 fn dynamic_reserved_registers() {
@@ -278,15 +273,11 @@ fn dynamic_reserved_registers() {
 /// and R where it restarts the call. The kernel ABI is the same on both
 /// architectures, so a letter that differs there is a finding and not a
 /// configuration difference.
-#[cfg(target_arch = "aarch64")]
 const RESTART_REPORT: &str = "DYNAMIC RESTART EINTR EEEEEEEE
 DYNAMIC RESTART RESTART RREEREEE
 DYNAMIC RESTART NESTED RREEREEE
 DYNAMIC RESTART 136 checks";
 
-// The AMD64 half of this fixture compiles in the AMD64 boundary build but has
-// never run; that lane is enabled separately.
-#[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires a translator kernel, restart fixtures and native PV worker"]
 fn dynamic_syscall_restart() {
