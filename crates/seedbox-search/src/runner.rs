@@ -1,0 +1,727 @@
+//! Host runner connecting real prepared `seedbox.yaml` projects to
+//! [`seedbox_branch`], in-place PV snapshot rewind, replay, shrinking, and
+//! parameter sweeps.
+use crate::{
+    add_duration,
+    repro::{Judging, Reproducer},
+    shrink::{shrink, ShrinkConfig, ShrinkReport},
+    sub_duration, wait_ready, Failure, Observation,
+};
+use seedbox_application::{
+    config,
+    execution::{CancellationToken, ExecutionBackend, PreparedInputs, WitnessMode},
+    preparation::{OciPreparer, PreparationContext},
+    store::ContentStore,
+};
+use seedbox_branch::{Entry, Program, Restore, Run};
+use seedbox_driver::driver::{Checkpoint, Driver, MachineId};
+use seedbox_driver_execution::{
+    driver_world::{
+        branch::{Machine as BranchMachine, RestoreStats, Retention, Session, Snapshot},
+        platform::{self, Host},
+        preparation, retained, DriverExecutor,
+    },
+    runtime_assets::{Inputs as RuntimeDriverInputs, Runtime},
+};
+use seedbox_machine::machine::{Machine, Timestamp};
+use seedbox_spec::backend::CpuBackend;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+pub(crate) struct SessionRestore<'a>(pub(crate) &'a mut Session);
+
+impl Restore<BranchMachine> for SessionRestore<'_> {
+    fn restore(
+        &mut self,
+        checkpoint: &Checkpoint<Snapshot>,
+    ) -> std::result::Result<Driver<BranchMachine>, seedbox_driver::driver::Error<String>> {
+        self.0.restore(checkpoint)
+    }
+}
+
+/// Result of verifying a discovered failure from a cold boot (time 0, no checkpoints).
+#[derive(Clone, Debug)]
+pub struct ColdReplayResult {
+    pub reproduced: bool,
+    pub matched_kind: bool,
+    /// What a required check could not measure during the confirmation.
+    pub unmeasured: Option<String>,
+    pub elapsed: Duration,
+    pub failure: Option<Failure>,
+}
+
+/// Inputs required to prepare and launch a real Seedbox project for branching.
+#[derive(Clone, Debug)]
+pub struct ProjectInputs {
+    /// Path to `seedbox.yaml` or its directory.
+    pub project: PathBuf,
+    /// Path to the signed `seedbox` executable (used as the PV worker).
+    pub engine: PathBuf,
+    /// Path to `driver-runtime.tar.gz`.
+    pub runtime_archive: PathBuf,
+    /// Content-store cache directory (reused across runs to avoid re-exporting OCI layers).
+    pub cache_dir: PathBuf,
+    pub seed: u64,
+    /// Memory cap (bytes) for retained CoW snapshots per worker.
+    pub snapshot_limit_bytes: u64,
+    /// Compare full RAM on every snapshot/rewind (slower, for validation).
+    pub verify_snapshots: bool,
+    /// Enable torn-write crash disk loss (keeps a seeded subset of unflushed sectors on crash).
+    pub torn_writes: bool,
+}
+
+/// Result of a single advance+rewind cycle in [`RewindBenchReport`].
+#[derive(Clone, Debug)]
+pub struct RewindCycle {
+    pub advance_wall: Duration,
+    pub rewind_wall: Duration,
+    pub restore: RestoreStats,
+}
+
+/// Measured snapshot/rewind performance on a real prepared project.
+#[derive(Clone, Debug)]
+pub struct RewindBenchReport {
+    pub prepare_wall: Duration,
+    pub boot_wall: Duration,
+    pub save_wall: Duration,
+    pub ready_at_ns: u64,
+    pub services: Vec<String>,
+    pub cycles: Vec<RewindCycle>,
+}
+
+/// An OCI-prepared project that can cheaply materialize multiple isolated
+/// [`Session`]s in parallel across lanes without re-running Docker preparation.
+pub struct PreparedProject {
+    prepared_inputs: PreparedInputs,
+    driver_inputs: RuntimeDriverInputs,
+    control_service: Option<String>,
+    engine: PathBuf,
+    cache_dir: PathBuf,
+    snapshot_limit_bytes: u64,
+    verify_snapshots: bool,
+    pub prepare_wall: Duration,
+    _work: tempfile::TempDir,
+}
+
+impl PreparedProject {
+    /// Prepare a `seedbox.yaml` project once (exporting/caching OCI layers).
+    pub fn prepare(inputs: &ProjectInputs) -> Result<Self, String> {
+        let started = Instant::now();
+        let yaml = project_file(&inputs.project)?;
+        let host = Host::current();
+        let arch = host.guest(CpuBackend::Pv).ok_or_else(|| {
+            format!(
+                "PV branching requires a Driver host: {}",
+                platform::hosts_for(CpuBackend::Pv)
+            )
+        })?;
+        let app_arch = match arch {
+            seedbox_spec::definition::Architecture::Aarch64 => {
+                seedbox_application::guest::Architecture::Arm64
+            }
+            seedbox_spec::definition::Architecture::X86_64 => {
+                seedbox_application::guest::Architecture::Amd64
+            }
+        };
+        let mut simulation =
+            config::load_for_architecture(&yaml, &std::env::vars().collect(), app_arch)
+                .map_err(|e| format!("load project: {e}"))?;
+        simulation.disk.torn_writes = inputs.torn_writes;
+
+        let work = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let runtime_dir = work.path().join("runtime");
+        fs::create_dir_all(&runtime_dir).map_err(|e| format!("runtime dir: {e}"))?;
+        let runtime = Runtime::from_archive(&inputs.runtime_archive, &runtime_dir)
+            .map_err(|e| format!("extract runtime: {e}"))?;
+        let driver_inputs = runtime
+            .select(CpuBackend::Pv, arch)
+            .map_err(|e| format!("select runtime: {e}"))?;
+
+        let executor =
+            DriverExecutor::for_preparation(&simulation, WitnessMode::Exits, CpuBackend::Pv)
+                .map_err(|e| format!("executor profile: {e}"))?;
+        let oci = OciPreparer {
+            docker: connect_docker()?,
+            engine: inputs.engine.clone(),
+            profile: executor.profile(),
+        };
+
+        fs::create_dir_all(&inputs.cache_dir).map_err(|e| format!("cache dir: {e}"))?;
+        let store = ContentStore::new(&inputs.cache_dir);
+        let cancel = CancellationToken::default();
+        let prep_ctx = PreparationContext::new(work.path().join("prep"), cancel)
+            .map_err(|e| format!("prep context: {e}"))?;
+        let digests = oci
+            .runtime_digests(&driver_inputs, &store, &prep_ctx)
+            .map_err(|e| format!("runtime digests: {e}"))?;
+        let transport = seedbox_application::container_images::ContainerTransport {
+            docker: oci.docker.clone(),
+            cancellation: prep_ctx.cancellation.clone(),
+            progress: |_| {},
+            export_cache: Some(digests.engine().clone()),
+        };
+        let mut prepared_inputs = oci
+            .prepare_driver_with_transport(&simulation, &store, &prep_ctx, &transport, &digests)
+            .map_err(|e| format!("prepare OCI: {e}"))?;
+        preparation::retain_oci_prepared(
+            &mut prepared_inputs,
+            &simulation,
+            &digests,
+            &store,
+            &|| prep_ctx.check(),
+        )
+        .map_err(|e| format!("retain preparation: {e}"))?;
+
+        let control_service = simulation.control.as_ref().map(|c| c.service.clone());
+        Ok(Self {
+            prepared_inputs,
+            driver_inputs,
+            control_service,
+            engine: inputs.engine.clone(),
+            cache_dir: inputs.cache_dir.clone(),
+            snapshot_limit_bytes: inputs.snapshot_limit_bytes,
+            verify_snapshots: inputs.verify_snapshots,
+            prepare_wall: started.elapsed(),
+            _work: work,
+        })
+    }
+
+    /// Materialize an independent branching [`Session`] in its own temp directory
+    /// for a given `seed`. Safe to call concurrently from parallel lane threads.
+    pub fn open_session(&self, seed: u64) -> Result<(Session, tempfile::TempDir), String> {
+        let lane_dir = tempfile::tempdir().map_err(|e| format!("lane tempdir: {e}"))?;
+        let inputs_dir = lane_dir.path().join("inputs");
+        let store = ContentStore::new(&self.cache_dir);
+        let prepared = retained::materialize_prepared(
+            &self.prepared_inputs,
+            &store,
+            &self.driver_inputs,
+            &self.engine,
+            seed,
+            self.control_service.as_deref(),
+            &inputs_dir,
+        )
+        .map_err(|e| format!("materialize prepared: {e}"))?;
+
+        let session_dir = lane_dir.path().join("session");
+        fs::create_dir_all(&session_dir).map_err(|e| format!("session dir: {e}"))?;
+        let retention = Retention {
+            limit_bytes: self.snapshot_limit_bytes,
+            verify: self.verify_snapshots,
+        };
+        let session = Session::open(
+            prepared,
+            Some(self.driver_inputs.clone()),
+            seed,
+            &session_dir,
+            Some(retention),
+        )
+        .map_err(|e| format!("open branch session: {e}"))?;
+        Ok((session, lane_dir))
+    }
+}
+
+fn project_file(path: &Path) -> Result<PathBuf, String> {
+    if path.is_dir() {
+        Ok(path.join("seedbox.yaml"))
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
+fn connect_docker() -> Result<bollard::Docker, String> {
+    bollard::Docker::connect_with_defaults().map_err(|e| format!("docker connection: {e}"))
+}
+
+/// Prepare a `seedbox.yaml` project once and return a branching [`Session`]
+/// backed by in-worker retained PV snapshots.
+pub fn open_project(
+    inputs: &ProjectInputs,
+) -> Result<(Session, (PreparedProject, tempfile::TempDir), Duration), String> {
+    let prepared = PreparedProject::prepare(inputs)?;
+    let prep_wall = prepared.prepare_wall;
+    let (session, lane_dir) = prepared.open_session(inputs.seed)?;
+    Ok((session, (prepared, lane_dir), prep_wall))
+}
+
+/// Measure preparation, boot-to-ready, retained snapshot save, and `cycles`
+/// advance+rewind iterations on a real prepared project.
+pub fn bench_rewind(
+    inputs: &ProjectInputs,
+    ready_timeout: Duration,
+    step_window: Duration,
+    cycles: usize,
+) -> Result<RewindBenchReport, String> {
+    let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    let services = session.service_names();
+
+    let boot_start = Instant::now();
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    let mut run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let _ = wait_ready(&mut run, ready_timeout).map_err(|e| format!("wait_ready: {e}"))?;
+    let ready_at = run.now();
+    let boot_wall = boot_start.elapsed();
+
+    let save_start = Instant::now();
+    let root = run.save().map_err(|e| format!("save: {e}"))?;
+    let save_wall = save_start.elapsed();
+    // Drop the booted run so parked PV workers rewind in place.
+    drop(run);
+
+    let mut results = Vec::with_capacity(cycles);
+    for _ in 0..cycles {
+        let rewind_start = Instant::now();
+        let mut restorer = SessionRestore(&mut session);
+        let mut branch = root
+            .restore(&mut restorer)
+            .map_err(|e| format!("restore: {e}"))?;
+        let rewind_wall = rewind_start.elapsed();
+        let restore = session.last_restore();
+
+        let adv_start = Instant::now();
+        let until = add_duration(branch.now(), step_window);
+        let _ = branch.advance(until).map_err(|e| format!("advance: {e}"))?;
+        let advance_wall = adv_start.elapsed();
+        drop(branch);
+
+        results.push(RewindCycle {
+            advance_wall,
+            rewind_wall,
+            restore,
+        });
+    }
+
+    Ok(RewindBenchReport {
+        prepare_wall,
+        boot_wall,
+        save_wall,
+        ready_at_ns: ready_at.as_nanos(),
+        services,
+        cycles: results,
+    })
+}
+
+/// Confirm a finding from a cold boot by replaying the reproducer that was
+/// saved for it, decoded from its own serialized form.
+pub fn verify_cold_replay(
+    session: &mut Session,
+    repro: &Reproducer,
+    services: &[String],
+) -> Result<ColdReplayResult, String> {
+    let started = Instant::now();
+    let report = replay_in_world(&mut SessionRef(session), repro, services, None, None)?;
+    Ok(ColdReplayResult {
+        reproduced: report.reproduced,
+        matched_kind: report.matched_kind,
+        unmeasured: report.unmeasured,
+        elapsed: started.elapsed(),
+        failure: report.failure,
+    })
+}
+
+pub(crate) use world::*;
+
+/// The evaluation plumbing every reproducer tool runs on: the world it
+/// boots and restores, and the measurement plan it shares.
+pub(crate) mod world {
+    use super::*;
+
+    /// What a reproducer tool needs from a prepared world: a fresh cluster of the
+    /// same project, and a rewind of a checkpoint this world took earlier.
+    ///
+    /// The tools are written against this rather than against a Docker-backed
+    /// session so the same evaluation and the same verdict can be driven by a
+    /// scripted cluster: what decides a candidate is then the code that decides it
+    /// in production, not a hand-assembled copy of it.
+    pub trait BranchWorld {
+        type Machine: Machine + Send + 'static;
+
+        /// Boot a fresh cluster at time zero.
+        fn boot(&mut self) -> Result<Run<Self::Machine>, String>;
+
+        /// This world's service names, in position order. A candidate project can
+        /// have renamed one, which is why each world is asked for its own.
+        fn service_names(&self) -> Vec<String>;
+    }
+
+    /// A prepared Docker-backed session, as a world the tools can evaluate in.
+    pub struct SessionWorld {
+        pub(crate) session: Session,
+        pub(crate) _work: (PreparedProject, tempfile::TempDir),
+    }
+
+    impl BranchWorld for SessionWorld {
+        type Machine = BranchMachine;
+
+        fn service_names(&self) -> Vec<String> {
+            self.session.service_names()
+        }
+
+        fn boot(&mut self) -> Result<Run<BranchMachine>, String> {
+            let driver = self.session.boot().map_err(|e| format!("boot: {e}"))?;
+            Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))
+        }
+    }
+
+    /// A session borrowed as a world, for a confirmation inside a session its
+    /// caller keeps using.
+    pub struct SessionRef<'a>(pub &'a mut Session);
+
+    impl BranchWorld for SessionRef<'_> {
+        type Machine = BranchMachine;
+
+        fn service_names(&self) -> Vec<String> {
+            self.0.service_names()
+        }
+
+        fn boot(&mut self) -> Result<Run<BranchMachine>, String> {
+            let driver = self.0.boot().map_err(|e| format!("boot: {e}"))?;
+            Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))
+        }
+    }
+
+    /// Cold-boot a world and replay a decoded reproducer in it.
+    ///
+    /// This is what `replay` answers with, and what a baseline confirmation uses:
+    /// a fresh boot, this world's own measurement boundary taken from that boot,
+    /// the saved inputs, the saved horizon and the saved judging.
+    pub fn replay_in_world<W>(
+        world: &mut W,
+        repro: &Reproducer,
+        services: &[String],
+        until_override_ms: Option<u64>,
+        dump_logs: Option<&str>,
+    ) -> Result<ReplayReport, String>
+    where
+        W: BranchWorld,
+        <W::Machine as Machine>::Error: Send + std::fmt::Display + 'static,
+        <W::Machine as Machine>::Context: 'static,
+    {
+        let until = until_override_ms
+            .map(|ms| Timestamp::from_nanos(ms.saturating_mul(1_000_000)))
+            .unwrap_or_else(|| repro.until());
+        let started = Instant::now();
+        let program = repro.to_program(services)?;
+        let mut judging = repro.judging();
+        let mut run = world.boot()?;
+        run.replace_pending(program.pending().to_vec())
+            .map_err(|e| format!("set pending: {e}"))?;
+        // This world's own measurement boundary, from its own boot with the saved
+        // inputs in place — the one way a mark is ever taken.
+        if judging.needs_ready_mark() {
+            let (_, mark) = judging
+                .acquire_ready(&mut run)
+                .map_err(|e| format!("cold wait_ready: {e}"))?;
+            judging.ready = mark;
+        }
+        let observation = Observation {
+            until,
+            judged: repro.judge_invoked,
+        };
+        let evaluation = judging
+            .observe(&mut run, observation)
+            .map_err(|e| format!("cold replay: {e}"))?;
+        let dumped_logs = match dump_logs {
+            Some(filter) => collect_dumped_logs(run.trace(), services, filter),
+            None => Vec::new(),
+        };
+        let reproduced = evaluation.failure.is_some();
+        let matched_kind = evaluation
+            .failure
+            .as_ref()
+            .is_some_and(|f| repro.matches(f));
+        drop(run);
+        Ok(ReplayReport {
+            prepare_wall: Duration::ZERO,
+            replay_wall: started.elapsed(),
+            reproduced,
+            matched_kind,
+            unmeasured: evaluation.coverage.gap(),
+            failure: evaluation.failure,
+            dumped_logs,
+        })
+    }
+}
+
+/// Where a tool anchors before it evaluates: `lead` before the earliest input
+/// it is going to deliver, and never past the horizon the finding was observed
+/// at.
+///
+/// An input can stay pending beyond that horizon, and anchoring after it would
+/// start every evaluation past the point it has to be judged at.
+fn anchor_before(
+    earliest_input: Option<Timestamp>,
+    lead: Duration,
+    horizon: Timestamp,
+) -> Timestamp {
+    earliest_input
+        .map(|at| sub_duration(at, lead))
+        .unwrap_or_else(|| Timestamp::from_nanos(0))
+        .min(horizon)
+}
+
+/// Write the arm's best failure as a reproducer and optionally confirm it from
+/// a cold boot.
+///
+/// Both use the arm's own `judging` and the reproducer's own horizon, so the
+/// saved file, the confirmation and every later `replay`/`shrink`/`bisect` ask
+/// the identical question of the identical program.
+fn conclude_arm(
+    session: &mut Session,
+    services: &[String],
+    inputs: &ProjectInputs,
+    judging: &Judging,
+    failure: Option<&Failure>,
+    save_reproducer: Option<&Path>,
+    verify_cold: bool,
+) -> Result<Option<ColdReplayResult>, String> {
+    let Some(failure) = failure else {
+        return Ok(None);
+    };
+    let repro =
+        Reproducer::from_failure(inputs.seed, inputs.torn_writes, judging, services, failure)?;
+    if let Some(path) = save_reproducer {
+        repro.write_json(path)?;
+    }
+    if !verify_cold {
+        return Ok(None);
+    }
+    // Verify the artifact, not the in-memory finding: the saved document is
+    // decoded again and its program resolved against this project's services,
+    // so a file no tool could read back cannot be reported as verified.
+    let decoded = repro.round_trip()?;
+    Ok(Some(verify_cold_replay(session, &decoded, services)?))
+}
+
+/// Output of `seedbox-search replay <repro.json>`.
+#[derive(Debug)]
+pub struct ReplayReport {
+    pub prepare_wall: Duration,
+    pub replay_wall: Duration,
+    pub reproduced: bool,
+    pub matched_kind: bool,
+    /// What a required check could not measure here. Without it, a replay that
+    /// found nothing has not shown the finding is gone.
+    pub unmeasured: Option<String>,
+    pub failure: Option<Failure>,
+    pub dumped_logs: Vec<String>,
+}
+
+/// Deterministically cold-boot and replay a saved [`Reproducer`] JSON file.
+pub fn replay_project_reproducer(
+    base_inputs: &ProjectInputs,
+    repro_path: &Path,
+    dump_logs: Option<&str>,
+    until_override_ms: Option<u64>,
+) -> Result<ReplayReport, String> {
+    let repro = Reproducer::read_json(repro_path)?;
+    replay_decoded_project(base_inputs, &repro, dump_logs, until_override_ms)
+}
+
+/// Replay a reproducer that has already been decoded.
+///
+/// An operation that evaluates one finding decodes it once and works from that
+/// value: reading the path again for each stage lets a file replaced
+/// underneath it have the baseline confirm one finding while the candidate is
+/// checked against another.
+fn replay_decoded_project(
+    base_inputs: &ProjectInputs,
+    repro: &Reproducer,
+    dump_logs: Option<&str>,
+    until_override_ms: Option<u64>,
+) -> Result<ReplayReport, String> {
+    let mut inputs = base_inputs.clone();
+    inputs.seed = repro.seed;
+    inputs.torn_writes = repro.torn_writes;
+
+    let (session, work, prepare_wall) = open_project(&inputs)?;
+    let mut world = SessionWorld {
+        session,
+        _work: work,
+    };
+    let services = world.service_names();
+    let mut report = replay_in_world(&mut world, repro, &services, until_override_ms, dump_logs)?;
+    report.prepare_wall = prepare_wall;
+    Ok(report)
+}
+
+fn collect_dumped_logs(
+    trace: &seedbox_branch::Trace,
+    services: &[String],
+    filter: &str,
+) -> Vec<String> {
+    let want_all = filter.eq_ignore_ascii_case("all");
+    let mut out = Vec::new();
+    for record in trace.records() {
+        let Entry::Line { text, .. } = &record.entry else {
+            continue;
+        };
+        let label = match record.machine {
+            Some(m) if m == MachineId::ORACLE => "oracle".to_owned(),
+            Some(m) => services
+                .get(m.index().saturating_sub(1))
+                .cloned()
+                .unwrap_or_else(|| format!("m{}", m.index())),
+            None => "sys".to_owned(),
+        };
+        let m_num = record
+            .machine
+            .map(|m| format!("m{}", m.index()))
+            .unwrap_or_default();
+        if want_all
+            || label.eq_ignore_ascii_case(filter)
+            || (!m_num.is_empty() && m_num.eq_ignore_ascii_case(filter))
+        {
+            out.push(format!(
+                "[{:.3}s {label}] {}",
+                record.at.as_nanos() as f64 / 1e9,
+                text.trim_end()
+            ));
+        }
+    }
+    out
+}
+
+/// Re-shrink a saved [`Reproducer`] JSON file offline using in-place rewind and
+/// verify deterministic cold-boot replay.
+pub fn shrink_project_reproducer(
+    base_inputs: &ProjectInputs,
+    repro_path: &Path,
+    out_path: Option<&Path>,
+    min_duration: Duration,
+    max_evaluations: usize,
+    verify_cold: bool,
+) -> Result<(ShrinkReport, Option<ColdReplayResult>, Duration), String> {
+    let repro = Reproducer::read_json(repro_path)?;
+    let mut inputs = base_inputs.clone();
+    inputs.seed = repro.seed;
+    inputs.torn_writes = repro.torn_writes;
+
+    let (mut session, _work, prepare_wall) = open_project(&inputs)?;
+    let services = session.service_names();
+    let program = repro.to_program(&services)?;
+    let judging = repro.judging();
+    let observation = repro.observation();
+
+    // Boot to ready and save the shrink anchor before any faults fire. The
+    // world's own `ready` mark is taken from that boot, and the anchor is only
+    // kept when readiness precedes it: a mark taken after restoring would start
+    // the measurement window at the anchor instead of at readiness.
+    let earliest_input = repro.inputs.iter().map(|i| i.at_ns).min();
+    let anchor_target = anchor_before(
+        earliest_input.map(Timestamp::from_nanos),
+        Duration::from_millis(1),
+        observation.until,
+    );
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    let mut run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let (readiness, mark) = judging
+        .anchor_ready_mark(&mut run, anchor_target)
+        .map_err(|e| format!("advance to anchor: {e}"))?;
+    // Shrinking restores one anchor hundreds of times; without a shared
+    // boundary at or before it, each candidate would measure a different window.
+    // Refuse rather than minimize against a moving target — and say which of the
+    // two reasons it is, from the first fault's own timestamp.
+    if judging.needs_ready_mark() && mark.is_none() {
+        return Err(format!(
+            "this world never reported every service ready ({readiness:?}), so the busy and \
+             storm comparisons this finding was saved with have no measurement boundary; \
+             replay it instead"
+        ));
+    }
+    if earliest_input.is_some_and(|at| at < run.now().as_nanos()) {
+        return Err(format!(
+            "this reproducer's first fault is at {:.3}s, inside this project's startup (ready at \
+             {:.3}s), so there is no shared measurement boundary to shrink against; replay it \
+             instead",
+            earliest_input.unwrap_or(0) as f64 / 1e9,
+            run.now().as_nanos() as f64 / 1e9,
+        ));
+    }
+    let judging = Judging {
+        ready: mark,
+        ..judging
+    };
+    let anchor = run.save().map_err(|e| format!("save anchor: {e}"))?;
+
+    // Reproduce the original failure from `anchor` so shrink has a live Failure object.
+    run.replace_pending(program.pending().to_vec())
+        .map_err(|e| format!("set pending: {e}"))?;
+    let evaluation = judging
+        .observe(&mut run, observation)
+        .map_err(|e| format!("initial replay: {e}"))?;
+    if let Some(gap) = evaluation.coverage.gap() {
+        return Err(format!(
+            "this project cannot be measured the way the saved finding was: {gap}"
+        ));
+    }
+    let original = evaluation
+        .failure
+        .ok_or_else(|| "saved reproducer did not fail on initial replay".to_owned())?;
+    if !repro.matches(&original) {
+        // Minimizing against whatever failed instead would hand back a program
+        // for a different bug under the original's name.
+        return Err(format!(
+            "saved reproducer failed with {:?} (class {:?}) on initial replay, not the saved \
+             finding {:?} (class {:?}); replay it first to see what this project does now",
+            original.kind,
+            crate::oracle_failure_tag(&original),
+            repro.failure_kind,
+            repro.triage.as_ref().and_then(|t| t.oracle_tag.as_deref()),
+        ));
+    }
+    drop(run);
+
+    let cfg = ShrinkConfig {
+        observation,
+        judging: judging.clone(),
+        min_duration,
+        max_evaluations,
+        ..ShrinkConfig::default()
+    };
+    let mut restorer = SessionRestore(&mut session);
+    let report =
+        shrink(&anchor, &original, &mut restorer, &cfg).map_err(|e| format!("shrink: {e}"))?;
+
+    let cold = conclude_arm(
+        &mut session,
+        &services,
+        &inputs,
+        &judging,
+        Some(&report.failure),
+        out_path,
+        verify_cold,
+    )?;
+
+    Ok((report, cold, prepare_wall))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_anchor_never_starts_an_evaluation_past_its_horizon() {
+        let ms = |n: u64| Timestamp::from_nanos(n * 1_000_000);
+        let lead = Duration::from_millis(10);
+
+        // Ordinarily the anchor sits `lead` before the earliest input.
+        assert_eq!(anchor_before(Some(ms(2_000)), lead, ms(5_000)), ms(1_990));
+        // An input can stay pending past the horizon the finding was observed
+        // at; the anchor still stops there.
+        assert_eq!(anchor_before(Some(ms(5_000)), lead, ms(2_000)), ms(2_000));
+        // With no input to anchor before, evaluation starts from the boot.
+        assert_eq!(
+            anchor_before(None, lead, ms(2_000)),
+            Timestamp::from_nanos(0)
+        );
+        // An input inside the lead window anchors at the boot, not before it.
+        assert_eq!(
+            anchor_before(Some(ms(5)), lead, ms(2_000)),
+            Timestamp::from_nanos(0)
+        );
+    }
+}
