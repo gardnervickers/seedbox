@@ -1560,6 +1560,34 @@ fn an_impossible_fault_does_not_spend_a_chains_budget() {
     }
 }
 
+/// A step whose first draw is a fault this world cannot make — here one that
+/// needs a third service — still injects one it can.
+#[test]
+fn every_explore_step_injects_a_fault() {
+    for seed in 0..8 {
+        // The oracle fails in every run, so every step reports its program.
+        let mode = BugMode::NoisyLogThenOracleFailure;
+        let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
+        let cfg = ExploreConfig {
+            seed,
+            ready_timeout: Duration::from_nanos(50),
+            budget: 12,
+            step_window: Duration::from_nanos(1_200),
+            fault_duration_min: Duration::from_nanos(20),
+            fault_duration_max: Duration::from_nanos(60),
+            faults: vec![FaultKind::BridgePartition, FaultKind::Pause],
+            stop_on_first_failure: false,
+            auto_shrink: false,
+            ..ExploreConfig::default()
+        };
+        let report = explore(run, &mut restore_driver, &cfg).unwrap();
+        assert_eq!(report.failures.len(), 12);
+        for failure in &report.failures {
+            assert!(!failure.program.delivered().is_empty(), "seed {seed}");
+        }
+    }
+}
+
 /// A second fault aimed just after the first one's recovery rewinds to before
 /// that recovery is over. The first fault must still finish exactly as its
 /// screen ran it: a preemption burst that lost its heal stays in force for the

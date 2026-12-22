@@ -272,16 +272,22 @@ where
         for _ in 0..count {
             let pick = rng.range_usize(running.len());
             let target = running.swap_remove(pick);
-            let kind = config.faults[rng.range_usize(config.faults.len())];
             let dur = Duration::from_nanos(rng.range_u64(dur_min_ns, dur_max_ns));
             let offset_max = u64::try_from(config.step_window.as_nanos()).unwrap_or(0) / 4;
             let at = add_duration(now, Duration::from_nanos(rng.range_u64(0, offset_max)));
             let id = format!("e{step}-{fault_seq}");
             fault_seq += 1;
-            if let Some(span) =
-                build_fault_with_connections(kind, target, &peers, &conns, at, dur, &id, &mut rng)
-            {
-                injected.extend(span.into_inputs());
+            // Draw again when a kind cannot be made here, so the step is not
+            // spent on a world with fewer faults than it chose, or none.
+            let mut menu = config.faults.clone();
+            while !menu.is_empty() {
+                let kind = menu.swap_remove(rng.range_usize(menu.len()));
+                if let Some(span) = build_fault_with_connections(
+                    kind, target, &peers, &conns, at, dur, &id, &mut rng,
+                ) {
+                    injected.extend(span.into_inputs());
+                    break;
+                }
             }
         }
         if !injected.is_empty() {
