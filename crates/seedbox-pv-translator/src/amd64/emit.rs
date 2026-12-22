@@ -14,6 +14,7 @@ const LITERAL: usize = core::mem::offset_of!(Slot, literal);
 const SAVE: usize = core::mem::offset_of!(Control, saved);
 const TARGET: usize = core::mem::offset_of!(Control, target);
 const CREDIT: usize = core::mem::offset_of!(Control, credits);
+const POPPED: usize = core::mem::offset_of!(Control, popped);
 
 /// Only integers appear on the pinned pages. Every bit pattern is valid.
 #[repr(C)]
@@ -62,6 +63,7 @@ pub const RDTSCP: u8 = 24;
 pub const STRING: u8 = 25;
 pub const STRING_DONE: u8 = 26;
 pub const PAY: u8 = 27;
+pub const INTERRUPT_RETURN: u8 = 28;
 pub const REP: u8 = 1;
 pub const ADDRESS32: u8 = 2;
 pub const COMPARE: u8 = 4;
@@ -331,6 +333,18 @@ impl Writer<'_> {
                 self.bytes(&[0x48, 0x8d, 0xa4, 0x24])?;
                 self.bytes(&(u32::from(pop) + 8).to_le_bytes())?;
                 self.mark(INDIRECT, 0, 0)?;
+                self.bytes(&[0xcc])?;
+            }
+            Op::InterruptReturn => {
+                // The pops only read the application stack, and a fault in
+                // one restores RSP. The trap checks and commits all five.
+                self.row(ORIGINAL)?;
+                self.spill(4, false, SAVE)?;
+                self.row(1 + 4)?;
+                for word in 0..5 {
+                    self.relative(&[0x8f, 0x05], self.control + (POPPED + word * 8) as u64)?;
+                }
+                self.row(INTERRUPT_RETURN)?;
                 self.bytes(&[0xcc])?;
             }
             Op::Indirect { call } => {
