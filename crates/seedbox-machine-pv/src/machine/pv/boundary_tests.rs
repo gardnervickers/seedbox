@@ -351,6 +351,30 @@ fn dynamic_clones_share_or_rebuild_the_cache() {
     assert_eq!(replay(dynamic("clones", 1, 0), 1_500).output, expected);
 }
 
+/// Checks the exec fixture makes: five exec shapes, the queued signals, exit
+/// while threads are being created, and the seccomp SIGSYS.
+const EXEC_CHECKS: u32 = 8;
+
+#[test]
+#[ignore = "requires a translator kernel, exec fixtures and native PV worker"]
+fn dynamic_exec_starts_a_new_cache() {
+    let expected = format!("DYNAMIC EXEC {EXEC_CHECKS} checks\nDYNAMIC PASS");
+    let exec = |period| {
+        eprintln!("exec period={period}");
+        let vm = boot(dynamic("exec", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // the frames and the seccomp report the fixture expects are Linux's own.
+    assert_eq!(exec(0), expected);
+    assert_eq!(exec(97), expected);
+    // Period one charges every logical block. Compare a restored checkpoint
+    // and another fresh boot. The floor is read off the fixture's structure:
+    // before each of six execs it rewrites and calls a function a thousand
+    // times, at least three blocks a round.
+    assert_eq!(replay(dynamic("exec", 1, 0), 18_000).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]

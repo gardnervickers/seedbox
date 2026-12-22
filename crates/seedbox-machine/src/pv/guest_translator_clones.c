@@ -23,9 +23,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
-#include <sys/mman.h>
 #include <sys/resource.h>
-#include <sys/wait.h>
 #define SB_FIXTURE "CLONES"
 #include "guest_translator_support.h"
 
@@ -36,61 +34,6 @@
 
 #define STACK_BYTES (1 << 16)
 #define THREAD_FLAGS (CLONE_VM | CLONE_SIGHAND | CLONE_THREAD)
-
-static int in_child(int (*body)(void))
-{
-    int status = -1;
-    pid_t pid = fork();
-    require(pid >= 0);
-    if (!pid)
-        _exit(body());
-    require(waitpid(pid, &status, 0) == pid);
-    return status;
-}
-
-/* Rewrites and calls one function, so every round compiles a new block. */
-static int rewrite_rounds(int rounds)
-{
-    int good = 0;
-    unsigned char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
-                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    require(page != MAP_FAILED);
-    for (int i = 0; i < rounds; i++) {
-#if defined(__aarch64__)
-        /* movz w0, #i; ret */
-        uint32_t code[2] = {0x52800000u | (uint32_t)i << 5, 0xd65f03c0u};
-        memcpy(page, code, sizeof(code));
-        __builtin___clear_cache((char *)page, (char *)page + sizeof(code));
-#else
-        /* mov $i,%eax; ret */
-        page[0] = 0xb8;
-        memcpy(page + 1, &i, sizeof(i));
-        page[5] = 0xc3;
-#endif
-        good += ((int (*)(void))(void *)page)() == i;
-    }
-    require(!munmap(page, 4096));
-    return good == rounds;
-}
-
-/* True when this image has a cache of its own: one whose count is below its
- * predecessor's and grows as it compiles. */
-static int own_cache(uint64_t predecessor)
-{
-    int active = armed();
-    if (stats() != active)
-        return 0;
-    uint64_t first = counters.compiled;
-    if (!rewrite_rounds(16) || stats() != active)
-        return 0;
-    if (active && (!first || first >= predecessor || counters.compiled <= first)) {
-        fprintf(stderr, "cache count %llu then %llu, predecessor %llu\n",
-                (unsigned long long)first, (unsigned long long)counters.compiled,
-                (unsigned long long)predecessor);
-        return 0;
-    }
-    return 1;
-}
 
 /* ---- What any process must still be able to do: start a thread, recompile
  * rewritten code beside it, and fork a child that builds its own cache. */
