@@ -15,7 +15,8 @@
 static char *sbx_executable(const char *name, int search) {
     if (!search || strchr(name, '/')) return strdup(name);
     const char *path = getenv("PATH");
-    if (!path) path = "/bin:/usr/bin";
+    /* musl execvp's own default, so that both find the same program. */
+    if (!path) path = "/usr/local/bin:/bin:/usr/bin";
     int denied = 0;
     while (1) {
         const char *end = strchr(path, ':');
