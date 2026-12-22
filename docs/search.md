@@ -59,12 +59,12 @@ first failure unless given `--keep-going`.
 
 | Arm | Where it aims |
 | --- | --- |
-| `plain` | No scout. From one checkpoint after boot, each probe places one fault at a uniformly random time. It is the baseline the others have to beat. |
-| `scout` | Each `(moment, fault kind)` pair in order, `--lead-ms` before the moment, up to `--max-probes`. With many fault kinds it may not get past the first moments. |
+| `plain` | No scout. From one checkpoint after boot, each probe places one fault at a uniformly random time before the horizon or the workload's end. It is the baseline the others have to beat. |
+| `scout` | Each `(moment, fault kind)` pair in order, `--lead-ms` before the moment, up to `--max-probes`. The order does not depend on the seed, so give it at least as many probes as fault kinds: the defaults, 12 probes and 20 kinds, never reach the last kinds or the second moment. |
 | `reallocate` | The same pairs, shuffled. After a warm-up of a third of the budget a UCB1 bandit takes over: it tries untried pairs first, then returns to those that produced failures or [new behaviour](../crates/seedbox-search/src/signals.rs) and narrows the lead-time window around what worked. |
 | `chain` | Two faults. Stage 1 injects the first, watches its recovery for moments, and screens the branch for `--probe-window-ms` with no further faults. Stage 2 aims a second fault into the recoveries it promoted, with the same bandit. |
 | `explore` | No scout. It keeps a frontier of checkpoints scored by novelty and visits, injects faults into the best one and extends it by `--step-ms`, and evicts cold ones at `--max-frontier` or when the snapshot store fills. |
-| `crash-sweep` | No detector and no randomness. At evenly spaced times it crashes one machine, in rotation, under each disk-loss mode (what a power cut may leave of unsynced writes). For three of the modes it also crashes the machine again during recovery, unless `--no-double-crash`. |
+| `crash-sweep` | No detector and no randomness. At evenly spaced times it crashes one machine, in rotation, under each disk-loss mode (what a power cut may leave of unsynced writes). For three of the modes it also crashes the machine again during recovery, unless `--no-double-crash`. It refuses a workload that already fails without a crash. |
 
 `chain` promotes up to `--max-stage1-roots` stage-1 branches that did not fail
 and left a recovery to aim into, even if their screen reached no verdict. The
