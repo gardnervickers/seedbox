@@ -13,8 +13,9 @@
  * raw clone, threads sharing the cache, and an asynchronous signal while a
  * loop holds all three live. AMD64: the red zone and every general register
  * across translated transfers, RIP-relative accesses including a faulting
- * one, indirect branches through each register, threads sharing the writable
- * page, and the same asynchronous signal.
+ * one, indirect branches through each register and through memory that
+ * faults, threads sharing the writable page, and the same asynchronous
+ * signal.
  *
  * No timing is involved: the signal sender waits for each acknowledgement,
  * and the loop it interrupts yields so that one guest CPU runs both without
@@ -571,6 +572,7 @@ uint64_t landed;
 uint64_t datum = 0x0d0d0d0d0d0d0d0dull;
 uint64_t ticks;
 uint64_t identity;
+uint64_t transfer_rsp;
 uint64_t guarded[512] __attribute__((aligned(4096)));
 volatile int storm_live;
 uint64_t storm_pattern[RED_WORDS];
@@ -592,7 +594,11 @@ extern uint64_t rip_relative(uint64_t *);
 extern uint64_t fault_access(uint64_t);
 extern uint64_t rip_fault(void);
 extern uint64_t storm_loop(void);
-extern char fault_access_pc[], rip_fault_pc[];
+extern uint64_t mem_call(uint64_t);
+extern uint64_t mem_jump(uint64_t);
+extern uint64_t rip_call(uint64_t);
+extern char fault_access_pc[], rip_fault_pc[], mem_call_pc[], mem_jump_pc[], rip_call_pc[];
+extern char pure_leaf[];
 
 __asm__(".text\n"
         ".globl sweep, sweep_syscall, red_zone, indirect_sweep, rip_relative\n"
@@ -681,6 +687,16 @@ __asm__(".text\n"
         "rip_fault:\n"
         "rip_fault_pc: mov guarded(%rip),%rax\n ret\n"
 
+        /* Transfers whose target is in memory that faults. The translator
+         * reads the target through RAX before it pushes a return address, so
+         * the frame shows whether it had put both back. */
+#define TRANSFER(name, instruction) \
+    #name ":\n" LOAD_ONE(rax, 01) " mov %rsp,transfer_rsp(%rip)\n" \
+    #name "_pc: " instruction "\n ret\n"
+        TRANSFER(mem_call, "call *(%rdi)")
+        TRANSFER(mem_jump, "jmp *(%rdi)")
+        TRANSFER(rip_call, "call *guarded(%rip)")
+
         /* A loop holding sentinels in the callee-saved registers and its own
          * pattern in the red zone, interrupted by one signal at a time. It
          * makes no call, so only the kernel's signal frame could reach the
@@ -709,7 +725,7 @@ __asm__(".text\n"
         " dec %rcx\n jnz 3b\n inc %eax\n"
         "4:" RESTORE " ret\n");
 
-enum { F_RDI = 5, F_R12 = 11 };
+enum { F_RAX = 0, F_RDI = 5, F_R12 = 11 };
 static const int frame_register[] = {REG_RAX, REG_RBX, REG_RCX, REG_RDX, REG_RSI,
                                      REG_RDI, REG_RBP, REG_R8,  REG_R9,  REG_R10,
                                      REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
@@ -721,7 +737,7 @@ static const uint64_t frame_sentinel[] = {
 };
 
 static struct {
-    uint64_t rip, address, registers[REGISTER_COUNT];
+    uint64_t rip, rsp, address, registers[REGISTER_COUNT];
     int seen;
     void *repair;
 } fault;
@@ -732,6 +748,7 @@ static void on_fault(int sig, siginfo_t *info, void *context)
     (void)sig;
     fault.seen++;
     fault.rip = (uint64_t)g[REG_RIP];
+    fault.rsp = (uint64_t)g[REG_RSP];
     fault.address = (uint64_t)(uintptr_t)info->si_addr;
     for (int i = 0; i < REGISTER_COUNT; i++)
         fault.registers[i] = (uint64_t)g[frame_register[i]];
@@ -758,6 +775,21 @@ static void on_storm(int sig, siginfo_t *info, void *context)
                 storm_bad++;
     }
     storm_acknowledge();
+}
+
+/* `transfer` faults reading its target at `address`, is retried once the
+ * handler has repaired that, and returns through a function that touches no
+ * register. */
+static void faulting_transfer(const char *what, uint64_t (*transfer)(uint64_t), const char *pc,
+                              uint64_t address, void *repair)
+{
+    memset(&fault, 0, sizeof(fault));
+    fault.repair = repair;
+    uint64_t kept = transfer(address);
+    check(what, fault.seen == 1 && fault.rip == (uint64_t)pc && fault.address == address &&
+                    fault.registers[F_RAX] == SENT_V(01) &&
+                    fault.registers[F_RDI] == address && fault.rsp == transfer_rsp &&
+                    kept == SENT_V(01));
 }
 
 static void *shape_thread(void *argument)
@@ -816,6 +848,17 @@ static void architecture(void)
     check("faulting RIP-relative access: original PC and address",
           fault.seen == 1 && fault.rip == (uint64_t)rip_fault_pc &&
               fault.address == (uint64_t)guarded && !loaded);
+
+    void *target = pure_leaf;
+    faulting_transfer("a faulting call through memory", mem_call, mem_call_pc, 0x10000,
+                      &target);
+    faulting_transfer("a faulting jump through memory", mem_jump, mem_jump_pc, 0x10000,
+                      &target);
+    /* The last fault left this page accessible. */
+    guarded[0] = (uint64_t)pure_leaf;
+    require(!mprotect(guarded, 4096, PROT_NONE));
+    faulting_transfer("a faulting call through RIP-relative memory", rip_call, rip_call_pc,
+                      (uint64_t)guarded, NULL);
     require(!sigaction(SIGSEGV, &previous, NULL) && !sigaction(SIGBUS, &previous, NULL));
 
     pthread_t threads[2];

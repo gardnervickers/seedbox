@@ -1,4 +1,5 @@
 use super::*;
+use crate::definition::FilesystemArchive;
 use seedbox_test::process::Guarded;
 
 type TarEntry<'a> = (
@@ -153,13 +154,13 @@ fn metadata_links_content_and_recipe_are_archive_native() {
     );
     assert_eq!(
         find(b"seedbox/application.bin").data,
-        recipe(&application.launch, &[]).unwrap()
+        recipe(&application.launch).unwrap()
     );
 }
 #[test]
 fn recipe_preserves_argument_boundaries_environment_and_identity() {
     let application = app(tar(&[]));
-    let bytes = recipe(&application.launch, &[]).unwrap();
+    let bytes = recipe(&application.launch).unwrap();
     assert_eq!(&bytes[..8], RECIPE_MAGIC);
     fn number(bytes: &[u8], at: &mut usize) -> u32 {
         let n = u32::from_le_bytes(bytes[*at..*at + 4].try_into().unwrap());
@@ -177,7 +178,6 @@ fn recipe_preserves_argument_boundaries_environment_and_identity() {
     }
     let mut at = 8;
     assert_eq!(strings(&bytes, &mut at), application.launch.argv);
-    assert!(strings(&bytes, &mut at).is_empty());
     assert_eq!(
         strings(&bytes, &mut at),
         ["PATH=/bin:/usr/bin", "VALUE=a=b\nc"]
@@ -230,78 +230,7 @@ fn malformed_trees_and_links_are_rejected_before_guest_boot() {
     assert!(path(b"/outside").is_err());
 }
 #[test]
-fn backend_runtime_tree_and_wrapper_leave_original_reusable() {
-    let original = app(tar(&[
-        ("work", tar::EntryType::Directory, 0o755, 0, 0, b"", None),
-        (
-            "seedbox/progress/old",
-            tar::EntryType::Regular,
-            0o755,
-            0,
-            0,
-            b"old",
-            None,
-        ),
-        (
-            "bin/program",
-            tar::EntryType::Regular,
-            0o755,
-            0,
-            0,
-            b"app",
-            None,
-        ),
-    ]));
-    let before = original.clone();
-    let runtime = FilesystemArchive::new(tar(&[
-        (
-            "seedbox/progress/bin/drrun",
-            tar::EntryType::Regular,
-            0o755,
-            0,
-            0,
-            b"loader",
-            None,
-        ),
-        (
-            "seedbox/progress/lib/client.so",
-            tar::EntryType::Regular,
-            0o644,
-            0,
-            0,
-            b"client",
-            None,
-        ),
-    ]))
-    .unwrap();
-    let derived = with_runtime(
-        &original,
-        &runtime,
-        &["/seedbox/progress/bin/drrun".into(), "--".into()],
-    )
-    .unwrap();
-    assert_eq!(original, before);
-    assert_eq!(
-        &derived.execution_prefix[..2],
-        ["/seedbox/progress/bin/drrun", "--"]
-    );
-    assert_eq!(derived.application.launch.argv, original.launch.argv);
-    assert_eq!(
-        derived.application.launch.environment,
-        original.launch.environment
-    );
-    assert_eq!(derived.application.launch.user, original.launch.user);
-    assert_eq!(
-        derived.application.launch.working_directory,
-        original.launch.working_directory
-    );
-    let nodes = filesystem(&derived.application.filesystem.bytes).unwrap();
-    assert!(!nodes.contains_key(b"seedbox/progress/old".as_slice()));
-    assert!(nodes.contains_key(b"seedbox/progress/lib/client.so".as_slice()));
-    assert!(nodes.contains_key(b"bin/program".as_slice()));
-}
-#[test]
-fn bad_launch_and_escaped_runtime_are_explicit_errors() {
+fn bad_launches_are_explicit_errors() {
     let mut application = app(tar(&[]));
     application.launch.argv.clear();
     assert!(boot_archive(&application, &bootstrap()).is_err());
@@ -313,17 +242,6 @@ fn bad_launch_and_escaped_runtime_are_explicit_errors() {
         .environment
         .insert("BAD=NAME".into(), "x".into());
     assert!(boot_archive(&application, &bootstrap()).is_err());
-    let runtime = FilesystemArchive::new(tar(&[(
-        "bin/replace",
-        tar::EntryType::Regular,
-        0o755,
-        0,
-        0,
-        b"bad",
-        None,
-    )]))
-    .unwrap();
-    assert!(with_runtime(&app(tar(&[])), &runtime, &[]).is_err());
 }
 #[test]
 fn base_bootstrap_bytes_are_retained_without_extracting_them() {
@@ -336,12 +254,12 @@ fn base_bootstrap_bytes_are_retained_without_extracting_them() {
 }
 
 #[test]
-fn runtime_derivation_preserves_long_paths_link_targets_and_inode_groups() {
+fn long_paths_link_targets_and_inode_groups_are_preserved() {
     let name = format!("dir/{}/program", "x".repeat(120));
     let hard = format!("copies/{}", "h".repeat(140));
     let link = format!("links/{}", "s".repeat(130));
     let target = format!("/{name}");
-    let original = app(tar(&[
+    let application = app(tar(&[
         (
             &name,
             tar::EntryType::Regular,
@@ -362,23 +280,7 @@ fn runtime_derivation_preserves_long_paths_link_targets_and_inode_groups() {
             Some(&target),
         ),
     ]));
-    let runtime = FilesystemArchive::new(tar(&[(
-        "seedbox/progress/bin/drrun",
-        tar::EntryType::Regular,
-        0o755,
-        0,
-        0,
-        b"runtime",
-        None,
-    )]))
-    .unwrap();
-    let derived = with_runtime(
-        &original,
-        &runtime,
-        &["/seedbox/progress/bin/drrun".into(), "--".into()],
-    )
-    .unwrap();
-    let entries = cpio(&boot_derived(&derived, &bootstrap()).unwrap());
+    let entries = cpio(&boot_archive(&application, &bootstrap()).unwrap());
     let find = |path: &str| {
         entries
             .iter()
@@ -386,6 +288,7 @@ fn runtime_derivation_preserves_long_paths_link_targets_and_inode_groups() {
             .unwrap()
     };
     assert_eq!(find(&name).fields[0], find(&hard).fields[0]);
+    // The group's data goes with its first name in path order.
     assert_eq!(find(&hard).data, b"long content");
     assert_eq!(find(&link).data, target.as_bytes());
     assert_eq!((find(&name).fields[2], find(&name).fields[3]), (1234, 2345));
@@ -405,7 +308,7 @@ fn flattened_snapshot_rejects_duplicate_target_hardlink_overwrite() {
 
 #[cfg(unix)]
 #[test]
-fn retained_recipe_decodes_and_linux_executes_path_script_wrapper_and_restart() {
+fn retained_recipe_decodes_and_linux_executes_path_script_and_restart() {
     use std::{fs, process::Command};
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -423,7 +326,7 @@ fn retained_recipe_decodes_and_linux_executes_path_script_wrapper_and_restart() 
         user: String::new(),
     };
     let recipe_path = root.join("recipe.bin");
-    fs::write(&recipe_path, recipe(&launch, &[]).unwrap()).unwrap();
+    fs::write(&recipe_path, recipe(&launch).unwrap()).unwrap();
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pv");
     let executable = root.join("recipe-test");
     let compiled = Command::new("cc")
@@ -461,34 +364,39 @@ fn retained_recipe_decodes_and_linux_executes_path_script_wrapper_and_restart() 
     // The production interpreter resolver implements Linux ELF/shebang rules;
     // macOS validates the real C decoder, without pretending Mach-O is ELF.
     if cfg!(target_os = "linux") {
+        // The host's execvp may supply the shell itself, which the guest's
+        // musl does not, so check the resolver directly.
+        let resolved = Command::new(&executable)
+            .arg(&recipe_path)
+            .arg("--resolve")
+            .guarded_output()
+            .unwrap();
+        let program = script.to_str().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&resolved.stdout),
+            format!(
+                "arg:7:/bin/sh\narg:{}:{program}\narg:7:one two\narg:0:\n",
+                program.len()
+            )
+        );
         let once = format!(
             "cwd={}\nfirst=<one two>\nempty=<>\nvalue=<a=b\nc>\n",
             root.display()
         );
-        for prefix in [
-            vec![],
-            vec![
-                executable.to_str().unwrap().into(),
-                "--wrapper".into(),
-                "--".into(),
-            ],
-        ] {
-            fs::write(&recipe_path, recipe(&launch, &prefix).unwrap()).unwrap();
-            let result = Command::new(&executable)
-                .arg(&recipe_path)
-                .guarded_output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "status {:?}: {}",
-                result.status,
-                String::from_utf8_lossy(&result.stderr)
-            );
-            assert!(result.stderr.is_empty());
-            assert_eq!(result.stdout, [once.as_bytes(), once.as_bytes()].concat());
-        }
+        let result = Command::new(&executable)
+            .arg(&recipe_path)
+            .guarded_output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "status {:?}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(result.stderr.is_empty());
+        assert_eq!(result.stdout, [once.as_bytes(), once.as_bytes()].concat());
     }
-    let mut bad = recipe(&launch, &[]).unwrap();
+    let mut bad = recipe(&launch).unwrap();
     bad.pop();
     fs::write(&recipe_path, bad).unwrap();
     assert!(!Command::new(executable)
@@ -501,7 +409,7 @@ fn retained_recipe_decodes_and_linux_executes_path_script_wrapper_and_restart() 
 
 #[cfg(target_os = "linux")]
 #[test]
-fn nonroot_execute_only_and_directory_path_candidates_plain_and_wrapped() {
+fn nonroot_execute_only_and_directory_path_candidates() {
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -542,29 +450,24 @@ fn nonroot_execute_only_and_directory_path_candidates_plain_and_wrapped() {
         working_directory: root.to_str().unwrap().into(),
         user: String::new(),
     };
-    for prefix in [
-        vec![],
-        vec![executable.to_str().unwrap().into(), "--wrapper".into()],
-    ] {
-        let path = root.join("recipe");
-        fs::write(&path, recipe(&launch, &prefix).unwrap()).unwrap();
-        let result = Command::new(&executable)
-            .arg(path)
-            .guarded_output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{:?}: {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let text = String::from_utf8(result.stdout).unwrap();
-        assert!(text.ends_with(" arg=permissions\n"), "{text}");
-        assert!(
-            !text.starts_with("uid=0 "),
-            "fixture must execute without root read bypass"
-        );
-    }
+    let path = root.join("recipe");
+    fs::write(&path, recipe(&launch).unwrap()).unwrap();
+    let result = Command::new(&executable)
+        .arg(path)
+        .guarded_output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{:?}: {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.ends_with(" arg=permissions\n"), "{text}");
+    assert!(
+        !text.starts_with("uid=0 "),
+        "fixture must execute without root read bypass"
+    );
     fs::set_permissions(last.join("program"), fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -691,23 +594,13 @@ fn large_files_start_on_a_page_of_the_boot_archive() {
 fn aligning_changes_only_the_name_fields() {
     let application = mixed_tree();
     let aligned = boot_archive(&application, &bootstrap()).unwrap();
-    let plain = package(
-        &application,
-        &bootstrap(),
-        &[],
-        None,
-        None,
-        None,
-        usize::MAX,
-    )
-    .unwrap();
+    let plain = package(&application, &bootstrap(), None, None, None, usize::MAX).unwrap();
     assert_ne!(aligned, plain.concat());
     // Segment by segment, apart from the NULs that end each segment on a
     // segment boundary.
     let segments = package(
         &application,
         &bootstrap(),
-        &[],
         None,
         None,
         None,

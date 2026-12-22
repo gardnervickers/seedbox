@@ -668,12 +668,15 @@ int main(void)
         expect_fault(p, SIGILL, ILL_ILLOPC, 111);
     }
     undefined_words(p);
-    p[0] = 0xd420a400; /* Application BRK with the private pay immediate. */
-    __builtin___clear_cache((char *)p, (char *)(p + 1));
-    expect_fault(p, SIGTRAP, TRAP_BRKPT, 111);
-    p[0] = 0xd420a480; /* The in-block payment immediate is private too. */
-    __builtin___clear_cache((char *)p, (char *)(p + 1));
-    expect_fault(p, SIGTRAP, TRAP_BRKPT, 111);
+    /* The translator's own immediates in the application's code: payment at
+     * the gate and in a block, then the two return probes, which are told
+     * apart by the words before them. */
+    static const uint32_t immediates[] = {0x520, 0x524, 0x525, 0x526};
+    for (unsigned i = 0; i < sizeof(immediates) / sizeof(immediates[0]); i++) {
+        p[0] = 0xd4200000u | immediates[i] << 5; /* brk */
+        __builtin___clear_cache((char *)p, (char *)(p + 1));
+        expect_fault(p, SIGTRAP, TRAP_BRKPT, 111);
+    }
     check(!munmap(p, PAGE));
     expect_fault(p, SIGSEGV, SEGV_MAPERR, 111);
     puts("DYNAMIC MAPPINGS");

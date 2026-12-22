@@ -1,4 +1,4 @@
-//! Boot opt-in PV kernels directly and compare witnesses after restore and fresh boots.
+//! Boot the PV kernels directly and compare witnesses after restore and fresh boots.
 use super::*;
 use seedbox_machine::{
     clock::SimulationClock,
@@ -14,6 +14,10 @@ fn boot(initrd: Vec<u8>) -> PVMachine {
 }
 
 fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
+    // KASAN's shadow and quarantine take most of a 128 MiB guest. One that
+    // runs out retries its allocations without the clock advancing.
+    let debug = std::env::var_os("SEEDBOX_BOUNDARY_DEBUG").is_some();
+    let memory = if debug { 256 << 20 } else { 128 << 20 };
     let mut vm = PVMachine::construct_with_memory(
         &guest::input("SEEDBOX_PV_WORKER"),
         fs::read(guest::input("SEEDBOX_BOUNDARY_KERNEL")).unwrap(),
@@ -21,7 +25,7 @@ fn boot_with_args(initrd: Vec<u8>, args: String) -> PVMachine {
         args,
         None,
         None,
-        128 << 20,
+        memory,
     )
     .unwrap();
     vm.configure_policy(
@@ -230,7 +234,7 @@ fn dynamic_transitions() {
 #[cfg(target_arch = "aarch64")]
 const REGISTER_CHECKS: u32 = 197;
 #[cfg(target_arch = "x86_64")]
-const REGISTER_CHECKS: u32 = 10;
+const REGISTER_CHECKS: u32 = 13;
 
 /// A floor on the charges the fixture's metered work takes at period one,
 /// read off the fixture's own loop sizes rather than measured: the restore
@@ -268,15 +272,14 @@ fn dynamic_reserved_registers() {
     );
 }
 
-/// The restart fixture's own report. Each letter is one selector of the
-/// matrix, in the order the fixture names them: E where Linux reports EINTR
-/// and R where it restarts the call. The kernel ABI is the same on both
-/// architectures, so a letter that differs there is a finding and not a
-/// configuration difference.
+/// What the restart fixture reports: for each kind of handler, one letter per
+/// interrupted call in the fixture's order, E where Linux returns EINTR and R
+/// where it restarts the call. The letters are Linux ABI facts (signal(7)) and
+/// the same on both architectures. The last line counts the fixture's checks.
 const RESTART_REPORT: &str = "DYNAMIC RESTART EINTR EEEEEEEE
 DYNAMIC RESTART RESTART RREEREEE
 DYNAMIC RESTART NESTED RREEREEE
-DYNAMIC RESTART 136 checks";
+DYNAMIC RESTART 142 checks";
 
 #[test]
 #[ignore = "requires a translator kernel, restart fixtures and native PV worker"]
@@ -293,9 +296,9 @@ fn dynamic_syscall_restart() {
     assert_eq!(restart(97), expected);
     // Period one charges every logical block, so an interrupted call and its
     // restart can fall on either side of a metering barrier. Compare a
-    // restored checkpoint and another fresh boot. The floor is read off the
-    // fixture's structure: twenty-four matrix cells and four stopped waits,
-    // each of which polls the blocked entry and compiles fresh blocks.
+    // restored checkpoint and another fresh boot. The floor puts that
+    // checkpoint well before the end: this guest runs for about 190 ms of its
+    // own time on ARM64, and the floor asks for 40 ms after the checkpoint.
     assert_eq!(replay(dynamic("restart", 1, 0), 40_000).output, expected);
 }
 
@@ -325,6 +328,80 @@ fn dynamic_signal_frames_rewrites_and_nesting() {
     // deliveries, each at least ten logical blocks between its system calls,
     // branches and returns.
     assert_eq!(replay(dynamic("signals", 1, 0), 20_000).output, expected);
+}
+
+/// Checks the clone fixture makes: seven on tasks that share a cache and on
+/// what their exits leave, and nine on refused creations.
+const CLONE_CHECKS: u32 = 16;
+
+#[test]
+#[ignore = "requires a translator kernel, clone fixtures and native PV worker"]
+fn dynamic_clones_share_or_rebuild_the_cache() {
+    let expected = format!("DYNAMIC CLONES {CLONE_CHECKS} checks\nDYNAMIC PASS");
+    let clones = |period| {
+        eprintln!("clones period={period}");
+        let vm = boot(dynamic("clones", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // Linux alone decides which creations are refused and with what error.
+    assert_eq!(clones(0), expected);
+    assert_eq!(clones(97), expected);
+    // Period one charges every logical block. Compare a restored checkpoint
+    // and another fresh boot. The floor is read off the fixture's structure:
+    // five times it rewrites and calls a function a hundred times, at least
+    // three blocks a round, and it makes 258 refused calls.
+    assert_eq!(replay(dynamic("clones", 1, 0), 1_500).output, expected);
+}
+
+/// Checks the exec fixture makes: five exec shapes, the queued signals, exit
+/// while threads are being created, and the seccomp SIGSYS.
+const EXEC_CHECKS: u32 = 8;
+
+#[test]
+#[ignore = "requires a translator kernel, exec fixtures and native PV worker"]
+fn dynamic_exec_starts_a_new_cache() {
+    let expected = format!("DYNAMIC EXEC {EXEC_CHECKS} checks\nDYNAMIC PASS");
+    let exec = |period| {
+        eprintln!("exec period={period}");
+        let vm = boot(dynamic("exec", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // the frames and the seccomp report the fixture expects are Linux's own.
+    assert_eq!(exec(0), expected);
+    assert_eq!(exec(97), expected);
+    // Period one charges every logical block. Compare a restored checkpoint
+    // and another fresh boot. The floor is read off the fixture's structure:
+    // before each of six execs it rewrites and calls a function a thousand
+    // times, at least three blocks a round.
+    assert_eq!(replay(dynamic("exec", 1, 0), 18_000).output, expected);
+}
+
+/// Checks the publication fixture makes: nine on code that one writer and one
+/// executor take turns on, and two on code that other threads are running.
+const PUBLISH_CHECKS: u32 = 11;
+
+#[test]
+#[ignore = "requires a translator kernel, publication fixtures and native PV worker"]
+fn dynamic_republished_code() {
+    let expected = format!("DYNAMIC PUBLISH {PUBLISH_CHECKS} checks\nDYNAMIC PASS");
+    let publish = |period| {
+        eprintln!("publish period={period}");
+        let vm = boot(dynamic("publish", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest. The
+    // others move the charges, and with them the points where a thread can
+    // lose the processor between a publication and the next call.
+    for period in [0, 2, 97, u32::MAX] {
+        assert_eq!(publish(period), expected, "period {period}");
+    }
+    // Period one charges every logical block. Compare a restored checkpoint
+    // and another fresh boot. The floor is read off the fixture's structure:
+    // five times it publishes 1024 functions, at least three blocks each for
+    // the call, the function and its return.
+    assert_eq!(replay(dynamic("publish", 1, 0), 15_000).output, expected);
 }
 
 #[cfg(target_arch = "aarch64")]

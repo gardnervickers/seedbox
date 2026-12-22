@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Private AArch64 ABI for the test-only per-task translator. */
+/* Private AArch64 ABI for the per-task translator. */
 #ifndef SB_DYNAMIC_H
 #define SB_DYNAMIC_H
 #define SB_ARM_DYNAMIC 0x53420100

@@ -25,8 +25,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef SB_FIXTURE
@@ -79,15 +81,21 @@ static inline int stats(void)
     return !rc;
 }
 
-/* This image's own translation period. Every image reads it for itself, so a
- * child or an exec'd image judges its own statistics without being told. */
-static inline int armed(void)
+/* This image's own translation period, zero when untranslated. Every image
+ * reads it for itself, so a child or an exec'd image judges its own statistics
+ * without being told. */
+static inline uint32_t period(void)
 {
     uint32_t settings[2] = {0};
     int fd = open("/settings", O_RDONLY | O_CLOEXEC);
     require(fd >= 0 && read(fd, settings, sizeof(settings)) == sizeof(settings) &&
             !close(fd));
-    return settings[0] != 0;
+    return settings[0];
+}
+
+static inline int armed(void)
+{
+    return period() != 0;
 }
 
 static int sb_active;
@@ -144,6 +152,62 @@ static inline void futex_wait_while(volatile uint32_t *word, uint32_t value)
 {
     while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == value)
         syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, value, NULL, NULL, 0);
+}
+
+/* Runs `body` in a child process and returns the child's wait status. */
+static inline int in_child(int (*body)(void))
+{
+    int status = -1;
+    pid_t pid = fork();
+    require(pid >= 0);
+    if (!pid)
+        _exit(body());
+    require(waitpid(pid, &status, 0) == pid);
+    return status;
+}
+
+/* Rewrites and calls one function, so every round compiles a new block. */
+static inline int rewrite_rounds(int rounds)
+{
+    int good = 0;
+    unsigned char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(page != MAP_FAILED);
+    for (int i = 0; i < rounds; i++) {
+#if defined(__aarch64__)
+        /* movz w0, #i; ret */
+        uint32_t code[2] = {0x52800000u | (uint32_t)i << 5, 0xd65f03c0u};
+        memcpy(page, code, sizeof(code));
+        __builtin___clear_cache((char *)page, (char *)page + sizeof(code));
+#else
+        /* mov $i,%eax; ret */
+        page[0] = 0xb8;
+        memcpy(page + 1, &i, sizeof(i));
+        page[5] = 0xc3;
+#endif
+        good += ((int (*)(void))(void *)page)() == i;
+    }
+    require(!munmap(page, 4096));
+    return good == rounds;
+}
+
+/* True when this image has a cache of its own: one whose count is below its
+ * predecessor's and grows as it compiles. */
+static inline int own_cache(uint64_t predecessor)
+{
+    int active = armed();
+    if (stats() != active)
+        return 0;
+    uint64_t first = counters.compiled;
+    if (!rewrite_rounds(16) || stats() != active)
+        return 0;
+    if (active && (!first || first >= predecessor || counters.compiled <= first)) {
+        fprintf(stderr, "cache count %llu then %llu, predecessor %llu\n",
+                (unsigned long long)first, (unsigned long long)counters.compiled,
+                (unsigned long long)predecessor);
+        return 0;
+    }
+    return 1;
 }
 
 #endif

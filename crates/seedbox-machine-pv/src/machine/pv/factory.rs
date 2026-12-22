@@ -1,12 +1,9 @@
 use super::{boot, PVMachine, Retention};
-use seedbox_machine::application::Translator;
 use seedbox_machine::application::{
-    boot_derived, boot_runtime_configured, with_runtime, BootSegments, GuestBootstrap,
-    GuestEnvironment, Kernel,
+    boot_translated, BootSegments, GuestBootstrap, GuestEnvironment, Kernel, Translator,
 };
-use seedbox_machine::definition::{BackendPolicy, FilesystemArchive, MachineDefinition};
+use seedbox_machine::definition::{BackendPolicy, MachineDefinition};
 use std::{
-    collections::BTreeSet,
     io,
     path::{Path, PathBuf},
 };
@@ -17,60 +14,48 @@ use std::{
 pub struct Factory {
     worker: PathBuf,
     bootstrap: GuestBootstrap,
-    runtime: Runtime,
+    translator: Translator,
     formatter: Option<Vec<u8>>,
     scratch_root: Option<PathBuf>,
     policy: Option<BackendPolicy>,
     retention: Option<Retention>,
     progress_budget: seedbox_spec::progress::ProgressBudget,
 }
-enum Runtime {
-    Archive(FilesystemArchive),
-    Translated(Translator),
-}
-
-impl Runtime {
-    fn translator(bytes: &[u8], machine: u16) -> io::Result<Option<Translator>> {
-        let mut tar = tar::Archive::new(bytes);
-        let mut entries = tar.entries()?;
-        let Some(mut entry) = entries.next().transpose()? else {
-            return Ok(None);
-        };
-        let file = entry.header().entry_type().is_file();
-        let kind = entry.path()?.into_owned();
-        let translator = if kind == Path::new("arm64-compiler") {
-            if machine != 183
-                || !file
-                || !seedbox_machine::application::ARM64_COMPILER_SIZE.contains(&entry.size())
-            {
-                return Err(io::Error::other("invalid ARM64 compiler"));
-            }
-            let mut image = Vec::new();
-            std::io::Read::read_to_end(&mut entry, &mut image)?;
-            Translator::Arm64(image)
-        } else if kind == Path::new("amd64-kernel") {
-            if machine != 62 || !file || entry.size() != 0 {
-                return Err(io::Error::other("invalid AMD64 translator marker"));
-            }
-            Translator::Amd64
-        } else {
-            return Ok(None);
-        };
-        if entries.next().is_some() {
-            return Err(io::Error::other("unexpected PV translator runtime entry"));
+/// The translator `progress.tar` names in its one entry: the marker of the
+/// kernel's own AMD64 compiler, or the retained ARM64 compiler image.
+pub(super) fn translator(bytes: &[u8], machine: u16) -> io::Result<Translator> {
+    let mut tar = tar::Archive::new(bytes);
+    let mut entries = tar.entries()?;
+    let mut entry = entries
+        .next()
+        .ok_or_else(|| io::Error::other("PV runtime names no translator"))??;
+    let file = entry.header().entry_type().is_file();
+    let kind = entry.path()?.into_owned();
+    let translator = if kind == Path::new("arm64-compiler") {
+        if machine != 183
+            || !file
+            || !seedbox_machine::application::ARM64_COMPILER_SIZE.contains(&entry.size())
+        {
+            return Err(io::Error::other("invalid ARM64 compiler"));
         }
-        Ok(Some(translator))
-    }
-
-    fn load(bytes: Vec<u8>) -> io::Result<Self> {
-        if let Some(translator) = Self::translator(&bytes, guest::ELF_MACHINE)? {
-            return Ok(Self::Translated(translator));
+        let mut image = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut image)?;
+        Translator::Arm64(image)
+    } else if kind == Path::new("amd64-kernel") {
+        if machine != 62 || !file || entry.size() != 0 {
+            return Err(io::Error::other("invalid AMD64 translator marker"));
         }
-        validate_runtime(&bytes)?;
-        Ok(Self::Archive(
-            FilesystemArchive::new(bytes).map_err(io::Error::other)?,
-        ))
+        Translator::Amd64
+    } else {
+        return Err(io::Error::other(format!(
+            "unknown PV translator runtime entry {}",
+            kind.display()
+        )));
+    };
+    if entries.next().is_some() {
+        return Err(io::Error::other("unexpected PV translator runtime entry"));
     }
+    Ok(translator)
 }
 impl Factory {
     /// Load and validate the explicit offline-built guest asset directory once.
@@ -94,7 +79,7 @@ impl Factory {
         assets::elf(&init, guest::ELF_MACHINE, true)?;
         let command_line = assets::arguments(guest_assets, 2048)?;
         let bytes = assets::read(guest_assets, "progress.tar")?;
-        let runtime = Runtime::load(bytes)?;
+        let translator = translator(&bytes, guest::ELF_MACHINE)?;
         let path = guest_assets.join("mke2fs");
         let formatter = match std::fs::read(&path) {
             Ok(bytes) => {
@@ -121,7 +106,7 @@ impl Factory {
                 base_initramfs: vec![],
                 epoch_seconds,
             },
-            runtime,
+            translator,
             formatter,
             scratch_root: None,
             policy: None,
@@ -140,7 +125,7 @@ impl Factory {
         self.policy = Some(policy);
         Ok(self)
     }
-    /// Derive an instrumented application without changing the supplied workload.
+    /// Derive a translated application without changing the supplied workload.
     /// Construction consumes no clock or RNG and executes no guest instructions.
     /// Unsupported resources or unpackageable launch inputs are errors.
     pub fn create(&mut self, definition: &MachineDefinition) -> io::Result<PVMachine> {
@@ -148,7 +133,7 @@ impl Factory {
     }
     /// Set the accepted PV instrumentation progress budget for subsequently
     /// created machines. Default is 32. The explicit nonzero value is encoded
-    /// in each derived launch prefix and retained by its closed boot snapshot;
+    /// in each launch record and retained by its closed boot snapshot;
     /// this performs no guest work and changes no already-created machine.
     // The service resolves one PV budget into its factory inventory; a
     // definition field would churn unrelated Driver codecs.
@@ -194,8 +179,9 @@ impl Factory {
         self.create_selected(definition, Some(environment))
     }
     /// Assemble the segments of the configured Linux boot archive that creation
-    /// uses (their concatenation), including the factory's PV runtime and selected progress budget. This
-    /// consumes no clock/RNG, starts no process and creates no private files.
+    /// uses (their concatenation), including the factory's translator and
+    /// selected progress budget. This consumes no clock/RNG, starts no process
+    /// and creates no private files.
     /// Named-volume prerequisites are checked; native RAM constraints are not.
     /// The returned bytes can therefore be sized before choosing guest RAM.
     // Preparation sizes the exact bytes creation uses; an estimate could not
@@ -208,44 +194,23 @@ impl Factory {
         environment
             .check_attachments(definition.disk.is_some(), self.formatter.is_some())
             .map_err(io::Error::other)?;
-        self.assemble_configured(definition, environment)
+        self.assemble(definition, Some(environment))
     }
-    fn translated(
+    /// The boot segments, once attachments are checked.
+    fn assemble(
         &self,
         definition: &MachineDefinition,
         environment: Option<&GuestEnvironment>,
-        translator: &Translator,
     ) -> io::Result<BootSegments> {
-        seedbox_machine::application::boot_translated(
+        boot_translated(
             &definition.application,
             &self.bootstrap,
             environment,
             self.formatter.as_deref(),
             self.progress_budget.get(),
-            translator,
+            &self.translator,
         )
         .map_err(io::Error::other)
-    }
-    /// The configured segments, once attachments are checked.
-    fn assemble_configured(
-        &self,
-        definition: &MachineDefinition,
-        environment: &GuestEnvironment,
-    ) -> io::Result<BootSegments> {
-        match &self.runtime {
-            Runtime::Translated(translator) => {
-                self.translated(definition, Some(environment), translator)
-            }
-            Runtime::Archive(runtime) => boot_runtime_configured(
-                &definition.application,
-                runtime,
-                &runtime_prefix(self.progress_budget),
-                &self.bootstrap,
-                environment,
-                self.formatter.as_deref(),
-            )
-            .map_err(io::Error::other),
-        }
     }
     fn create_selected(
         &mut self,
@@ -258,22 +223,7 @@ impl Factory {
                 .map_err(io::Error::other)?;
         }
         boot::RamLayout::native(definition.resources.memory_bytes).map_err(io::Error::other)?;
-        let initrd = match (&self.runtime, environment) {
-            (Runtime::Archive(runtime), None) => boot_derived(
-                &with_runtime(
-                    &definition.application,
-                    runtime,
-                    &runtime_prefix(self.progress_budget),
-                )
-                .map_err(io::Error::other)?,
-                &self.bootstrap,
-            )
-            .map_err(io::Error::other)?,
-            (Runtime::Translated(translator), None) => {
-                self.translated(definition, None, translator)?.concat()
-            }
-            (_, Some(environment)) => self.assemble_configured(definition, environment)?.concat(),
-        };
+        let initrd = self.assemble(definition, environment)?.concat();
         self.construct_archive(definition, initrd)
     }
     /// Construct with an already complete Linux boot archive, used verbatim.
@@ -348,31 +298,10 @@ impl Factory {
         Ok(machine)
     }
 }
-/// Guest architecture details of the private kernel and instrumentation runtime.
+/// Guest architecture details of the private kernel.
 #[cfg(target_arch = "aarch64")]
 mod guest {
     pub(super) const ELF_MACHINE: u16 = 183;
-    pub(super) const LOADER: &str = "lib/ld-linux-aarch64.so.1";
-    pub(super) const LAUNCHER_OPTIONS: &[&str] = &[];
-    /// ARM exclusives become compare-and-swap with software reservations.
-    /// The application's `IC IVAU` invalidates rewritten code, rather than
-    /// code-page write protection and sandboxing; reads of `CTR_EL0` clear
-    /// DIC, so applications cannot legally omit that `IC IVAU`. A block that
-    /// runs a syscall inside the code cache is shared like any other block,
-    /// so it links with its neighbours instead of leaving the cache twice.
-    /// The translator commits its heap and code cache 64 KiB at a time rather
-    /// than a page at a time: each commit is an mprotect, and a process start
-    /// made about 900 of them.
-    pub(super) const TRANSLATOR_OPTIONS: &[&str] = &[
-        "-ldstex2cas",
-        "-no_hw_cache_consistency",
-        "-fake_ctr_dic",
-        "-shared_ignorable_syscall_bbs",
-        "-heap_commit_increment",
-        "64K",
-        "-cache_commit_increment",
-        "64K",
-    ];
     pub(super) fn kernel(bytes: &[u8]) -> std::io::Result<()> {
         seedbox_machine::machine::assets::kernel(bytes)
     }
@@ -380,12 +309,6 @@ mod guest {
 #[cfg(target_arch = "x86_64")]
 mod guest {
     pub(super) const ELF_MACHINE: u16 = 62;
-    pub(super) const LOADER: &str = "lib/ld-linux-x86-64.so.2";
-    /// The x86 launcher otherwise warns on application stderr that the
-    /// single-bitwidth runtime lacks 32-bit and debug cores. Launcher options
-    /// precede the first translator option.
-    pub(super) const LAUNCHER_OPTIONS: &[&str] = &["-quiet"];
-    pub(super) const TRANSLATOR_OPTIONS: &[&str] = &[];
     /// A bzImage for the 64-bit boot protocol; the worker checks its layout.
     pub(super) fn kernel(bytes: &[u8]) -> std::io::Result<()> {
         if bytes.get(0x202..0x206) != Some(b"HdrS".as_slice()) {
@@ -395,70 +318,6 @@ mod guest {
         }
         Ok(())
     }
-}
-/// Mandatory translator launch prefix for every prepared application.
-pub(super) fn runtime_prefix(budget: seedbox_spec::progress::ProgressBudget) -> Vec<String> {
-    let mut prefix = vec!["/seedbox/progress/bin64/drrun"];
-    prefix.extend_from_slice(guest::LAUNCHER_OPTIONS);
-    prefix.extend(["-opt_speed", "-disable_traces"]);
-    prefix.extend_from_slice(guest::TRANSLATOR_OPTIONS);
-    prefix.extend(["-c", "/seedbox/progress/libseedbox_progress.so"]);
-    let mut prefix: Vec<String> = prefix.into_iter().map(str::to_owned).collect();
-    prefix.extend(budget.translator_arguments());
-    prefix
-}
-fn validate_runtime(bytes: &[u8]) -> io::Result<()> {
-    let required = [
-        "bin64/drrun",
-        "libseedbox_progress.so",
-        "lib64/release/libdynamorio.so",
-        "lib64/release/libdrpreload.so",
-        "ext/lib64/release/libdrmgr.so",
-        guest::LOADER,
-        "lib/libc.so.6",
-        "lib/libm.so.6",
-        "lib/libdl.so.2",
-        "lib/libpthread.so.0",
-        "lib/librt.so.1",
-        "DynamoRIO-LICENSE.txt",
-        "DynamoRIO-ACKNOWLEDGEMENTS.txt",
-        "glibc-COPYING.LIB",
-    ];
-    let mut missing: BTreeSet<_> = required
-        .iter()
-        .map(|name| format!("seedbox/progress/{name}"))
-        .collect();
-    let mut archive = tar::Archive::new(bytes);
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        if let Some(path) = path.to_str() {
-            if missing.remove(path) {
-                if !entry.header().entry_type().is_file() {
-                    return Err(io::Error::other("PV runtime requires regular files"));
-                }
-                if (path == "seedbox/progress/bin64/drrun"
-                    || path.strip_prefix("seedbox/progress/") == Some(guest::LOADER))
-                    && entry.header().mode()? & 0o111 == 0
-                {
-                    return Err(io::Error::other(format!(
-                        "PV runtime executable lacks execute permission: {path}"
-                    )));
-                }
-                if !path.ends_with(".txt") && !path.ends_with(".LIB") {
-                    let mut content = vec![];
-                    std::io::Read::read_to_end(&mut entry, &mut content)?;
-                    seedbox_machine::machine::assets::elf(&content, guest::ELF_MACHINE, false)?;
-                }
-            }
-        }
-    }
-    if let Some(path) = missing.first() {
-        return Err(io::Error::other(format!(
-            "PV instrumentation runtime missing {path}"
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

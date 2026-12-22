@@ -1,5 +1,4 @@
-%% BEAM probes for the PV translator, ported from the retired DynamoRIO language
-%% corpus and run by the x86-64 and AArch64 BEAM JIT: reduction-counted
+%% BEAM probes for the PV translator, run by the x86-64 and AArch64 BEAM JIT: reduction-counted
 %% preemption among processes that never block, message passing (copying,
 %% selective receive, monitors), per-process heaps with their own collections,
 %% hibernation, off-heap binaries and ETS; and hot code loading with processes

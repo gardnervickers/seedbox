@@ -38,9 +38,10 @@ application, determinism and long application suites. Narrower runs:
 The full pass and `verify` size their parallelism from the machine
 (`SEEDBOX_ARM64_JOBS` overrides it). `debug` still compares restores and fresh
 runs, but skips the full-RAM digest because the sanitizers record data that
-depends on where a run was stopped. `verify` needs a reference directory whose
-`command-line` matches the build under test and whose kernel, init or
-`progress.tar` differs; [the A/B runner](../docs/internals.md#performance-ab-runner)
+depends on where a run was stopped. `verify` needs the asset directory of another
+translator build, whose `command-line` matches the build under test, whose init
+reads the same launch formats and whose kernel, init or `progress.tar` differs;
+[the A/B runner](../docs/internals.md#performance-ab-runner)
 explains its report. Host microbenchmarks alone are
 `cargo bench --locked -p seedbox-pv-translator --bench arm64`.
 

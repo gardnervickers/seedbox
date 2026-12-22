@@ -1,5 +1,4 @@
--- LuaJIT probes for the PV translator, ported from the retired DynamoRIO
--- language corpus: trace recording, side exits, side traces and stitching with
+-- LuaJIT probes for the PV translator: trace recording, side exits, side traces and stitching with
 -- the hot thresholds lowered so traces form, exit and link constantly;
 -- jit.flush() discarding every trace while loops keep running; a machine-code
 -- area of a few kilobytes that fills, is flushed and refills over freed code;

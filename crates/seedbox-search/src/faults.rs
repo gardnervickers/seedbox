@@ -100,6 +100,13 @@ impl FaultKind {
         ]
     }
 
+    /// The full menu plus the kinds it leaves out: every kind there is.
+    pub fn all() -> Vec<Self> {
+        let mut kinds = Self::with_disk();
+        kinds.extend([Self::Drift, Self::FreezeProcess]);
+        kinds
+    }
+
     /// Zero-EIO database fault menu (no disk corruption or IOERR): curated to
     /// ~13 orthogonal fault families so bandit arms stay dense and high-signal.
     pub fn clean_db() -> Vec<Self> {
@@ -129,8 +136,11 @@ impl FaultKind {
         if trimmed.eq_ignore_ascii_case("clean") || trimmed.eq_ignore_ascii_case("db") {
             return Ok(Self::clean_db());
         }
-        if trimmed.eq_ignore_ascii_case("all") || trimmed.eq_ignore_ascii_case("disk") {
+        if trimmed.eq_ignore_ascii_case("disk") {
             return Ok(Self::with_disk());
+        }
+        if trimmed.eq_ignore_ascii_case("all") {
+            return Ok(Self::all());
         }
         let mut out = Vec::new();
         for item in trimmed.split(',') {

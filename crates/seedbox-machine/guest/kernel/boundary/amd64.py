@@ -1,4 +1,4 @@
-"""Add AMD64 translation to the pinned PV kernel only in the opt-in build."""
+"""Add AMD64 translation to the pinned PV kernel."""
 from pathlib import Path
 import shutil
 import sys
@@ -94,25 +94,6 @@ edit("arch/x86/kernel/traps.c",
      "\t\tenter_from_user_mode(regs);\n\t\tinstrumentation_begin();\n"
      "\t\tif (!current->thread.sb.cache || !sb_user_enter(regs, 1))\n\t\t\tdo_int3_user(regs);")
 
-# The opt-in translator does not issue a synthetic getpid. Reuse the bounded
-# PV price and tick accounting directly, keeping the unmarked ABI intact.
-pv = "arch/x86/kernel/seedbox.c"
-edit(pv, "void seedbox_syscall_progress(struct pt_regs *regs, int nr)",
-     "static void account_progress(int nr, bool progress)")
-edit(pv, "if (nr == SEEDBOX_PROGRESS_NR && regs->di == SEEDBOX_PROGRESS_MARK)",
-     "if (progress)")
-files[pv] += """
-void seedbox_syscall_progress(struct pt_regs *regs, int nr)
-{
-	account_progress(nr, !current->thread.sb.active && nr == SEEDBOX_PROGRESS_NR &&
-			 regs->di == SEEDBOX_PROGRESS_MARK);
-}
-
-void sb_boundary_charge(void)
-{
-	account_progress(SEEDBOX_PROGRESS_NR, true);
-}
-"""
 kernel = "arch/x86/kernel/"
 files[kernel + "Makefile"] += (
     "\nCFLAGS_amd64.o += -Wall -Wextra -Werror -Wshadow\n"
