@@ -357,7 +357,8 @@ pub mod elle {
     pub enum IsolationLevel {
         /// Forbids G0, G1a, G1b, G1c.
         ReadCommitted,
-        /// Forbids ReadCommitted anomalies + P4 (lost update) + G-single (anti-dep cycle with 1 rw edge).
+        /// Forbids ReadCommitted anomalies + P4 (lost update) + every cycle without two adjacent
+        /// rw edges: G-single (one rw edge) and long fork.
         SnapshotIsolation,
         /// Forbids all cycles in `ww U wr U rw` (G2 / write skew).
         Serializable,
@@ -689,12 +690,20 @@ pub mod elle {
             });
         }
         if level >= IsolationLevel::SnapshotIsolation {
-            // G-single: cycle containing exactly 1 rw edge (and any number of ww/wr edges).
-            if let Some(cyc) = find_g_single_cycle(&edges) {
+            // G-single has one rw edge. A cycle with several, none adjacent, is
+            // just as impossible under snapshot isolation: the long fork, where
+            // two readers see two writes in opposite orders.
+            if let Some(cyc) = find_si_cycle(&edges) {
+                let rw = cyc.iter().filter(|(_, k, _)| *k == DepKind::Rw).count();
+                let kind = if rw == 1 {
+                    "G_SINGLE_SI_VIOLATION"
+                } else {
+                    "G_NONADJACENT_SI_VIOLATION"
+                };
                 anomalies.push(ElleAnomaly {
-                    kind: "G_SINGLE_SI_VIOLATION".into(),
+                    kind: kind.into(),
                     detail: format!(
-                        "snapshot-isolation / lost-update cycle (1 rw edge) of length {}",
+                        "snapshot-isolation cycle ({rw} rw edges, none adjacent) of length {}",
                         cyc.len()
                     ),
                     cycle: cyc,
@@ -775,9 +784,10 @@ pub mod elle {
         None
     }
 
-    /// Find a cycle with at most one `Rw` edge (`G-single` / Snapshot Isolation violation):
-    /// for every `Rw` edge `u --rw--> v`, check if `v` can reach `u` using only `Ww`/`Wr` edges.
-    fn find_g_single_cycle(
+    /// Find a cycle snapshot isolation forbids: one where no two `Rw` edges are
+    /// adjacent. The search starts from each `Rw` edge and never follows one
+    /// `Rw` edge with another, including where the cycle closes.
+    fn find_si_cycle(
         edges: &BTreeMap<usize, Vec<(usize, DepKind)>>,
     ) -> Option<Vec<(usize, DepKind, usize)>> {
         for (&u, outs) in edges {
@@ -785,33 +795,32 @@ pub mod elle {
                 if k != DepKind::Rw {
                     continue;
                 }
-                let mut parent: BTreeMap<usize, (usize, DepKind)> = BTreeMap::new();
-                let mut q = VecDeque::new();
-                q.push_back(v);
+                // Nodes are visited once per whether they were entered by `Rw`.
+                let start = (v, true);
+                let mut parent: BTreeMap<(usize, bool), ((usize, bool), DepKind)> = BTreeMap::new();
+                let mut q = VecDeque::from([start]);
                 while let Some(cur) = q.pop_front() {
-                    let Some(nexts) = edges.get(&cur) else {
-                        continue;
-                    };
-                    for &(nxt, nk) in nexts {
-                        if nk == DepKind::Rw {
+                    for &(nxt, nk) in edges.get(&cur.0).into_iter().flatten() {
+                        let rw = nk == DepKind::Rw;
+                        if rw && cur.1 {
                             continue;
                         }
-                        if nxt == u {
-                            let mut cyc = vec![(u, DepKind::Rw, v)];
-                            let mut path = vec![(cur, nk, u)];
+                        if nxt == u && !rw {
+                            let mut cyc = vec![(cur.0, nk, u)];
                             let mut back = cur;
-                            while back != v {
+                            while back != start {
                                 let (p, pk) = parent[&back];
-                                path.push((p, pk, back));
+                                cyc.push((p.0, pk, back.0));
                                 back = p;
                             }
-                            path.reverse();
-                            cyc.extend(path);
+                            cyc.push((u, DepKind::Rw, v));
+                            cyc.reverse();
                             return Some(cyc);
                         }
-                        if nxt != v && !parent.contains_key(&nxt) {
-                            parent.insert(nxt, (cur, nk));
-                            q.push_back(nxt);
+                        let next = (nxt, rw);
+                        if next != start && !parent.contains_key(&next) {
+                            parent.insert(next, (cur, nk));
+                            q.push_back(next);
                         }
                     }
                 }
@@ -1205,6 +1214,27 @@ mod tests {
         assert!(check_list_append(&txns, IsolationLevel::SnapshotIsolation).is_empty());
         let g2 = check_list_append(&txns, IsolationLevel::Serializable);
         assert!(g2.iter().any(|a| a.kind == "G2_WRITE_SKEW"));
+    }
+
+    #[test]
+    fn elle_reports_a_long_fork_under_snapshot_isolation() {
+        // Two readers see two independent writes in opposite orders, so neither
+        // order of the writers' commits explains both snapshots.
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "ops": [{"op": "append", "key": "x", "value": 1}]},
+                {"id": 2, "committed": true, "ops": [{"op": "append", "key": "y", "value": 2}]},
+                {"id": 3, "committed": true, "ops": [{"op": "read", "key": "x", "values": [1]}, {"op": "read", "key": "y", "values": []}]},
+                {"id": 4, "committed": true, "ops": [{"op": "read", "key": "x", "values": []}, {"op": "read", "key": "y", "values": [2]}]},
+                {"id": 5, "committed": true, "ops": [{"op": "read", "key": "x", "values": [1]}, {"op": "read", "key": "y", "values": [2]}]}
+            ]"#,
+        )
+        .unwrap();
+        let found = check_list_append(&txns, IsolationLevel::SnapshotIsolation);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].kind, "G_NONADJACENT_SI_VIOLATION");
+        assert_eq!(found[0].cycle.len(), 4);
+        assert!(check_list_append(&txns, IsolationLevel::ReadCommitted).is_empty());
     }
 
     #[test]
