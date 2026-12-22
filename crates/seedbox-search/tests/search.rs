@@ -1127,6 +1127,45 @@ fn a_client_minority_reproducer_resolves_the_oracle_and_replays() {
     cold.advance(loaded.until()).expect("decoded program runs");
 }
 
+/// A fault this world cannot make — here one that needs a third service — must
+/// not use up the budget: every probe asked for is still run, with faults the
+/// world can make.
+#[test]
+fn an_impossible_fault_does_not_spend_the_probe_budget() {
+    // The clean run has one event, so there are two pairs and one is possible.
+    for (reallocate, probes) in [(false, 1), (true, 24)] {
+        for seed in 0..8 {
+            let config = ScoutConfig {
+                seed,
+                reallocate,
+                horizon: Duration::from_nanos(900),
+                max_probes: probes,
+                ..budget_config(vec![FaultKind::BridgePartition, FaultKind::Pause])
+            };
+            let driver = make_driver(BugMode::CrashDuringElection, None);
+            let run = Run::new(driver, Program::default()).unwrap();
+            let report = run_scout(run, &mut restore_driver, &config).unwrap();
+            assert_eq!(report.events_detected, 1);
+            // The clean walk is the first record.
+            assert_eq!(report.probes.len() - 1, probes, "seed {seed}");
+        }
+    }
+}
+
+fn budget_config(faults: Vec<FaultKind>) -> ScoutConfig {
+    ScoutConfig {
+        ready_timeout: Duration::from_nanos(50),
+        checkpoint_interval: Duration::from_nanos(100),
+        lead_time: Duration::from_nanos(20),
+        fault_duration: Duration::from_nanos(40),
+        probe_window: Duration::from_nanos(2_000),
+        faults,
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        ..ScoutConfig::default()
+    }
+}
+
 /// A document from another reproducer version is refused by its version, not by
 /// whichever field a later version happened to add.
 #[test]

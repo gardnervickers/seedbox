@@ -526,10 +526,11 @@ where
         config.max_probes
     };
 
-    for probe_id in 0..config.max_probes {
-        if cells.is_empty() {
-            break;
-        }
+    // A pair whose fault cannot be made where it aims is dropped without
+    // counting as a probe. Left in, it would stay untried forever, and the
+    // bandit takes untried pairs first: it would pick nothing else.
+    let mut probe_id = 0;
+    while probe_id < config.max_probes && !cells.is_empty() {
         let (cell_idx, lead_ns) = if !config.reallocate {
             if probe_id >= cells.len() {
                 break;
@@ -549,6 +550,7 @@ where
         let kind = cells[cell_idx].kind;
         let rewind_to = sub_duration(event.at, Duration::from_nanos(lead_ns)).max(ready_at);
         let Some(anchor) = checkpoints.iter().rfind(|b| b.at() <= rewind_to) else {
+            cells.remove(cell_idx);
             continue;
         };
 
@@ -561,6 +563,7 @@ where
         let peers = all_service_targets(&view);
         let Some(target) = pick_target(event.machine, &running, &mut rng) else {
             drop(branch_run);
+            cells.remove(cell_idx);
             continue;
         };
         let id = format!("s{probe_id}");
@@ -575,8 +578,10 @@ where
             &mut rng,
         ) else {
             drop(branch_run);
+            cells.remove(cell_idx);
             continue;
         };
+        probe_id += 1;
         let fault_label = span.label.clone();
         branch_run.extend_pending(span.into_inputs())?;
         let probe_until = add_duration(rewind_to, config.probe_window);
