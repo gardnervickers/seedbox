@@ -5,7 +5,20 @@ use crate::machine::pv::worker::evidence::part;
 use seedbox_machine::machine::hex;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-fn segment(s: &kvm_segment) -> [u64; 12] {
+/// A segment register's hidden state. A null segment is unusable, and VMX
+/// leaves its limit and attributes undefined: KVM reports what the processor
+/// happened to keep, and sets the accessed bit when a restore writes it back.
+/// Only what stays architectural is evidence for one, which is the selector,
+/// the FS and GS bases, and the DPL of SS, which is the privilege level.
+fn segment(s: &kvm_segment, base: bool, dpl: bool) -> [u64; 12] {
+    if s.unusable != 0 {
+        let mut null = [0; 12];
+        null[0] = if base { s.base } else { 0 };
+        null[2] = s.selector as u64;
+        null[5] = if dpl { s.dpl as u64 } else { 0 };
+        null[11] = 1;
+        return null;
+    }
     [
         s.base,
         s.limit as u64,
@@ -19,6 +32,18 @@ fn segment(s: &kvm_segment) -> [u64; 12] {
         s.g as u64,
         s.avl as u64,
         s.unusable as u64,
+    ]
+}
+pub(super) fn segment_evidence(s: &kvm_sregs) -> [[u64; 12]; 8] {
+    [
+        segment(&s.cs, false, false),
+        segment(&s.ds, false, false),
+        segment(&s.es, false, false),
+        segment(&s.fs, true, false),
+        segment(&s.gs, true, false),
+        segment(&s.ss, false, true),
+        segment(&s.tr, false, false),
+        segment(&s.ldt, false, false),
     ]
 }
 /// The exception KVM would deliver. Without `injected` or `pending`, KVM keeps
@@ -94,7 +119,7 @@ impl Native {
             )?,
             part(
                 "sregs",
-                &json!({"segments":[segment(&s.cs),segment(&s.ds),segment(&s.es),segment(&s.fs),segment(&s.gs),segment(&s.ss),segment(&s.tr),segment(&s.ldt)],"gdt":[s.gdt.base,s.gdt.limit as u64],"idt":[s.idt.base,s.idt.limit as u64],"control":[s.cr0,s.cr2,s.cr3,s.cr4,s.cr8,s.efer,s.apic_base],"interrupts":s.interrupt_bitmap}),
+                &json!({"segments":segment_evidence(&s),"gdt":[s.gdt.base,s.gdt.limit as u64],"idt":[s.idt.base,s.idt.limit as u64],"control":[s.cr0,s.cr2,s.cr3,s.cr4,s.cr8,s.efer,s.apic_base],"interrupts":s.interrupt_bitmap}),
             )?,
             ("vectors".into(), self.vector_evidence()?),
             part("xcrs", &xcrs)?,

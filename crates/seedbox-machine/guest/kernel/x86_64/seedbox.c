@@ -160,9 +160,6 @@ void noinstr seedbox_cpu_relax(void)
 		(void)seedbox_read();
 }
 
-/* A progress call: getpid with this first argument (guest/progress/progress.c). */
-#define SEEDBOX_PROGRESS_NR 39
-#define SEEDBOX_PROGRESS_MARK 0x5eedb0c5UL
 /* Time syscalls (gettimeofday, time, clock_gettime, clock_getres). */
 #define SEEDBOX_GETTIMEOFDAY_NR 96
 #define SEEDBOX_TIME_NR 201
@@ -203,7 +200,15 @@ static void seedbox_charge(u64 remaining)
 	}
 }
 
-/* The task whose progress call is charging its translated compute, if any.
+/* Charge one direct reclaim attempt, in sleepable context with no spinlock
+ * held. An attempt frees about 32 pages (SWAP_CLUSTER_MAX) when it succeeds, so
+ * 100 us is a plausible 1.3 GB/s; 100 fruitless ones reach the next tick. */
+void seedbox_reclaim_progress(void)
+{
+	seedbox_charge(100000);
+}
+
+/* The task that is charging its translated compute, if any.
  * Time moves only at rendezvous in the kernel, so every tick lands there; a
  * tick that interrupts this charge samples user work. One guest CPU, and no
  * preemption inside the charge. */
@@ -216,27 +221,34 @@ bool seedbox_user_tick(void)
 	return READ_ONCE(user_charge) == current && irq_count() == HARDIRQ_OFFSET;
 }
 
-/* Charge one syscall. Load its price once; a price change at a rendezvous
- * affects the next syscall only. A progress call stands for the application's
- * own compute: ticks during its charge are user time, at the same charge.
- * Translator syscalls carry no mark on x86 and cost a whole syscall. */
-void seedbox_syscall_progress(struct pt_regs *regs, int nr)
+/* Load a charge's price once; a price change at a rendezvous affects the next
+ * charge only. */
+static u64 seedbox_price(void)
 {
 	struct seedbox_page *p = READ_ONCE(page);
-	u64 ns = p ? READ_ONCE(p->syscall_ns) : 1000;
 
-	/* The PV clocksource leaves the vDSO without a clock, so time syscalls
-	 * stand in for vDSO reads and cost only the clock read they make. */
+	return p ? READ_ONCE(p->syscall_ns) : 1000;
+}
+
+/* Charge one syscall. The PV clocksource leaves the vDSO without a clock, so
+ * time syscalls stand in for vDSO reads and cost only the clock read they
+ * make. */
+void seedbox_syscall_progress(int nr)
+{
 	if (nr == SEEDBOX_GETTIMEOFDAY_NR || nr == SEEDBOX_TIME_NR ||
 	    nr == SEEDBOX_CLOCK_GETTIME_NR || nr == SEEDBOX_CLOCK_GETRES_NR)
 		return;
-	if (nr == SEEDBOX_PROGRESS_NR && regs->di == SEEDBOX_PROGRESS_MARK) {
-		WRITE_ONCE(user_charge, current);
-		seedbox_charge(ns);
-		WRITE_ONCE(user_charge, NULL);
-		return;
-	}
-	seedbox_charge(ns);
+	seedbox_charge(seedbox_price());
+}
+
+/* Charge a translated task's spent block credit, at the price of a syscall.
+ * It stands for the application's own compute, so ticks during it are user
+ * time. The translator calls this (guest/kernel/boundary). */
+void sb_boundary_charge(void)
+{
+	WRITE_ONCE(user_charge, current);
+	seedbox_charge(seedbox_price());
+	WRITE_ONCE(user_charge, NULL);
 }
 
 bool seedbox_emulate_user_tsc(struct pt_regs *regs)

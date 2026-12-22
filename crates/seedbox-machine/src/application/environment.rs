@@ -16,8 +16,7 @@ pub struct NamedVolume {
     pub name: String,
     pub target: String,
 }
-/// Visible application limits for configured guests. The translator reserves
-/// descriptors within this limit; it does not virtualize getrlimit.
+/// Visible application limits for configured guests.
 /// Default is max_map_count=262144 and nofile=1048576.
 /// Linux admission remains fallible in the guest.
 // Concrete bootstrap settings preserve container behavior
@@ -96,7 +95,7 @@ impl GuestEnvironment {
     }
 }
 
-pub(super) const MAGIC: &[u8; 8] = b"SBXENV1\0";
+pub(super) const MAGIC: &[u8; 8] = b"SBXENV2\0";
 const NEWC_FILE_MAX: u64 = u32::MAX as u64;
 const FIELD: usize = 16 * 1024 * 1024;
 const COUNT: usize = 65536;
@@ -137,12 +136,11 @@ fn ancestors(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/')
         .filter_map(move |(i, _)| (i > 0).then_some(&path[..i]))
 }
-fn config_target(path: &str, runtime: bool) -> Result<(), DefinitionError> {
+fn config_target(path: &str) -> Result<(), DefinitionError> {
     absolute(path, false)?;
     if path == "/etc/hosts"
         || path == "/etc/resolv.conf"
         || ["/dev", "/proc", "/sys"].iter().any(|p| below(path, p))
-        || (runtime && below(path, "/seedbox/progress"))
     {
         return Err(invalid(format!(
             "guest environment config target {path:?}: reserved runtime path"
@@ -150,7 +148,7 @@ fn config_target(path: &str, runtime: bool) -> Result<(), DefinitionError> {
     }
     Ok(())
 }
-fn validate(env: &GuestEnvironment, runtime: bool) -> Result<(), DefinitionError> {
+fn validate(env: &GuestEnvironment) -> Result<(), DefinitionError> {
     text(&env.hostname)?;
     text(&env.hosts)?;
     if env.hostname.is_empty()
@@ -213,7 +211,7 @@ fn validate(env: &GuestEnvironment, runtime: bool) -> Result<(), DefinitionError
     // ancestors instead of a pairwise scan of attacker-controlled collections.
     let configs: BTreeSet<_> = env.configs.keys().map(String::as_str).collect();
     for (path, data) in &env.configs {
-        config_target(path, runtime)?;
+        config_target(path)?;
         if data.len() > FIELD {
             return Err(invalid("guest config content exceeds field limit"));
         }
@@ -241,17 +239,9 @@ fn validate(env: &GuestEnvironment, runtime: bool) -> Result<(), DefinitionError
 }
 /// Private closed recipe. Explicit framing and fixed schema bound the guest
 /// parser; byte limits are not allocator/RSS or native resource guarantees.
-pub(super) fn recipe(
-    env: &GuestEnvironment,
-    prefix: &[String],
-) -> Result<Vec<u8>, DefinitionError> {
-    let runtime = super::protects_runtime(prefix);
-    validate(env, runtime)?;
-    // DynamoRIO moves its private descriptors to the top of the supplied range,
-    // but leaves getrlimit/prlimit results unchanged. Adding its reserve here
-    // would expose a different application limit on PV than on TCG.
-    let nofile = env.limits.nofile.get();
-    let mut length = 4 + env.hostname.len() + 4 + env.hosts.len() + 4 + 4 + 1 + 1 + 4 + 4 + 4;
+pub(super) fn recipe(env: &GuestEnvironment) -> Result<Vec<u8>, DefinitionError> {
+    validate(env)?;
+    let mut length = 4 + env.hostname.len() + 4 + env.hosts.len() + 4 + 4 + 1 + 4 + 4 + 4;
     for value in &env.anonymous_volumes {
         length = add(length, 4 + value.len())?;
     }
@@ -270,9 +260,8 @@ pub(super) fn recipe(
     field(&mut out, env.hostname.as_bytes());
     field(&mut out, env.hosts.as_bytes());
     out.extend(env.limits.max_map_count.get().to_le_bytes());
-    out.extend(nofile.to_le_bytes());
+    out.extend(env.limits.nofile.get().to_le_bytes());
     out.push(u8::from(env.control_socket));
-    out.push(u8::from(runtime));
     out.extend((env.anonymous_volumes.len() as u32).to_le_bytes());
     for value in &env.anonymous_volumes {
         field(&mut out, value.as_bytes());

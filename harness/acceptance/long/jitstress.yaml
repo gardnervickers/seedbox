@@ -1,0 +1,14 @@
+name: jit-stress
+# The oracle is the whole workload: one driver JVM runs each HotSpot scenario
+# three times in its own child JVM -- twice with the tiered compilers, once
+# interpreted -- requires the three to agree on one expected RESULT line and
+# holds the compiled runs to JIT-activity floors, folding the verdict into its
+# exit status (images/jitstress/Driver.java). Twelve translated JVMs take
+# minutes, which is why this lives in the long tier. The guest unpacks the
+# image into its own RAM and the children reserve a 384 MiB heap each.
+machines: {}
+oracle:
+  build:
+    context: "../images/jitstress"
+    dockerfile: Dockerfile
+  memoryMiB: 2048

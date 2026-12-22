@@ -8,10 +8,7 @@ use crate::{
     variant::Variant,
 };
 use seedbox_machine::{
-    application::{
-        boot_archive_configured, boot_derived_configured, with_runtime, GuestBootstrap,
-        GuestEnvironment, Kernel,
-    },
+    application::{boot_archive_configured, GuestBootstrap, GuestEnvironment, Kernel},
     clock::Clock,
     definition::{FilesystemArchive, Launch, MachineDefinition, PreparedApplication, Resources},
     execution::ExecutionConfig,
@@ -48,114 +45,54 @@ impl RngStream for SeededRng {
 pub struct Pv {
     factory: Factory,
     factor: u32,
-    /// Set when the variant adds translator options: the boot archive is then
-    /// assembled here with the longer prefix, after checking that this
-    /// replica of Factory's prefix gives Factory's bytes without them.
-    custom: Option<Custom>,
+    /// Set for a native launch: the boot archive is then assembled here,
+    /// without Factory's translator launch record.
+    native: Option<Native>,
     fixtures: std::path::PathBuf,
     /// Simulated-time limit of one launch.
     pub sim_limit_ns: u64,
 }
-struct Custom {
+struct Native {
     bootstrap: GuestBootstrap,
-    runtime: Option<FilesystemArchive>,
     formatter: Option<Vec<u8>>,
-    prefix: Vec<String>,
-    checked: bool,
-}
-
-/// seedbox-machine-pv's AArch64 `TRANSLATOR_OPTIONS`.
-const AARCH64_TRANSLATOR_OPTIONS: &[&str] = &[
-    "-ldstex2cas",
-    "-no_hw_cache_consistency",
-    "-fake_ctr_dic",
-    "-shared_ignorable_syscall_bbs",
-];
-
-/// The production prefix (seedbox-machine-pv `runtime_prefix`), with extra
-/// options before the client. `Pv` verifies it against Factory's archive.
-fn prefix(budget: u32, extra: &[String]) -> Vec<String> {
-    let mut p: Vec<String> = ["/seedbox/progress/bin64/drrun"]
-        .map(str::to_owned)
-        .to_vec();
-    if cfg!(target_arch = "x86_64") {
-        p.push("-quiet".into());
-    }
-    p.extend(["-opt_speed", "-disable_traces"].map(str::to_owned));
-    if cfg!(target_arch = "aarch64") {
-        p.extend(AARCH64_TRANSLATOR_OPTIONS.iter().map(|o| o.to_string()));
-    }
-    p.extend(extra.iter().cloned());
-    p.extend(["-c", "/seedbox/progress/libseedbox_progress.so"].map(str::to_owned));
-    let budget = seedbox_spec::progress::ProgressBudget::from(
-        std::num::NonZeroU32::new(budget).unwrap_or(std::num::NonZeroU32::MIN),
-    );
-    p.extend(budget.translator_arguments());
-    p
 }
 
 impl Pv {
-    /// `extra` are the variant's translator options plus any attribution
-    /// options (an attribution launch is never part of a timed pair).
-    pub fn new(variant: &Variant, extra: &[String], fixtures: &Path) -> Result<Self, String> {
-        Self::with_mode(variant, extra, fixtures, false)
-    }
-
-    /// The same machine with the application run natively: no translator
-    /// prefix and no progress runtime, so only the workload differs.
-    pub fn native(variant: &Variant, fixtures: &Path) -> Result<Self, String> {
-        Self::with_mode(variant, &[], fixtures, true)
-    }
-
-    fn with_mode(
-        variant: &Variant,
-        extra: &[String],
-        fixtures: &Path,
-        native: bool,
-    ) -> Result<Self, String> {
+    pub fn new(variant: &Variant, fixtures: &Path) -> Result<Self, String> {
         let worker = variant.require(&variant.worker, "worker")?;
         let dir = variant.require(&variant.pv_assets, "pv-assets")?;
         let budget = std::num::NonZeroU32::new(variant.budget).ok_or("budget must be positive")?;
         let factory = Factory::new(worker, dir, variant.epoch)
             .map_err(|e| format!("variant {}: {e}", variant.name))?
             .with_progress_budget(budget);
-        let custom = if extra.is_empty() && !native {
-            None
-        } else {
-            let read = |name| assets::read(dir, name).map_err(|e| e.to_string());
-            let runtime = if native {
-                None
-            } else {
-                Some(FilesystemArchive::new(read("progress.tar")?).map_err(|e| e.to_string())?)
-            };
-            Some(Custom {
-                bootstrap: GuestBootstrap {
-                    kernel: Kernel {
-                        image: read("kernel")?,
-                        command_line: assets::arguments(dir, 2048).map_err(|e| e.to_string())?,
-                    },
-                    init: read("init")?,
-                    base_initramfs: vec![],
-                    epoch_seconds: variant.epoch,
-                },
-                runtime,
-                formatter: std::fs::read(dir.join("mke2fs")).ok(),
-                prefix: if native {
-                    Vec::new()
-                } else {
-                    prefix(variant.budget, extra)
-                },
-                // A native launch has no prefix to compare with Factory's.
-                checked: native,
-            })
-        };
         Ok(Self {
             factory,
             factor: variant.factor,
-            custom,
+            native: None,
             fixtures: fixtures.to_owned(),
             sim_limit_ns: 600_000_000_000,
         })
+    }
+
+    /// The same machine with the application run without the translator, so
+    /// only the workload differs.
+    pub fn native(variant: &Variant, fixtures: &Path) -> Result<Self, String> {
+        let mut pv = Self::new(variant, fixtures)?;
+        let dir = variant.require(&variant.pv_assets, "pv-assets")?;
+        let read = |name| assets::read(dir, name).map_err(|e| e.to_string());
+        pv.native = Some(Native {
+            bootstrap: GuestBootstrap {
+                kernel: Kernel {
+                    image: read("kernel")?,
+                    command_line: assets::arguments(dir, 2048).map_err(|e| e.to_string())?,
+                },
+                init: read("init")?,
+                base_initramfs: vec![],
+                epoch_seconds: variant.epoch,
+            },
+            formatter: std::fs::read(dir.join("mke2fs")).ok(),
+        });
+        Ok(pv)
     }
 
     fn definition(&self, bench: &Bench) -> Result<MachineDefinition, String> {
@@ -217,56 +154,22 @@ impl Pv {
         })
     }
 
-    /// Run one launch to the application's exit. Returns the measure and
-    /// the stderr bytes (the attribution output, for stats launches).
-    pub fn launch(&mut self, bench: &Bench) -> Result<(Measure, Vec<u8>), String> {
+    /// Run one launch to the application's exit.
+    pub fn launch(&mut self, bench: &Bench) -> Result<Measure, String> {
         let definition = self.definition(bench)?;
         let environment = GuestEnvironment::new("bench", "127.0.0.1 localhost\n", false);
-        let mut machine = match self.custom.as_mut() {
+        let mut machine = match &self.native {
             None => self.factory.create_configured(&definition, &environment),
-            Some(custom) => {
-                let bytes = match &custom.runtime {
-                    None => boot_archive_configured(
-                        &definition.application,
-                        &custom.bootstrap,
-                        &environment,
-                        custom.formatter.as_deref(),
-                    )
-                    .map(|segments| segments.concat())
-                    .map_err(|e| e.to_string())?,
-                    Some(runtime) => {
-                        let archive = |prefix: &[String]| {
-                            let derived = with_runtime(&definition.application, runtime, prefix)
-                                .map_err(|e| e.to_string())?;
-                            boot_derived_configured(
-                                &derived,
-                                &custom.bootstrap,
-                                &environment,
-                                custom.formatter.as_deref(),
-                            )
-                            .map(|segments| segments.concat())
-                            .map_err(|e| e.to_string())
-                        };
-                        if !custom.checked {
-                            let base = prefix_without_extra(&custom.prefix);
-                            let expected = self
-                                .factory
-                                .boot_archive_configured(&definition, &environment)
-                                .map_err(|e| e.to_string())?
-                                .concat();
-                            if archive(&base)? != expected {
-                                return Err(
-                                    "the bench's copy of the production translator prefix no longer \
-                                            matches Factory's; update seedbox-bench pv.rs"
-                                        .into(),
-                                );
-                            }
-                            custom.checked = true;
-                        }
-                        archive(&custom.prefix)?
-                    }
-                };
-                self.factory.create_boot_archive(&definition, bytes)
+            Some(native) => {
+                let segments = boot_archive_configured(
+                    &definition.application,
+                    &native.bootstrap,
+                    &environment,
+                    native.formatter.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+                self.factory
+                    .create_boot_archive(&definition, segments.concat())
             }
         }
         .map_err(|e| format!("create: {e}"))?;
@@ -395,35 +298,6 @@ impl Pv {
             (None, None) => {}
             _ => return Err("only one of the two window markers was hit".into()),
         }
-        Ok((m, stderr))
-    }
-}
-
-fn prefix_without_extra(full: &[String]) -> Vec<String> {
-    // The replica's own default: production options, then the client.
-    let budget = full
-        .iter()
-        .position(|a| a == "--blocks-per-progress-call")
-        .and_then(|i| full.get(i + 1))
-        .and_then(|b| b.parse().ok())
-        .unwrap_or(1);
-    prefix(budget, &[])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extra_options_go_after_the_production_options_and_before_the_client() {
-        let p = prefix(97, &["-vr".into()]);
-        let vr = p.iter().position(|a| a == "-vr").unwrap();
-        let client = p.iter().position(|a| a == "-c").unwrap();
-        assert!(p.iter().position(|a| a == "-disable_traces").unwrap() < vr && vr < client);
-        assert_eq!(
-            &p[p.len() - 3..],
-            ["--blocks-per-progress-call", "97", "--"]
-        );
-        assert_eq!(prefix_without_extra(&p), prefix(97, &[]));
+        Ok(m)
     }
 }

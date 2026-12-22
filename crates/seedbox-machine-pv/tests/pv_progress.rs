@@ -145,7 +145,7 @@ fn factory_progress_preserves_live_application_and_fault_state() {
         // 30,000 iterations through 16 unconditional branches plus state
         // assertions exercise both exhausted and non-exhausted budget paths.
         // The synchronous faults validate the application's signal context;
-        // ARM has three, around a block's overwrite of its scratch register.
+        // ARM has three, around a block's overwrite of x17.
         let stdout = run_fixture(&mut factory, "--state".into(), 2_000_000, 1000);
         let faults = if cfg!(target_arch = "aarch64") { 3 } else { 1 };
         assert_eq!(
@@ -158,7 +158,7 @@ fn factory_progress_preserves_live_application_and_fault_state() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires native PV worker, factory guest assets and CPU-loop state fixture"]
-fn factory_progress_keeps_the_applications_x18_in_every_block_shape() {
+fn factory_progress_keeps_the_applications_x18_and_runs_each_block_once() {
     for budget in [1, 97, 10_000] {
         let mut factory = Factory::new(
             &input("SEEDBOX_PV_WORKER"),
@@ -167,20 +167,11 @@ fn factory_progress_keeps_the_applications_x18_in_every_block_shape() {
         )
         .unwrap()
         .with_progress_budget(std::num::NonZeroU32::new(budget).unwrap());
-        // The client keeps the budget in X18. The fixture names X18 in each
-        // shape the client renames or swaps around, faults at the
-        // instructions where a handler could see a borrowed register or a
-        // stale X18, and repeats the shapes in threads and a forked child:
-        // under a million blocks, bounded here by four. Its faults inside a
-        // flushed fragment need userfaultfd, which this guest kernel lacks:
-        // the fixture says so, and they run natively and under drrun. Last,
-        // another thread signals a thread that exhausts its budget in every
-        // block, which must keep charging for the signaller to run.
+        // The translator keeps the block credit in W18. Under half a million
+        // blocks, bounded here by four million: x18 live across blocks, in a
+        // fault frame and in threads, and a loop of every way a block ends.
         let stdout = run_fixture(&mut factory, "--x18".into(), 4_000_000, 1000);
-        assert_eq!(
-            stdout, "X18=OK CHECKS=57 FLUSHED=UNAVAILABLE\n",
-            "budget={budget}"
-        );
+        assert_eq!(stdout, "X18=OK CHECKS=5\n", "budget={budget}");
     }
 }
 #[test]
