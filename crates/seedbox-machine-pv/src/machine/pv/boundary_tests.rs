@@ -299,6 +299,34 @@ fn dynamic_syscall_restart() {
     assert_eq!(replay(dynamic("restart", 1, 0), 40_000).output, expected);
 }
 
+/// Checks the signal fixture makes: seven frame shapes with and without an
+/// alternate stack, where the timer's expiries landed in each, three rewrite
+/// modes with two checks each, nine nesting invariants and the siglongjmp
+/// loop. Both architectures make the same ones, and a group that silently
+/// stops running changes this line.
+const SIGNAL_CHECKS: u32 = 32;
+
+#[test]
+#[ignore = "requires a translator kernel, signal fixtures and native PV worker"]
+fn dynamic_signal_frames_rewrites_and_nesting() {
+    let expected = format!("DYNAMIC SIGNALS {SIGNAL_CHECKS} checks\nDYNAMIC PASS");
+    let signals = |period| {
+        eprintln!("signals period={period}");
+        let vm = boot(dynamic("signals", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest, so
+    // the frames the fixture expects are the ones Linux builds by itself.
+    assert_eq!(signals(0), expected);
+    assert_eq!(signals(97), expected);
+    // Period one charges every logical block, so nesting and the signal
+    // sender span stop intervals. Compare a restored checkpoint and another
+    // fresh boot. The floor is read off the fixture's structure: 2200 nested
+    // deliveries, each at least ten logical blocks between its system calls,
+    // branches and returns.
+    assert_eq!(replay(dynamic("signals", 1, 0), 20_000).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
