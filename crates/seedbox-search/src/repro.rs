@@ -186,6 +186,7 @@ pub enum SavedWhat {
 
 /// One timed input inside a [`Reproducer`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SavedInput {
     pub at_ns: u64,
     pub key: String,
@@ -829,6 +830,7 @@ impl Evaluation {
 
 /// Complete, deterministically replayable reproducer file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Reproducer {
     pub version: u32,
     pub seed: u64,
@@ -984,7 +986,14 @@ impl Reproducer {
                 Self::CURRENT_VERSION
             ));
         }
-        serde_json::from_str(text).map_err(|e| format!("parse {origin}: {e}"))
+        let repro: Self = serde_json::from_str(text).map_err(|e| format!("parse {origin}: {e}"))?;
+        if repro.judge_invoked && repro.finish_break.is_none() {
+            return Err(format!(
+                "{origin}: the finding was judged at a finish breakpoint, but `finish_break` does \
+                 not name one"
+            ));
+        }
+        Ok(repro)
     }
 
     /// Encode and decode this reproducer the way a saved file is, so a
@@ -1448,6 +1457,19 @@ mod tests {
         assert_eq!(base.sent_since_ready(1), 100);
         assert_eq!(base.sent_since_ready(2), 0);
         assert_eq!(base.total_service_sent, 100);
+
+        // An edited file that lost what judged the finding is refused, rather
+        // than replayed without it and reported as no longer reproducing.
+        let text = repro.to_json().unwrap();
+        for (from, to, expected) in [
+            ("\"finish_break\"", "\"finish_brake\"", "finish_brake"),
+            ("\"baseline\"", "\"base_line\"", "base_line"),
+            ("\"finish_break\": \"finish\",", "", "does not name one"),
+        ] {
+            assert!(text.contains(from), "{from}");
+            let err = Reproducer::from_json(&text.replace(from, to), "edited").unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.json");
