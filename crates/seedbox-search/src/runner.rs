@@ -5,6 +5,7 @@ use crate::{
     add_duration,
     bisect::{bisect_point_of_no_return, BisectConfig, BisectReport},
     chain::{run_chain, ChainConfig, ChainReport},
+    crash_sweep::{crash_sweep, CrashSweepConfig, CrashSweepReport},
     explore::{explore, ExploreConfig, ExploreReport},
     general_oracles::{
         advance_capturing_quiet_branch, probe_quiet_window, quiet_measurement_gap, CleanBaseline,
@@ -1577,6 +1578,41 @@ fn verify_fix_report(
         unmeasured,
         candidate_sweep,
     }
+}
+
+/// Run a systematic structured crash-disk fork sweep across `(timestamp, target, mode)`,
+/// optionally saving each unique failing world as a replayable [`Reproducer`] JSON.
+pub fn crash_sweep_project(
+    inputs: &ProjectInputs,
+    config: &CrashSweepConfig,
+    out_dir: Option<&Path>,
+) -> Result<(CrashSweepReport, Vec<PathBuf>, Duration), String> {
+    let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    let services = session.service_names();
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let mut restorer = SessionRestore(&mut session);
+    let report =
+        crash_sweep(run, &mut restorer, config).map_err(|e| format!("crash-sweep: {e}"))?;
+
+    let mut saved_paths = Vec::new();
+    if let Some(dir) = out_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let judging = config.judging();
+        for (idx, hit) in report.unique_hits.iter().enumerate() {
+            let repro = Reproducer::from_failure(
+                inputs.seed,
+                inputs.torn_writes,
+                &judging,
+                &services,
+                &hit.failure,
+            )?;
+            let path = dir.join(format!("crash-sweep-{:02}.json", idx + 1));
+            repro.write_json(&path)?;
+            saved_paths.push(path);
+        }
+    }
+    Ok((report, saved_paths, prepare_wall))
 }
 
 #[cfg(test)]

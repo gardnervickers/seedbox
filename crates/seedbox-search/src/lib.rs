@@ -15,6 +15,8 @@
 //!   back into the recovery that follows it.
 //! - [`explore`]: novelty-guided multiverse tree search with memory-budgeted
 //!   branch eviction.
+//! - [`crash_sweep`]: systematic structured crash-disk forks across sampled
+//!   timestamps, targets and modes.
 //! - [`hunt`]: the multi-lane campaign that runs the arms, with its preflight
 //!   controls, deduplication and cold verification.
 //! - `bandit` (crate-private): the UCB1 bookkeeping the look-back arms share.
@@ -36,6 +38,7 @@
 pub(crate) mod bandit;
 pub mod bisect;
 pub mod chain;
+pub mod crash_sweep;
 pub mod explore;
 pub mod faults;
 pub mod general_oracles;
