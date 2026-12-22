@@ -272,7 +272,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
         Command::List => {
-            for b in bench::BENCHES {
+            for b in bench::available() {
                 println!(
                     "{:16} {:?} {} {}",
                     b.name,
