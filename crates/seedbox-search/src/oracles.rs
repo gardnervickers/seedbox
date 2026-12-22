@@ -494,8 +494,35 @@ pub mod elle {
             if !t.committed {
                 continue;
             }
+            // What this transaction has appended so far, which its reads show.
+            let mut own: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
             for op in &t.ops {
+                if let ListOp::Append { key, value } = op {
+                    own.entry(key).or_default().push(*value);
+                }
                 if let ListOp::Read { key, values } = op {
+                    // The dependency graph has no edge from a transaction to
+                    // itself, so it cannot see one that misses its own writes.
+                    let expected = own.get(key.as_str()).map_or(&[][..], |v| v);
+                    let seen: Vec<i64> = values
+                        .iter()
+                        .copied()
+                        .filter(|v| {
+                            writer_of
+                                .get(&(key.clone(), *v))
+                                .is_some_and(|w| w.0 == t.id)
+                        })
+                        .collect();
+                    if seen != expected {
+                        anomalies.push(ElleAnomaly {
+                            kind: "INTERNAL_OWN_WRITES".into(),
+                            detail: format!(
+                                "txn {} had appended {expected:?} to key `{key}` but read {values:?}",
+                                t.id
+                            ),
+                            cycle: Vec::new(),
+                        });
+                    }
                     // Check duplicate elements inside a single observed list.
                     let mut uniq = BTreeSet::new();
                     for &v in values {
@@ -1072,6 +1099,31 @@ mod tests {
             }
             other => panic!("expected indeterminate, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn elle_reports_a_transaction_that_misses_its_own_append() {
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "ops": [{"op": "append", "key": "x", "value": 1}, {"op": "read", "key": "x", "values": []}]},
+                {"id": 2, "committed": true, "ops": [{"op": "read", "key": "x", "values": [1]}]}
+            ]"#,
+        )
+        .unwrap();
+        let found = check_list_append(&txns, IsolationLevel::ReadCommitted);
+        assert!(
+            found.iter().any(|a| a.kind == "INTERNAL_OWN_WRITES"),
+            "{found:?}"
+        );
+
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "ops": [{"op": "read", "key": "x", "values": []}, {"op": "append", "key": "x", "value": 1}, {"op": "read", "key": "x", "values": [1]}, {"op": "append", "key": "x", "value": 2}, {"op": "read", "key": "x", "values": [1, 2]}]},
+                {"id": 2, "committed": true, "ops": [{"op": "read", "key": "x", "values": [1, 2]}, {"op": "append", "key": "x", "value": 3}, {"op": "read", "key": "x", "values": [1, 2, 3]}]}
+            ]"#,
+        )
+        .unwrap();
+        assert!(check_list_append(&txns, IsolationLevel::Serializable).is_empty());
     }
 
     #[test]
