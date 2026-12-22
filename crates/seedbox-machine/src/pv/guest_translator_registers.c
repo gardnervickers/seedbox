@@ -920,9 +920,17 @@ static void interrupt_returns(void)
     for (int readable = 0; readable < 5; readable++) {
         frame = (struct iretq_frame *)(refused.guard - 8 * readable);
         *frame = good;
-        ok &= iretq_from(frame, FLAGS_LOADED | FLAGS_CLEAR, FLAGS_CLEAR);
-        ok &= iretq_unchanged(frame, FLAGS_LOADED) && refused.trap == 14 &&
-            fault.address == (uint64_t)refused.guard;
+        int landed = iretq_from(frame, FLAGS_LOADED | FLAGS_CLEAR, FLAGS_CLEAR);
+        int unchanged = iretq_unchanged(frame, FLAGS_LOADED);
+        /* The order in which a processor reads the words is its own, so the
+         * address may be that of any unreadable one. */
+        int whole = landed && unchanged && refused.trap == 14 &&
+            fault.address >= (uint64_t)refused.guard && fault.address < (uint64_t)(frame + 1);
+        if (!whole)
+            fprintf(stderr, "IRETQ readable %d: landed %d unchanged %d trap %d address %+lld\n",
+                    readable, landed, unchanged, (int)refused.trap,
+                    (long long)(fault.address - (uint64_t)frame));
+        ok &= whole;
     }
     check("IRETQ faults on each unreadable stack word with nothing popped", ok);
 
