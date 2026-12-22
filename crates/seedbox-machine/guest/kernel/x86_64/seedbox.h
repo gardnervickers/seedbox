@@ -26,6 +26,8 @@ void seedbox_pic_update(u8 mask, u8 ack);
 void seedbox_pic_unmask(u8 mask);
 u32 seedbox_virtio_interrupt(unsigned long phys);
 void seedbox_syscall_progress(struct pt_regs *regs, int nr);
+/* mm/page_alloc.c: charge one direct reclaim attempt. */
+void seedbox_reclaim_progress(void);
 /* The current tick interrupted a progress charge: user time. */
 bool seedbox_user_tick(void);
 bool seedbox_emulate_user_tsc(struct pt_regs *regs);

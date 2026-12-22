@@ -255,6 +255,16 @@ def changes(root):
         return replace(s, "\taccount_process_tick(p, user_tick);\n",
                        "\taccount_process_tick(p, user_tick || seedbox_user_tick());\n")
     edit("kernel/time/timer.c", user_ticks)
+    # A direct reclaim attempt costs guest time. Otherwise an allocator retrying
+    # until an OOM victim exits stops the clock, so neither the tick that would
+    # schedule the victim nor the OOM reaper's timer ever comes.
+    def reclaim_progress(s):
+        s = replace(s, "#include <asm/div64.h>\n", "#include <asm/div64.h>\n#include <asm/seedbox.h>\n")
+        return replace(s,
+            "\tif (current->flags & PF_MEMALLOC)\n\t\tgoto nopage;\n\n\t/* Try direct reclaim and then allocating */\n",
+            "\tif (current->flags & PF_MEMALLOC)\n\t\tgoto nopage;\n\n\tseedbox_reclaim_progress();\n\n"
+            "\t/* Try direct reclaim and then allocating */\n")
+    edit("mm/page_alloc.c", reclaim_progress)
     # Every return to EL0 crosses a guest exception/scheduling boundary, unlike
     # a host-only interruption. Publish its epoch and clear the physical
     # reservation before restoring user x0/x1; EL1 returns do not publish one.

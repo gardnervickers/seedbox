@@ -9,6 +9,8 @@ void __init seedbox_time_init(void);
 void seedbox_idle(void);
 struct pt_regs;
 void seedbox_syscall_progress(struct pt_regs *regs, unsigned int scno);
+/* mm/page_alloc.c: charge one direct reclaim attempt. */
+void seedbox_reclaim_progress(void);
 /* The current tick interrupted a progress charge: user time. */
 bool seedbox_user_tick(void);
 /* &page->exclusive_epoch, published at clock setup (seedbox.c). */

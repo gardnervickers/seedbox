@@ -298,12 +298,33 @@ where
     session.accept_zero();
 }
 
+/// What the guest_oom_fixture.c subject does with memory.
+#[derive(Clone, Copy, Debug)]
+pub enum OomCase {
+    /// The kernel kills the application that is allocating.
+    Application,
+    /// The kernel kills an idle child of it, and the application finishes.
+    OtherProcess,
+    /// The application kills itself without a kernel OOM kill.
+    Sigkill,
+}
+impl OomCase {
+    /// The fixture's argument.
+    pub fn argument(self) -> &'static str {
+        match self {
+            Self::Application => "oom",
+            Self::OtherProcess => "oom-other",
+            Self::Sigkill => "sigkill",
+        }
+    }
+}
+
 /// Kernel OOM and SIGKILL subjects share this native oracle. Completion is the
 /// explicit application outcome, never timed absence of a kernel event.
 /// Call with full-state capture configured to compare independent fresh runs.
 fn oom_run<M>(
     machine: M,
-    expect_oom: bool,
+    case: OomCase,
 ) -> (
     Vec<pv::Output>,
     crate::machine::ExecutionEvidence,
@@ -318,8 +339,17 @@ where
     let outcome = session
         .events
         .iter()
-        .position(|o| matches!(o.payload, pv::Response::ApplicationOutcome { code: 137 }))
-        .expect("SIGKILL outcome 137");
+        .position(|o| matches!(o.payload, pv::Response::ApplicationOutcome { .. }))
+        .unwrap();
+    let code = match case {
+        OomCase::OtherProcess => 0,
+        OomCase::Application | OomCase::Sigkill => 137,
+    };
+    assert_eq!(
+        session.events[outcome].payload,
+        pv::Response::ApplicationOutcome { code },
+        "{case:?}"
+    );
     let kills: Vec<_> = session
         .events
         .iter()
@@ -329,11 +359,13 @@ where
             _ => None,
         })
         .collect();
-    if expect_oom {
+    if matches!(case, OomCase::Sigkill) {
+        assert!(kills.is_empty(), "user SIGKILL is not OOM");
+    } else {
         assert_eq!(kills.len(), 1, "one real kernel victim");
         let (index, kill) = kills[0];
         assert!(index < outcome, "kernel report precedes outcome");
-        assert!(kill.application);
+        assert_eq!(kill.application, matches!(case, OomCase::Application));
         assert_eq!(kill.command, "oom-fixture");
         assert!(kill.anon_rss_kib > 0);
         let stdout: Vec<_> = session
@@ -350,8 +382,6 @@ where
             .copied()
             .collect();
         assert_eq!(stdout, format!("victim pid={}\n", kill.pid).as_bytes());
-    } else {
-        assert!(kills.is_empty(), "user SIGKILL is not OOM");
     }
     let execution = session
         .machine
@@ -378,7 +408,7 @@ where
 /// full state; fresh execution is checked separately by the backend entrypoint.
 pub fn oom_outcome<M, F>(
     mut machine: M,
-    expect_oom: bool,
+    case: OomCase,
     restore: F,
 ) -> (
     Vec<pv::Output>,
@@ -391,8 +421,8 @@ where
     F: Fn(&M::Snapshot) -> M,
 {
     let snapshot = machine.snapshot().unwrap();
-    let original = oom_run(machine, expect_oom);
-    let replay = oom_run(restore(&snapshot), expect_oom);
+    let original = oom_run(machine, case);
+    let replay = oom_run(restore(&snapshot), case);
     assert_eq!(
         original, replay,
         "retained-input replay MATCH: outputs, native witness and full state"
