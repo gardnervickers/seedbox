@@ -122,6 +122,35 @@ fn module_pmu_parameter_requires_explicit_disabled_evidence() {
     }
 }
 
+/// Extended feature bits the guest never sees: SVM, the core, northbridge
+/// and LLC performance counters, MONITORX, and the four Bulldozer-era
+/// extensions the translator answers with #UD (XOP, LWP, FMA4, TBM).
+const ABSENT_EXTENDED: u32 =
+    1 << 2 | 1 << 11 | 1 << 15 | 1 << 16 | 1 << 21 | 1 << 23 | 1 << 24 | 1 << 28 | 1 << 29;
+
+/// Hiding a feature in CPUID never disables the instruction in hardware, so
+/// the mask has to match what the decoder refuses: a guest told it has XOP
+/// would take an impossible #UD from code it is entitled to run.
+#[test]
+fn guest_cpuid_hides_every_extension_the_translator_refuses() {
+    let entry = kvm_cpuid_entry2 {
+        function: 0x8000_0001,
+        eax: u32::MAX,
+        ebx: u32::MAX,
+        ecx: u32::MAX,
+        edx: u32::MAX,
+        ..Default::default()
+    };
+    let masked = guest_cpuid(CpuId::from_entries(&[entry]).unwrap());
+    let out = &masked.as_slice()[0];
+    assert_eq!(out.ecx & ABSENT_EXTENDED, 0);
+    // Nothing else in the leaf changes, including LAHF/SAHF and long mode.
+    assert_eq!(
+        [out.eax, out.ebx, out.ecx | ABSENT_EXTENDED, out.edx],
+        [u32::MAX; 4]
+    );
+}
+
 #[test]
 fn guest_pmu_cpuid_is_identical_with_disabled_or_absent_vpmu() {
     let disabled = guest_cpuid(CpuId::from_entries(&[pmu_cpuid(5)]).unwrap());
@@ -154,8 +183,8 @@ fn pv_guest_cpuid_hides_host_sensitive_features() {
             (7, 0) => [0, 1 << 1 | 1 << 4 | 1 << 11 | 1 << 18, 1 << 5 | 1 << 22, 0],
             (0xa | 0xb | 0x15 | 0x16 | 0x1f | 0x8000_001e | 0x8000_0022, _) => [u32::MAX; 4],
             (0x4000_0000..=0x4fff_ffff, _) => [u32::MAX; 4],
-            // SVM, perf counters, MONITORX.
-            (0x8000_0001, _) => [0, 0, 1 << 2 | 1 << 23 | 1 << 24 | 1 << 28 | 1 << 29, 0],
+            // SVM, perf counters, MONITORX; XOP, LWP, FMA4, TBM.
+            (0x8000_0001, _) => [0, 0, ABSENT_EXTENDED, 0],
             (0x8000_0007, _) => [u32::MAX, u32::MAX, u32::MAX, !(1 << 8)],
             (0x8000_0008, _) => [0, 1 << 4, 0xff, 0],
             _ => continue,
@@ -241,6 +270,59 @@ fn undeliverable_vcpu_event_leftovers_are_canonical() {
     live.exception.pending = 0;
     live.exception.injected = 1;
     assert_eq!(evidence::exception_evidence(&live)[0], 1);
+}
+
+#[test]
+fn undefined_attributes_of_null_segments_are_not_evidence() {
+    let null = kvm_segment {
+        selector: 3,
+        unusable: 1,
+        ..Default::default()
+    };
+    let state = |segment: kvm_segment| kvm_sregs {
+        cs: segment,
+        ds: segment,
+        es: segment,
+        fs: segment,
+        gs: segment,
+        ss: segment,
+        tr: segment,
+        ldt: segment,
+        ..Default::default()
+    };
+    // What the processor kept from an earlier load of the same register.
+    let kept = kvm_segment {
+        base: 0x1000,
+        limit: 0xffff_ffff,
+        type_: 3,
+        dpl: 3,
+        db: 1,
+        s: 1,
+        g: 1,
+        avl: 1,
+        ..null
+    };
+    let (a, b) = (
+        evidence::segment_evidence(&state(null)),
+        evidence::segment_evidence(&state(kept)),
+    );
+    // CS, DS, ES, TR and LDT agree; FS and GS keep their bases, SS its DPL.
+    for index in [0, 1, 2, 6, 7] {
+        assert_eq!(a[index], b[index], "segment {index}");
+    }
+    for index in [3, 4] {
+        assert_eq!(b[index], [0x1000, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    }
+    assert_eq!(b[5], [0, 0, 3, 0, 0, 3, 0, 0, 0, 0, 0, 1]);
+    // A usable segment keeps every field.
+    let live = kvm_segment {
+        unusable: 0,
+        present: 1,
+        ..kept
+    };
+    for segment in evidence::segment_evidence(&state(live)) {
+        assert_eq!(segment, [0x1000, 0xffff_ffff, 3, 3, 1, 3, 1, 1, 0, 1, 1, 0]);
+    }
 }
 
 /// Two vCPUs created at different host times report identical MSR state:

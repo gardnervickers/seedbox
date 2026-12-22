@@ -1,7 +1,7 @@
 //! Compile one page-bounded A64 fragment. The caller supplies the fetched
 //! words, a destination address and a scratch block. Only the kernel can
 //! make the finished block visible to the dispatcher.
-use crate::aarch64::{classify, Indirect, Instruction, Op, Relative};
+use crate::aarch64::{self, classify, Family, Indirect, Instruction, Op, Relative};
 
 mod exclusive;
 mod guard;
@@ -33,11 +33,33 @@ impl Block {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    /// The staged window does not describe a translatable fragment.
     InvalidWindow,
-    Unsupported,
+    /// The arena is too far from the dispatcher for a direct branch.
     OutOfRange,
+    /// A logical branch target leaves the 64-bit address space.
+    Overflow,
+    /// An allocated encoding the decoder does not model.
+    Unsupported(Family),
+}
+
+impl Error {
+    /// Status the compiler returns to the publisher, which names the refusal
+    /// in the kernel diagnostic. Never zero: zero means a published block.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::InvalidWindow => 1,
+            Self::OutOfRange => 2,
+            Self::Overflow => 3,
+            Self::Unsupported(Family::Unknown) => 4,
+            Self::Unsupported(Family::Unpredictable) => 5,
+            Self::Unsupported(Family::System) => 6,
+            Self::Unsupported(Family::Atomic) => 7,
+            Self::Unsupported(Family::Memory) => 8,
+        }
+    }
 }
 
 struct Emitter<'a> {
@@ -633,7 +655,8 @@ impl Emitter<'_> {
                 self.constant(TARGET, next, spill);
                 self.gate(SYSCALL, spill)
             }
-            _ => Err(Error::Unsupported),
+            // Unreachable: translate() routes every other operation itself.
+            _ => Err(Error::Unsupported(Family::Unknown)),
         }
     }
 
@@ -708,6 +731,8 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
     block.count = 0;
     block.emitted = 0;
     block.literals = 0;
+    block.undefined = 0;
+    block.undefined_at = 0;
     block.published = 0;
     block.guard = 0;
     block.leaf = 0;
@@ -736,12 +761,17 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
             break;
         };
         let mut i = Instruction::new(w);
-        if classify(pc, &mut i).is_err() {
+        if let Err(refusal) = classify(pc, &mut i) {
             if e.block.count > 0 {
                 break; // An earlier instruction can still fault or redirect.
             }
             e.block.error = w;
-            return Err(Error::Unsupported);
+            return Err(match refusal {
+                aarch64::Error::Unsupported(family) => Error::Unsupported(family),
+                // A fetched word is aligned and complete, so only a logical
+                // branch target can overflow here.
+                _ => Error::Overflow,
+            });
         }
         match i.op {
             Op::Copy => {
@@ -760,7 +790,13 @@ pub fn translate(block: &mut Block, address: u64, runtime: u64) -> Result<(), Er
             }
             Op::Brk(_) => e.copy(w, i.reads, i.writes),
             Op::Skip => e.copy(0xd503_201f, 0, 0),
-            Op::Undefined => e.copy(0, 0, 0),
+            Op::Undefined => {
+                if e.block.undefined == 0 {
+                    e.block.undefined_at = e.block.count;
+                }
+                e.block.undefined += 1;
+                e.copy(0, 0, 0);
+            }
             Op::ThreadReadOnly => e.copy(mov((w & 31) as u8, 31), 0, i.writes),
             Op::CacheType => e.cache_type((w & 31) as u8),
             Op::Publish => {

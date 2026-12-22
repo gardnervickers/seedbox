@@ -1,459 +1,237 @@
-# ARM64 kernel boundary probe
+# ARM64 PV translator
 
-Run on Apple Silicon with Docker or Podman running and an ARM64 Linux builder.
-For example, from a private worktree with the Colima Docker profile running,
-start the full correctness pass with
+Seedbox advances a guest's simulated time by how much user code it has run, so
+the guest has to count its own execution, and count it the same way on every
+run. The translator does the counting. It lives in the guest kernel and
+rewrites application code on demand so that each piece pays for itself before
+it runs. It is the PV guest that `machinePvAssets` builds.
+
+The decisions are safe Rust in
+[`seedbox-pv-translator`](../crates/seedbox-pv-translator/src/lib.rs), so host
+tests exercise the code the guest runs. The Linux glue is C in
+[`guest/kernel/boundary`](../crates/seedbox-machine/guest/kernel/boundary),
+where `apply.py` splices the hooks into Linux's entry, signal and `exec` paths.
+This document covers the model both architectures share and the ARM64
+mechanisms; [the AMD64 document](amd64-boundary.md) covers what differs there.
+
+## Run
+
+On Apple Silicon, with Docker or Podman able to build ARM64 Linux images:
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target"
-export SEEDBOX_ASSET_BUILDER=docker DOCKER_CONTEXT=colima-seedbox
 nix develop "$(bash tools/dev-flake.sh)" --command cargo xtask arm64
 ```
 
-The command builds the test guest once, runs host and native checks, then
-shares a signed CLI and runtime across the application, determinism and
-long application suites. Cargo's test harness owns each suite. The runner
-uses one to six concurrent test slots based on CPU count and physical
-memory. Override the count with `SEEDBOX_ARM64_JOBS` (1 for serial). Each
-suite has its own log in the printed report directory. The runner waits
-for every suite to finish and fails if any suite failed.
+That builds the guest, runs the host and guest checks under HVF, then the
+application, determinism and long application suites. Narrower runs:
 
-For just the host and native checks, use `cargo xtask arm64 native` or
-`bash harness/check-arm64-boundary.sh` in the dev shell. The `debug` mode
-runs the same boundary and progress fixtures on a kernel built with KASAN,
-UBSAN, lockdep, atomic-sleep and VM checks, and fails on any of their
-diagnostics. It skips the application suites, and because the sanitizers
-change guest RAM it relaxes the full-state digest comparison. To follow a full
-pass with host timings and alternating guest comparisons, run
-`cargo xtask arm64 verify /path/to/reference/pv/aarch64`. The reference
-directory must contain the four original PV assets. Before timing, the
-runner checks exclusive updates at three progress budgets. The comparison
-uses one signed worker and one set of fixtures for both guests. It defaults to
-`indirect getppid-20 go-work`. Supply other case names after the directory
-to change the set. Inspect `paired/report.md` for the performance verdicts.
-
-Set `SEEDBOX_ASSET_BUILDER=docker` to select Docker when both clients are
-installed. For application suites the runner passes the selected Docker
-context's Unix socket to the engine client unless `DOCKER_HOST` is set.
-The runner builds the ARM64 guest, signs a temporary PV worker
-and boots the boundary and progress fixtures under HVF. Both test flake
-outputs are independent of the production guest and its vendor checkout.
-
-The first test build caches the configured Linux tree and its objects
-before the final link. Edits to the Rust kernel policy, `boundary.c`,
-`dynamic.c`, or `sb_text.c` reuse that tree. Kbuild compiles the adapters and links a new
-image in a private copy. Linux sources, configuration, kernel hooks,
-shared headers and build tools are inputs to the cached tree. The kernel
-and vDSO audits still run on each newly linked image.
-
-For a focused run, use `cargo xtask arm64 applications clock_reboot` or
-`cargo xtask arm64 long_applications redis_aof etcd_lease`. Use
-`cargo xtask arm64 determinism` to check fresh runs, replay, stops and
-branching. Omit the test names to run the selected suite. The runner builds
-a release CLI with `seedbox-machine-pv/pv-translator` and prepares a
-private PV-only runtime package.
-Each run keeps its application reports under the private Cargo target.
-
-## Reading the results
-
-`verify` runs the application suites on the opt-in guest. It uses the
-reference guest for paired benchmarks. Check the suite logs for replay
-`MATCH` and fresh-run comparisons of the outcome, execution witness, full
-state and fault history. Compare full state within a build. Guest RAM
-includes the kernel image, and different implementations can also reach
-different simulated times.
-
-For a separate application comparison, alternate the guests with the same
-signed worker, images, seed, fault plan and resources. Check that each guest
-repeats its own timeline and simulated finish. Compare host execution times
-only when the fault actions and workload evidence agree across guests. For
-example, both guests can pass a time-limited test after different numbers
-of iterations. Report boot time separately.
-
-`host.log` measures Rust routines directly. In `paired/report.md`, A/B
-compares the two guests and A/A measures variation with the reference on
-both sides. Positive changes mean the candidate took longer. A small median
-can still be inconclusive if the reference varies too much.
-
-## Short benchmark runs
-
-From the dev shell, measure the decoder, compiler and kernel decisions directly on the host.
-The benchmark warms up each case and reports the
-median and range of nine samples. Omit the names for all cases.
-
-```sh
-cargo bench --locked -p seedbox-pv-translator --bench arm64 -- --list
-cargo bench --locked -p seedbox-pv-translator --bench arm64 -- decode loop checked indirect return
-cargo bench --locked -p seedbox-pv-translator --bench arm64 -- pack branch recover
-cargo bench --locked -p seedbox-pv-translator --bench arm64 -- publish reuse restore syscall syscall-hit
-cargo bench --locked -p seedbox-pv-translator --bench arm64 -- cache-fit cache-cycle cache-mixed cache-packed cache-overflow cache-phases cache-stream cache-versions
-```
-
-`publish` packs and links a precompiled loop, including periodic arena
-resets. `reuse` refreshes a matching version. `restore` finds the packed
-block and restores the frame, while `recover` measures one recovery rule.
-`syscall` measures register and credit transitions on an SVC that returns
-through the dispatcher. `syscall-hit` returns directly to an immutable
-successor at its debit, with the application's X17 still live.
-The host supplies resident pages and omits Linux calls and cache maintenance.
-
-The `cache-*` cases start each sample with an empty index. Each pass changes
-the mapping generation to force checked source lookups. Times include the
-Rust lookup, translation on a miss and publication. They exclude EL0 execution.
-Compare compilations with distinct input versions to see repeated work.
-`cache-fit` and `cache-cycle` revisit 8,192 and 24,576 sites.
-`cache-mixed` revisits 49,152 functions of 2 to 64 instructions so the arena
-turns over with both inline and shared source checks.
-`cache-packed` uses the same lengths for 24,576 functions placed end to end
-within each page. This varies the low address bits to expose collisions
-even when the working set fits. Source addresses are prepared before timing.
-`cache-overflow` cycles through 73,728 sites to exceed the entry limit even in
-a large arena.
-`cache-phases` revisits 15,360 and adds 5,120 new sites per pass. `cache-stream` visits
-each site once. `cache-versions` cycles through 13 versions at each of 512
-sites to exercise the bounded chain without filling the arena. Every sample
-must reproduce the warm-up counters exactly.
-
-For execution on Apple Silicon, `bench` refreshes a private release worker,
-ARM64 guest and fixtures under `$CARGO_TARGET_DIR/arm64-bench`. Only the
-named fixtures boot. Nix can reuse the kernel between compiler edits.
-`rerun` measures the last prepared binaries without rebuilding anything,
-so use `bench` again after an edit.
-
-```sh
-bash harness/check-arm64-boundary.sh bench int-10 indirect-4 ret-c-1
-bash harness/check-arm64-boundary.sh rerun --repeat 3 ret-c-1 ret-g-2
-bash harness/check-arm64-boundary.sh rerun fib-50 ret-a-1 getppid-1 clock-1 go-work-1
-```
-
-Each line covers one marked work window or a whole launch if unmarked.
-Host time measures speed. Guest time is simulated. Repeated launches must
-agree on their work check. Use the [paired runner](../docs/internals.md#performance-ab-runner)
-with the same case names and the prepared `variant.json` for comparisons
-with a reference build. Single samples carry no performance verdict.
-
-## Dynamic translation
-
-The second guest boots an unmarked supervisor, arms a child with a compiler
-image and a nonzero period, and execs an independent ELF. Linux chooses its
-entry PC. The host, guest init and kernel share the [launch rules](../crates/seedbox-pv-translator/src/launch.rs).
-The image must include the first compiler instruction and fit below the
-index. The [mapping plan](../crates/seedbox-pv-translator/src/policy/mapping.rs)
-gives each address space one writable control page and stack, a read-only
-index and an executable arena of up to 64 MiB. Linux reserves the span
-before mapping the regions, leaving the guard page and unused compiler
-pages inaccessible. Every thread of that address space shares the cache,
-the arena and the control page, and keeps its own execution state, credit,
-statistics and page descriptor. A `clone(CLONE_VM)` thread therefore enters
-warm, while `fork` leaves the child with none of it. Child tasks share the
-executable compiler image. A failed exec keeps the existing cache. A
-committed exec replaces it.
-
-### Dispatch and recovery
-
-The [dispatcher](../crates/seedbox-pv-translator/guest/dispatch.S) runs
-with the application's registers and condition flags live. X16 points to
-the control page, X17 carries the target and W18 holds the credit. Rust
-[recovers interrupted execution](../crates/seedbox-pv-translator/src/policy/recovery.rs)
-using the exact instruction offset. Assembler assertions pin the
-offsets immediately after each debit so recovery can tell whether the
-entry has already consumed credit. Scalar `memcpy` and `memset` let the
-freestanding compiler use scratch memory without touching live vector
-registers. The [instruction audit](../crates/seedbox-pv-translator/guest/check-instructions.sh)
-checks the compiler and policy for vector instructions. Both also use the
-[kernel audit](../crates/seedbox-machine/guest/kernel/arm64/audit.py) for
-hardware counters, entropy sources and timed waits.
-
-The dispatcher debits one credit per logical entry. Ordinary hits check
-the original PC, remaining instruction allowance, mapping generation and
-source bytes in user mode. The dispatcher compares up to four words at
-a time. It reads the entry address first, peeling a leading word for odd
-lengths. A truncated mapping therefore reports the original PC in SIGBUS
-even if the block was cached. An inline comparison that misses retries
-the lookup with its credit already spent.
-
-A miss fetches at most 64 executable words up to the page boundary, then
-runs the [compiler](../crates/seedbox-pv-translator/src/block.rs) in the
-kernel on private storage and validates its layout and recovery steps. The
-same compiler is still mapped in the image for an EL0 round trip, which the
-host tests drive through the control page's scratch block. Each entry packs the emitted code, aligned
-literal pool, original instructions and recovery steps in a single page.
-The kernel pins that page, so a fault can recover by walking its headers
-without faulting again. The application has no writable code alias.
-On exhaustion the task clears its index before reusing the arena.
-
-The compiler, kernel and host tests share the same [Rust policy](../crates/seedbox-pv-translator/src/policy.rs).
-The [runtime](../crates/seedbox-pv-translator/src/policy/runtime.rs) restores
-the application frame before requesting a charge, a source read or a
-publication. W18 holds the credit during execution. Rust saves it in
-private task state across interrupts, compiler calls and system calls.
-Linux sees the logical frame before syscall handling and pending return
-work. These paths use a private snapshot for recovery. On the final
-return, IRQs are masked on the sole vCPU. Rust can recover an interrupted
-translation and set up dispatch in one short borrow of the pinned control
-page.
-
-The shared cache remembers up to sixteen syscall successors in immutable
-text, direct-mapped by PC. An exact hit keeps the application's X17 live and enters the destination
-at its usual debit. A restart resumes the already paid syscall. Signal
-delivery cancels the restart, and revoking text or clearing the cache
-invalidates the link.
-
-Linux supplies mapping attributes and reads the requested words. Rust
-chooses the fetch span, rechecks the mapping generation and task switch
-count, reuses matching versions, packs new slots and resolves links.
-The [page interface](../crates/seedbox-pv-translator/src/policy/cache.rs)
-lets Linux pin storage and synchronize instructions. Rust publishes
-the index head with a release store. Fault recovery can only borrow an already
-pinned page and never follows pointers from the control page.
-
-Pinning a cold page is the only storage call that can sleep, and Linux then
-runs a sibling thread of the same address space. Publication therefore pins
-the destination, the fast target and the bucket first, re-checks the task
-switch count, and mutates nothing until every page it needs is resident. All
-other accesses take the resident path, so a cold index page reads as an empty
-bucket: it can hold nothing, because its page is pinned before the first
-entry is published into it. For the same reason the kernel entry points hand
-out the shared cache one span at a time, with every sleeping call between
-spans, and each thread keeps its own descriptor and its own copy of the
-statistics for Linux to copy out.
-
-The [kernel adapter](../crates/seedbox-pv-translator/src/kernel.rs) calls
-Linux directly. Recovery and final return use narrower Rust traits with
-no allocation, publication or charging operations. The guest build checks
-for vector instructions and limits imports to the
-[Linux interface and scalar memory routines](../crates/seedbox-machine/guest/kernel/boundary/policy.imports). Run
-`cargo test --locked -p seedbox-pv-translator` in the dev shell to exercise
-the same path with in-memory pages and simulated Linux events.
-
-### Linking and progress
-
-Readable blocks with a full allowance can check the mapping generation
-and original bytes inline. When the checks do not fit before the literals,
-a three-instruction entry passes the header to the dispatcher without a
-hash lookup. Both paths consume one credit before reading the first
-instruction at the target PC. If the file was truncated, Linux reports
-that address in SIGBUS. A failed comparison retries lookup with the
-debit already paid. The dispatcher saves the original target so a miss
-or interruption can recover it even after X17 advances.
-
-Rust can link a direct branch when it publishes either end. It patches
-one instruction while the owning thread is in Linux and synchronizes
-the instruction cache. The address space keeps up to four unresolved
-branches per bucket in a 256-bucket table (16 KiB). Publishing a target
-can link several callers at once. If a bucket is full, Rust replaces the entry
-with the lowest source offset. The displaced branch still reaches the
-dispatcher. A cache reset clears both the table and the index.
-
-After a progress payment, Rust can refresh a displaced indirect target
-from the pinned index and code pages. It checks the full target PC and
-keeps the destination's entry guard. A miss leaves the dispatcher path
-intact. Refreshing the slot never triggers a payment or a source fetch.
-
-A logical block ends at a taken transfer, a syscall, explicit code
-publication or the 64th original instruction. An untaken conditional
-continues the same paid block. Its taken exit records the source word,
-even though its slow path lives after the body. A fragment has room for
-fourteen such exits. Running out of space or reaching a page boundary resumes
-with the exact unused allowance. Mutable and immutable mappings follow
-the same accounting rule.
-
-When an `ADR` or `ADRP` writes X16 or X18 and the next instruction loads
-through that register, the [compiler](../crates/seedbox-pv-translator/src/block.rs)
-can hold the address in the load destination. This requires an unsigned-offset
-64-bit, 32-bit or byte load, including one that reloads the same reserved
-register, whose destination is not the zero register. A `CBZ`, `CBNZ`, `TBZ`
-or `TBNZ` on that register immediately after such a reload folds in as a side
-exit. The compiler saves the logical address before the load. If the load
-faults, recovery keeps that address, restores the old destination and
-resumes at the load. Each original instruction counts once.
-
-For immutable text a linked call can use a second entry to a short leaf
-that ends in `RET X30`. Every preceding instruction must be directly
-copyable and leave X16, X18 and X30 untouched. The caller saves its logical
-link in the control page before a native BL. Recovery restores that link
-at every point inside the leaf and at the return site. Indirect callers
-and interrupted work use the ordinary entry with a logical link.
-
-On its first ordinary return an immutable block traps after capturing
-X30. Rust learns that target, leaves a second trap, and learns one more
-before restoring the normal indirect lookup's register save permanently.
-For each learned destination that is immutable and within reach, a guard
-compares X30 with its full logical PC and branches to its X17 restore.
-All other callers keep the normal lookup. A non-leaf `RET` can also carry
-its own inline copy of the fast target lookup. Both instructions and the
-destination belong to the same shared arena and expire together. The patch
-is applied only after the trapping thread has recovered its registers out
-of the shared control page.
-
-### Changes to executable mappings
-
-Linux invalidates execute checks when it changes the protection of an
-executable VMA or removes it, including replacement and partial failure.
-Readable mappings generally need a byte comparison at every entry because
-another mapping can modify the same bytes. The kernel's vDSO and private,
-read-only text in the initial executable can skip the comparison. Linux
-identifies the vDSO by its mapping object and denies writes to the running
-executable. A protection change, removal or forced write to either disables
-fixed links for the address space.
-
-The opt-in kernel also marks regular ramfs files unpacked from the boot
-archive. A private, readable, executable mapping can use fixed links while
-the file remains marked and there is no write permission, writer, writable
-shared alias or private copy. Granting write access through any name
-permanently clears the inode mark and advances a guest-wide counter before
-the writer proceeds. Changes to executable mappings and forced private
-writes advance a local counter for affected text. A file mapping cannot
-have links before the first instruction fetch through that open file.
-VMA splits and merges preserve that file reference.
-
-On the single guest CPU, each task checks both counters on the final
-interrupt-masked return, including syscall returns. It recovers any stopped
-instruction before discarding stale links and keeps the unused part of a
-paid block. Execute-only mappings require a fresh kernel fetch.
-
-The mapping fixture runs on both tmpfs and ramfs. It checks a write through
-a hard link from another process, shared writes after close, private copies,
-truncation and the charge count across a write grant. It also replaces code
-with identical bytes without execute permission and tests a signal handler
-that repairs permissions. A misaligned indirect target must report its
-original address in both the saved PC and the SIGBUS record, even after
-a hit on the aligned address. For truncated three- and 35-word blocks the
-fixture compares cold and warm fault addresses, cache misses and credits
-spent, including the partially consumed period.
-
-The [transition fixture](../crates/seedbox-machine/src/pv/guest_translator_transitions.c)
-checks system-register reads into X16 and X18, successful and failed exec
-after vfork, and a non-root launch of an execute-only file. It also checks
-the original PC on a floating-point trap. For MOPS copy and set operations,
-the fixture enters the middle or final instruction with the wrong operand
-format and checks that Linux restarts at the original prologue. The guest
-reports a skip for each unavailable CPU feature.
-
-X16 points at the control page and W18 counts remaining credits. Instructions
-using application X16 temporarily borrow an unused register. Application
-X18 accesses spill the credit to the control page while X18 is live. On a slow
-transfer, X17 carries the original target. A direct call records the target
-in its last literal, so Linux can resume at the callee after the link register
-changes even if the branch skips X17 setup. Each emitted word has a two-byte recovery
-step naming the original instruction and any displaced value. A physical
-split, code miss or resolved fault resumes the paid block with its remaining
-allowance. A branch to the same address incurs a new debit.
-
-`DYNAMIC HOT` checks a period-one loop, its compilation count, direct and
-indirect calls, live flags, and X16 through X18. An indirect branch to a
-cold index page must preserve a live reservation through the first store
-attempt. `DYNAMIC PRIVATE` checks that a `CLONE_VM` child reuses the shared
-cache, compiling only its own new blocks, while its credits and charges stay
-its own. `DYNAMIC SIMD` checks both halves of all 32 vector registers, FPCR
-and FPSR across translation and system calls. The host restores a checkpoint
-during the loop and compares another fresh run at different stop intervals.
-
-The [charge fixture](../crates/seedbox-machine/tests/fixtures/pv-dynamic-charges.S)
-runs the same loop with a one-entry cache and the default cache. Each
-iteration crosses a page and exhausts the conditional exit slots before
-an indirect call, a syscall and a direct call. The guest checks the charge
-counter immediately before and after logical entry 98 in both runs.
-
-### ARM64 instruction handling
-
-| Instruction family | Guest behavior |
+| Command | Runs |
 | --- | --- |
-| Integer, FP, Advanced SIMD, crypto, address modes, acquire/release and LSE | Execute the original word. Expose application X16 and X18 for explicit and implicit operands. FP and SIMD never spill into the compiler. |
-| ADR, ADRP and literals | Form original addresses. Integer and vector loads still access application memory and can fault there. |
-| Branches, calls, returns, SVC | Dispatch using logical targets and link addresses. Linux sees the original syscall successor for restart. |
-| UDF, HLT and DCPS1–3 | Deliver SIGILL at the original instruction. This lets a JIT invalidate an entry with a debug-only instruction and handle the trap in application code. |
-| TLS, counters, flags, wait hints | Leave application TLS, NZCV and Linux counter emulation intact. Return zero for TPIDRRO_EL0. Elide waits so a thread can still reach progress. |
-| CTR_EL0, IC IVAU and DSB | Clear DIC in the guest-visible cache type. Execute maintenance and end the logical block at publication. |
-| Load/store exclusive and CLREX | Retain the address, values, size and epoch. Compare under a fresh native exclusive pair, retry physical monitor loss, and recover successful stores without repeating them. |
+| `cargo test --locked -p seedbox-pv-translator` | Host tests only: decoder, compiler, cache and recovery against in-memory pages. |
+| `cargo xtask arm64 native` | Host tests and the guest fixtures. |
+| `cargo xtask arm64 debug` | The same on a kernel with KASAN, UBSAN, lockdep, sleep and VM checks. Any diagnostic fails the run. |
+| `cargo xtask arm64 applications [TEST…]` | `native`, then that suite or the named tests from it. Also `long_applications`, `determinism`. |
+| `cargo xtask arm64 verify REFERENCE_DIR [CASE…]` | Everything, plus host microbenchmarks and paired guest timings against another guest's assets. |
+| `cargo xtask arm64 bench CASE…` | Guest microbenchmarks; `rerun` repeats them without rebuilding. |
 
-The guest kernel can advance a live reservation across a private trap or a
-resolved fault on a translator page only if the epoch is unchanged and no
-task switch intervened. Rust checks the fault address because translated
-instructions can fault on application data. Signals, application syscalls
-and application faults clear the reservation. The standalone
-exclusive fixtures also cover overlap, discarded results, consumption,
-read-only store faults and the original full-width status register.
+The full pass and `verify` size their parallelism from the machine
+(`SEEDBOX_ARM64_JOBS` overrides it). `debug` still compares restores and fresh
+runs, but skips the full-RAM digest because the sanitizers record data that
+depends on where a run was stopped. `verify` needs a reference directory whose
+`command-line` matches the build under test and whose kernel, init or
+`progress.tar` differs; [the A/B runner](../docs/internals.md#performance-ab-runner)
+explains its report. Host microbenchmarks alone are
+`cargo bench --locked -p seedbox-pv-translator --bench arm64`.
 
-## Fixed-layout recovery probe
+## The model
 
-The [decoder](../crates/seedbox-pv-translator/src/aarch64.rs) reads one
-little-endian A64 instruction at a time. It reports the operation, original
-target, register and flag dependencies, and memory access. Only explicitly
-recognized address-independent instructions can be copied. The library
-uses `no_std` and has no dependencies. For the decoder and emission unit
-tests, run `cargo test -p seedbox-pv-translator --locked` in the dev shell.
+Both architectures share these rules.
 
-Inside the guest, the [launcher](../crates/seedbox-pv-translator/examples/boundary/main.rs)
-translates up to 64 instructions from the template. Its test emitter relocates
-ADR, ADRP and literal loads, fixes direct branches after layout, and routes
-SVC through the syscall gate. Indirect transfers use a checked table of local
-targets. Calls place the original return address in X30. An interruption
-between updating X30 and taking the branch recovers the old link from X16.
-The launcher writes the finished ELF to the guest filesystem and execs it.
-Both Rust targets forbid unsafe code.
+- **Period, credit, charge.** A launch arms a process with a *period*. Each
+  thread holds a *credit* that starts at the period. Entering a logical block
+  *debits* one credit. At zero the kernel *charges* one unit of PV progress
+  and refills the credit. Block metering moves simulated time only on a
+  charge.
+- **Logical block.** The unit that pays: at most 64 original instructions,
+  ending at a control transfer or a syscall. Each architecture's section says
+  exactly where. A signal, a `sigreturn` or an `rseq` abort also starts a new
+  one. It depends on what the application executes, never on the cache.
+- **Compiled block.** What the translator emits for part of a logical block.
+  A page boundary or a full buffer can split one logical block across several
+  compiled blocks. A split, a cache miss, an eviction or a fault the kernel
+  resolves resumes the same paid block with its exact unused *allowance*; none
+  of them costs a debit. That keeps the charge independent of cache size, host
+  timing and where a run was stopped.
+- **The debit comes before the fetch.** A block is paid for before its first
+  instruction is read, so code that cannot be fetched costs the same whether
+  or not it was cached.
+- **Logical state.** The application never sees translated addresses. Before
+  Linux handles a syscall, a signal, a fault or other pending work, the kernel
+  recovers the thread from translated code to its original PC and registers.
+- **A decoder gap is not an application bug.** An instruction the translator
+  knows it cannot model either faults as it would natively or stops the
+  process with a named reason.
 
-## What crosses the boundary
+## Layout and threads
 
-[The fixture](../crates/seedbox-machine/tests/fixtures/pv-boundary.S) runs
-the source program natively first. It then arms its next exec with a private
-prctl and executes itself. The [test kernel](../crates/seedbox-machine/guest/kernel/boundary)
-takes the ELF entry as the base of a fixed layout.
+On the first return to user mode after `exec` or `fork`, the kernel reserves a
+span in the address space and maps five regions, sealed against remapping:
 
-| Offset from entry | Role |
+| Region | Access | Holds |
+| --- | --- | --- |
+| Control page | read-write | The application's displaced registers, the current target and the state the dispatcher shares with the kernel. |
+| Compiler stack | read-write | A stack for the user-mode compiler. |
+| Runtime | read-execute | The [dispatcher](../crates/seedbox-pv-translator/guest/dispatch.S), and a user-mode copy of the compiler. The kernel always compiles; the copy remains for the user-mode round trip that host tests model. |
+| Index | read-only | A hash table from original PC to compiled block, and a direct-mapped table of block entries that the dispatcher tries first. |
+| Arena | read-execute | Compiled blocks, up to 64 MiB. When it fills, the whole cache is reset. |
+
+The application has no writable view of the runtime, the index or the arena.
+Every thread of an address space shares all five regions, so a
+`clone(CLONE_VM)` thread starts warm. Each thread keeps its own credit and
+recovery state. `fork` stays armed but gives the child a fresh, empty cache; a
+failed `exec` keeps the cache and a committed `exec` replaces it.
+
+The [launch record](../crates/seedbox-pv-translator/src/launch.rs) carries a
+non-zero period and the runtime image. Guest init arms the application child
+with it just before `exec`; the supervisor itself is not translated. The
+fixtures' own supervisor skips arming when its period setting is zero, which
+is how they compare translated with native execution in one guest.
+
+## Dispatch and recovery
+
+Translated code runs with the application's registers, flags and vector state
+live. It reserves X16 for the control page and W18 for the credit, and borrows
+X17 across transfers and address rewrites. An instruction that uses the
+application's X16 or X18 borrows a temporary or swaps through the control page.
+
+A logical block ends at a taken transfer, a syscall, an instruction that
+publishes code (`IC IVAU`, `DSB`, `ISB`) or its 64th instruction. An untaken
+conditional branch continues the same block.
+
+A hit stays in user mode. The dispatcher finds the target in the index and
+jumps to the block's entry, which debits and then, for code that could have
+changed, compares the mapping generation and the original bytes; proven-
+immutable text skips both. A miss traps to the kernel, which fetches up to 64
+words. If a matching block exists it only refreshes it; otherwise it runs the
+[compiler](../crates/seedbox-pv-translator/src/block.rs), validates the result
+and publishes it.
+
+Each compiled block shares one pinned page with its original instructions and
+a two-byte [recovery step](../crates/seedbox-pv-translator/src/policy/recovery.rs)
+per emitted word, which names the original instruction and any displaced
+register. An interrupt at any emitted word can therefore be mapped back to
+logical state by walking pinned memory, with no fault and no lock. The
+dispatcher is recovered by its exact instruction offset; a build-time audit
+checks that it changes no flags and writes only through X16.
+
+One path returns to translated code without recovery because it never looks at
+the PC: the PV fast clock vector. Keep that in mind when changing syscall
+dispatch.
+
+The compiler and the kernel policy are freestanding Rust with no vector
+instructions and an [import allowlist](../crates/seedbox-machine/guest/kernel/boundary/policy.imports),
+both checked at build time, so the kernel side can run without saving the
+application's vector registers.
+
+## Sleeping and sibling threads
+
+The guest has one CPU and no kernel preemption, so two threads of an address
+space interleave only where kernel code sleeps or yields. Four translator calls
+can: charging progress (which on ARM64 yields by design, on a seeded draw),
+looking up a mapping, reading source bytes and pinning a cold page. Two rules
+follow.
+
+- **Recover before anything that can sleep.** While a thread runs translated
+  code its live state sits in the shared control page. It leaves that state
+  before any call above, and before Linux handles a fault.
+- **Pin, re-check, then mutate.** Publishing a block first pins every page it
+  will write, then re-checks the task-switch count and mapping generation, and
+  only then changes shared state. Nothing after the first change can sleep. An
+  index page that is not pinned reads as an empty bucket, which is correct
+  because a page is pinned before anything is published into it.
+
+The Rust entry points borrow the shared cache one sleep-free span at a time.
+
+## Executable mappings
+
+Shared with AMD64 ([`text.rs`](../crates/seedbox-pv-translator/src/text.rs)).
+Code can change under a cached translation: a JIT rewrites it, or another
+mapping of the same file writes to it. Checking the bytes on every entry is
+safe but slow, so the kernel proves some text immutable and lets blocks there
+skip the check:
+
+- the vDSO;
+- private, read-only text of the initial executable, which Linux denies writes
+  to while it runs;
+- private, read-only mappings of files unpacked from the boot archive into
+  ramfs, while the file has no writer, no writable shared mapping and no
+  private copy.
+
+Two counters revoke a proof. Granting write access to a boot file clears its
+mark for good and advances a guest-wide counter before the writer proceeds.
+Changing, unmapping or force-writing proven text advances a per-address-space
+one. When their sum has moved, a thread resets the whole cache before it next
+returns to user mode. Separately, any change to an executable mapping advances
+the *mapping generation*, which checked blocks compare.
+
+Everything else is checked text. On ARM64 a checked block compares the mapping
+generation and its original bytes in user mode on entry; execute-only text
+cannot be read there, so the kernel fetches it each time. On AMD64 every entry
+to checked text goes through the kernel, which re-reads and compares the
+bytes.
+
+## Fast paths
+
+These remove dispatcher round trips without changing what is charged.
+
+- **Direct links.** When either end of a direct branch is published, Rust
+  patches the branch to jump to its target's entry, where a checked block
+  still runs its check. Unresolved branches wait in a small table; one that is
+  evicted still reaches the dispatcher.
+- **Returns.** A block in immutable text learns its first two return targets
+  by trapping once for each. For a target that is also immutable and within
+  branch reach it then compares X30 inline.
+- **Leaf calls.** A call between immutable blocks can use a native `BL` and
+  `RET` when the callee is a short leaf that leaves X16, X18 and X30 alone,
+  with the logical link saved for recovery.
+- **Syscall successors.** The cache remembers a few syscall return sites in
+  immutable text and re-enters them without a lookup.
+- **Fewer spills.** Runs of instructions that use X16 or X18 share one spill,
+  and an `ADR` or `ADRP` into a reserved register folds into the load after it.
+
+## Instructions
+
+| Family | Handling |
 | --- | --- |
-| 0 | Logical application addresses used by Linux, signal frames and rseq |
-| 4096 | Emitted code whose instruction ranges map back to the first page |
-| 8192 | Two-instruction dispatcher, then syscall, progress and fetch gates |
+| Integer, loads and stores, FP, Advanced SIMD, crypto, atomics, MOPS, EL0 system registers | Execute the original word. |
+| `ADR`, `ADRP`, literal loads | Form the original address; the load still touches application memory and can fault there. |
+| Branches, calls, returns, `SVC` | Dispatch on logical targets and links. Linux sees the original syscall successor for restart. |
+| Exclusives and `CLREX` | Emulated. A host interrupt would clear the hardware monitor at a time the guest cannot reproduce, so the translator records the address, shape, value and an epoch, and commits under a fresh native pair. The kernel advances the epoch on every return to user mode, and the translator carries a saved reservation across its own traps, so a charge or a cache miss between load and store does not break the pair. |
+| `IC IVAU`, `DSB`, `ISB` | Run natively and end the logical block. |
+| `CTR_EL0` | Reads a value with DIC cleared, so a JIT cannot skip the invalidation the translator relies on. |
+| `WFE`, `WFI` and timed waits | Elided, so a waiting thread still reaches progress. |
+| `TPIDRRO_EL0` | Reads as zero; the kernel uses it for the exclusive epoch. |
 
-The [Rust probe](../crates/seedbox-pv-translator/src/policy/probe.rs)
-saves the application's X16 per task. It selects the cache offset
-for Linux's logical PC and passes the rebased target to the dispatcher in
-X16. The fixture reserves X17 for a gate's logical successor. A syscall
-installs that successor before Linux processes the call.
-A restart rewinds four bytes to the gate branch. Private BRKs charge one PV
-progress event or fetch one aligned instruction word. Ordinary exceptions
-recover the logical PC before return work. Illegal instructions also need
-early recovery for the signal's fault address. After Linux chooses a new PC,
-the kernel redirects through the dispatcher again.
+A word the decoder does not recognise gets one of two answers.
 
-## Recovery rows
+- **Undefined.** The word is unallocated, undefined at EL0, or belongs to an
+  extension this kernel does not offer, such as SVE or MTE. The application
+  takes its own SIGILL at the original instruction, so a feature probe or a
+  JIT guard word behaves as it does natively. The translator statistics count
+  each such word when the block holding it is published.
+- **Unmodelled.** The processor would execute it but the translator has no
+  model: reserved register fields, overlapping writeback, the system-register
+  space outside the EL0 set, and newer atomic, memory and branch extensions.
+  The process exits with status 125 after a `pv-translator:` line naming the
+  family, the application PC and the word. Delivering SIGILL here would hide
+  an incomplete decoder.
 
-The arming prctl copies up to 64 eight-byte rows into the task. Each names
-a half-open byte range in the cache, a logical byte offset, a kind and a
-register. The cache ranges exactly cover one page. Logical entry ranges
-are ordered and disjoint. Validation happens before arming. No user pointer
-or lookup that can fault survives into the IRQ-masked return path.
+## Fixed-layout probe
 
-* A linear row pairs each emitted word with a successive logical instruction.
-* An expansion maps all its words to one instruction. Restart enters at
-  the first word.
-* A restore row recovers the specified register from physical X16 before
-  restoring application X16. It cannot be a dispatch target. It names the
-  original instruction before a store commits and its successor afterward.
-
-## Interpreting a failure
-
-The guest prints `BOUNDARY FAIL` and a stage number. Stage 1 checks entry,
-TLS and fetch. Stage 2 checks six progress periods. Stage 3 checks clock
-dispatch. Stages 4 and 5 inspect signal frames and resume after an illegal
-instruction and a data fault. Stage A interrupts an expanded store before,
-during and after the write. The signal handler edits the borrowed register
-and supplies a valid data address on retry. The final pointer and adjacent
-word check that the store committed once. Stage B runs the generated code
-with the same result checks as the native pass, including a backward branch
-over a call, BLR X30, flags, X18 and a real syscall. A deliberate data fault
-after the syscall must resume at the translated load using an edited register.
-Stage 9 checks rseq abort and commit PCs.
-Stages 6 through 8 cover clone, pipe reads and the signal sender. The sender
-observes the blocked syscall through procfs and waits for an acknowledgement
-before supplying data.
-
-The host requires ordered markers and shutdown. It compares simulated end
-time, execution evidence and the full-state digest across a boot, a branch
-restored during metering and another fresh boot with different stop spacing.
-
-The fixed-layout test emitter requires a fixed ELF, a stable 512-byte output slot and
-local branches. It rejects uses of X16 and X17. The surrounding supervisor,
-progress loop, gates and signal handlers remain hand-written. These
-constraints only apply to the fixed-layout fixture.
+An older fixture, [`pv-boundary.S`](../crates/seedbox-machine/tests/fixtures/pv-boundary.S),
+tests the kernel's recovery and dispatch contract without the cache or the
+compiler: signals, `rseq`, syscall restart and `clone` across the boundary. It
+runs a small program natively, then arms itself with recovery rows for an
+ahead-of-time translation of the same program and re-executes. It prints
+`BOUNDARY FAIL` and a stage number; the stages are in that file.

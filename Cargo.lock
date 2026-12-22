@@ -546,6 +546,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "decoderant-a64"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da1104e1207f4ba2ec9d886b7127c1361a5a1f39467991cf68cf8ddfcd7b1568"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2143,6 +2152,9 @@ dependencies = [
 [[package]]
 name = "seedbox-pv-translator"
 version = "0.1.0"
+dependencies = [
+ "decoderant-a64",
+]
 
 [[package]]
 name = "seedbox-search"
