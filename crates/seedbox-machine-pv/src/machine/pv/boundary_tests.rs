@@ -301,8 +301,9 @@ fn dynamic_syscall_restart() {
 
 /// Checks the signal fixture makes: seven frame shapes with and without an
 /// alternate stack, where the timer's expiries landed in each, three rewrite
-/// modes with two checks each, nine nesting invariants and the siglongjmp loop. Both architectures make the same ones,
-/// and a group that silently stops running changes this line.
+/// modes with two checks each, nine nesting invariants and the siglongjmp
+/// loop. Both architectures make the same ones, and a group that silently
+/// stops running changes this line.
 const SIGNAL_CHECKS: u32 = 32;
 
 #[test]
