@@ -10,9 +10,10 @@
  * Frames. A site loads a full pattern -- every general register including the
  * ones the translator reserves, the condition flags, all vector registers and
  * the floating-point control and status words -- records its stack pointer
- * and then faults, traps, or loops until a sibling thread interrupts it. The
- * handler compares the whole frame with the pattern, with and without an
- * alternate stack, then repairs the access or steps over the trap.
+ * and then faults, traps, or loops until a sibling thread or a timer
+ * interrupts it. The handler compares the whole frame with the pattern, with
+ * and without an alternate stack, then repairs the access or steps over the
+ * trap.
  *
  * Rewrites. The handler replaces the PC, the stack pointer and every one of
  * those registers; a landing pad records what the application resumed with.
@@ -29,11 +30,19 @@
  * wider state in the AMD64 XSAVE area, of which only the SSE registers and
  * MXCSR are checked.
  *
- * No timing is involved. The loop publishes its readiness from its own first
- * instruction and the sender waits for that, then keeps one signal in flight
- * and waits for the handler's acknowledgement before the next. The loop
- * yields, so one guest CPU runs both. Every delivery is therefore the loop's,
- * and a PC outside it is a translated address rather than an early signal. */
+ * The guest's clock advances only inside the kernel, so an asynchronous
+ * delivery lands at a system call's successor or, in translated code, at the
+ * block head where a payment trap recovered the thread. A sibling runs only
+ * when the loop yields and reaches just the first. The timer covers the
+ * second: it expires over the loop's stretch of short blocks, and a
+ * translated run must see at least one delivery there.
+ *
+ * Nothing depends on host timing. The loop publishes its readiness from its
+ * own first instruction and the sender waits for that, then keeps one signal
+ * in flight and waits for the handler's acknowledgement before the next. The
+ * loop yields, so one guest CPU runs both. The timer's delays are guest time.
+ * Every delivery is therefore the loop's, and a PC outside it is a translated
+ * address rather than an early signal. */
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <sched.h>
@@ -41,6 +50,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <ucontext.h>
 #define SB_FIXTURE "SIGNALS"
 #include "guest_translator_support.h"
@@ -87,6 +97,7 @@ _Static_assert(offsetof(struct pattern, v) == PAT_V, "pattern vectors");
 /* The loop publishes its readiness through pv_spin_live from inside the range
  * every delivery is judged against, and leaves once pv_spin_flag is set. */
 volatile int pv_spin_flag, pv_spin_live;
+#define SPIN_BLOCKS 2000
 /* What a repaired access finally moved. */
 volatile uint64_t pv_result;
 
@@ -201,17 +212,20 @@ __asm__(".text\n"
         "pv_undefined_site:\n sb_enter\n"
         "pv_undefined_at: .inst 0x00000000\n"
         " sb_leave\n"
-        /* The padding lets a delivery that follows a preemption, rather than
-         * the yield, land inside one logical block. */
-        ".globl pv_spin_site, pv_spin_loop, pv_spin_end\n"
+        /* Each turn yields once and then computes in short blocks, for a timer
+         * to expire over. Only the loop's own registers change, and the
+         * pattern's flags stay live. */
+        ".globl pv_spin_site, pv_spin_loop, pv_spin_yielded, pv_spin_end\n"
         "pv_spin_site:\n sb_enter\n"
         "pv_spin_loop:\n"
         " adrp x0, pv_spin_live\n add x0, x0, #:lo12:pv_spin_live\n"
         " mov x8, #1\n stlr w8, [x0]\n"
-        " mov x8, #124\n"
-        "1: svc #0\n"
+        "1: mov x8, #124\n"
+        " svc #0\n"
+        "pv_spin_yielded:\n"
+        " mov x8, #" STR(SPIN_BLOCKS) "\n"
+        "2: sub x8, x8, #1\n cbnz x8, 2b\n"
         " adrp x0, pv_spin_flag\n add x0, x0, #:lo12:pv_spin_flag\n"
-        " .rept 48\n nop\n .endr\n"
         " ldr w0, [x0]\n"
         " cbz w0, 1b\n"
         "pv_spin_end:\n"
@@ -435,15 +449,17 @@ __asm__(".text\n"
         "pv_undefined_site:\n sb_enter\n"
         "pv_undefined_at: ud2\n"
         " sb_leave\n"
-        /* JRCXZ leaves the flags alone, so the pattern's own stay live. */
-        ".globl pv_spin_site, pv_spin_loop, pv_spin_end\n"
+        /* As on ARM64. LOOP and JRCXZ leave the flags alone. */
+        ".globl pv_spin_site, pv_spin_loop, pv_spin_yielded, pv_spin_end\n"
         "pv_spin_site:\n sb_enter\n"
         "pv_spin_loop:\n"
         " movl $1,pv_spin_live(%rip)\n"
         "1: mov $24,%eax\n"
         " syscall\n"
+        "pv_spin_yielded:\n"
+        " mov $" STR(SPIN_BLOCKS) ",%ecx\n"
+        "2: loop 2b\n"
         " mov pv_spin_flag(%rip),%ecx\n"
-        " .rept 48\n nop\n .endr\n"
         " jrcxz 1b\n"
         "pv_spin_end:\n"
         " sb_leave\n");
@@ -562,7 +578,7 @@ extern void pv_break_site(struct pattern *);
 extern void pv_undefined_site(struct pattern *);
 extern void pv_spin_site(struct pattern *);
 extern const char pv_store_at[], pv_load_at[], pv_break_at[], pv_undefined_at[];
-extern const char pv_spin_loop[], pv_spin_end[];
+extern const char pv_spin_loop[], pv_spin_yielded[], pv_spin_end[];
 extern long pv_canary_kill(const struct pattern *, long, long, long);
 extern const char pv_canary_at[];
 extern const char pv_landing[];
@@ -680,6 +696,31 @@ static void spin(struct pattern *pattern, uint32_t signals)
     pv_spin_site(pattern);
 }
 
+/* ---- A timer that expires while the loop computes. Each expiry arms the next,
+ * so one signal is in flight at a time. */
+static timer_t timer;
+
+static void arm(long nanoseconds)
+{
+    const struct itimerspec once = {.it_value = {.tv_nsec = nanoseconds}};
+    require(!timer_settime(timer, 0, &once, NULL));
+}
+
+static void spin_on_timer(struct pattern *pattern)
+{
+    struct sigevent event;
+    memset(&event, 0, sizeof(event));
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = SIGUSR1;
+    event.sigev_value.sival_ptr = &timer;
+    require(!timer_create(CLOCK_MONOTONIC, &event, &timer));
+    pv_spin_flag = pv_spin_live = 0;
+    /* A thousand charges of guest time, where reaching the loop takes tens. */
+    arm(1000000);
+    pv_spin_site(pattern);
+    require(!timer_delete(timer));
+}
+
 /* ---- Frame contents at delivery. */
 #define FRAME_ROUNDS 3
 #define STORM_SIGNALS 24
@@ -697,7 +738,7 @@ struct shape {
 static struct {
     const struct shape *shape;
     struct pattern want;
-    int alternate, deliveries, wrong;
+    int alternate, deliveries, computing, wrong;
 } delivery;
 
 static void frame_handler(int sig, siginfo_t *info, void *context)
@@ -710,8 +751,9 @@ static void frame_handler(int sig, siginfo_t *info, void *context)
     capture(uc, &seen);
     int wrong = state_wrong(&seen, &delivery.want, asynchronous ? LOOP_SKIP : 0);
     if (sig != shape->signo || info->si_code != shape->code ||
-        (asynchronous ? info->si_pid != getpid()
-                      : (uint64_t)(uintptr_t)info->si_addr != shape->address))
+        (shape->code == SI_TIMER ? info->si_value.sival_ptr != &timer
+             : asynchronous      ? info->si_pid != getpid()
+                                 : (uint64_t)(uintptr_t)info->si_addr != shape->address))
         wrong |= WRONG_SIGINFO;
     /* The saved stack describes the registration, never SS_ONSTACK. */
     if (delivery.alternate != on_alternate((uintptr_t)&here) ||
@@ -721,7 +763,15 @@ static void frame_handler(int sig, siginfo_t *info, void *context)
         wrong |= WRONG_STACK;
     delivery.wrong |= wrong;
     delivery.deliveries++;
-    if (asynchronous)
+    delivery.computing += seen.pc != (uint64_t)(uintptr_t)pv_spin_yielded;
+    if (shape->code == SI_TIMER) {
+        /* Shorter than the loop's stretch, and varied so the expiries do not
+         * keep step with its turns. */
+        if (delivery.deliveries < STORM_SIGNALS)
+            arm(5000 + 1000 * (delivery.deliveries % 16));
+        else
+            pv_spin_flag = 1;
+    } else if (asynchronous)
         acknowledge();
     else if (shape->repair)
         /* A repair that did not reach the application would fault again. */
@@ -753,6 +803,8 @@ static void frame(const struct shape *shape, int alternate)
             want->x[0] = shape->address;
         if (shape->pc) {
             shape->site(want);
+        } else if (shape->code == SI_TIMER) {
+            spin_on_timer(want);
         } else {
             spin(want, STORM_SIGNALS);
             require(!pthread_join(sender, NULL));
@@ -767,6 +819,9 @@ static void frame(const struct shape *shape, int alternate)
                     delivery.deliveries);
     }
     check(label, passes == rounds);
+    if (shape->code == SI_TIMER)
+        check("a timer expires in translated code, not only at a system call",
+              !sb_active || delivery.computing);
 }
 
 static void frames(void)
@@ -787,6 +842,7 @@ static void frames(void)
         {"an undefined instruction", pv_undefined_site, undefined, SIGILL, UNDEFINED_CODE,
          undefined, NULL},
         {"a sibling thread's signal", pv_spin_site, 0, SIGUSR1, SI_TKILL, 0, NULL},
+        {"a timer's signal", pv_spin_site, 0, SIGUSR1, SI_TIMER, 0, NULL},
     };
     for (int alternate = 0; alternate < 2; alternate++) {
         require(!sigaltstack(alternate ? &alternate_stack : &no_stack, NULL));
