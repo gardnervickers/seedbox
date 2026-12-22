@@ -1872,6 +1872,56 @@ fn bisect_confirms_a_target_whose_faults_start_at_readiness() {
     }
 }
 
+/// A judged finding is seen after its horizon, once the judge has healed the
+/// cluster and waited. The cuts still belong before the horizon: past it, the
+/// history already holds the judge's inputs and cannot be judged again.
+#[test]
+fn bisect_cuts_a_judged_finding_before_its_horizon() {
+    use seedbox_search::bisect::{bisect_point_of_no_return, BisectConfig, Window};
+
+    let (_, judging) = busy_control();
+    let mut judging = Judging {
+        finish_break: Some("never-declared".to_owned()),
+        settle: Duration::from_millis(100),
+        patience: Duration::from_millis(1_200),
+        ..judging
+    };
+    let observation = Observation {
+        until: ms(1_900),
+        judged: true,
+    };
+    let mut run = Run::new(busy_driver(), busy_program()).unwrap();
+    judging.ready = judging.acquire_ready(&mut run).unwrap().1;
+    let failure = judging.observe(&mut run, observation).unwrap().failure;
+    let failure = failure.expect("m1 spins after its crash");
+    assert!(failure.at > observation.until, "{:?}", failure.at);
+
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let run = Run::new(busy_driver(), busy_program()).unwrap();
+    let report = bisect_point_of_no_return(
+        run,
+        &mut restore_driver,
+        &services,
+        &BisectConfig {
+            target: observation,
+            checkpoint_interval: Duration::from_millis(250),
+            resolution: Duration::from_millis(20),
+            recover_settle: Duration::from_millis(10),
+            judging,
+            expect_kind: Some(failure.kind),
+            ..BisectConfig::default()
+        },
+    )
+    .expect("a judged finding is bisected like any other");
+    assert_eq!(report.window, Window::Measured, "{:?}", report.steps);
+    assert!(
+        report.safe_at < ms(1_000) && report.broken_at >= ms(1_000),
+        "the crash is the point of no return: [{:?}, {:?}]",
+        report.safe_at,
+        report.broken_at
+    );
+}
+
 /// A reproducer judged with the service-health check, saved from a world whose
 /// property breaks after a crash.
 fn late_panic_reproducer(
