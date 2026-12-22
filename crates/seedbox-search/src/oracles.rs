@@ -374,6 +374,12 @@ pub mod elle {
     pub struct Txn {
         pub id: usize,
         pub committed: bool,
+        /// True if the commit's outcome is unknown, such as after a timeout or
+        /// a lost connection. `committed` is then ignored: the transaction
+        /// counts as committed if something that committed read one of its
+        /// appends, and is left out otherwise.
+        #[serde(default)]
+        pub indeterminate: bool,
         pub ops: Vec<ListOp>,
     }
 
@@ -400,13 +406,14 @@ pub mod elle {
         if txns.is_empty() {
             return Some("history contains no transactions".to_owned());
         }
-        let committed = txns.iter().filter(|t| t.committed).count();
+        let certain = |t: &&Txn| t.committed && !t.indeterminate;
+        let committed = txns.iter().filter(certain).count();
         if committed == 0 {
             return Some(format!("none of the {} transactions committed", txns.len()));
         }
         let reads = txns
             .iter()
-            .filter(|t| t.committed)
+            .filter(certain)
             .flat_map(|t| &t.ops)
             .filter(|op| matches!(op, ListOp::Read { .. }))
             .count();
@@ -418,10 +425,50 @@ pub mod elle {
         None
     }
 
+    /// `txns` with every unknown outcome decided by what was observed: a read
+    /// of a transaction's append by one that committed proves it committed too.
+    fn decide_outcomes(txns: &[Txn]) -> Vec<Txn> {
+        let mut decided: Vec<Txn> = txns
+            .iter()
+            .map(|t| Txn {
+                committed: t.committed && !t.indeterminate,
+                ..t.clone()
+            })
+            .collect();
+        loop {
+            let observed: BTreeSet<(&str, i64)> = decided
+                .iter()
+                .filter(|t| t.committed)
+                .flat_map(|t| &t.ops)
+                .filter_map(|op| match op {
+                    ListOp::Read { key, values } => Some((key, values)),
+                    ListOp::Append { .. } => None,
+                })
+                .flat_map(|(key, values)| values.iter().map(move |v| (key.as_str(), *v)))
+                .collect();
+            let proven: Vec<usize> = (0..decided.len())
+                .filter(|&i| decided[i].indeterminate && !decided[i].committed)
+                .filter(|&i| {
+                    decided[i].ops.iter().any(|op| {
+                        matches!(op, ListOp::Append { key, value }
+                            if observed.contains(&(key.as_str(), *value)))
+                    })
+                })
+                .collect();
+            if proven.is_empty() {
+                return decided;
+            }
+            for i in proven {
+                decided[i].committed = true;
+            }
+        }
+    }
+
     /// Verify that `txns` satisfy `level`, returning all detected anomalies
     /// (empty vector = clean, provided [`nothing_checked`] is `None`).
     pub fn check_list_append(txns: &[Txn], level: IsolationLevel) -> Vec<ElleAnomaly> {
         let mut anomalies = Vec::new();
+        let txns = &decide_outcomes(txns)[..];
 
         // 1. Index every appended value -> (txn_id, key, committed, is_final_write_in_txn_for_key).
         let mut writer_of: BTreeMap<(String, i64), (usize, bool)> = BTreeMap::new();
@@ -949,6 +996,38 @@ mod tests {
         }
     }
 
+    /// A timed-out commit that took effect is not an aborted read, and one that
+    /// did not is not evidence of anything.
+    #[test]
+    fn elle_decides_an_unknown_commit_by_what_was_observed() {
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "indeterminate": true, "ops": [{"op": "append", "key": "x", "value": 1}]},
+                {"id": 2, "committed": true, "ops": [{"op": "read", "key": "x", "values": [1]}]},
+                {"id": 3, "committed": true, "indeterminate": true, "ops": [{"op": "read", "key": "x", "values": []}, {"op": "append", "key": "y", "value": 2}]}
+            ]"#,
+        )
+        .unwrap();
+        assert!(check_list_append(&txns, IsolationLevel::Serializable).is_empty());
+
+        // Observed, so it committed, and its own stale read counts.
+        let txns: Vec<Txn> = serde_json::from_str(
+            r#"[
+                {"id": 1, "committed": true, "ops": [{"op": "append", "key": "x", "value": 1}, {"op": "append", "key": "y", "value": 2}]},
+                {"id": 2, "committed": true, "indeterminate": true, "ops": [{"op": "read", "key": "x", "values": [1]}, {"op": "read", "key": "y", "values": []}, {"op": "append", "key": "z", "value": 3}]},
+                {"id": 3, "committed": true, "ops": [{"op": "read", "key": "z", "values": [3]}, {"op": "read", "key": "y", "values": [2]}]}
+            ]"#,
+        )
+        .unwrap();
+        let found = check_list_append(&txns, IsolationLevel::Serializable);
+        assert!(
+            found.iter().any(|a| a.kind == "G_SINGLE_SI_VIOLATION"),
+            "{found:?}"
+        );
+        assert!(check_list_append(&txns[..2], IsolationLevel::Serializable).is_empty());
+        assert!(super::elle::nothing_checked(&txns[1..2]).is_some());
+    }
+
     #[test]
     fn an_empty_or_wholly_indeterminate_history_checks_nothing() {
         assert!(matches!(check_history(&[]), Verdict::Indeterminate { .. }));
@@ -993,6 +1072,7 @@ mod tests {
         let uncommitted = vec![Txn {
             id: 1,
             committed: false,
+            indeterminate: false,
             ops: vec![ListOp::Read {
                 key: "x".into(),
                 values: vec![],
@@ -1002,6 +1082,7 @@ mod tests {
         let write_only = vec![Txn {
             id: 1,
             committed: true,
+            indeterminate: false,
             ops: vec![ListOp::Append {
                 key: "x".into(),
                 value: 1,
@@ -1012,6 +1093,7 @@ mod tests {
         let with_read = vec![Txn {
             id: 2,
             committed: true,
+            indeterminate: false,
             ops: vec![ListOp::Read {
                 key: "x".into(),
                 values: vec![],
@@ -1077,6 +1159,7 @@ mod tests {
             Txn {
                 id: 1,
                 committed: true,
+                indeterminate: false,
                 ops: vec![
                     ListOp::Read {
                         key: "x".into(),
@@ -1091,6 +1174,7 @@ mod tests {
             Txn {
                 id: 2,
                 committed: true,
+                indeterminate: false,
                 ops: vec![
                     ListOp::Read {
                         key: "y".into(),
@@ -1105,6 +1189,7 @@ mod tests {
             Txn {
                 id: 3,
                 committed: true,
+                indeterminate: false,
                 ops: vec![
                     ListOp::Read {
                         key: "x".into(),
@@ -1131,6 +1216,7 @@ mod tests {
             Txn {
                 id: 1,
                 committed: true,
+                indeterminate: false,
                 ops: vec![
                     ListOp::Read {
                         key: "x".into(),
@@ -1145,6 +1231,7 @@ mod tests {
             Txn {
                 id: 2,
                 committed: true,
+                indeterminate: false,
                 ops: vec![ListOp::Append {
                     key: "x".into(),
                     value: 2,
@@ -1153,6 +1240,7 @@ mod tests {
             Txn {
                 id: 3,
                 committed: true,
+                indeterminate: false,
                 ops: vec![ListOp::Read {
                     key: "x".into(),
                     values: vec![2, 1],
