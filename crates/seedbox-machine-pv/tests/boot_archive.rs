@@ -159,7 +159,7 @@ fn output(mut machine: PVMachine) -> String {
     let mut rng = FixtureRng(7);
     let mut inbox = VecDeque::new();
     let mut events: Vec<Output> = Vec::new();
-    // Boot and launch under DynamoRIO (10 simulated seconds), the walk, the
+    // Boot and translated launch (10 simulated seconds), the walk, the
     // fill and the second walk: no sleeps, a few simulated seconds of work.
     let guard = HangGuard::new("native root walk", Duration::from_secs(300));
     let mut progress =

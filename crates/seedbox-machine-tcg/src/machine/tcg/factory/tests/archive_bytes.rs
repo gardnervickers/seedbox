@@ -64,10 +64,10 @@ fn pure_configured_assembly_is_exact_creation_input_and_does_not_gate_ram_sizing
     };
     assert_eq!(initramfs.as_slice(), expected.as_slice());
     assert_eq!(definition, original);
-    assert!(
-        !expected
-            .windows(b"seedbox/progress/bin64/drrun".len())
-            .any(|part| part == b"seedbox/progress/bin64/drrun"),
-        "TCG must not inherit a PV instrumentation prefix"
-    );
+    for magic in [b"SBXAMD1\0", b"SBXARM1\0"] {
+        assert!(
+            !expected.windows(magic.len()).any(|part| part == magic),
+            "TCG must not inherit a PV translator launch record"
+        );
+    }
 }

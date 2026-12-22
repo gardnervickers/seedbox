@@ -255,6 +255,16 @@ def changes(root):
         return replace(s, "\taccount_process_tick(p, user_tick);\n",
                        "\taccount_process_tick(p, user_tick || seedbox_user_tick());\n")
     edit("kernel/time/timer.c", user_ticks)
+    # A direct reclaim attempt costs guest time. Otherwise an allocator retrying
+    # until an OOM victim exits stops the clock, so neither the tick that would
+    # schedule the victim nor the OOM reaper's timer ever comes.
+    def reclaim_progress(s):
+        s = replace(s, "#include <asm/div64.h>\n", "#include <asm/div64.h>\n#include <asm/seedbox.h>\n")
+        return replace(s,
+            "\tif (current->flags & PF_MEMALLOC)\n\t\tgoto nopage;\n\n\t/* Try direct reclaim and then allocating */\n",
+            "\tif (current->flags & PF_MEMALLOC)\n\t\tgoto nopage;\n\n\tseedbox_reclaim_progress();\n\n"
+            "\t/* Try direct reclaim and then allocating */\n")
+    edit("mm/page_alloc.c", reclaim_progress)
     # Every return to EL0 crosses a guest exception/scheduling boundary, unlike
     # a host-only interruption. Publish its epoch and clear the physical
     # reservation before restoring user x0/x1; EL1 returns do not publish one.
@@ -293,7 +303,7 @@ def changes(root):
         s = replace(s, "#include <asm/syscall.h>",
                     "#include <asm/syscall.h>\n#include <asm/seedbox.h>")
         return replace(s, "\tadd_random_kstack_offset();",
-                       "\tseedbox_syscall_progress(regs, scno);\n\tadd_random_kstack_offset();")
+                       "\tseedbox_syscall_progress(scno);\n\tadd_random_kstack_offset();")
     edit("arch/arm64/kernel/syscall.c", syscall)
 
     def generic_timer(s):
@@ -373,9 +383,8 @@ def changes(root):
         return s
     edit("arch/arm64/include/asm/archrandom.h", rng)
     def fork_page_tables(s):
-        # A forked child under the translator runs the translator's own text
-        # and data before it execs or exits: about 200 faults per fork, where a
-        # native child takes 3. Two of fork's choices make most of them:
+        # A forked child runs its parent's text and data before it execs or
+        # exits. Two of fork's choices make most of the faults that takes:
         # - Fork copies no page tables for file mappings without anonymous
         #   pages, so the child faults executable text back in, one 64 KiB
         #   fault-around block at a time. Copy executable mappings' entries.

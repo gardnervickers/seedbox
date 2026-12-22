@@ -67,7 +67,7 @@ fn stderr(output: &Output) -> String {
 }
 
 /// A valid project reaches Driver platform admission before archive lookup.
-/// Standalone DR tests also run on Linux ARM64, which has no native Driver.
+/// Linux ARM64 has no native Driver.
 fn unavailable_driver_stderr(asset_directory: &Path) -> String {
     if cfg!(any(
         all(target_os = "linux", target_arch = "x86_64"),

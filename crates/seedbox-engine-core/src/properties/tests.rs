@@ -292,7 +292,7 @@ fn report(message: &str) -> crash::Report {
 #[test]
 fn crashes_and_oom_kills_violate_defaults_unless_the_machine_allows_them() {
     let mut ledger = Ledger::new(["s3".to_string()].into());
-    let abort = report("libdynamorio.so: keel-watchdog: potentially unexpected fatal signal 6.");
+    let abort = report("libworker.so: keel-watchdog: potentially unexpected fatal signal 6.");
     let kill = Kill {
         pid: 9,
         command: "hog".into(),

@@ -159,8 +159,8 @@ _start:
     pair_case ldxp, stxp, w0, w1, w2, w4, 51
     pair_case ldaxp, stlxp, w1, w2, w0, w4, 54
 
-    // Codes 58-66: DynamoRIO steals x28, but each application operand must
-    // still refer to its application value, including a W28 status write.
+    // Codes 58-66: x28 as each operand, including a W28 status write. It must
+    // keep its application value.
     mov x28, x3
     single_case ldxr, stxr, ldr, x0, x1, 0x123, 0x234, 58, x28
     single_case ldaxr, stlxr, ldr, x28, x1, 0x345, 0x456, 61

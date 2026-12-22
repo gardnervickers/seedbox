@@ -16,6 +16,10 @@ proc-macro2 = "1"
 seedbox-cli = { path = "crates/seedbox-cli" }
 seedbox-machine = { path = "crates/seedbox-machine" }
 seedbox-pv-translator = { path = "crates/seedbox-pv-translator" }
+# The independent A64 reference the PV decoder's differential test compares
+# against: pure Rust, no build script, its tables generated from Arm's
+# machine-readable specification.
+decoderant-a64 = { version = "0.2", default-features = false, features = ["std", "instr_info", "formatter"] }
 seedbox-machine-pv = { path = "crates/seedbox-machine-pv" }
 seedbox-machine-tcg = { path = "crates/seedbox-machine-tcg" }
 seedbox-driver-execution = { path = "crates/seedbox-driver-execution" }

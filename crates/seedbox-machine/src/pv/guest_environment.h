@@ -65,7 +65,7 @@
 struct sbx_env_volume { char *name, *target; };
 struct sbx_env_config { char *target; const unsigned char *data; uint32_t size; };
 struct sbx_guest_environment {
-    unsigned configured, control_socket, runtime, stage;
+    unsigned configured, control_socket, stage;
     /* load owns this exact record; parse borrows caller storage instead. */
     unsigned char *owned_record;
     uint32_t max_map_count, nofile;
@@ -171,8 +171,8 @@ static inline int sbx_env_path(const char *s,int root) {
 static inline int sbx_env_below(const char *s,const char *parent) {
     size_t n=strlen(parent);return !strncmp(s,parent,n) && (!s[n] || s[n]=='/');
 }
-static inline int sbx_env_config_target(const char *s,int runtime) {
-    return sbx_env_path(s,0) || !strcmp(s,"/etc/hosts") || !strcmp(s,"/etc/resolv.conf") || sbx_env_below(s,"/dev") || sbx_env_below(s,"/proc") || sbx_env_below(s,"/sys") || (runtime && sbx_env_below(s,"/seedbox/progress"));
+static inline int sbx_env_config_target(const char *s) {
+    return sbx_env_path(s,0) || !strcmp(s,"/etc/hosts") || !strcmp(s,"/etc/resolv.conf") || sbx_env_below(s,"/dev") || sbx_env_below(s,"/proc") || sbx_env_below(s,"/sys");
 }
 static inline int sbx_env_count(struct sbx_env_input *r,uint32_t *out,size_t minimum) {
     if (sbx_env_u32(r,out)) return -1;
@@ -226,7 +226,7 @@ done: {int error=errno;SBX_ENV_FREE(keys);errno=error;}return result;
 static inline int sbx_env_parse(struct sbx_guest_environment *e,const unsigned char *bytes,size_t size) {
     memset(e,0,sizeof(*e));
     if(size>SBX_ENV_FILE_MAX)return sbx_env_bad(E2BIG);
-    if(size<16 || memcmp(bytes,"SBXENV1\0",8))return sbx_env_bad(EINVAL);
+    if(size<16 || memcmp(bytes,"SBXENV2\0",8))return sbx_env_bad(EINVAL);
     uint64_t length=0;for(unsigned i=0;i<8;i++)length|=(uint64_t)bytes[8+i]<<(8*i);
     if(length>(uint64_t)SBX_ENV_FILE_MAX-16)return sbx_env_bad(E2BIG);
     if(length!=(uint64_t)(size-16))return sbx_env_bad(EINVAL);
@@ -241,9 +241,9 @@ static inline int sbx_env_parse(struct sbx_guest_environment *e,const unsigned c
     size_t hostname=strlen(e->hostname);
     if(!hostname || hostname>64)goto invalid;
     for(size_t i=0;i<hostname;i++)if((unsigned char)e->hostname[i]<=32 || (unsigned char)e->hostname[i]==127 || e->hostname[i]=='/')goto invalid;
-    if(r.size-r.at<2)goto invalid;
-    e->control_socket=r.bytes[r.at++];e->runtime=r.bytes[r.at++];
-    if(e->control_socket>1 || e->runtime>1 || !e->max_map_count || !e->nofile || (e->runtime && e->nofile<=96))goto invalid;
+    if(r.size-r.at<1)goto invalid;
+    e->control_socket=r.bytes[r.at++];
+    if(e->control_socket>1 || !e->max_map_count || !e->nofile)goto invalid;
     if(sbx_env_count(&r,&e->anonymous_count,4))goto failed;
     e->anonymous=sbx_env_alloc(&r,e->anonymous_count,sizeof(*e->anonymous),1);if(e->anonymous_count&&!e->anonymous)goto failed;
     for(uint32_t i=0;i<e->anonymous_count;i++) {
@@ -262,7 +262,7 @@ static inline int sbx_env_parse(struct sbx_guest_environment *e,const unsigned c
     for(uint32_t i=0;i<e->config_count;i++) {
         struct sbx_env_config *c=&e->configs[i];
         if(sbx_env_text(&r,&c->target) || sbx_env_field(&r,&c->data,&c->size))goto failed;
-        if(sbx_env_config_target(c->target,e->runtime) || (i && strcmp(e->configs[i-1].target,c->target)>=0))goto invalid;
+        if(sbx_env_config_target(c->target) || (i && strcmp(e->configs[i-1].target,c->target)>=0))goto invalid;
     }
     if(r.at!=r.size)goto invalid;
     if(sbx_env_collisions(e,&r))goto failed;
@@ -285,7 +285,7 @@ static inline int sbx_env_load(struct sbx_guest_environment *e,const char *path)
     uint64_t actual=(uint64_t)st.st_size;
     if(actual>SBX_ENV_FILE_MAX||actual>SIZE_MAX){errno=E2BIG;goto done;}
     if(sbx_env_read_exact(fd,header,sizeof(header)))goto done;
-    if(memcmp(header,"SBXENV1\0",8)){errno=EINVAL;goto done;}
+    if(memcmp(header,"SBXENV2\0",8)){errno=EINVAL;goto done;}
     uint64_t length=0;for(unsigned i=0;i<8;i++)length|=(uint64_t)header[8+i]<<(8*i);
     if(length>(uint64_t)SBX_ENV_FILE_MAX-16||length>SIZE_MAX-16){errno=E2BIG;goto done;}
     if(length!=actual-16){errno=EINVAL;goto done;}
@@ -375,10 +375,6 @@ static inline int sbx_env_before_root(struct sbx_guest_environment *e,int manage
             if(SBX_ENV_FSYNC(fd)){int error=errno;SBX_ENV_CLOSE(fd);errno=error;return sbx_env_error(e,"sync volume directories","/seedbox/disk");}
             if(SBX_ENV_CLOSE(fd))return sbx_env_error(e,"close retained root","/seedbox/disk");
         }
-    }
-    if(e->runtime) {
-        const char *target="/rootfs/seedbox/progress";
-        if(sbx_env_plain_path(target) || sbx_env_directories(target,0755) || SBX_ENV_MOUNT("/seedbox/progress",target,NULL,MS_BIND,NULL) || SBX_ENV_MOUNT(NULL,target,NULL,MS_BIND|MS_REMOUNT|MS_RDONLY|MS_NOSUID|MS_NODEV,NULL))return sbx_env_error(e,"protect progress runtime",target);
     }
     e->stage=1;return 0;
 }

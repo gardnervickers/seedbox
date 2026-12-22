@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
-/// Translated application blocks between progress calls. Zero is invalid on every wire boundary.
+/// Translated application blocks between progress charges. Zero is invalid on every wire boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProgressBudget(NonZeroU32);
@@ -14,15 +14,6 @@ impl ProgressBudget {
 
     pub const fn get(self) -> u32 {
         self.0.get()
-    }
-
-    /// Translator arguments are built here, never patched by positional indexes.
-    pub fn translator_arguments(self) -> [String; 3] {
-        [
-            "--blocks-per-progress-call".into(),
-            self.get().to_string(),
-            "--".into(),
-        ]
     }
 }
 
@@ -43,19 +34,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn budgets_have_one_numeric_wire_format_and_checked_launch_arguments() {
+    fn budgets_have_one_numeric_wire_format() {
         for value in [1, 32, 10_000, u32::MAX] {
             let budget: ProgressBudget = serde_json::from_value(value.into()).unwrap();
             assert_eq!(budget.get(), value);
             assert_eq!(serde_json::to_value(budget).unwrap(), value);
-            assert_eq!(
-                budget.translator_arguments(),
-                [
-                    "--blocks-per-progress-call".into(),
-                    value.to_string(),
-                    "--".into()
-                ]
-            );
         }
         assert!(serde_json::from_value::<ProgressBudget>(0.into()).is_err());
         assert_eq!(ProgressBudget::default().get(), 10_000);
