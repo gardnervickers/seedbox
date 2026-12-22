@@ -54,6 +54,16 @@ impl Devices {
         !self.deferred.is_empty()
     }
 }
+/// Where a stopped guest is, for an error to name.
+#[cfg(target_os = "macos")]
+pub(super) fn place<B: Backend>(native: &B) -> Result<String> {
+    Ok(format!(
+        "EL{} pc {:#x} lr {:#x}",
+        native.core(PSTATE)? >> 2 & 3,
+        native.core(32)?,
+        native.core(30)?
+    ))
+}
 pub(super) struct Entry(u64, u64);
 /// Where Load placed the Image and initrd.
 pub(super) struct Images {

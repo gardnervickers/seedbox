@@ -12,6 +12,13 @@ For the same reason a task that frees part of the directory cache sleeps while a
 entries there; Linux walks the tree until they are gone.
 The [translator](../harness/arm64-boundary.md) documents metering, dispatch and recovery.
 
+A guest loop that waits without a charge stops simulated time, and the run with it. On HVF the
+[worker](../crates/seedbox-machine-pv/src/machine/pv/worker/stall.rs) then fails the run. It interrupts the
+vCPU about once a second, which leaves no trace, and gives up once the vCPU thread has used 20 seconds of
+CPU time while the guest clock stood still. The error names the guest's exception level, PC and link register.
+A busy or suspended host uses up no CPU time. Translated application code charges as it runs; an untranslated
+test guest that computes for that long without a system call fails too. KVM guests have no such guard.
+
 Syscall charges sample their price once. Each segment keeps its first clock read
 and interrupt unmask, then charges the remaining ticks together up to the published
 bound. A stopped continuation retains the unpaid charge in guest state.
