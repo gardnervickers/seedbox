@@ -8,6 +8,7 @@ use seedbox_search::{
         GeneralOracleConfig, DEFAULT_IDLE_THRESHOLD, DEFAULT_QUIET_DRAIN_GRACE_MS,
         DEFAULT_QUIET_MAX_PACKETS_PER_SEC, DEFAULT_QUIET_WINDOW_MS, DEFAULT_STORM_MULTIPLIER,
     },
+    hunt::{format_hunt_summary, parse_seeds, run_hunt, HuntArm, HuntConfig},
     oracles::{elle, linearizability},
     repro::SweepParam,
     runner::{
@@ -36,7 +37,10 @@ macro_rules! out {
 }
 
 #[derive(Parser)]
-#[command(name = "seedbox-search")]
+#[command(
+    name = "seedbox-search",
+    about = "Plain, Scout-and-Rewind, Reallocation, Depth-2 Chain, Multiverse Explore, Replay, Shrink, Sweep, and Parallel Hunt over Seedbox PV worlds"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -157,6 +161,8 @@ struct OracleArgs {
 enum ControlRun {
     /// It measures one.
     Measured,
+    /// It would, but preflight was skipped.
+    Skipped,
     /// This subcommand never measures one.
     Never,
 }
@@ -218,6 +224,14 @@ impl OracleArgs {
         if cfg.needs_baseline() {
             match support.control {
                 ControlRun::Measured => {}
+                ControlRun::Skipped => {
+                    return Err(format!(
+                        "`{command} --skip-preflight` cannot run the busy-spin or network-storm \
+                         oracles: both compare against the clean control run the preflight \
+                         measures. Drop --skip-preflight, or drop \
+                         --check-idle/--check-storms/--check-all-oracles"
+                    ))
+                }
                 ControlRun::Never => {
                     return Err(format!(
                         "`{command}` cannot run the busy-spin or network-storm oracles: both \
@@ -471,6 +485,62 @@ enum Command {
         finish_break: Option<String>,
         #[arg(long)]
         reproducer: Option<PathBuf>,
+    },
+    /// Automated multi-lane portfolio campaign with preflight, deduplication, auto-triage, and cold verification.
+    Hunt {
+        #[command(flatten)]
+        common: CommonArgs,
+        /// Comma-separated arms (plain,scout,reallocate,chain,explore) or "portfolio".
+        #[arg(long, default_value = "portfolio")]
+        arms: String,
+        /// Comma-separated seeds or range (e.g. "1,2,3" or "1..=3").
+        #[arg(long, default_value = "1..=2")]
+        seeds: String,
+        /// Number of parallel worker lanes (threads).
+        #[arg(long, default_value_t = 2)]
+        lanes: usize,
+        /// Comma-separated fault kinds (or "standard" / "clean" / "all").
+        #[arg(long, default_value = "clean")]
+        faults: String,
+        #[arg(long)]
+        keywords: Option<String>,
+        #[arg(long, default_value_t = 15)]
+        ready_timeout_s: u64,
+        /// Explicit horizon in seconds (omit to auto-size from preflight).
+        #[arg(long)]
+        horizon_s: Option<u64>,
+        /// Explicit probe window in ms (omit to auto-size from preflight).
+        #[arg(long)]
+        probe_window_ms: Option<u64>,
+        #[arg(long, default_value_t = 500)]
+        checkpoint_interval_ms: u64,
+        #[arg(long, default_value_t = 30)]
+        lead_ms: u64,
+        #[arg(long, default_value_t = 600)]
+        fault_duration_ms: u64,
+        #[arg(long, default_value_t = 16)]
+        probes_per_task: usize,
+        #[arg(long)]
+        finish_break: Option<String>,
+        /// Simulated settle time given to the --finish-break judge.
+        #[arg(long, default_value_t = 200)]
+        judge_settle_ms: u64,
+        /// Simulated time the --finish-break judge waits for a verdict.
+        #[arg(long, default_value_t = 5_000)]
+        judge_patience_ms: u64,
+        #[arg(long)]
+        skip_preflight: bool,
+        /// Optional damaged-control project YAML to confirm the oracle catches injected faults.
+        #[arg(long)]
+        damaged_project: Option<PathBuf>,
+        /// Skip cold-boot verification of bucket representatives.
+        #[arg(long)]
+        no_verify_cold: bool,
+        /// Directory to write report.json and bucket-*.json reproducers.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[command(flatten)]
+        oracles: OracleArgs,
     },
     /// Cold-boot replay a saved reproducer JSON file from time 0.
     Replay {
@@ -1060,6 +1130,87 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     print_cold(cold.as_ref())
                 })
         }),
+        Command::Hunt {
+            common,
+            arms,
+            seeds,
+            lanes,
+            faults,
+            keywords,
+            ready_timeout_s,
+            horizon_s,
+            probe_window_ms,
+            checkpoint_interval_ms,
+            lead_ms,
+            fault_duration_ms,
+            probes_per_task,
+            finish_break,
+            judge_settle_ms,
+            judge_patience_ms,
+            skip_preflight,
+            damaged_project,
+            no_verify_cold,
+            out_dir,
+            oracles,
+        } => HuntArm::parse_list(&arms)
+            .and_then(|arm_list| {
+                let seed_list = parse_seeds(&seeds)?;
+                let fault_list = FaultKind::parse_list(&faults)?;
+                let kw = keywords.map(|k| {
+                    k.split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                });
+                if skip_preflight && damaged_project.is_some() {
+                    // The damaged control is part of the preflight, so there is
+                    // nowhere for it to run.
+                    return Err("`hunt --skip-preflight --damaged-project` cannot check the \
+                                damaged control: it is the preflight that runs it. Drop one of \
+                                the two"
+                        .to_owned());
+                }
+                // A campaign with no preflight has no clean control, so the
+                // checks that compare against one are refused here rather than
+                // accepted and then skipped for every lane.
+                let general_oracles = oracles.resolve(OracleSupport {
+                    command: "hunt",
+                    control: if skip_preflight {
+                        ControlRun::Skipped
+                    } else {
+                        ControlRun::Measured
+                    },
+                    run_wide: true,
+                    default_all: false,
+                })?;
+                let cfg = HuntConfig {
+                    arms: arm_list,
+                    seeds: seed_list,
+                    lanes,
+                    faults: fault_list,
+                    keywords: kw,
+                    ready_timeout: Duration::from_secs(ready_timeout_s),
+                    horizon: horizon_s.map(Duration::from_secs),
+                    probe_window: probe_window_ms.map(Duration::from_millis),
+                    checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
+                    lead_time: Duration::from_millis(lead_ms),
+                    fault_duration: Duration::from_millis(fault_duration_ms),
+                    probes_per_task,
+                    finish_break,
+                    judge_settle: Duration::from_millis(judge_settle_ms),
+                    judge_patience: Duration::from_millis(judge_patience_ms),
+                    skip_preflight,
+                    damaged_project,
+                    verify_cold: !no_verify_cold,
+                    out_dir,
+                    general_oracles,
+                };
+                run_hunt(&common.inputs()?, &cfg)
+            })
+            .and_then(|report| {
+                out!("{}", format_hunt_summary(&report).trim_end());
+                Ok(())
+            }),
         Command::Replay {
             common,
             repro,
@@ -1485,6 +1636,85 @@ mod tests {
 
     fn oracle_args(extra: &[&str]) -> OracleArgs {
         probe_args(extra).oracles
+    }
+
+    #[test]
+    fn oracle_tuning_that_cannot_reach_a_check_is_refused() {
+        let hunt_support = |skip_preflight: bool| OracleSupport {
+            command: "hunt",
+            control: if skip_preflight {
+                ControlRun::Skipped
+            } else {
+                ControlRun::Measured
+            },
+            run_wide: true,
+            default_all: false,
+        };
+        let check_oracles = || OracleSupport {
+            command: "check-oracles",
+            control: ControlRun::Measured,
+            run_wide: false,
+            default_all: true,
+        };
+
+        // A campaign with no clean control cannot run the checks that compare
+        // against one.
+        let err = oracle_args(&["--check-idle"])
+            .resolve(hunt_support(true))
+            .expect_err("skipped preflight");
+        assert!(err.contains("--skip-preflight"), "{err}");
+        assert!(oracle_args(&["--check-idle"])
+            .resolve(hunt_support(false))
+            .is_ok());
+
+        // Quiet-window tuning with no quiet check enabled.
+        for flag in [["--quiet-window-ms", "2000"], ["--quiet-drain-ms", "100"]] {
+            let err = oracle_args(&flag)
+                .resolve(hunt_support(false))
+                .expect_err(flag[0]);
+            assert!(err.contains(flag[0]), "{err}");
+        }
+        let tuned = oracle_args(&[
+            "--check-idle",
+            "--quiet-window-ms",
+            "2000",
+            "--quiet-drain-ms",
+            "100",
+        ])
+        .resolve(hunt_support(false))
+        .expect("accepted with a quiet check");
+        assert_eq!(tuned.quiet_window, Duration::from_millis(2_000));
+        assert_eq!(tuned.quiet_drain_grace, Duration::from_millis(100));
+
+        // The packet ceiling belongs to the storm check; the busy check never
+        // reads it, so idle alone does not make it effective.
+        let err = oracle_args(&["--check-idle", "--quiet-max-pps", "10"])
+            .resolve(hunt_support(false))
+            .expect_err("packet ceiling with no storm check");
+        assert!(err.contains("--check-storms"), "{err}");
+        let stormy = oracle_args(&["--check-storms", "--quiet-max-pps", "10"])
+            .resolve(hunt_support(false))
+            .expect("accepted with the storm check");
+        assert_eq!(stormy.quiet_max_packets_per_sec, 10.0);
+        assert_eq!(stormy.storm_multiplier, Some(DEFAULT_STORM_MULTIPLIER));
+        assert_eq!(stormy.idle_threshold, None);
+
+        // check-oracles applies the absolute ceiling, not the multiplier.
+        let err = oracle_args(&["--storm-multiplier", "2"])
+            .resolve(check_oracles())
+            .expect_err("multiplier on check-oracles");
+        assert!(err.contains("--quiet-max-pps"), "{err}");
+
+        // Enabling the default set keeps an explicitly requested window.
+        let cfg = oracle_args(&["--quiet-window-ms", "2000"])
+            .resolve(check_oracles())
+            .expect("default set with explicit tuning");
+        assert_eq!(cfg.quiet_window, Duration::from_millis(2_000));
+        assert_eq!(cfg.idle_threshold, Some(DEFAULT_IDLE_THRESHOLD));
+        let cfg = oracle_args(&["--check-all-oracles", "--idle-threshold", "0.8"])
+            .resolve(hunt_support(false))
+            .expect("explicit threshold with the whole set");
+        assert_eq!(cfg.idle_threshold, Some(0.8));
     }
 
     #[test]
