@@ -13,9 +13,9 @@
  * last two. The ARM64 glue counts references to the translator's own file in
  * the task, so either state could put back one it never took. Each is refused
  * more times than this guest holds references, and then a fork child must
- * still map a translator and build a cache with it. Such a mistake shows up
- * most reliably in the sanitizer kernel. AMD64 keeps no such file; there the
- * same calls check that a freed task takes no cache with it.
+ * still map a translator and build a cache with it. That is the check: KASAN
+ * does not report the early release. AMD64 keeps no such file; there the same
+ * calls check that a freed task takes no cache with it.
  *
  * The raw children run on their parent's thread-local area. That is safe
  * because the parent does nothing but wait for them. */
