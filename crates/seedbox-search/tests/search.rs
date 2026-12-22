@@ -94,6 +94,10 @@ enum BugMode {
     /// `m1` exits 143: on request if it was asked to shut down, otherwise on
     /// its own at t=300.
     ExitOnShutdown,
+    /// `m1` panics in its log early in every run while the oracle keeps going
+    /// and then exits 1 at t=1000: two different findings, one of which the
+    /// service-health oracle sees long before the other.
+    NoisyLogThenOracleFailure,
     /// `m1` fails as a machine — not as an application — once time passes 100,
     /// which poisons the Driver.
     ErrorsOnDemand,
@@ -292,6 +296,21 @@ impl Machine for BuggyNode {
             }
             (Role::Oracle, BugMode::ExitOnShutdown) if upto.as_nanos() >= 1000 => {
                 emit(1000u64.max(now), Response::ApplicationOutcome { code: 0 });
+            }
+            (Role::Service(1), BugMode::NoisyLogThenOracleFailure) => {
+                if !self.emitted_milestone && upto.as_nanos() >= 100 {
+                    self.emitted_milestone = true;
+                    emit(
+                        100u64.max(now),
+                        Response::ApplicationOutput {
+                            stream: Stream::Stdout,
+                            bytes: b"panic: background compaction failed\n".to_vec(),
+                        },
+                    );
+                }
+            }
+            (Role::Oracle, BugMode::NoisyLogThenOracleFailure) if upto.as_nanos() >= 1000 => {
+                emit(1000u64.max(now), Response::ApplicationOutcome { code: 1 });
             }
             (Role::Oracle, BugMode::FailsOnCrashAndPanicsLate | BugMode::PanicsLateOnly)
                 if upto.as_nanos() >= 3_300_000_000 =>
@@ -627,6 +646,72 @@ fn shrinker_minimizes_noisy_program_to_single_causal_fault() {
 }
 
 #[test]
+fn bisect_isolates_exact_point_of_no_return_window() {
+    // Crash m1 at t=180 (inside [150, 210]) and reboot at t=240 -> triggers split_brain!
+    // Cutting before t=180 heals cleanly (SAFE); cutting after t=180 is already broken (BROKEN).
+    let prog = Program::new(vec![
+        Input::action(
+            at(180),
+            key("c-start"),
+            Action::Crash(Target::Name("m1".into())),
+        ),
+        Input::action(
+            at(240),
+            key("c-end"),
+            Action::Reboot(Target::Name("m1".into())),
+        ),
+    ])
+    .unwrap();
+    let run = Run::new(make_driver(BugMode::CrashDuringElection, None), prog).unwrap();
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let cfg = seedbox_search::bisect::BisectConfig {
+        // Long enough for a healed branch to reach the oracle's clean exit at
+        // t=1000: a recovery check that merely does not fail decides nothing.
+        target: Observation::at(at(1100)),
+        checkpoint_interval: Duration::from_nanos(40),
+        resolution: Duration::from_nanos(10),
+        recover_settle: Duration::from_nanos(10),
+        max_steps: 12,
+        ..seedbox_search::bisect::BisectConfig::default()
+    };
+    let report = seedbox_search::bisect::bisect_point_of_no_return(
+        run,
+        &mut restore_driver,
+        &services,
+        &cfg,
+    )
+    .unwrap();
+    assert!(
+        report.safe_at.as_nanos() <= 180 && report.broken_at.as_nanos() >= 180,
+        "point of no return [{}, {}] must bracket the causal crash at 180ns",
+        report.safe_at.as_nanos(),
+        report.broken_at.as_nanos()
+    );
+    assert!(
+        report.broken_at.as_nanos() - report.safe_at.as_nanos() <= 10,
+        "window width must be <= resolution (10ns)"
+    );
+    assert_eq!(
+        report.window,
+        seedbox_search::bisect::Window::Measured,
+        "every cut bounding the window must have been decided"
+    );
+
+    // Also verify METRIC watermarks award novelty when a new peak is observed.
+    let mut nov = seedbox_search::signals::Novelty::new();
+    let empty = std::collections::BTreeSet::new();
+    let mut m1 = std::collections::BTreeMap::new();
+    m1.insert("replica_lag".to_owned(), 10);
+    let s1 = nov.observe_with_metrics(&empty, &m1);
+    assert_eq!(s1.brand_new, 1);
+    let s2 = nov.observe_with_metrics(&empty, &m1);
+    assert_eq!(s2.brand_new, 0);
+    m1.insert("replica_lag".to_owned(), 25);
+    let s3 = nov.observe_with_metrics(&empty, &m1);
+    assert_eq!(s3.brand_new, 1);
+}
+
+#[test]
 fn wire_coverage_footprint_and_pct_preempt_work_end_to_end() {
     use seedbox_driver::driver::WorldFootprint;
     use seedbox_search::faults::{build_fault, FaultKind};
@@ -958,6 +1043,163 @@ fn a_broken_driver_is_not_a_clean_verdict() {
     assert!(!err.to_string().is_empty());
 }
 
+/// A failure that needs no faults at all has no safe lower bound to measure
+/// from, which is a conclusion about the program rather than a cut that never
+/// reached a verdict. The bisector has to tell the two apart.
+#[test]
+fn bisect_reports_no_safe_lower_bound_when_the_earliest_cut_is_broken() {
+    // `m1` exits 143 on its own at t=300 whatever anyone does to it, and the
+    // service-health oracle sees that.
+    let run = Run::new(
+        make_driver(BugMode::ExitOnShutdown, None),
+        Program::new(vec![Input::action(
+            at(100),
+            key("p-start"),
+            Action::Pause(Target::Name("m2".into())),
+        )])
+        .unwrap(),
+    )
+    .unwrap();
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let report = seedbox_search::bisect::bisect_point_of_no_return(
+        run,
+        &mut restore_driver,
+        &services,
+        &seedbox_search::bisect::BisectConfig {
+            target: Observation::at(at(1_100)),
+            checkpoint_interval: Duration::from_nanos(100),
+            resolution: Duration::from_nanos(50),
+            recover_settle: Duration::from_nanos(10),
+            judging: Judging {
+                oracles: seedbox_search::general_oracles::GeneralOracleConfig {
+                    check_service_health: true,
+                    ..seedbox_search::general_oracles::GeneralOracleConfig::default()
+                },
+                ..Judging::default()
+            },
+            max_steps: 6,
+            ..seedbox_search::bisect::BisectConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        report.window,
+        seedbox_search::bisect::Window::NoSafeLowerBound,
+        "healing everything at the earliest cut still failed: {:?}",
+        report.steps
+    );
+    assert!(!report.steps[0].undecided && !report.steps[0].recoverable);
+}
+
+/// The bisector must isolate the saved finding. A service-health oracle sees a
+/// panic line at the first checkpoint of the initial replay, long before the
+/// oracle's own failure at the horizon: stopping the walk there would bisect
+/// the panic instead, and which one got bisected would depend on the checkpoint
+/// interval.
+#[test]
+fn bisect_targets_the_saved_finding_not_the_first_thing_an_oracle_sees() {
+    use seedbox_search::general_oracles::GeneralOracleConfig;
+
+    let prog = Program::new(vec![
+        Input::action(
+            at(180),
+            key("c-start"),
+            Action::Crash(Target::Name("m1".into())),
+        ),
+        Input::action(
+            at(240),
+            key("c-end"),
+            Action::Reboot(Target::Name("m1".into())),
+        ),
+    ])
+    .unwrap();
+    let run = Run::new(make_driver(BugMode::NoisyLogThenOracleFailure, None), prog).unwrap();
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let cfg = seedbox_search::bisect::BisectConfig {
+        target: Observation::at(at(1100)),
+        checkpoint_interval: Duration::from_nanos(40),
+        resolution: Duration::from_nanos(10),
+        recover_settle: Duration::from_nanos(10),
+        judging: Judging {
+            oracles: GeneralOracleConfig {
+                check_service_health: true,
+                ..GeneralOracleConfig::default()
+            },
+            ..Judging::default()
+        },
+        expect_kind: Some(FailureKind::OracleFailed { code: 1 }),
+        max_steps: 8,
+        ..seedbox_search::bisect::BisectConfig::default()
+    };
+    let report = seedbox_search::bisect::bisect_point_of_no_return(
+        run,
+        &mut restore_driver,
+        &services,
+        &cfg,
+    )
+    .expect("the saved finding is reachable at the saved horizon");
+    assert_eq!(
+        report.failure.kind,
+        FailureKind::OracleFailed { code: 1 },
+        "the cut search must be about the saved finding"
+    );
+}
+
+/// With a horizon too short for a healed branch to finish, and a completion
+/// allowance too short to carry it there either, every recovery check is
+/// undecided. The bisector must say so rather than reporting the undecided cuts
+/// as safe and printing a window it never measured.
+#[test]
+fn bisect_reports_an_undecided_window_instead_of_a_fabricated_one() {
+    let prog = Program::new(vec![
+        Input::action(
+            at(180),
+            key("c-start"),
+            Action::Crash(Target::Name("m1".into())),
+        ),
+        Input::action(
+            at(240),
+            key("c-end"),
+            Action::Reboot(Target::Name("m1".into())),
+        ),
+    ])
+    .unwrap();
+    let run = Run::new(make_driver(BugMode::CrashDuringElection, None), prog).unwrap();
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let cfg = seedbox_search::bisect::BisectConfig {
+        // The oracle only exits at t=1000, so no healed branch completes by the
+        // horizon, and the allowance a healed cut gets — the judge's patience —
+        // does not reach it either.
+        target: Observation::at(at(400)),
+        checkpoint_interval: Duration::from_nanos(40),
+        resolution: Duration::from_nanos(10),
+        recover_settle: Duration::from_nanos(10),
+        max_steps: 12,
+        judging: Judging {
+            patience: Duration::from_nanos(20),
+            ..Judging::default()
+        },
+        ..seedbox_search::bisect::BisectConfig::default()
+    };
+    let report = seedbox_search::bisect::bisect_point_of_no_return(
+        run,
+        &mut restore_driver,
+        &services,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        report.window,
+        seedbox_search::bisect::Window::Undecided,
+        "an undecided recovery check cannot bound the point of no return"
+    );
+    assert!(
+        report.steps.iter().any(|s| s.undecided),
+        "the recovery checks here neither fail nor finish"
+    );
+    assert!(report.steps.iter().all(|s| !s.recoverable));
+}
+
 /// The service-health oracle must not call a requested shutdown a failure. A
 /// `Stop`/`Shutdown` fault is exactly how the search asks a service to exit, so
 /// charging its non-zero exit to the service would report every such probe.
@@ -1067,6 +1309,9 @@ fn busy_control_for(
     (baseline, judging)
 }
 
+fn busy_driver() -> Driver<BuggyNode> {
+    busy_driver_for(BugMode::BusyAfterCrash)
+}
 fn busy_driver_for(mode: BugMode) -> Driver<BuggyNode> {
     make_driver_with_slice(mode, None, Duration::from_millis(1))
 }
@@ -1189,6 +1434,86 @@ fn a_busy_spin_finding_survives_cold_replay_and_both_anchors() {
         swept.points[0]
     );
     let _ = mutate_for_sweep(&repro, SweepParam::OffsetMs, 0, 0).unwrap();
+}
+
+/// The same finding has to be minimizable and bisectable. Both tools restore an
+/// anchor of their own, and the bisector also has to be able to confirm a
+/// baseline-backed target before it starts cutting.
+#[test]
+fn a_busy_spin_finding_shrinks_and_bisects() {
+    use seedbox_search::{
+        bisect::{bisect_point_of_no_return, BisectConfig},
+        repro::Reproducer,
+    };
+
+    let (_, judging) = busy_control();
+    let failure = busy_finding(&judging);
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let repro = Reproducer::from_failure(1, false, &judging, &services, &failure).unwrap();
+
+    // Standalone shrink from an anchor just before the crash.
+    let mut run = Run::new(busy_driver(), Program::default()).unwrap();
+    let (_, mark) = judging.anchor_ready_mark(&mut run, ms(990)).unwrap();
+    let anchored = Judging {
+        ready: mark,
+        ..judging.clone()
+    };
+    assert!(anchored.ready.is_some());
+    let anchor = run.save().unwrap();
+    drop(run);
+    let report = shrink(
+        &anchor,
+        &failure,
+        &mut restore_driver,
+        &ShrinkConfig {
+            observation: failure.observed,
+            judging: anchored,
+            min_duration: Duration::from_millis(10),
+            max_evaluations: 6,
+            ..ShrinkConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        report.minimized_inputs, 2,
+        "the crash and its reboot are both causal"
+    );
+    assert!(
+        matches!(report.failure.kind, FailureKind::BusySpin { .. }),
+        "shrinking must keep measuring the same thing: {:?}",
+        report.failure.kind
+    );
+
+    // Bisect: the initial confirmation needs the same measurement boundary, and
+    // every recovery cut needs one of its own.
+    let run = Run::new(busy_driver(), busy_program()).unwrap();
+    let bisected = bisect_point_of_no_return(
+        run,
+        &mut restore_driver,
+        &services,
+        &BisectConfig {
+            target: repro.observation(),
+            checkpoint_interval: Duration::from_millis(250),
+            resolution: Duration::from_millis(100),
+            recover_settle: Duration::from_millis(10),
+            judging: repro.judging(),
+            expect_kind: repro.failure_kind.clone(),
+            max_steps: 6,
+            ..BisectConfig::default()
+        },
+    )
+    .expect("a saved busy-spin finding must be confirmable");
+    assert!(
+        matches!(bisected.failure.kind, FailureKind::BusySpin { .. }),
+        "{:?}",
+        bisected.failure.kind
+    );
+    assert!(
+        bisected.safe_at <= ms(1_050) && bisected.broken_at >= ms(1_000),
+        "the point of no return brackets the crash: [{:?}, {:?}]",
+        bisected.safe_at,
+        bisected.broken_at
+    );
 }
 
 /// The scripted cluster as a world the reproducer tools evaluate in.
@@ -1488,6 +1813,115 @@ fn the_completion_allowance_decides_a_candidate_that_finishes_late() {
     );
 }
 
+/// Bisect has to confirm a baseline-backed target whose faults begin at or
+/// before the cluster is ready — including one with no faults at all, where the
+/// answer is that nothing later caused it.
+#[test]
+fn bisect_confirms_a_target_whose_faults_start_at_readiness() {
+    use seedbox_search::bisect::{bisect_point_of_no_return, BisectConfig, Window};
+
+    for (name, mode, control, program) in [
+        (
+            "zero inputs",
+            BugMode::BusyFromBoot,
+            BugMode::ParkedAfterCrash,
+            Program::default(),
+        ),
+        (
+            "first fault just after ready",
+            BugMode::StaggeredReadyBusyAfterCrash,
+            BugMode::StaggeredReadyBusyAfterCrash,
+            Program::new(vec![
+                Input::action(
+                    ms(905),
+                    key("busy-start"),
+                    Action::Crash(Target::Name("m1".into())),
+                ),
+                Input::action(
+                    ms(955),
+                    key("busy-end"),
+                    Action::Reboot(Target::Name("m1".into())),
+                ),
+            ])
+            .unwrap(),
+        ),
+    ] {
+        let (repro, services) =
+            busy_reproducer_with_control(mode, control, program.clone(), ms(3_500));
+        let run = Run::new(busy_driver_for(mode), program).unwrap();
+        let report = bisect_point_of_no_return(
+            run,
+            &mut restore_driver,
+            &services,
+            &BisectConfig {
+                target: repro.observation(),
+                checkpoint_interval: Duration::from_millis(250),
+                resolution: Duration::from_millis(100),
+                recover_settle: Duration::from_millis(10),
+                judging: repro.judging(),
+                expect_kind: repro.failure_kind.clone(),
+                expect_tag: None,
+                ..BisectConfig::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{name}: bisect has to confirm this target: {e}"));
+        match report.window {
+            Window::NoSafeLowerBound | Window::Measured => {}
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
+/// A judged finding is seen after its horizon, once the judge has healed the
+/// cluster and waited. The cuts still belong before the horizon: past it, the
+/// history already holds the judge's inputs and cannot be judged again.
+#[test]
+fn bisect_cuts_a_judged_finding_before_its_horizon() {
+    use seedbox_search::bisect::{bisect_point_of_no_return, BisectConfig, Window};
+
+    let (_, judging) = busy_control();
+    let mut judging = Judging {
+        finish_break: Some("never-declared".to_owned()),
+        settle: Duration::from_millis(100),
+        patience: Duration::from_millis(1_200),
+        ..judging
+    };
+    let observation = Observation {
+        until: ms(1_900),
+        judged: true,
+    };
+    let mut run = Run::new(busy_driver(), busy_program()).unwrap();
+    judging.ready = judging.acquire_ready(&mut run).unwrap().1;
+    let failure = judging.observe(&mut run, observation).unwrap().failure;
+    let failure = failure.expect("m1 spins after its crash");
+    assert!(failure.at > observation.until, "{:?}", failure.at);
+
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let run = Run::new(busy_driver(), busy_program()).unwrap();
+    let report = bisect_point_of_no_return(
+        run,
+        &mut restore_driver,
+        &services,
+        &BisectConfig {
+            target: observation,
+            checkpoint_interval: Duration::from_millis(250),
+            resolution: Duration::from_millis(20),
+            recover_settle: Duration::from_millis(10),
+            judging,
+            expect_kind: Some(failure.kind),
+            ..BisectConfig::default()
+        },
+    )
+    .expect("a judged finding is bisected like any other");
+    assert_eq!(report.window, Window::Measured, "{:?}", report.steps);
+    assert!(
+        report.safe_at < ms(1_000) && report.broken_at >= ms(1_000),
+        "the crash is the point of no return: [{:?}, {:?}]",
+        report.safe_at,
+        report.broken_at
+    );
+}
+
 /// A reproducer judged with the service-health check, saved from a world whose
 /// property breaks after a crash.
 fn late_panic_reproducer(
@@ -1628,6 +2062,41 @@ fn a_candidate_that_fails_during_the_allowance_is_not_fixed() {
     assert!(
         point.ran_to_ns > ms(2_500).as_nanos(),
         "the allowance is where it was seen: {point:?}"
+    );
+}
+
+/// The same for a healed bisect cut: a cut that recovers and then panics on the
+/// way to its clean exit has not shown the program is safe there.
+#[test]
+fn a_bisect_cut_that_fails_during_the_allowance_is_not_safe() {
+    use seedbox_search::bisect::{bisect_point_of_no_return, BisectConfig};
+
+    let (repro, services, _) = late_panic_reproducer(BugMode::FailsOnCrashAndPanicsLate, ms(2_500));
+    let run = Run::new(
+        busy_driver_for(BugMode::FailsOnCrashAndPanicsLate),
+        repro.to_program(&services).unwrap(),
+    )
+    .unwrap();
+    let report = bisect_point_of_no_return(
+        run,
+        &mut restore_driver,
+        &services,
+        &BisectConfig {
+            target: repro.observation(),
+            checkpoint_interval: Duration::from_millis(250),
+            resolution: Duration::from_millis(100),
+            recover_settle: Duration::from_millis(10),
+            judging: repro.judging(),
+            expect_kind: repro.failure_kind.clone(),
+            expect_tag: None,
+            max_steps: 4,
+        },
+    )
+    .expect("the saved finding is confirmed at its horizon");
+    assert!(
+        report.steps.iter().all(|s| !s.recoverable),
+        "a cut that panics inside its allowance is not safe: {:?}",
+        report.steps
     );
 }
 

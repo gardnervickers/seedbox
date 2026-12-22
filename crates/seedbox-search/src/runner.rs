@@ -3,6 +3,7 @@
 //! parameter sweeps.
 use crate::{
     add_duration,
+    bisect::{bisect_point_of_no_return, BisectConfig, BisectReport},
     repro::{mutate_for_sweep, Judging, Reproducer, SweepParam},
     shrink::{shrink, ShrinkConfig, ShrinkReport},
     sub_duration, triage_failure, wait_ready, Failure, FailureClass, Observation,
@@ -1143,6 +1144,41 @@ fn sweep_decoded(
     )?;
     report.prepare_wall = prepare_wall;
     Ok(report)
+}
+
+/// Binary-search backward along a saved [`Reproducer`] to isolate the exact
+/// simulated-time point of no return `[safe_at, broken_at]`.
+pub fn bisect_project_reproducer(
+    base_inputs: &ProjectInputs,
+    repro_path: &Path,
+    resolution: Duration,
+    checkpoint_interval: Duration,
+    max_steps: usize,
+) -> Result<(BisectReport, Duration), String> {
+    let repro = Reproducer::read_json(repro_path)?;
+    let mut inputs = base_inputs.clone();
+    inputs.seed = repro.seed;
+    inputs.torn_writes = repro.torn_writes;
+
+    let (mut session, _work, prepare_wall) = open_project(&inputs)?;
+    let services = session.service_names();
+    let program = repro.to_program(&services)?;
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    let run = Run::new(driver, program).map_err(|e| format!("run: {e}"))?;
+    let cfg = BisectConfig {
+        target: repro.observation(),
+        checkpoint_interval,
+        resolution,
+        judging: repro.judging(),
+        expect_kind: repro.failure_kind.clone(),
+        expect_tag: repro.triage.as_ref().and_then(|t| t.oracle_tag.clone()),
+        max_steps,
+        ..BisectConfig::default()
+    };
+    let mut restorer = SessionRestore(&mut session);
+    let report = bisect_point_of_no_return(run, &mut restorer, &services, &cfg)
+        .map_err(|e| format!("bisect: {e}"))?;
+    Ok((report, prepare_wall))
 }
 
 /// What `verify-fix` concluded about a candidate project.

@@ -1,11 +1,12 @@
 use clap::{Args, Parser, Subcommand};
 use seedbox_search::{
+    bisect::Window,
     oracles::{elle, linearizability},
     repro::SweepParam,
     runner::{
-        bench_rewind, replay_project_reproducer, shrink_project_reproducer,
-        sweep_project_reproducer, verify_fix_reproducer, ColdReplayResult, FixVerdict,
-        ProjectInputs, SweepPoint,
+        bench_rewind, bisect_project_reproducer, replay_project_reproducer,
+        shrink_project_reproducer, sweep_project_reproducer, verify_fix_reproducer,
+        ColdReplayResult, FixVerdict, ProjectInputs, SweepPoint,
     },
     shrink::ShrinkReport,
     triage_failure, Failure,
@@ -177,6 +178,23 @@ enum Command {
         /// Step size in milliseconds.
         #[arg(long)]
         step: i64,
+    },
+    /// Reverse-time binary search to isolate the exact point of no return `[safe_at, broken_at]` of a saved reproducer.
+    Bisect {
+        #[command(flatten)]
+        common: CommonArgs,
+        /// Path to failing reproducer JSON.
+        #[arg(long)]
+        repro: PathBuf,
+        /// Stop binary search once `broken_at - safe_at <= resolution_ms`.
+        #[arg(long, default_value_t = 25)]
+        resolution_ms: u64,
+        /// Checkpoint spacing in simulated milliseconds during initial replay.
+        #[arg(long, default_value_t = 500)]
+        checkpoint_interval_ms: u64,
+        /// Maximum binary-search rewind probes.
+        #[arg(long, default_value_t = 16)]
+        max_steps: usize,
     },
     /// Verify a candidate/patched project fixes a saved reproducer without merely shifting its timing window.
     VerifyFix {
@@ -541,6 +559,100 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     Ok(())
                 })
         }),
+        Command::Bisect {
+            common,
+            repro,
+            resolution_ms,
+            checkpoint_interval_ms,
+            max_steps,
+        } => bisect_project_reproducer(
+            &common.inputs()?,
+            &repro,
+            Duration::from_millis(resolution_ms),
+            Duration::from_millis(checkpoint_interval_ms),
+            max_steps,
+        )
+        .and_then(|(r, prep)| {
+            let width_ms =
+                r.broken_at.as_nanos().saturating_sub(r.safe_at.as_nanos()) as f64 / 1e6;
+            let window = match r.window {
+                Window::Measured => format!(
+                    "point_of_no_return=[{:.3}s, {:.3}s] (width={width_ms:.1}ms)",
+                    r.safe_at.as_nanos() as f64 / 1e9,
+                    r.broken_at.as_nanos() as f64 / 1e9,
+                ),
+                Window::NoSafeLowerBound => {
+                    // Healing everything at the earliest cut still failed, which
+                    // is a conclusion about the program, not a missing verdict —
+                    // but only about *this* finding when that cut failed with it.
+                    *exit = EXIT_INDETERMINATE;
+                    if r.steps.first().is_some_and(|st| st.matched) {
+                        "point_of_no_return=NO_SAFE_LOWER_BOUND (healing every fault at the \
+                         earliest cut still produced this finding, so it does not depend on \
+                         anything after it)"
+                            .to_owned()
+                    } else {
+                        "point_of_no_return=NO_SAFE_LOWER_BOUND (healing every fault at the \
+                         earliest cut still failed, but with another failure, so nothing was \
+                         established about the saved finding)"
+                            .to_owned()
+                    }
+                }
+                Window::Undecided => {
+                    // A cut that neither failed nor completed bounds nothing, so
+                    // there is no measured window to report.
+                    *exit = EXIT_INDETERMINATE;
+                    "point_of_no_return=INDETERMINATE (a bounding recovery check never reached a \
+                     verdict; give the reproducer a longer horizon)"
+                        .to_owned()
+                }
+            };
+            out!(
+                "bisect prepare={:.1}ms wall={:.1}ms checkpoints={} steps={} {window}",
+                prep.as_secs_f64() * 1e3,
+                r.total_wall.as_secs_f64() * 1e3,
+                r.checkpoints_taken,
+                r.steps.len(),
+            );
+            for (i, st) in r.steps.iter().enumerate() {
+                let verdict = if st.unmeasured.is_some() {
+                    "UNMEASURED"
+                } else if st.undecided {
+                    "UNDECIDED"
+                } else if st.recoverable {
+                    "SAFE"
+                } else if st.matched {
+                    "BROKEN"
+                } else {
+                    // Still broken, but not with the finding being bisected.
+                    "BROKEN_OTHER"
+                };
+                out!(
+                    "  step {:02}: cut=@{:.3}s -> {:<13} ran_to={:.3}s wall={:.1}ms",
+                    i,
+                    st.cut_at.as_nanos() as f64 / 1e9,
+                    verdict,
+                    st.ran_to.as_nanos() as f64 / 1e9,
+                    st.elapsed.as_secs_f64() * 1e3,
+                );
+                if let Some(why) = &st.unmeasured {
+                    out!("      {why}");
+                }
+            }
+            if !r.window_inputs.is_empty() {
+                out!("  window_inputs ({}):", r.window_inputs.len());
+                for line in &r.window_inputs {
+                    out!("    {line}");
+                }
+            }
+            if !r.window_logs.is_empty() {
+                out!("  window_logs ({}):", r.window_logs.len());
+                for line in &r.window_logs {
+                    out!("    {line}");
+                }
+            }
+                Ok(())
+            }),
         Command::VerifyFix {
             common,
             candidate,
