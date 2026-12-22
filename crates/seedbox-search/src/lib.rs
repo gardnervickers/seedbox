@@ -12,11 +12,33 @@
 //!   spin and network storms — and the clean control they compare against.
 //! - [`oracles`]: formal consistency checkers for a recorded history
 //!   (linearizability and Elle list-append isolation).
+//! - [`repro`]: the self-contained reproducer format and the `Judging` every
+//!   arm and tool reaches a verdict through.
+//! - [`shrink`]: automatic pair-aware delta debugging and duration tightening
+//!   of failing [`seedbox_branch::Program`]s using in-place rewind.
+//! - [`bisect`]: reverse-time search for the point of no return.
+//! - [`runner`]: host runner connecting real prepared `seedbox.yaml` projects
+//!   to in-place PV snapshot rewind, and every reproducer tool.
 
+pub mod bisect;
 pub mod faults;
 pub mod general_oracles;
 pub mod oracles;
+pub mod repro;
+pub mod runner;
+pub mod shrink;
 pub mod signals;
+
+/// The evaluation plumbing the integration tests drive, which is crate-private
+/// otherwise: a tool is reached through its project entry point in `runner`, and
+/// only a test boots a world of its own.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    pub use crate::runner::world::{
+        prepare_evaluation_plan, replay_in_world, sweep_in_world, verify_fix_in_worlds,
+        BranchWorld, EvaluationPlan, SessionRef, SessionWorld,
+    };
+}
 
 use seedbox_branch::{Entry, Error as BranchError, Program, Run, Stop, What};
 use seedbox_driver::{
@@ -27,6 +49,18 @@ use seedbox_engine_protocol::{control::DiskEffect, property::Assessment};
 use seedbox_machine::machine::{ExitReason, Machine, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+
+/// Prefix [`seedbox_branch::Run::judge`] gives the inputs it schedules itself.
+///
+/// Those inputs belong to the judging, not to the finding: a reproducer saves
+/// the program without them and re-invokes the judge instead, so both the file
+/// and the shrinker filter on this.
+pub const JUDGE_KEY_PREFIX: &str = "judge-";
+
+/// Whether `input` is one the judge scheduled for itself.
+pub fn is_judge_input(input: &seedbox_branch::Input) -> bool {
+    input.key.as_str().starts_with(JUDGE_KEY_PREFIX)
+}
 
 /// Deterministic SplitMix64 PRNG for host-side search decisions.
 #[derive(Clone, Debug)]
