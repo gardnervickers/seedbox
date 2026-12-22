@@ -3,9 +3,9 @@
 ## Bounded clock reads and progress
 
 PV clock reads charge time but yield before crossing the VMM's published bound.
-A computation-only loop instead advances through DynamoRIO block-entry budgets and charged syscalls.
+A computation-only loop instead advances through the translator's block-entry credit and charged syscalls.
 x86 kernel cpu_relax hooks also charge bounded reads with interrupts masked; arbitrary assembly loops do not.
-The [client](../crates/seedbox-machine/guest/progress/progress.c) also replaces x86 RDRAND/RDSEED with guest entropy.
+The [translator](../harness/arm64-boundary.md) documents metering, dispatch and recovery.
 
 Syscall charges sample their price once. Each segment keeps its first clock read
 and interrupt unmask, then charges the remaining ticks together up to the published
@@ -21,29 +21,10 @@ goes idle blocks there, also exactly at the run's bound and before its own wake:
 ending at the horizon would re-enter it for an idle exit of its own, and one that ran
 on to the wake would take its timer before an input the host applies at that time.
 
-Some syscalls are not application work at full price. The PV clock leaves the vDSO
-without a clock on both architectures, so time syscalls (`clock_gettime`,
+Time syscalls are not application work at full price. The PV clock leaves the vDSO
+without a clock on both architectures, so they (`clock_gettime`,
 `clock_getres`, `gettimeofday`, and x86 `time`) cost only the clock read they make.
-The translator also makes syscalls for itself: suspending threads to flush rewritten
-code, returning from its signal handler and waiting on futexes. On ARM its syscall
-stubs put a fixed mark in x7, which arm64 syscalls leave unused, and the kernel
-charges a marked syscall a tenth of a syscall. A JVM makes millions of these while
-it starts, and at full price they dominated simulated startup time. Marked `mmap`,
-`munmap`, `mprotect` and `gettid` cost nothing: they commit the translator's heap
-and code-cache pages and look up a thread's id before its TLS exists, so their
-count follows the translator's own layout. Futex, yield and signal syscalls keep
-the tenth, since the translator waits in loops of them. Some application requests
-arrive as marked syscalls too, since the translator carries them out with its own
-stubs: signal actions and masks, interval timers, `close_range`, and the
-application's `brk`, which it emulates in a 4 MiB marked `mmap`. Growth short of
-that mapping's end makes no syscall, growth to or past it is a marked `mremap`,
-which keeps the tenth, and a shrink is a marked `munmap`, which the kernel cannot tell from the
-translator's own, so it is free. No marked syscall takes a preempt fault draw.
-The progress call is recognised first, whatever x7 holds. x86 has no such mark yet
-and charges translator syscalls in full, as system time.
-The fork asks a freshly exec'd process's thread id once, at early injection,
-instead of once per lock DynamoRIO takes before the thread's TLS exists: on both
-architectures, about 7,600 fewer `gettid` calls in every process start.
+The translator runs in the guest kernel and makes no syscalls of its own.
 
 On ARM the guest kernel serves `clock_gettime` and `gettimeofday` in its EL0
 synchronous vector, before the generic syscall entry
@@ -63,74 +44,12 @@ are left out of kallsyms: no existing kernel address moves.
 
 Guest time advances only inside the kernel, so every timer tick interrupts kernel
 mode and tick accounting would charge all translated compute as system time
-(`utime` zero, `ITIMER_VIRTUAL` never firing). The progress client passes a fixed
-first argument to its `getpid`, and on both architectures a tick that interrupts
-that call's charge directly counts as user time. RCU and the scheduler still see
-kernel mode, and the charge itself is unchanged.
+(`utime` zero, `ITIMER_VIRTUAL` never firing). The translator charges a thread's spent
+credit through a kernel entry of its own (`sb_boundary_charge`), and on both
+architectures a tick that interrupts that charge directly counts as user time. RCU
+and the scheduler still see kernel mode, and the charge itself is unchanged.
 The exclusives workload's [CPU-time check](../harness/acceptance/images/exclusives/cputime.c)
 requires compute to accrue user time and fire `ITIMER_VIRTUAL`, and syscalls to stay system time.
-
-Progress instrumentation decrements a per-thread block budget without changing
-application flags. x86-64 keeps the budget in thread-local storage and charges
-through RCX, saved there and restored before application execution. Every block
-charges once, and the instrumentation keeps one length, so DynamoRIO's charged
-syscalls for code-cache growth stay the same.
-
-ARM keeps the budget in X18 (the fork's `dr_reserve_x18()`): each block charges
-with `sub x18, x18, #1; cbz x18, tail`, no memory access. DynamoRIO treats X18
-as an application register, so cache exits, clean calls, syscalls and signal
-interruptions carry the budget for free. The application's own X18 lives in a
-client slot. A block whose application instructions name X18 renames it there to
-a register the block is about to overwrite, or else saves one, loads the
-application's value into it and puts both back after the last user. A branch on
-X18, a syscall between users or an instruction DynamoRIO rewrites instead swaps
-the application's value into X18 around those instructions, never across a
-syscall or the block's last instruction. The fork takes `br`/`blr`/`ret` targets
-on X18 from the slot, shows the slot in signal frames, restores it from
-`rt_sigreturn` frames while the register keeps the current budget (no refund for
-the handler's blocks), and starts new threads with the full budget and the
-parent's slot. The client's restore-state event repairs X18, the slot and a
-borrowed register for a fault or suspension anywhere in a block, from the
-instruction list or, for stored translations, from the fragment's own code.
-The charge goes in as raw words, encoded once by DynamoRIO's encoder: process
-start-up is mostly block building. The fork keeps such raw meta instructions'
-notes and NULL translations if it ever decodes them, and its flags scan stops at
-them rather than decoding.
-The exhaustion stub is the block's cold tail: the fork puts the block's final
-exit before the client's `DR_NOTE_COLD_TAIL` label, so the charge's branch falls
-through on every entry but the exhausting one. Fragments are smaller than with a
-padded inline stub, which changes the code cache's growth.
-
-Exhaustion branches to one shared routine instead of emitting a context-save
-sequence in every block. On x86-64 it first puts RCX back; on ARM it reloads X18
-with the budget plus one. Its clean call then charges progress and resumes the
-block from its start, refunding the repeated charge. A pending signal, JIT
-synchronization or flush completes in DynamoRIO's dispatcher, so the client
-redirects through it. On ARM, when the dispatcher would do nothing but look the
-block up, the fork's `dr_redirect_entry()` finds the block's cache entry
-instead, and the clean call returns into a routine DynamoRIO wrote at the end of
-the client's page, which enters it, or leaves for the dispatcher after all if a
-signal has arrived since. The routine is not among DynamoRIO's generated
-routines, whose size decides how many pages it keeps committed.
-`dr_redirect_entry()` never waits: it tries the locks the lookup needs and
-refuses when one is held, as the dispatcher would wait for it. Neither path
-makes a syscall of its own, short of waking a thread that began to wait for one
-of those locks, so the guest sees the same charges. x86-64 always redirects
-through the dispatcher.
-Charge instructions have no application translation and cannot be relocation
-points.
-
-A syscall that DynamoRIO can ignore, and whose number its block sets, runs in
-the code cache. By default DynamoRIO keeps such a block in the thread's private
-cache, and a private block never links to or from a shared one, so every run of
-it leaves the cache twice. On ARM the factory passes the fork's
-`-shared_ignorable_syscall_bbs`, which shares those blocks; x86-64 does not
-pass it. Syscalls DynamoRIO must see (signal masks and waits, memory maps,
-descriptors, process control), and those whose number the block does not set,
-still go through the dispatcher. The option is part of execution semantics: a
-thread that builds no private syscall block does not commit its private code
-cache or that cache's heap pages. DynamoRIO's memory syscalls for those pages
-are free, but the option still moves multi-threaded runs.
 
 ## Reference TCG machine
 
@@ -210,15 +129,14 @@ which those counters leave out; total free memory is the same.
 
 A machine's initramfs is three newc archives one after another
 ([`BootSegments`](../crates/seedbox-machine/src/application.rs)): the machine's
-recipe, setup and clock; the backend's init, its formatter for a machine with named
-volumes and, on PV, the protected runtime tree at `/seedbox/progress`; and the image's
-`rootfs`. Linux unpacks each in turn; a trailer ends its hard-link table, so no link
+recipe, setup and clock; the backend's init and, for a machine with named volumes, its
+formatter; and the image's `rootfs`. On PV the recipe follows the translator's launch
+record. Linux unpacks each in turn; a trailer ends its hard-link table, so no link
 crosses segments. Each segment ends with NULs up to a 16 KiB boundary, which Linux and the
 engine skip, so every segment starts on a page of the archive and of guest RAM, and a
-page-aligned file (above) aligns within its own segment. A runtime segment that puts files under `/seedbox` names it again,
-which Linux keeps, applying the same owner and mode. A view without its own `/seedbox`
-takes the runtime's directory, so the image segment depends on the runtime as well as
-the view. Machines of one image and engine share the image segment byte for byte, and
+page-aligned file (above) aligns within its own segment. A runtime segment with a
+formatter names `/seedbox` again, which Linux keeps, applying the same owner and mode.
+The image segment depends on the view alone. Machines of one image share the image segment byte for byte, and
 machines of one engine with the same need for a formatter share the runtime segment.
 The store keeps each once: sharing is by content digest only, never by the view or
 engine a segment came from, and the prepared boot cache keys on the runtime.
@@ -346,179 +264,29 @@ Unmet requirements are read from the final report, so a run's verdict changes on
 Host interruption can clear a hardware reservation without any guest write, making raw store-exclusive failure nondeterministic.
 Translation retains address/value/size/guest epoch and retries physical monitor loss inside the exclusive pair.
 Guest boundaries advance the epoch; watchdog and maintenance exits and bound yields do not. Value equality alone misses ABA.
-The [translator](../vendor/dynamorio/core/arch/aarchxx/mangle.c) and kernel return hook assume one guest CPU.
-
-## ARM code-cache consistency
-
-The ARM translator flushes rewritten code when the application issues `IC IVAU` (`-no_hw_cache_consistency`).
-Translated `CTR_EL0` reads clear DIC (`-fake_ctr_dic`), so applications cannot omit it even where the CPU would allow.
-DynamoRIO's AArch64 default instead write-protects code pages and sandboxes self-modifying code.
-That mode grew a Kafka broker to about 2 GB until it was killed, against about 250 MB with `IC IVAU`.
-HotSpot null checks in inline-cache code (the fork's `suite/tests/jvm` IcNull) also crashed there at pc 0.
-The [options](../crates/seedbox-machine-pv/src/machine/pv/factory.rs) apply to every application.
-
-## Translator code layout
-
-A guest page fault returns through the guest kernel like any other exception, so it reaches simulated time.
-A process faults the first time it runs each page of DynamoRIO's own code, at points set by where each
-function lands: an unused function added to the translator moved NATS simulated time by one or two faults
-per process. Start-up therefore reads every page of the library's executable segments
-(`find_dynamo_library_vm_areas` in `core/unix/os.c`), which puts those faults at one fixed point.
-First touches of DynamoRIO's stacks and heap, and the syscalls it makes for itself, still reach simulated
-time, so a translator change that alters them moves it.
-
-## Editing DynamoRIO
-
-[vendor/dynamorio](../vendor/dynamorio) is the maintained
-[Seedbox fork](https://github.com/gardnervickers/dynamorio/tree/seedbox/release_11.3.0-1-backports),
-based on upstream `release_11.3.0-1` with the four existing Seedbox backports.
-The gitlink selects its source; [the Nix recipe](../crates/seedbox-machine/dynamorio.nix)
-applies packaging adjustments and builds the launcher, core, public extensions and
-SDK together. The progress client and test clients use that exact build's generated
-headers, CMake exports and libraries. Source version metadata can remain 11.3;
-the selected gitlink, rather than a release archive label, identifies the API build.
-The recipe preserves C-only compiler flags for the baseline's type probes and uses
-RelWithDebInfo to match its public SDK exports.
-
-Follow the [README setup](../README.md#build) after cloning or switching Seedbox
-revisions. Shell entry excludes submodules: direnv and
-[the local reference helper](../tools/dev-flake.sh) use a plain `git+file` reference.
-The helper URL-encodes the current checkout root, including linked Git worktrees
-and paths containing spaces or URL syntax characters.
-
-`cargo xtask build` and `build-assets` initialize missing submodules before
-preparing assets. The PV guest assets no longer read the submodule; for direct
-Nix builds of the DR fixtures, initialize explicitly and request submodules on
-the initial fetch so Nix includes live DR edits:
-
-```sh
-bash tools/bootstrap-submodules.sh
-seedbox_flake="$(bash tools/dev-flake.sh)?submodules=1"
-nix build "$seedbox_flake#dynamorioTestFixtures"
-```
-
-A bare `.#` reference excludes the fork's source. The maintained fork has
-no nested gitlinks: Seedbox's SDK, progress client and test fixtures do not use
-upstream's optional elfutils, libipt or zlib source checkouts. drsyms remains
-excluded from the SDK build.
-
-[Asset bootstrap](../tools/bootstrap-submodules.sh) reads NUL-delimited index
-gitlinks and initializes each missing checkout separately, then visits its
-descendants. Initialized checkouts are never updated, even when their HEAD differs
-from the gitlink. To deliberately align sources with a Seedbox revision, first
-save local work, then run `git submodule update --init vendor/dynamorio`.
-
-For coordinated edits, switch the submodule to `seedbox/release_11.3.0-1-backports`,
-edit and verify it with Seedbox's PV asset build, then commit and push DR first.
-Commit `vendor/dynamorio` in Seedbox to record the published DR commit and push
-the Seedbox branch. Add new DR files to its index so local Nix builds include them.
-The Mac builder exports tracked submodule files with local edits, excluding Git
-metadata and ignored build output, to its Linux container.
-
-## External DynamoRIO tests
-
-The `dynamorio` named suite runs native Linux x86-64/ARM64 application fixtures
-from [the maintained DR fork](../vendor/dynamorio/seedbox-tests),
-with native controls, the packaged `drrun`, and a public drmgr/drreg client.
-The fork owns the case sources, corpora, clients and case-specific runners.
-Seedbox's existing Cargo targets compile the fork's Rust entrypoints directly,
-preserving libtest names and feature gates. The manually dispatched native
-integration workflow runs both architectures; ordinary Seedbox CI remains automatic.
-Nix packages fixtures directly from the selected submodule, using its matching
-SDK/runtime. General Seedbox test support and guest/PV integration stay here.
-The time policy scans only `seedbox-tests/` within the fork, including its Rust
-helpers and the narrowly marked native syscall subjects.
-It checks signal context/vector/mask/alternate-stack restoration, live registers
-and flags under instrumentation, and ARM load/store-exclusive application semantics.
-Source-derived clients also check public flush operations, finite concurrent
-memory queries, managed-runtime result models and JVM JIT floors. ARM-only codec,
-hardware-instruction and exclusive populations remain explicit architecture cases.
-Fixture `origins.json` records source paths, commits, hashes and adaptations;
-retained saved inputs alone are not replay coverage. Client execution is asserted
-independently. These host tests do not validate the
-Seedbox guest epoch or executable-FD handoff, nor require KVM, root or Docker.
-
-From the checkout root inside the development shell:
-
-```sh
-bash tools/bootstrap-submodules.sh
-seedbox_flake="$(bash tools/dev-flake.sh)?submodules=1"
-export SEEDBOX_DYNAMORIO_FIXTURES=$(nix build "$seedbox_flake#dynamorioTestFixtures" --no-link --print-out-paths)
-export SEEDBOX_DYNAMORIO_DEBUG_FIXTURES=$(nix build "$seedbox_flake#dynamorioDebugTestFixtures" --no-link --print-out-paths)
-bash harness/check.sh dynamorio
-```
-
-The checker requires prepared fixtures before building and runs portable checks
-first; portable's `--all-features --no-run` compiles the integration entrypoint.
-Cargo discovers cases in the feature-gated target. For a focused development run,
-use `cargo test -p seedbox-machine --features dynamorio-tests --test dynamorio`.
-The separate debug fixture package builds its public SDK, runtime and clients
-from the same source with `Debug`; `prof_pcs` and replay controls require that
-explicit input. Shared IR and A64 selector controls run in public decoder and
-standalone-core modes against both profiles. The original 50 saved inputs and
-full eight transform populations require public decoder mode; their full
-standalone populations remain manual supplemental diagnostics.
-Signal storm and interval-timer models retain their source populations and pure
-clock-input oracles. Live elapsed-clock timing equivalence remains incomplete.
-[The hosted workflow](../.github/workflows/dynamorio-tests.yml) is manual-only
-because the complete native suite is expensive. After updating `vendor/dynamorio`,
-open **DynamoRIO integration** in GitHub Actions, choose **Run workflow**, select
-the Seedbox ref containing the update, and require both the x86-64 and ARM64 jobs.
-GitHub accepts a manual dispatch only when the workflow file is present on the
-default branch, so a newly added workflow cannot run before that file is merged.
-
-Ordinary Linux checker jobs share one sequential subreaper owner. Cancellation
-first signals TERM so fixture supervisors can finish cleanup; after two seconds
-it kills direct children and newly adopted descendants across process groups.
-It requires the kernel's complete reaping receipt within ten seconds. Managed
-runtime phases use the native supervisor too, retain bounded stdout/stderr, and
-stream bounded phase diagnostics. DR libtest failures print immediately so a
-later target timeout does not discard earlier assertion failures.
-
-The separate `dynamorio-isolated` suite requires positive namespace and cgroup
-preflights before any build. `seedbox-dr-isolate pid1 -- COMMAND...` creates a fresh
-user/PID namespace and execs the application directly as PID1. On hosts restricting
-unprivileged namespaces, `SEEDBOX_DYNAMORIO_PID1_LAUNCHER` may select the packaged
-`seedbox-dr-pid1` wrapper: it first probes unprivileged support, then uses a scoped
-sudo namespace controller whose child drops groups/UID/GID before exec. The suite
-and builds run as the ordinary user.
-
-For failed-clone process limits, `SEEDBOX_DYNAMORIO_CGROUP_ROOT` supplies an empty,
-owned cgroup-v2 domain with `pids` delegated. The launcher creates a unique leaf,
-gates its child until membership is installed, and records the actual
-`pids.events max` delta; a missing limit hit fails. Its controller stays outside
-the limit, terminates surviving owned descendants and removes the leaf.
-[The CI supervisor](../tools/dynamorio-ci/cgroup.py) creates a unique domain and
-unlimited controller subgroup, enables `pids` only inside that domain, and runs its
-normal-user child there. It cleans that domain on completion or interruption. A
-parent that has not already delegated `pids` is a setup failure; the helper never
-changes shared controllers, global sysctls or unrelated process membership.
-Ordinary `dynamorio` remains accessible without these isolated-fixture prerequisites.
+The [translator](../crates/seedbox-pv-translator/src/block/exclusive.rs) and kernel return hook assume one guest CPU.
 
 ## Performance A/B runner
 
 `seedbox-bench` (crates/seedbox-bench) is an internal runner, not a user
 interface. It compares two *variants* (JSON files naming a worker, a PV asset
-directory, a progress.tar, a `seedbox` binary with its `SEEDBOX_ASSET_DIR`, the
-budget, extra translator options and the epoch) on fixed-work benches at three
-tiers: C runs a fixture under `drrun` and the progress client in Colima, P runs
-it in one PV machine through `Factory` (no server or images), and J runs a
-pinned project (`bench/projects`) through the CLI with one server per variant.
-The shipped guest is the Seedbox translator, so tier C and any paired
-comparison against DynamoRIO need a `progress.tar` and PV asset directory
-supplied from a checkout that still builds them.
+directory, a `seedbox` binary with its `SEEDBOX_ASSET_DIR`, the budget and the
+epoch) on fixed-work benches at two tiers: P runs a fixture in one PV machine
+through `Factory` (no server or images), and J runs a pinned project
+(`bench/projects`) through the CLI with one server per variant. To compare two
+translator builds, keep the PV asset directory of the reference build; its launch
+record and recipe must be the ones this checkout's factory writes.
 
 Before any launch the runner hashes every input the tier reads, including each
 member of a driver runtime, and refuses a pair that differs outside the
-declared `--subject` (for example `progress.tar,options`). Guest assets from
+declared `--subject` (for example `progress.tar,kernel`). Guest assets from
 two checkouts of one commit can differ, so P and J pairs share one kernel and
 init and differ in what is under test.
 
 The guest clock is simulated, so P times a window on the host: a fixture
 writes `bench.start` and `bench.end` to `/dev/seedbox/break`, the machine holds
 at each write, and the runner resumes it. The window includes the transport.
-The same fixtures time themselves with `CLOCK_MONOTONIC` in Colima, where the
-device does not exist. On macOS the worker's `proc_pid_rusage` counters count
+On macOS the worker's `proc_pid_rusage` counters count
 guest execution, including the guest kernel, so the report carries window
 instructions and cycles as attribution, never as the verdict.
 
@@ -531,8 +299,7 @@ time. Timing never enters tests: fixtures are measurement-only programs in
 `bench/fixtures` (flake output `benchFixtures`), and the crate's tests check
 statistics, scheduling and the gate. `seedbox-bench guard g1` runs the budget-1
 exclusive-update guard at budgets 1, 97 and 10,000. `seedbox-bench native`
-alternates launches with and without the translator (C: the fixture as the
-container entrypoint; P: the same boot archive with no prefix) and reports
+alternates P launches with and without the translator's launch record and reports
 time per operation of the start-up benches and their ratio to native.
 
 ```sh
@@ -608,15 +375,12 @@ tools/guest-inspect/drgn.sh KERNEL_DIR cores/n1.core tasks.py --stacks
 
 `KERNEL_DIR` is `machinePvKernelDebug`, an `aarch64-linux` package (on a Mac,
 build it in the Linux container `cargo xtask build-assets` uses and copy it
-out). It builds the kernel without the translator, so it does not yet describe
-the shipped Image; it holds that build's Image, and its source and config built
-with `-g`, accepted only if it loads as that Image byte for byte.
+out). It holds the shipped Image, and its source and config built with `-g`,
+accepted only if that loads as the shipped Image byte for byte.
 A snapshot that booted another Image is refused.
 Its System.map and `.text` must match, and only the kernel's and the vDSO's
 GNU build IDs may differ, since the linker hashes debug sections too; the
-shipped IDs are written into the vmlinux. stdenv links with `-rpath $out/lib`,
-which the embedded vDSO records, so the debug build links with the shipped
-kernel's output path.
+shipped IDs are written into the vmlinux.
 
 The kernel has no crash support, so the [exporter](../crates/seedbox-machine-pv/src/machine/pv/vmcore.rs)
 writes the VMCOREINFO itself. The kernel is built for 52-bit addresses (LPA2)

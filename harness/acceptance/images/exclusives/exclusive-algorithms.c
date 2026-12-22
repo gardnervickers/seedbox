@@ -9,14 +9,10 @@
  * pairs in inline assembly rather than on compiler builtins, which would
  * select the LSE atomics and test nothing of the kind.
  *
- * Scenarios ported from the DynamoRIO fork's
- * seedbox-tests/dynamorio/translator/exclusive.c, itself derived from DR
- * 356c1821's suite/tests/client-interface/a64_prop_exclusive.c
- * (BSD-3-Clause, Copyright (c) 2026 Google, Inc.). This is a reduced,
- * independently written fixture and shares no source with either: exclusive
- * fetch-add at 8, 16, 32 and 64 bits and on both pair widths, a spinlock
- * guarding a plain counter and a log, a Treiber stack whose nodes must stay
- * conserved, and the scheduled A->B->A whose store-exclusive must fail.
+ * The scenarios: exclusive fetch-add at 8, 16, 32 and 64 bits and on both
+ * pair widths, a spinlock guarding a plain counter and a log, a Treiber
+ * stack whose nodes must stay conserved, and the scheduled A->B->A whose
+ * store-exclusive must fail.
  *
  * Every expected value is recomputed serially once the threads have joined,
  * so no verdict depends on an interleaving. The handshakes are positive --

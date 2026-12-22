@@ -8,10 +8,5 @@
   Do not expose internals or include another crate's source to share tests.
 - Do not add `tests/main.rs`: Cargo treats it as another integration target.
 - Guest C/headers and fixtures stay in `src/pv/`: `guest.nix` collects them and tests
-  compile them by path. Follow root test rules: no sleeps or annotations.
-
-- Native DynamoRIO black-box cases, Rust entrypoints, runners and fixtures live
-  in the maintained fork at `vendor/dynamorio/seedbox-tests/`. This crate's Cargo
-  targets compile those sources directly; `dynamorio-test-fixtures.nix` packages
-  their fixtures. Keep Seedbox's adapter thin. Use public application/SDK behavior
-  only; guest epoch/handoff coverage stays with guests.
+  compile them by path. The root test rules apply: no sleeps, except the marked
+  syscall subjects of the `guest_translator_*.c` fixtures.

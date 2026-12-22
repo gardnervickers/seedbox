@@ -16,7 +16,7 @@ reset and applies to every incarnation until healed.
 | --- | --- | --- | --- |
 | `disk_error` | `request` (`read`, `write`, `flush`, `any`); `ppm`; `effect` (`eio` default, or `corrupt`); `scope` (`all` default, or `data`) | Selected requests fail with EIO before any disk effect, or succeed with one sector of seeded bytes. `data` spares the metadata ext4 lays out at format time, not metadata it allocates later; `corrupt` selects only requests carrying data, and `data` never selects flushes | Stops selecting; settles with `matched` and `affected` counts |
 | `disk_latency` | `request`; `latency_ns` 1 µs–1 s; `jitter_ns` up to 1 s | Requests complete late, in submission order, with their disk effect at completion; a crash loses the pending ones | Stops delaying; queued requests still complete at their times; settles with counts |
-| `preempt` | `ppm` | The guest kernel yields at that rate of syscalls and progress charges; time syscalls and any the instrumentation marks as its own draw none. One per machine | Restores ordinary scheduling |
+| `preempt` | `ppm` | The guest kernel yields at that rate of syscalls and progress charges; time syscalls draw none. One per machine | Restores ordinary scheduling |
 
 Disk faults stack: each selects on its own stream and the first hit acts.
 A disk fault's counts cover every boot it applied to and arrive on its heal's
@@ -200,14 +200,12 @@ notification, so existing runs keep their bytes.
 `preempt` uses two host-owned words of PV ABI 3's shared page: word 88 holds
 the rate in parts per million and word 96 the seed; zero means off. The ARM
 kernel's `seedbox_syscall_progress` runs at syscall entry, in process
-context, and progress instrumentation charges through syscalls too. With a
-nonzero rate the hook draws one step of a splitmix64 stream kept in kernel
+context, and `sb_boundary_charge` when a translated thread has spent its block
+credit. With a nonzero rate each draws one step of a splitmix64 stream kept in kernel
 memory, reseeded when the seed word changes, and calls `yield()` on a hit after
-charging the syscall. Time syscalls and syscalls the instrumentation marks as
-its own take no draw, so they never advance the stream, though their charges
-can still move a later syscall past a heal. The translator runs in the guest
-kernel and marks none. The draw and the yield charge
-no time. The stream is guest memory, so checkpoints continue it. The worker
+charging. Time syscalls take no draw, so they never advance the stream, though
+their clock reads can still move a later syscall past a heal. The draw and the
+yield charge no time. The stream is guest memory, so checkpoints continue it. The worker
 derives each boot's seed word from the fault's seed and the boot, writes both
 words when the fault is installed at a stopped rendezvous and again for every new
 boot, and clears them on heal.
@@ -219,4 +217,4 @@ boot, and clears them on heal.
 | Request selection and counts | `process` and `complete` in [block.rs](../crates/seedbox-machine-pv/src/machine/pv/worker/block.rs) over the shared policy; the machine keeps faults and counts across boots | `seedbox_blk_handle` in [seedbox-disk.patch](../crates/seedbox-machine-tcg/qemu/seedbox-disk.patch), policy by a QMP command and a new `abi.rs` entry |
 | Held request | the same loop, plus a held stop in the worker and `Block::resume` | the same handler, stopping the vCPU as a device error does |
 | Asynchronous completion | the queue in block.rs; the earliest due time folded into `BOUND` and `Stop::Blocked` in [the worker](../crates/seedbox-machine-pv/src/machine/pv/worker/mod.rs); the queue in its snapshot | a `QEMU_CLOCK_VIRTUAL` timer for the earliest due time, which icount and idle already honour; the queue in the device's vmstate |
-| Yield hook | page words 88 and 96; `seedbox_syscall_progress` in the [ARM](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c) kernel; the [x86](../crates/seedbox-machine/guest/kernel/x86_64/seedbox.c) kernel still needs it | no PV page: it would need a register in a Seedbox QEMU device and a kernel hook that reads it |
+| Yield hook | page words 88 and 96; `seedbox_syscall_progress` and `sb_boundary_charge` in the [ARM](../crates/seedbox-machine/guest/kernel/arm64/seedbox.c) kernel; the [x86](../crates/seedbox-machine/guest/kernel/x86_64/seedbox.c) kernel still needs it | no PV page: it would need a register in a Seedbox QEMU device and a kernel hook that reads it |
