@@ -22,23 +22,10 @@
 
 #define TIME_IPA 0x0a000000UL
 #define EVENT_IPA 0x0a010000UL
-/* A progress call: getpid with this first argument (guest/progress/progress.c). */
-#define SEEDBOX_PROGRESS_NR 172
-#define SEEDBOX_PROGRESS_MARK 0x5eedb0c5UL
 /* Time syscalls (clock_gettime, clock_getres, gettimeofday). */
 #define SEEDBOX_CLOCK_GETTIME_NR 113
 #define SEEDBOX_CLOCK_GETRES_NR 114
 #define SEEDBOX_GETTIMEOFDAY_NR 169
-/* x7 of a syscall the translator makes for itself (the vendor/dynamorio
- * "Seedbox: translator-syscalls" change); arm64 syscalls leave x7 unused. */
-#define SEEDBOX_TRANSLATOR_MARK 0x5eedd1a900000000UL
-/* Translator syscalls cost this fraction of an application syscall. */
-#define SEEDBOX_TRANSLATOR_DIVISOR 10
-/* Translator memory and thread-id bookkeeping, which costs nothing. */
-#define SEEDBOX_MUNMAP_NR 215
-#define SEEDBOX_MMAP_NR 222
-#define SEEDBOX_MPROTECT_NR 226
-#define SEEDBOX_GETTID_NR 178
 struct seedbox_page {
 	u64 now, last, bound, abi, deferred_irq_pending, exclusive_epoch;
 	u64 syscall_ns;
@@ -184,7 +171,7 @@ static void seedbox_charge(u64 remaining)
 	}
 }
 
-/* The task whose progress call is charging its translated compute, if any.
+/* The task that is charging its translated compute, if any.
  * The clock advances only in the kernel, so every tick lands at EL1; a tick
  * that interrupts this charge samples user work. One guest CPU, and no
  * preemption inside the charge. */
@@ -197,61 +184,38 @@ bool seedbox_user_tick(void)
 	return READ_ONCE(user_charge) == current && irq_count() == HARDIRQ_OFFSET;
 }
 
-/* Memory commits and thread-id lookups the translator makes for itself depend
- * on its own layout (heap and code-cache page boundaries, TLS setup), not on
- * application work. No translator loop is made only of these, so the clock
- * cannot stall in one. Futex, yield, sleep and signal syscalls are not here:
- * the translator waits in loops made of them. Nor is mremap: the translator
- * emulates the application's brk, and grows the break past its reservation
- * with a marked mremap of its own. It shrinks the break with a marked munmap,
- * which cannot be told from the translator's own, so an application brk shrink
- * is free and never a preemption point.
+/* Load a charge's price once: throttle/heal changes at a rendezvous affect
+ * the next charge.
  */
-static bool seedbox_translator_free(unsigned int scno)
+static u64 seedbox_price(void)
 {
-	switch (scno) {
-	case SEEDBOX_MMAP_NR:
-	case SEEDBOX_MUNMAP_NR:
-	case SEEDBOX_MPROTECT_NR:
-	case SEEDBOX_GETTID_NR:
-		return true;
-	default:
-		return false;
-	}
+	return page ? READ_ONCE(page->syscall_ns) : 1000;
 }
 
-/* Charge one syscall. Load its price once: throttle/heal changes at a
- * rendezvous affect the next syscall. Some syscalls are not application work
- * at full price. The PV clock disables the vDSO, so time syscalls stand in for
- * vDSO reads and cost only the clock read they make. The translator's own
- * syscalls are bookkeeping and take no preempt draw: its memory and thread-id
- * calls cost nothing, and the rest (thread suspension, signal returns, futex
- * waits) cost a tenth of a syscall, still at least one bounded read. The
- * progress call is classified first, whatever x7 holds.
+/* Charge one syscall. The PV clock disables the vDSO, so time syscalls stand
+ * in for vDSO reads and cost only the clock read they make.
  */
-void seedbox_syscall_progress(struct pt_regs *regs, unsigned int scno)
+void seedbox_syscall_progress(unsigned int scno)
 {
-	u64 ns;
-
 	if (scno == SEEDBOX_CLOCK_GETTIME_NR || scno == SEEDBOX_CLOCK_GETRES_NR ||
 	    scno == SEEDBOX_GETTIMEOFDAY_NR)
 		return;
-	ns = page ? READ_ONCE(page->syscall_ns) : 1000;
-	/* A progress call stands for the application's own compute: ticks during
-	 * its charge are user time. The charge itself is unchanged. */
-	if (scno == SEEDBOX_PROGRESS_NR && regs->regs[0] == SEEDBOX_PROGRESS_MARK) {
-		WRITE_ONCE(user_charge, current);
-		seedbox_charge(ns);
-		WRITE_ONCE(user_charge, NULL);
-	} else if (regs->regs[7] == SEEDBOX_TRANSLATOR_MARK) {
-		if (!seedbox_translator_free(scno))
-			seedbox_charge(max(ns / SEEDBOX_TRANSLATOR_DIVISOR, 1ULL));
-		return;
-	} else {
-		seedbox_charge(ns);
-	}
+	seedbox_charge(seedbox_price());
 	/* Syscall entry runs in process context with IRQs enabled, so a seeded
 	 * hit can switch to another runnable thread here, after the charge. */
+	if (seedbox_preempt_draw())
+		yield();
+}
+
+/* Charge a translated task's spent block credit, at the price of a syscall.
+ * It stands for the application's own compute, so ticks during it are user
+ * time. The translator calls this (guest/kernel/boundary).
+ */
+void sb_boundary_charge(void)
+{
+	WRITE_ONCE(user_charge, current);
+	seedbox_charge(seedbox_price());
+	WRITE_ONCE(user_charge, NULL);
 	if (seedbox_preempt_draw())
 		yield();
 }

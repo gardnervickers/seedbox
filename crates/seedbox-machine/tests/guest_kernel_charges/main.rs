@@ -67,11 +67,7 @@ fn x86_charges_follow_the_syscall_kind_and_progress_ticks_are_user_time() {
             "u64 noinstr seedbox_read(void)",
             "unsigned long long noinstr seedbox_rdtsc",
         ),
-        between(
-            &source,
-            "/* A progress call:",
-            "bool seedbox_emulate_user_tsc",
-        ),
+        between(&source, "/* Time syscalls", "bool seedbox_emulate_user_tsc"),
     ]
     .join("\n");
     run("charge_test_x86.c", slice);

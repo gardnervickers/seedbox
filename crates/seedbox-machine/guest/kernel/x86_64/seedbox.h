@@ -25,7 +25,7 @@ void seedbox_cpu_relax(void);
 void seedbox_pic_update(u8 mask, u8 ack);
 void seedbox_pic_unmask(u8 mask);
 u32 seedbox_virtio_interrupt(unsigned long phys);
-void seedbox_syscall_progress(struct pt_regs *regs, int nr);
+void seedbox_syscall_progress(int nr);
 /* The current tick interrupted a progress charge: user time. */
 bool seedbox_user_tick(void);
 bool seedbox_emulate_user_tsc(struct pt_regs *regs);

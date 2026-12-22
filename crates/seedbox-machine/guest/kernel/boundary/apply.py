@@ -105,27 +105,5 @@ edit("arch/arm64/kernel/traps.c", "\tarm64_mops_reset_regs(&regs->user_regs, esr
 edit("arch/arm64/kernel/seedbox_fast.c", "\tif (unlikely(!epoch))",
      "\tif (unlikely(current->thread.boundary.probe.base || !epoch))")
 
-# Keep the bounded charge, CPU accounting and draw shared with the PV kernel.
-pv = "arch/arm64/kernel/seedbox.c"
-progress = "void seedbox_syscall_progress(struct pt_regs *regs, unsigned int scno)"
-edit(pv, progress, "static void account_progress(unsigned int scno, bool progress, bool translator)")
-edit(pv, "if (scno == SEEDBOX_PROGRESS_NR && regs->regs[0] == SEEDBOX_PROGRESS_MARK)",
-     "if (progress)")
-edit(pv, "if (regs->regs[7] == SEEDBOX_TRANSLATOR_MARK)", "if (translator)")
-files[pv] += """
-void seedbox_syscall_progress(struct pt_regs *regs, unsigned int scno)
-{
-\tbool native = !current->thread.boundary.probe.base && !current->thread.boundary.active;
-
-\taccount_progress(scno,
-\t\tnative && scno == SEEDBOX_PROGRESS_NR && regs->regs[0] == SEEDBOX_PROGRESS_MARK,
-\t\tnative && regs->regs[7] == SEEDBOX_TRANSLATOR_MARK);
-}
-
-void sb_boundary_charge(void)
-{
-\taccount_progress(SEEDBOX_PROGRESS_NR, true, false);
-}
-"""
 for path, content in files.items():
     (root / path).write_text(content)
