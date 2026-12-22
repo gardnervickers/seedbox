@@ -234,7 +234,7 @@ fn dynamic_transitions() {
 #[cfg(target_arch = "aarch64")]
 const REGISTER_CHECKS: u32 = 197;
 #[cfg(target_arch = "x86_64")]
-const REGISTER_CHECKS: u32 = 10;
+const REGISTER_CHECKS: u32 = 13;
 
 /// A floor on the charges the fixture's metered work takes at period one,
 /// read off the fixture's own loop sizes rather than measured: the restore
