@@ -8,8 +8,11 @@ use seedbox_driver::{
 };
 use seedbox_machine::machine::{ExitReason, Machine, RunContext, StopReason, Timestamp};
 use seedbox_search::{
+    faults::FaultKind,
     repro::Judging,
+    scout::{run_scout, ScoutConfig},
     shrink::{shrink, ShrinkConfig},
+    signals::Detector,
     FailureKind, Observation,
 };
 use std::{
@@ -527,6 +530,54 @@ fn restore_driver(
 }
 
 #[test]
+fn scout_and_rewind_finds_election_window_bug_and_reproduces_from_boot() {
+    let run = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ScoutConfig {
+        seed: 7,
+        ready_timeout: Duration::from_nanos(50),
+        horizon: Duration::from_nanos(400),
+        checkpoint_interval: Duration::from_nanos(100),
+        lead_time: Duration::from_nanos(20),
+        fault_duration: Duration::from_nanos(40),
+        probe_window: Duration::from_nanos(120),
+        max_probes: 8,
+        faults: vec![FaultKind::Crash],
+        detector: Detector {
+            keywords: vec!["elect".into()],
+            cooldown_ns: 50,
+            after_ns: 0,
+        },
+        stop_on_first_failure: true,
+        finish_break: None,
+        ..ScoutConfig::default()
+    };
+
+    let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
+    assert_eq!(report.events_detected, 1);
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(
+        report.failures[0].kind,
+        FailureKind::PropertyViolated {
+            property: "split_brain".into()
+        }
+    );
+
+    // The discovered Program alone reproduces the exact failure from boot!
+    let mut cold = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::new(report.failures[0].program.delivered().to_vec()).unwrap(),
+    )
+    .unwrap();
+    cold.advance(at(500)).unwrap();
+    let cold_fail = seedbox_search::detect_failure(&cold).expect("cold replay must fail");
+    assert_eq!(cold_fail.kind, report.failures[0].kind);
+}
+
+#[test]
 fn shrinker_minimizes_noisy_program_to_single_causal_fault() {
     let mut run = Run::new(
         make_driver(BugMode::CrashDuringElection, None),
@@ -642,6 +693,79 @@ fn shrinker_minimizes_noisy_program_to_single_causal_fault() {
     assert_eq!(
         seedbox_search::detect_failure(&cold).unwrap().kind,
         failure.kind
+    );
+}
+
+#[test]
+fn reallocation_and_plain_arms_find_election_bug_and_shrink() {
+    assert_eq!(
+        FaultKind::parse_list("crash,disk-eio,disk-corrupt,disk-latency,disk-flush-eio,preempt")
+            .unwrap(),
+        vec![
+            FaultKind::Crash,
+            FaultKind::DiskEio,
+            FaultKind::DiskCorrupt,
+            FaultKind::DiskLatency,
+            FaultKind::DiskFlushEio,
+            FaultKind::Preempt,
+        ]
+    );
+
+    let run = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ScoutConfig {
+        seed: 19,
+        ready_timeout: Duration::from_nanos(50),
+        horizon: Duration::from_nanos(400),
+        checkpoint_interval: Duration::from_nanos(100),
+        lead_time: Duration::from_nanos(20),
+        fault_duration: Duration::from_nanos(40),
+        probe_window: Duration::from_nanos(120),
+        max_probes: 12,
+        faults: vec![FaultKind::Pause, FaultKind::Crash],
+        detector: Detector {
+            keywords: vec!["elect".into()],
+            cooldown_ns: 50,
+            after_ns: 0,
+        },
+        stop_on_first_failure: false,
+        auto_shrink: true,
+        reallocate: true,
+        finish_break: None,
+        ..ScoutConfig::default()
+    };
+
+    let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
+    assert!(
+        !report.failures.is_empty(),
+        "reallocation must hit the election crash window"
+    );
+    assert_eq!(report.shrunk.len(), 1);
+    assert!(report.shrunk[0].minimized_inputs <= 2);
+
+    // Also verify run_plain finds it when sampling across the horizon.
+    let plain_run = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::default(),
+    )
+    .unwrap();
+    let plain_cfg = ScoutConfig {
+        seed: 3,
+        horizon: Duration::from_nanos(250),
+        faults: vec![FaultKind::Crash],
+        max_probes: 24,
+        stop_on_first_failure: true,
+        auto_shrink: true,
+        ..cfg
+    };
+    let plain_report =
+        seedbox_search::scout::run_plain(plain_run, &mut restore_driver, &plain_cfg).unwrap();
+    assert!(
+        !plain_report.failures.is_empty(),
+        "informed plain baseline must hit the election window within 24 probes"
     );
 }
 
@@ -1003,6 +1127,115 @@ fn a_client_minority_reproducer_resolves_the_oracle_and_replays() {
     cold.advance(loaded.until()).expect("decoded program runs");
 }
 
+/// A fault this world cannot make — here one that needs a third service — must
+/// not use up the budget: every probe asked for is still run, with faults the
+/// world can make.
+#[test]
+fn an_impossible_fault_does_not_spend_the_probe_budget() {
+    // The clean run has one event, so there are two pairs and one is possible.
+    for (reallocate, probes) in [(false, 1), (true, 24)] {
+        for seed in 0..8 {
+            let config = ScoutConfig {
+                seed,
+                reallocate,
+                horizon: Duration::from_nanos(900),
+                max_probes: probes,
+                ..budget_config(vec![FaultKind::BridgePartition, FaultKind::Pause])
+            };
+            let driver = make_driver(BugMode::CrashDuringElection, None);
+            let run = Run::new(driver, Program::default()).unwrap();
+            let report = run_scout(run, &mut restore_driver, &config).unwrap();
+            assert_eq!(report.events_detected, 1);
+            // The clean walk is the first record.
+            assert_eq!(report.probes.len() - 1, probes, "seed {seed}");
+        }
+    }
+}
+
+/// A budget smaller than the menu must still reach every fault over a few
+/// seeds, and the same seed must probe the same ones in the same order.
+#[test]
+fn scout_reaches_the_whole_menu_across_seeds() {
+    let menu = [FaultKind::Pause, FaultKind::Crash, FaultKind::Partition];
+    let probed = |seed| {
+        let config = ScoutConfig {
+            seed,
+            max_probes: 2,
+            ..budget_config(menu.to_vec())
+        };
+        let driver = make_driver(BugMode::CrashDuringElection, None);
+        let run = Run::new(driver, Program::default()).unwrap();
+        let report = run_scout(run, &mut restore_driver, &config).unwrap();
+        // The clean walk is the first record.
+        report.probes[1..]
+            .iter()
+            .map(|probe| probe.fault_label.clone())
+            .collect::<Vec<_>>()
+    };
+    // A label is the kind, then the machine it drew in parentheses.
+    let first: std::collections::BTreeSet<String> = (0..8)
+        .map(|seed| probed(seed)[0].split('(').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(first.len(), menu.len(), "{first:?}");
+    assert_eq!(probed(3), probed(3));
+}
+
+/// `plain` places faults across a horizon that can be much longer than the
+/// workload. A fault placed after the workload's end is never injected, so a
+/// probe with one is a clean run reported as a survived fault.
+#[test]
+fn plain_places_every_fault_while_the_workload_runs() {
+    use seedbox_search::scout::run_plain;
+    let config = ScoutConfig {
+        // The oracle exits at t=1000, and the run ends at the barrier after.
+        horizon: Duration::from_nanos(10_000),
+        max_probes: 24,
+        // The bridge partition needs a third service, and must cost no probe.
+        ..budget_config(vec![FaultKind::BridgePartition, FaultKind::Pause])
+    };
+    let run = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::default(),
+    )
+    .unwrap();
+    let report = run_plain(run, &mut restore_driver, &config).unwrap();
+    assert_eq!(report.probes.len() - 1, 24);
+    for probe in &report.probes {
+        assert!(probe.rewind_to < at(1010), "{probe:?}");
+    }
+    assert!(
+        report.probes[0].decided,
+        "the clean walk was seen to finish"
+    );
+    assert_eq!(
+        report.decided_probes,
+        report.probes.iter().filter(|p| p.decided).count()
+    );
+
+    // A workload that fails with no fault at all is the clean walk's finding,
+    // reported once however the later faults are placed.
+    let mode = BugMode::NoisyLogThenOracleFailure;
+    let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
+    let report = run_plain(run, &mut restore_driver, &config).unwrap();
+    assert!(report.probes[0].failed);
+    let failed = report.probes.iter().filter(|p| p.failed).count();
+    assert_eq!(report.failures.len(), failed);
+}
+
+fn budget_config(faults: Vec<FaultKind>) -> ScoutConfig {
+    ScoutConfig {
+        ready_timeout: Duration::from_nanos(50),
+        checkpoint_interval: Duration::from_nanos(100),
+        lead_time: Duration::from_nanos(20),
+        fault_duration: Duration::from_nanos(40),
+        probe_window: Duration::from_nanos(2_000),
+        faults,
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        ..ScoutConfig::default()
+    }
+}
+
 /// A document from another reproducer version is refused by its version, not by
 /// whichever field a later version happened to add.
 #[test]
@@ -1014,6 +1247,76 @@ fn a_reproducer_from_another_version_is_refused_by_version() {
     std::fs::write(&path, r#"{"version":2,"seed":1,"inputs":[]}"#).unwrap();
     let err = Reproducer::read_json(&path).unwrap_err();
     assert!(err.contains("version 2"), "{err}");
+}
+
+/// The same pipeline on an ordinary oracle-visible failure, so threading the
+/// runtime oracles through has not disturbed the common case.
+#[test]
+fn property_violation_reproducer_round_trips_and_replays() {
+    use seedbox_search::repro::Reproducer;
+
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let judging = Judging::default();
+    let run = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ScoutConfig {
+        seed: 7,
+        ready_timeout: Duration::from_nanos(50),
+        horizon: Duration::from_nanos(400),
+        checkpoint_interval: Duration::from_nanos(100),
+        lead_time: Duration::from_nanos(20),
+        fault_duration: Duration::from_nanos(40),
+        probe_window: Duration::from_nanos(120),
+        max_probes: 8,
+        faults: vec![FaultKind::Crash],
+        detector: Detector {
+            keywords: vec!["elect".into()],
+            cooldown_ns: 50,
+            after_ns: 0,
+        },
+        stop_on_first_failure: true,
+        ..ScoutConfig::default()
+    };
+    let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
+    let failure = report.failures.first().expect("scout finds the bug");
+
+    let repro = Reproducer::from_failure(cfg.seed, false, &judging, &services, failure).unwrap();
+    // The file keeps the horizon the probe observed the failure at. A window
+    // recomputed from the failure's timestamp would run seconds past the end of
+    // the probe that found it, which is a different question.
+    assert_eq!(repro.until_ns, failure.observed.until.as_nanos());
+    assert!(!repro.judge_invoked, "this arm has no finish breakpoint");
+    let probe_end = report
+        .probes
+        .iter()
+        .map(|p| p.rewind_to.as_nanos() + cfg.probe_window.as_nanos() as u64)
+        .max()
+        .expect("a probe ran");
+    assert!(
+        repro.until_ns <= probe_end,
+        "saved horizon {} must be a probe horizon, not {probe_end} plus a bolted-on window",
+        repro.until_ns,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repro.json");
+    repro.write_json(&path).unwrap();
+    let loaded = Reproducer::read_json(&path).unwrap();
+
+    let mut cold = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        loaded.to_program(&services).unwrap(),
+    )
+    .unwrap();
+    let replayed = loaded
+        .judging()
+        .observe(&mut cold, loaded.observation())
+        .unwrap()
+        .failure
+        .expect("replays");
+    assert_eq!(Some(&replayed.kind), loaded.failure_kind.as_ref());
 }
 
 /// A Driver that cannot answer is not a run that passed. The runtime oracles
@@ -1089,6 +1392,71 @@ fn bisect_reports_no_safe_lower_bound_when_the_earliest_cut_is_broken() {
         report.steps
     );
     assert!(!report.steps[0].undecided && !report.steps[0].recoverable);
+}
+
+/// The clean baseline walk is an evaluated world: its findings are reported, so
+/// it has to be counted as an attempt, counted once however many checkpoints
+/// re-detect the same persistent failure, and any shrink result has to stay
+/// attached to the failure it minimized.
+#[test]
+fn the_baseline_walk_is_one_attempt_and_shrinking_keeps_its_own_failure() {
+    use seedbox_search::general_oracles::GeneralOracleConfig;
+
+    let run = Run::new(
+        make_driver(BugMode::NoisyLogThenOracleFailure, None),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ScoutConfig {
+        seed: 11,
+        ready_timeout: Duration::from_nanos(50),
+        horizon: Duration::from_nanos(400),
+        checkpoint_interval: Duration::from_nanos(40),
+        lead_time: Duration::from_nanos(20),
+        fault_duration: Duration::from_nanos(40),
+        // Long enough for a probe to reach the oracle's own failure at t=1000.
+        probe_window: Duration::from_nanos(1_200),
+        max_probes: 1,
+        faults: vec![FaultKind::Crash],
+        detector: Detector {
+            keywords: vec!["compaction".into()],
+            cooldown_ns: 20,
+            after_ns: 0,
+        },
+        stop_on_first_failure: false,
+        auto_shrink: true,
+        general_oracles: GeneralOracleConfig {
+            check_service_health: true,
+            ..GeneralOracleConfig::default()
+        },
+        ..ScoutConfig::default()
+    };
+    let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
+    assert_eq!(
+        report.failures.len(),
+        2,
+        "the persistent baseline panic is one finding, plus the probe's own: {:?}",
+        report.failures.iter().map(|f| &f.kind).collect::<Vec<_>>()
+    );
+    assert!(matches!(
+        report.failures[0].kind,
+        FailureKind::ServiceUnhealthy { .. }
+    ));
+    assert_eq!(
+        report.failures[1].kind,
+        FailureKind::OracleFailed { code: 1 }
+    );
+    assert_eq!(report.probes[0].event.reason, "baseline");
+    assert!(report.probes[0].failed);
+    assert!(
+        report.probes.len() >= report.probes.iter().filter(|p| p.failed).count(),
+        "every failing attempt is an attempt"
+    );
+    assert_eq!(
+        report.shrunk.first().and_then(|s| s.source_index),
+        Some(1),
+        "the shrink result belongs to the probe's failure, not to the baseline's"
+    );
 }
 
 /// The bisector must isolate the saved finding. A service-health oracle sees a
