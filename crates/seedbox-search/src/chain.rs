@@ -22,7 +22,9 @@ use crate::{
     signals::{extract_features, extract_metrics, Detector, InterestingEvent, Novelty},
     sub_duration, triage_failure, Failure, Observation, Rng,
 };
-use seedbox_branch::{Branch, Error as BranchError, History, Program, Restore, Run, Stop, Trace};
+use seedbox_branch::{
+    Branch, Error as BranchError, History, Input, Program, Restore, Run, Stop, Trace,
+};
 use seedbox_driver::driver::MachineId;
 use seedbox_machine::machine::{ExitReason, Machine, Timestamp};
 use std::{
@@ -158,7 +160,8 @@ struct PromotedRoot<S> {
     events: Vec<InterestingEvent>,
     fault1_target: MachineId,
     fault1_label: String,
-    fault1_end: Option<seedbox_branch::Input>,
+    /// Everything fault #1 schedules after its start.
+    fault1_rest: Vec<Input>,
     novelty_score: f64,
 }
 
@@ -411,7 +414,7 @@ where
             continue;
         };
         let fault_label = span.label.clone();
-        let fault1_end = span.end.clone();
+        let fault1_rest = span.middle.iter().chain(&span.end).cloned().collect();
         // When the generated fault actually heals, which is not the duration it
         // was asked for: watching from the nominal end can skip the whole
         // recovery of a fault that finished early, and can start before a
@@ -522,7 +525,7 @@ where
                 events: rec_events,
                 fault1_target: target,
                 fault1_label: fault_label,
-                fault1_end,
+                fault1_rest,
                 novelty_score: score.score + (score.brand_new as f64),
             });
             // Keep top `max_stage1_roots` by novelty score to bound snapshot RAM.
@@ -626,13 +629,12 @@ where
             };
             let fault_label = format!("{} -> {}", root.fault1_label, span.label);
             let mut next_inputs = span.into_inputs();
-            // If Stage 2 rewound to before fault #1's scheduled recovery,
-            // preserve fault #1's recovery input so fault #1 never leaks unhealed.
-            if let Some(ref end1) = root.fault1_end {
-                if end1.at > rewind_to {
-                    next_inputs.push(end1.clone());
-                }
-            }
+            // A rewind drops the inputs after it. If fault #1 had not finished
+            // there, schedule the rest of it again: its last input alone does
+            // not end every fault, since a crash-disk span reboots the machine
+            // before it heals the disk mode.
+            let rest = root.fault1_rest.iter().filter(|i| i.at > rewind_to);
+            next_inputs.extend(rest.cloned());
             branch_run.extend_pending(next_inputs)?;
             stage2_run += 1;
 

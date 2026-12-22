@@ -128,6 +128,9 @@ enum BugMode {
     /// The oracle exits 1 at 500ms, before `m2` ever reports ready: a boot that
     /// cannot be measured and has already failed.
     OracleFailsBeforeReady,
+    /// `m1` logs that it is recovering every 10ms from 200ms. `m2` violates a
+    /// property once it is rebooted.
+    RecoversWhilePeerIsFragile,
     /// Every machine parks until it is woken, so a clean run charges almost no
     /// machine time; once `m1` has been crashed and rebooted it spins for the
     /// rest of the run while the oracle still exits 0. Only the run-wide busy
@@ -319,6 +322,27 @@ impl Machine for BuggyNode {
                         },
                     );
                 }
+            }
+            (Role::Service(1), BugMode::RecoversWhilePeerIsFragile) => {
+                let first = now.max(200_000_000).next_multiple_of(10_000_000);
+                for time in (first..upto.as_nanos()).step_by(10_000_000) {
+                    let bytes = b"recovering replica log\n".to_vec();
+                    let stream = Stream::Stdout;
+                    emit(time, Response::ApplicationOutput { stream, bytes });
+                }
+            }
+            (Role::Service(2), BugMode::RecoversWhilePeerIsFragile)
+                if self.boot >= 1 && !self.emitted_rare =>
+            {
+                self.emitted_rare = true;
+                let payload =
+                    br#"{"assert":{"id":"fragile_peer","kind":"never","condition":true}}"#;
+                let frame = seedbox_engine_protocol::property::Frame {
+                    session: 1,
+                    seq: 1,
+                    payload: payload.to_vec(),
+                };
+                emit(now, Response::Property { frame });
             }
             (
                 Role::Oracle,
@@ -1506,6 +1530,60 @@ fn property_violation_reproducer_round_trips_and_replays() {
         .failure
         .expect("replays");
     assert_eq!(Some(&replayed.kind), loaded.failure_kind.as_ref());
+}
+
+/// A second fault aimed just after the first one's recovery rewinds to before
+/// that recovery is over. The first fault must still finish exactly as its
+/// screen ran it: a preemption burst that lost its heal stays in force for the
+/// rest of the probe, and what it causes is reported as a two-fault bug.
+#[test]
+fn a_second_fault_inside_the_recovery_does_not_cut_the_first_one_short() {
+    use seedbox_branch::What;
+    use seedbox_driver::driver::HealTarget;
+    let mut preempted = 0;
+    for seed in 0..20 {
+        let slice = Duration::from_millis(5);
+        let mode = BugMode::RecoversWhilePeerIsFragile;
+        let driver = make_driver_with_slice(mode, None, slice);
+        let run = Run::new(driver, Program::default()).unwrap();
+        let cfg = seedbox_search::chain::ChainConfig {
+            seed,
+            horizon: Duration::from_millis(300),
+            checkpoint_interval: Duration::from_millis(10),
+            lead_time: Duration::from_millis(50),
+            recovery_window: Duration::from_millis(100),
+            probe_window: Duration::from_millis(500),
+            fault_duration: Duration::from_millis(40),
+            stage1_candidates: 2,
+            stage2_probes: 12,
+            faults: vec![FaultKind::PctPreempt, FaultKind::Crash],
+            stop_on_first_failure: false,
+            auto_shrink: false,
+            ..seedbox_search::chain::ChainConfig::default()
+        };
+        let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
+        for failure in &report.failures {
+            let (mut begun, mut ended) = (Vec::new(), Vec::new());
+            let inputs = failure.program.delivered().iter();
+            let inputs = inputs.chain(failure.program.pending());
+            for input in inputs.filter(|input| input.key.as_str().starts_with("c1-")) {
+                match &input.what {
+                    What::Action {
+                        action: Action::Heal(HealTarget::Handle(handle)),
+                        ..
+                    } => ended.push(handle.clone()),
+                    What::Action {
+                        handle: Some(handle),
+                        ..
+                    } => begun.push(handle.clone()),
+                    _ => {}
+                }
+            }
+            preempted += usize::from(!begun.is_empty());
+            assert_eq!(begun, ended, "seed {seed}: {:?}", failure.program);
+        }
+    }
+    assert!(preempted > 0, "no preemption was followed by a failure");
 }
 
 /// A Stage-1 screen that neither fails nor finishes decides nothing, and chain
