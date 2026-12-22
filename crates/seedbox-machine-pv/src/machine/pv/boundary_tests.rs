@@ -380,8 +380,8 @@ fn dynamic_exec_starts_a_new_cache() {
 }
 
 /// Checks the publication fixture makes: nine on code that one writer and one
-/// executor take turns on, and one on code that other threads are running.
-const PUBLISH_CHECKS: u32 = 10;
+/// executor take turns on, and two on code that other threads are running.
+const PUBLISH_CHECKS: u32 = 11;
 
 #[test]
 #[ignore = "requires a translator kernel, publication fixtures and native PV worker"]
