@@ -1,27 +1,10 @@
 'use strict';
-<<<<<<< HEAD
-// V8 probes for the PV translator: WebAssembly out-of-bounds traps (the
-// trap handler turns a guard-region SIGSEGV into a RuntimeError) from
-// Liftoff and TurboFan code, a JIT-heavy JavaScript workload (inline
-// caches, deoptimization, on-stack replacement, regexp tier-up, code churn)
-// and worker threads passing a token through shared memory, two of which
-// are terminated while spinning in Wasm and while blocked in Atomics.wait.
-||||||| 5b21c59f6
-// V8 probes for the PV translator, ported from the retired DynamoRIO language
-// corpus: WebAssembly out-of-bounds traps (the trap handler turns a
-// guard-region SIGSEGV into a RuntimeError) from Liftoff and TurboFan code, a
-// JIT-heavy JavaScript workload (inline caches, deoptimization, on-stack
-// replacement, regexp tier-up, code churn) and worker threads passing a token
-// through shared memory, two of which are terminated while spinning in Wasm and
-// while blocked in Atomics.wait.
-=======
 // V8 probes for the PV translator: WebAssembly out-of-bounds traps (the trap handler turns a
 // guard-region SIGSEGV into a RuntimeError) from Liftoff and TurboFan code, a
 // JIT-heavy JavaScript workload (inline caches, deoptimization, on-stack
 // replacement, regexp tier-up, code churn) and worker threads passing a token
 // through shared memory, two of which are terminated while spinning in Wasm and
 // while blocked in Atomics.wait.
->>>>>>> origin/fix/drop-test-headers
 //
 // There is no untranslated control run on the application path, so the image
 // judges itself. The driver (no arguments) runs every scenario in its own child

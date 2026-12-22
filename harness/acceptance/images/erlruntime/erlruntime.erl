@@ -1,27 +1,9 @@
-<<<<<<< HEAD
-%% BEAM probes for the PV translator, run by the x86-64 and AArch64 BEAM
-%% JIT: reduction-counted preemption among processes that never block,
-%% message passing (copying, selective receive, monitors), per-process heaps
-%% with their own collections, hibernation, off-heap binaries and ETS; and
-%% hot code loading with processes left in old code, where each load makes
-%% the previous version old code so the JIT writes new machine code while
-%% processes still run the old.
-||||||| 5b21c59f6
-%% BEAM probes for the PV translator, ported from the retired DynamoRIO language
-%% corpus and run by the x86-64 and AArch64 BEAM JIT: reduction-counted
-%% preemption among processes that never block, message passing (copying,
-%% selective receive, monitors), per-process heaps with their own collections,
-%% hibernation, off-heap binaries and ETS; and hot code loading with processes
-%% left in old code, where each load makes the previous version old code so the
-%% JIT writes new machine code while processes still run the old.
-=======
 %% BEAM probes for the PV translator, run by the x86-64 and AArch64 BEAM JIT: reduction-counted
 %% preemption among processes that never block, message passing (copying,
 %% selective receive, monitors), per-process heaps with their own collections,
 %% hibernation, off-heap binaries and ETS; and hot code loading with processes
 %% left in old code, where each load makes the previous version old code so the
 %% JIT writes new machine code while processes still run the old.
->>>>>>> origin/fix/drop-test-headers
 %%
 %% There is no untranslated control run on the application path, so the image
 %% judges itself. The driver (no scenario) runs every scenario in its own
