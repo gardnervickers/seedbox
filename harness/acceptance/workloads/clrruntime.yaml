@@ -1,0 +1,12 @@
+name: clr-runtime
+# The oracle is the whole workload: one CoreCLR process runs each scenario in
+# its own child process and folds the verdict into its exit status
+# (images/clrruntime/Program.cs). The graphs the collector scenario mutates,
+# the large-object heap it compacts and the runtime's own heaps need more than
+# the default guest RAM.
+machines: {}
+oracle:
+  build:
+    context: "../images/clrruntime"
+    dockerfile: Dockerfile
+  memoryMiB: 2048
