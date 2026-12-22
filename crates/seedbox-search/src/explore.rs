@@ -390,7 +390,9 @@ where
             decided_branches += 1;
         }
 
-        if let Some(branch) = saved_for_judge {
+        // A child that failed when judged is not extended: it fails again with
+        // no further fault, so every step from it would find the same thing.
+        if let Some(branch) = saved_for_judge.filter(|_| failure.is_none()) {
             frontier.push(Node {
                 branch,
                 depth: next_depth,

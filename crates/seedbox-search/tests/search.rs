@@ -131,6 +131,8 @@ enum BugMode {
     /// `m1` logs that it is recovering every 10ms from 200ms. `m2` violates a
     /// property once it is rebooted.
     RecoversWhilePeerIsFragile,
+    /// `m1` violates a property at t=600 if it has been rebooted by then.
+    FailsLateAfterCrash,
     /// Every machine parks until it is woken, so a clean run charges almost no
     /// machine time; once `m1` has been crashed and rebooted it spins for the
     /// rest of the run while the oracle still exits 0. Only the run-wide busy
@@ -330,6 +332,18 @@ impl Machine for BuggyNode {
                     let stream = Stream::Stdout;
                     emit(time, Response::ApplicationOutput { stream, bytes });
                 }
+            }
+            (Role::Service(1), BugMode::FailsLateAfterCrash)
+                if self.boot >= 1 && !self.emitted_rare && now >= 600 =>
+            {
+                self.emitted_rare = true;
+                let payload = br#"{"assert":{"id":"late","kind":"never","condition":true}}"#;
+                let frame = seedbox_engine_protocol::property::Frame {
+                    session: 1,
+                    seq: 1,
+                    payload: payload.to_vec(),
+                };
+                emit(now, Response::Property { frame });
             }
             (Role::Service(2), BugMode::RecoversWhilePeerIsFragile)
                 if self.boot >= 1 && !self.emitted_rare =>
@@ -1585,6 +1599,45 @@ fn every_explore_step_injects_a_fault() {
         for failure in &report.failures {
             assert!(!failure.program.delivered().is_empty(), "seed {seed}");
         }
+    }
+}
+
+/// A step can look healthy at its own horizon and fail when it is judged.
+/// Extending it would spend the rest of the budget finding that failure again.
+#[test]
+fn explore_does_not_extend_a_child_that_failed_when_judged() {
+    let mode = BugMode::FailsLateAfterCrash;
+    let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
+    let cfg = ExploreConfig {
+        ready_timeout: Duration::from_nanos(50),
+        budget: 24,
+        step_window: Duration::from_nanos(100),
+        fault_duration_min: Duration::from_nanos(20),
+        fault_duration_max: Duration::from_nanos(60),
+        judge_every: 1,
+        no_break_window: Duration::from_nanos(1_000),
+        faults: vec![FaultKind::Crash],
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        ..ExploreConfig::default()
+    };
+    let report = explore(run, &mut restore_driver, &cfg).unwrap();
+    assert!(report.failures.len() > 1);
+    // An input's key names the step that placed it: `e<step>-...`.
+    let mut failed = std::collections::BTreeSet::new();
+    for failure in &report.failures {
+        let inputs = failure.program.delivered().iter();
+        let steps = inputs.map(|input| input.key.as_str().split('-').next().unwrap().to_owned());
+        let steps: std::collections::BTreeSet<String> = steps.collect();
+        let again: Vec<_> = steps.intersection(&failed).cloned().collect();
+        assert!(again.is_empty(), "extended the failed step {again:?}");
+        failed.extend(
+            failure
+                .program
+                .delivered()
+                .last()
+                .map(|input| input.key.as_str().split('-').next().unwrap().to_owned()),
+        );
     }
 }
 
