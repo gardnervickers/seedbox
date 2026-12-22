@@ -123,7 +123,8 @@ processor loads at user privilege, leaving IF, IOPL and the virtual-8086 bits
 alone, and loads TF as `POPFQ` does, with the same lack of support for
 single-stepping. An unreadable stack word, any other selector, a
 non-canonical RIP or a set NT flag raises the native fault at the `IRETQ` with
-nothing popped. A return to the 32-bit user code segment or through the LDT
+nothing popped. If several words are unreadable the fault names the lowest,
+where a processor may name another. A return to the 32-bit user code segment or through the LDT
 is fatal.
 
 Hiding a feature in CPUID stops a well-behaved program selecting it but does
