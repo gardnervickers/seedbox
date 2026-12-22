@@ -19,6 +19,8 @@ mod image;
 mod memory;
 mod net;
 pub(super) mod snapshot;
+#[cfg(target_os = "macos")]
+mod stall;
 mod versions;
 mod virtio;
 mod witness;
@@ -182,6 +184,10 @@ struct Machine<B: Backend = Native> {
     /// The client released the machine from a hold: the next run continues
     /// a held disk request before anything else, even with no budget.
     resume: bool,
+    /// Whether the guest's clock still moves. Only HVF's vCPU is interrupted
+    /// to look.
+    #[cfg(target_os = "macos")]
+    stall: stall::Stall,
     /// The retained snapshots of this machine.
     versions: versions::Versions,
     /// The page the guest reads the NIC's registers from, if the backend
@@ -308,6 +314,8 @@ impl<B: Backend> Machine<B> {
             output: Vec::new(),
             ended: false,
             resume: false,
+            #[cfg(target_os = "macos")]
+            stall: stall::Stall::new(),
             versions: versions::Versions::new(),
             #[cfg(target_arch = "aarch64")]
             net_view: None,
@@ -894,10 +902,14 @@ impl<B: Backend> Machine<B> {
         }
         self.state.idle = false;
         self.prepare()?;
+        #[cfg(target_os = "macos")]
+        self.stall.begin();
         loop {
             let exit = self.native.enter()?;
             // Host preemption/cancellation is invisible to simulated state.
             if matches!(exit, Exit::Interrupted) {
+                #[cfg(target_os = "macos")]
+                self.check_stall()?;
                 continue;
             }
             // Backend maintenance exits are not guest rendezvous either.

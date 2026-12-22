@@ -24,6 +24,7 @@ pub enum Op {
     Loop(u8, i8),
     Indirect { call: bool },
     Return(u16),
+    InterruptReturn,
     Syscall,
     Breakpoint,
     Invalid,
@@ -268,11 +269,14 @@ pub fn decode(input: &[u8]) -> Result<Instruction<'_>, Error> {
         (0, 0xff) if group == 3 || group == 5 => return Err(Error::Unsupported),
         (0, 0xc3) => Op::Return(0),
         (0, 0xc2) => Op::Return(u16::from_le_bytes([cursor.byte()?, cursor.byte()?])),
-        // A far return or IRET needs a second code segment, which a guest
-        // with no LDT and no compatibility mode cannot have. SYSENTER,
-        // SYSEXIT and SYSRET are copied instead: SYSENTER_CS is invalid
-        // without CONFIG_IA32_EMULATION and the ring-0 pair faults at CPL3,
-        // so the processor raises the same #GP it raises natively.
+        // A program returns to its own code segment with IRETQ to load RIP,
+        // RFLAGS and RSP at once. REX.W overrides an operand-size prefix.
+        // The narrower IRETs truncate RIP and RSP, which a 64-bit program
+        // cannot use, and a far return has no use but a second code segment.
+        // SYSENTER, SYSEXIT and SYSRET are copied instead: SYSENTER_CS is
+        // invalid without CONFIG_IA32_EMULATION and the ring-0 pair faults at
+        // CPL3, so the processor raises the same #GP it raises natively.
+        (0, 0xcf) if operand == 8 => Op::InterruptReturn,
         (0, 0xca | 0xcb | 0xcf) => return Err(Error::Unsupported),
         // Vector 0x80 has no gate either, so INT 0x80 is an ordinary INT n.
         (0, 0xcd) => match cursor.byte()? {
