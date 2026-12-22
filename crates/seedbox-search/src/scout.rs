@@ -15,7 +15,9 @@
 use crate::{
     add_duration,
     bandit::{focused_lead_ns, pick_ucb1, record_outcome, warmup_lead_ns, Arm},
-    faults::{all_service_targets, build_fault_with_connections, running_targets, FaultKind},
+    faults::{
+        all_service_targets, build_fault_with_connections, draw_fault, running_targets, FaultKind,
+    },
     general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
@@ -273,28 +275,52 @@ where
     let mut shrunk = Vec::new();
     let mut decided_probes = usize::from(baseline_decided);
     let mut rng = Rng::new(config.seed);
-    let horizon_ns = u64::try_from(config.horizon.as_nanos()).unwrap_or(1).max(1);
+    // The latest moment a fault is placed at, as an offset from `ready_at`.
+    let mut last_offset_ns = u64::try_from(config.horizon.as_nanos()).unwrap_or(u64::MAX);
+    let mut probe_id = 0;
 
-    for probe_id in 0..config.max_probes {
-        if config.faults.is_empty() {
-            break;
-        }
+    while probe_id < config.max_probes && !config.faults.is_empty() {
         let probe_timer = Instant::now();
+        let offset = Duration::from_nanos(rng.range_u64(0, last_offset_ns));
+        let fault_at = add_duration(ready_at, offset);
+        // Run to the fault before choosing it, so the machines and connections
+        // it is made from are the ones there when it lands.
         let mut branch_run = root.restore(world)?;
+        let _ = branch_run.advance(fault_at)?;
+        if branch_run.finished().is_some() {
+            // The workload ends before the horizon, and a fault placed after
+            // its end is never injected. This run had no fault in it, so it is
+            // the rest of the clean walk: record how that came out, and place
+            // every later fault before this end.
+            let failure = judging.detect(&mut branch_run)?.0;
+            let decided = is_decided(&branch_run, &failure);
+            if decided && !probes[0].decided {
+                decided_probes += 1;
+            }
+            probes[0].decided |= decided;
+            probes[0].failed |= failure.is_some();
+            let ran_for = branch_run.now().as_nanos() - ready_at.as_nanos();
+            drop(branch_run);
+            let failed = failure.is_some();
+            failures.extend(failure);
+            if ran_for == 0 || (failed && config.stop_on_first_failure) {
+                break;
+            }
+            last_offset_ns = ran_for - 1;
+            continue;
+        }
+        let id = format!("p{probe_id}");
+        probe_id += 1;
         let (view, conns) =
             branch_run.barrier(|barrier| Ok((barrier.view()?, barrier.all_connections()?)))?;
         let running = running_targets(&view);
         let peers = all_service_targets(&view);
         let Some(target) = pick_target(None, &running, &mut rng) else {
             drop(branch_run);
-            break;
+            continue;
         };
-        let kind = config.faults[rng.range_usize(config.faults.len())];
-        let offset = Duration::from_nanos(rng.range_u64(0, horizon_ns));
-        let fault_at = add_duration(ready_at, offset);
-        let id = format!("p{probe_id}");
-        let Some(span) = build_fault_with_connections(
-            kind,
+        let Some(span) = draw_fault(
+            &config.faults,
             target,
             &peers,
             &conns,
@@ -526,10 +552,11 @@ where
         config.max_probes
     };
 
-    for probe_id in 0..config.max_probes {
-        if cells.is_empty() {
-            break;
-        }
+    // A pair whose fault cannot be made where it aims is dropped without
+    // counting as a probe. Left in, it would stay untried forever, and the
+    // bandit takes untried pairs first: it would pick nothing else.
+    let mut probe_id = 0;
+    while probe_id < config.max_probes && !cells.is_empty() {
         let (cell_idx, lead_ns) = if !config.reallocate {
             if probe_id >= cells.len() {
                 break;
@@ -549,6 +576,7 @@ where
         let kind = cells[cell_idx].kind;
         let rewind_to = sub_duration(event.at, Duration::from_nanos(lead_ns)).max(ready_at);
         let Some(anchor) = checkpoints.iter().rfind(|b| b.at() <= rewind_to) else {
+            cells.remove(cell_idx);
             continue;
         };
 
@@ -561,6 +589,7 @@ where
         let peers = all_service_targets(&view);
         let Some(target) = pick_target(event.machine, &running, &mut rng) else {
             drop(branch_run);
+            cells.remove(cell_idx);
             continue;
         };
         let id = format!("s{probe_id}");
@@ -575,8 +604,10 @@ where
             &mut rng,
         ) else {
             drop(branch_run);
+            cells.remove(cell_idx);
             continue;
         };
+        probe_id += 1;
         let fault_label = span.label.clone();
         branch_run.extend_pending(span.into_inputs())?;
         let probe_until = add_duration(rewind_to, config.probe_window);

@@ -23,7 +23,7 @@ use seedbox_application::{
     store::ContentStore,
 };
 use seedbox_branch::{Branch, Entry, Program, Restore, Run};
-use seedbox_driver::driver::{Checkpoint, Driver, MachineId};
+use seedbox_driver::driver::{Checkpoint, Driver, EventKind, MachineId};
 use seedbox_driver_execution::{
     driver_world::{
         branch::{Machine as BranchMachine, RestoreStats, Retention, Session, Snapshot},
@@ -596,6 +596,45 @@ pub(crate) mod world {
         })
     }
 
+    /// Why a run that did not fail never faced the saved finding's faults, if
+    /// it did not: an offset moved one past the horizon, the workload was over
+    /// before it was due, or the Driver refused it, as it refuses to drop a
+    /// connection this project never opened. Faults the saved run had not
+    /// reached when it failed are not part of the question.
+    fn untested_fault<M>(repro: &Reproducer, run: &Run<M>) -> Option<String>
+    where
+        M: Machine + Send + 'static,
+        M::Context: 'static,
+        M::Error: Send + 'static,
+    {
+        let reached = repro.failure_at_ns.unwrap_or(u64::MAX).min(repro.until_ns);
+        let faults = repro
+            .inputs
+            .iter()
+            .filter(|input| input.at_ns <= reached && !input.what.is_recovery());
+        for input in faults {
+            let key = input.key.as_str();
+            let mut delivered = run.program().delivered().iter();
+            if !delivered.any(|given| given.key.as_str() == key) {
+                return Some(format!(
+                    "fault `{key}` was never delivered: it fell past the horizon, or the workload \
+                     finished first"
+                ));
+            }
+            let refused = run.trace().records().any(|record| {
+                matches!(&record.entry, Entry::Event(event)
+                    if matches!(&**event, EventKind::InputRejected { key: refused, .. }
+                        if refused.as_str() == key))
+            });
+            if refused {
+                return Some(format!(
+                    "fault `{key}` was refused by this project's cluster"
+                ));
+            }
+        }
+        None
+    }
+
     /// Sweep one parameter of a saved finding across `values` in any world.
     ///
     /// Every point is evaluated through the same plan: one measurement boundary
@@ -651,14 +690,20 @@ pub(crate) mod world {
                 }
                 None => (false, false, None, None),
             };
+            // Without its faults a clean run has not tested the finding.
+            let untested = if failed {
+                None
+            } else {
+                untested_fault(repro, &run)
+            };
             drop(run);
             points.push(SweepPoint {
                 value_ms: val,
-                decided: evaluation.decided(),
+                decided: evaluation.decided() && untested.is_none(),
                 failed,
                 matched,
                 unmeasured: evaluation.coverage.gap(),
-                undecided_because: evaluation.undecided_because(),
+                undecided_because: untested.or_else(|| evaluation.undecided_because()),
                 ran_to_ns: evaluation.ran_to.as_nanos(),
                 allowance_used: evaluation.allowance_used,
                 class,

@@ -1120,6 +1120,34 @@ pub fn running_targets(view: &WorldView) -> Vec<MachineId> {
         .collect()
 }
 
+/// Draw a fault from `menu` that this target and these peers can make.
+///
+/// Some kinds cannot be made everywhere: a partition needs a peer, a dropped
+/// connection a live one. Drawing one of those takes it off the menu and draws
+/// again, so it does not cost the probe. `None` when nothing on the menu fits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_fault(
+    menu: &[FaultKind],
+    target: MachineId,
+    peers: &[MachineId],
+    connections: &[Connection],
+    at: Timestamp,
+    duration: Duration,
+    id: &str,
+    rng: &mut Rng,
+) -> Option<FaultSpan> {
+    let mut menu = menu.to_vec();
+    while !menu.is_empty() {
+        let kind = menu.swap_remove(rng.range_usize(menu.len()));
+        let span =
+            build_fault_with_connections(kind, target, peers, connections, at, duration, id, rng);
+        if span.is_some() {
+            return span;
+        }
+    }
+    None
+}
+
 /// Return all non-oracle machines in `view` (for partition peer sets).
 pub fn all_service_targets(view: &WorldView) -> Vec<MachineId> {
     view.machines
