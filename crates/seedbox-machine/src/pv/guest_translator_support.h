@@ -81,15 +81,21 @@ static inline int stats(void)
     return !rc;
 }
 
-/* This image's own translation period. Every image reads it for itself, so a
- * child or an exec'd image judges its own statistics without being told. */
-static inline int armed(void)
+/* This image's own translation period, zero when untranslated. Every image
+ * reads it for itself, so a child or an exec'd image judges its own statistics
+ * without being told. */
+static inline uint32_t period(void)
 {
     uint32_t settings[2] = {0};
     int fd = open("/settings", O_RDONLY | O_CLOEXEC);
     require(fd >= 0 && read(fd, settings, sizeof(settings)) == sizeof(settings) &&
             !close(fd));
-    return settings[0] != 0;
+    return settings[0];
+}
+
+static inline int armed(void)
+{
+    return period() != 0;
 }
 
 static int sb_active;
