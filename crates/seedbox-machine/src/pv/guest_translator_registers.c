@@ -836,6 +836,9 @@ static struct {
 /* An IRETQ that could not complete. Repair what stopped it and retry. */
 static void on_iretq(int sig, siginfo_t *info, void *context)
 {
+    /* Linux leaves AC as the interrupted code had it, and with AC set AMD
+     * processors fault on unaligned accesses the compiler makes here. */
+    __asm__ volatile("pushfq\n andq $~0x40000,(%%rsp)\n popfq" : : : "cc", "memory");
     greg_t *g = ((ucontext_t *)context)->uc_mcontext.gregs;
     refused.trap = (uint64_t)g[REG_TRAPNO];
     refused.error = (uint64_t)g[REG_ERR];
@@ -922,8 +925,8 @@ static void interrupt_returns(void)
         *frame = good;
         int landed = iretq_from(frame, FLAGS_LOADED | FLAGS_CLEAR, FLAGS_CLEAR);
         int unchanged = iretq_unchanged(frame, FLAGS_LOADED);
-        /* The order in which a processor reads the words is its own, so the
-         * address may be that of any unreadable one. */
+        /* Processors read the flags before the lower words, so the address
+         * may be that of any unreadable one. */
         int whole = landed && unchanged && refused.trap == 14 &&
             fault.address >= (uint64_t)refused.guard && fault.address < (uint64_t)(frame + 1);
         if (!whole)
