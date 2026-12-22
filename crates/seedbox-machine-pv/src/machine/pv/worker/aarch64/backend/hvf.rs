@@ -9,7 +9,8 @@ use std::{
     collections::BTreeMap,
     ffi::{c_void, CStr},
     rc::Rc,
-    sync::OnceLock,
+    sync::{Mutex, MutexGuard, Once, OnceLock},
+    time::Duration,
 };
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -35,6 +36,7 @@ unsafe extern "C" {
     fn hv_vcpu_create(cpu: *mut u64, exit: *mut *const Landing, config: *mut c_void) -> i32;
     fn hv_vcpu_destroy(cpu: u64) -> i32;
     fn hv_vcpu_run(cpu: u64) -> i32;
+    fn hv_vcpus_exit(cpus: *const u64, count: u32) -> i32;
     fn hv_vcpu_get_reg(cpu: u64, register: u32, value: *mut u64) -> i32;
     fn hv_vcpu_set_reg(cpu: u64, register: u32, value: u64) -> i32;
     fn hv_vcpu_get_sys_reg(cpu: u64, register: u16, value: *mut u64) -> i32;
@@ -76,6 +78,30 @@ unsafe fn api(name: &CStr) -> Result<*mut c_void> {
     } else {
         Ok(pointer)
     }
+}
+/// This process's vCPU, while it has one that may be interrupted. The lock is
+/// held across the interruption, so none names a vCPU that is gone.
+static INTERRUPTIBLE: Mutex<Option<u64>> = Mutex::new(None);
+fn interruptible() -> MutexGuard<'static, Option<u64>> {
+    INTERRUPTIBLE.lock().expect("no holder panics")
+}
+/// How often the vCPU is interrupted for the run loop to look at the guest's
+/// clock (`worker/stall.rs`).
+const INTERRUPT_EVERY: Duration = Duration::from_secs(1);
+/// Interrupt this process's vCPU from now on, whichever it is at the time.
+fn interrupt_periodically() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(INTERRUPT_EVERY);
+            if let Some(cpu) = *interruptible() {
+                // SAFETY: any thread may make this call, and the lock keeps
+                // the vCPU from being destroyed during it. A vCPU that is not
+                // running returns from its next run at once.
+                unsafe { hv_vcpus_exit(&cpu, 1) };
+            }
+        });
+    });
 }
 struct Held {
     pc: u64,
@@ -138,24 +164,34 @@ impl Native {
                 hv_vm_map(view.ptr().cast(), *address, view.len(), READ),
             )?;
         }
+        self.create_cpu()?;
+        interrupt_periodically();
+        Ok(())
+    }
+    unsafe fn create_cpu(&mut self) -> Result<()> {
         let mut cpu = 0;
         checked(
             "HVF vCPU create",
             hv_vcpu_create(&mut cpu, &mut self.landing, std::ptr::null_mut()),
         )?;
         self.cpu = Some(cpu);
+        *interruptible() = Some(cpu);
         checked(
             "HVF virtual timer mask",
             hv_vcpu_set_vtimer_mask(cpu, false),
         )
     }
+    unsafe fn destroy_cpu(&mut self) -> Result<()> {
+        let Some(cpu) = self.cpu.take() else {
+            return Ok(());
+        };
+        *interruptible() = None;
+        checked("HVF vCPU destroy", hv_vcpu_destroy(cpu))
+    }
     /// Destroy the vCPU and the VM, whichever exist.
     fn destroy(&mut self) -> Result<()> {
         unsafe {
-            let cpu = match self.cpu.take() {
-                Some(cpu) => checked("HVF vCPU destroy", hv_vcpu_destroy(cpu)),
-                None => Ok(()),
-            };
+            let cpu = self.destroy_cpu();
             let vm = match std::mem::take(&mut self.created) {
                 true => checked("HVF VM destroy", hv_vm_destroy()),
                 false => Ok(()),
@@ -686,22 +722,11 @@ impl Backend for Native {
         // failure below leaves the VM without a usable vCPU.
         self.poisoned = true;
         unsafe {
-            if let Some(cpu) = self.cpu.take() {
-                checked("HVF vCPU destroy", hv_vcpu_destroy(cpu))?;
-            }
+            self.destroy_cpu()?;
             let reset_gic: unsafe extern "C" fn() -> i32 =
                 std::mem::transmute(api(c"hv_gic_reset")?);
             checked("HVF GIC reset", reset_gic())?;
-            let mut cpu = 0;
-            checked(
-                "HVF vCPU create",
-                hv_vcpu_create(&mut cpu, &mut self.landing, std::ptr::null_mut()),
-            )?;
-            self.cpu = Some(cpu);
-            checked(
-                "HVF virtual timer mask",
-                hv_vcpu_set_vtimer_mask(cpu, false),
-            )?;
+            self.create_cpu()?;
         }
         self.held = None;
         self.entered = false;

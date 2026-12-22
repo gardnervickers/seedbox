@@ -5,6 +5,7 @@ import sys
 
 from base import changes, replace
 from dcache import dcache_waits
+from io_uring import io_uring_waits
 from sb_text import text_hooks
 
 root = Path(sys.argv[1])
@@ -20,6 +21,7 @@ def edit(name, old, new, count=1):
 
 text_hooks(edit)
 dcache_waits(edit)
+io_uring_waits(edit)
 edit("arch/x86/entry/vdso/vma.c", "static const struct vm_special_mapping vvar_mapping = {",
      """bool sb_vdso_text(const struct vm_area_struct *vma)
 {

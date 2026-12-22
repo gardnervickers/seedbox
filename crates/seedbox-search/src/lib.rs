@@ -6,6 +6,21 @@
 //!   from [`seedbox_branch::Trace`] and [`seedbox_driver::driver::WorldView`].
 //! - [`faults`]: paired fault span generation with unique keys and handles.
 //!
+//! Search arms, each of which judges the worlds it builds:
+//!
+//! - [`scout`]: Scout-and-Rewind and its informed-plain and reallocating
+//!   variants — run a baseline with sparse checkpoints, rewind to just before
+//!   interesting events, inject targeted faults, and judge.
+//! - [`chain`]: depth-2 look-back — screen a healthy depth-1 root, then look
+//!   back into the recovery that follows it.
+//! - [`explore`]: novelty-guided multiverse tree search with memory-budgeted
+//!   branch eviction.
+//! - [`crash_sweep`]: systematic structured crash-disk forks across sampled
+//!   timestamps, targets and modes.
+//! - [`hunt`]: the multi-lane campaign that runs the arms, with its preflight
+//!   controls, deduplication and cold verification.
+//! - `bandit` (crate-private): the UCB1 bookkeeping the look-back arms share.
+//!
 //! Judging a world and re-judging a saved one:
 //!
 //! - [`general_oracles`]: the opt-in runtime oracles — service health, busy
@@ -20,12 +35,18 @@
 //! - [`runner`]: host runner connecting real prepared `seedbox.yaml` projects
 //!   to in-place PV snapshot rewind, and every reproducer tool.
 
+pub(crate) mod bandit;
 pub mod bisect;
+pub mod chain;
+pub mod crash_sweep;
+pub mod explore;
 pub mod faults;
 pub mod general_oracles;
+pub mod hunt;
 pub mod oracles;
 pub mod repro;
 pub mod runner;
+pub mod scout;
 pub mod shrink;
 pub mod signals;
 
@@ -294,9 +315,19 @@ pub fn triage_failure(failure: &Failure) -> FailureTriage {
         FailureKind::OracleExited(s) => format!("oracle_exit({s})"),
         FailureKind::PropertyViolated { property } => format!("prop({property})"),
         FailureKind::RequirementUnmet { property } => format!("req({property})"),
-        FailureKind::ServiceUnhealthy { machine, .. } => format!("svc_unhealthy({machine})"),
-        FailureKind::BusySpin { machine, .. } => format!("busy_spin({machine})"),
-        FailureKind::NetworkStorm { machine, .. } => format!("net_storm({machine})"),
+        // A service's name without its replica number: the same bug on `n1` and
+        // `n2` is one bug, but on `db` and `proxy` it is two.
+        FailureKind::ServiceUnhealthy { machine, reason } => format!(
+            "svc_unhealthy({}: {})",
+            signals::normalize_line(machine),
+            service_health_class(reason)
+        ),
+        FailureKind::BusySpin { machine, .. } => {
+            format!("busy_spin({})", signals::normalize_line(machine))
+        }
+        FailureKind::NetworkStorm { machine, .. } => {
+            format!("net_storm({})", signals::normalize_line(machine))
+        }
     };
     let signature = format!(
         "{kind_label}::{}::{}",
@@ -958,6 +989,31 @@ mod tests {
             Program::default(),
         ));
         assert_ne!(one.signature, other_kind.signature);
+    }
+
+    /// Two services exiting with different codes are two bugs, and a campaign
+    /// that files them together saves a reproducer for only one. The same exit
+    /// on another replica is the same bug.
+    #[test]
+    fn a_service_health_signature_names_the_reason_and_not_the_replica() {
+        let signature = |machine: &str, reason: &str| {
+            let (machine, reason) = (machine.to_owned(), reason.to_owned());
+            let kind = FailureKind::ServiceUnhealthy { machine, reason };
+            triage_failure(&failure(kind, &[], &[], Program::default())).signature
+        };
+        let exit = |code: i32, boot: u32| {
+            format!("unexpected exit code {code} on boot {boot} without requested shutdown")
+        };
+        assert_ne!(signature("n1", &exit(1, 0)), signature("n1", &exit(134, 0)));
+        assert_ne!(
+            signature("n1", &exit(139, 0)),
+            signature("n1", "fatal log: sigsegv: segmentation violation")
+        );
+        assert_eq!(signature("n1", &exit(1, 0)), signature("n2", &exit(1, 3)));
+        assert_ne!(
+            signature("db", &exit(1, 0)),
+            signature("proxy", &exit(1, 0))
+        );
     }
 
     #[test]

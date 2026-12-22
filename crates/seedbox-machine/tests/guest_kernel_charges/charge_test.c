@@ -7,7 +7,7 @@
 #include <stdlib.h>
 
 typedef uint64_t u64;
-#define notrace
+#define noinstr
 #define __init
 #define __iomem
 #define unlikely(x) (x)
@@ -30,6 +30,11 @@ static bool masked_yields;
 static u64 window;
 static char registers[64];
 #define local_irq_save(saved) do { (saved) = irq_flags; irq_flags |= 128; } while (0)
+#define arch_local_irq_save() ({ unsigned long saved = irq_flags; irq_flags |= 128; saved; })
+#define arch_local_irq_enable local_irq_enable
+#define arch_local_irq_disable local_irq_disable
+#define arch_local_irq_restore local_irq_restore
+#define arch_irqs_disabled_flags irqs_disabled_flags
 #define local_irq_enable() do { irq_flags &= ~128UL; } while (0)
 #define local_irq_disable() do { irq_flags |= 128; } while (0)
 #define local_irq_restore(saved) do { irq_flags = (saved); } while (0)
@@ -131,6 +136,20 @@ int main(void)
 	seedbox_syscall_progress(63);
 	seedbox_syscall_progress(SEEDBOX_CLOCK_GETTIME_NR);
 	assert(yields == 2 && storage.last == 2000);
+
+	/* A turn of a relaxation loop charges one read. With interrupts masked it
+	 * yields at the bound without unmasking them. */
+	reset(1000, 2, 2);
+	irq_flags = 128;
+	masked_yields = true;
+	for (int i = 0; i < 5; i++)
+		seedbox_cpu_relax();
+	assert(storage.last == 5 && writes == 2 && irq_flags == 128);
+	/* Before the page is mapped it charges nothing, now or at clock setup. */
+	reset(1000, UINT64_MAX, 0);
+	page = NULL;
+	seedbox_cpu_relax();
+	assert(early_last == 0);
 
 	/* Reads before the page was mapped are charged at clock setup within
 	 * each published bound, interrupts masked: runs of 3 ns from a boot at

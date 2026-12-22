@@ -4,7 +4,15 @@
 use crate::{
     add_duration,
     bisect::{bisect_point_of_no_return, BisectConfig, BisectReport},
+    chain::{run_chain, ChainConfig, ChainReport},
+    crash_sweep::{crash_sweep, CrashSweepConfig, CrashSweepReport},
+    explore::{explore, ExploreConfig, ExploreReport},
+    general_oracles::{
+        advance_capturing_quiet_branch, probe_quiet_window, quiet_measurement_gap, CleanBaseline,
+        GeneralOracleConfig, QuietWindowReport,
+    },
     repro::{mutate_for_sweep, Judging, Reproducer, SweepParam},
+    scout::{run_plain, run_scout, ScoutConfig, ScoutReport},
     shrink::{shrink, ShrinkConfig, ShrinkReport},
     sub_duration, triage_failure, wait_ready, Failure, FailureClass, Observation,
 };
@@ -761,6 +769,108 @@ pub(crate) mod world {
     }
 }
 
+/// Output of `seedbox-search check-oracles`.
+#[derive(Debug)]
+pub struct OracleCheckReport {
+    pub prepare_wall: Duration,
+    pub run_wall: Duration,
+    pub ready_at: Timestamp,
+    pub finished_at: Timestamp,
+    pub baseline: CleanBaseline,
+    pub quiet_window: Option<QuietWindowReport>,
+    pub failure: Option<Failure>,
+    /// Why this check reached no conclusion, where it did not: the workload
+    /// never concluded, or a requested measurement never happened. Measuring
+    /// nothing is not a pass. Positive failure evidence still wins.
+    pub indeterminate: Option<String>,
+}
+
+/// Run a clean workload pass plus an optional forked quiet-window quiescence
+/// probe (`Pause(oracle)` -> `drain_grace` -> `quiet_window`) to evaluate the
+/// general-purpose runtime oracles and inspect per-service CPU/packet metrics.
+pub fn check_project_oracles(
+    inputs: &ProjectInputs,
+    oracles: &GeneralOracleConfig,
+    ready_timeout: Duration,
+    quiet_at_ms: Option<u64>,
+    max_run: Duration,
+) -> Result<OracleCheckReport, String> {
+    let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    let started = Instant::now();
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    let mut run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let _ = wait_ready(&mut run, ready_timeout).map_err(|e| format!("wait_ready: {e}"))?;
+    let ready_at = run.now();
+    let ready_fp = run
+        .barrier(|b| b.world_footprint())
+        .map_err(|e| format!("ready footprint: {e}"))?;
+
+    let max_until = add_duration(ready_at, max_run);
+    let quiet_branch = if oracles.needs_quiet_probe() {
+        advance_capturing_quiet_branch(
+            &mut run,
+            ready_at,
+            max_until,
+            quiet_at_ms.map(Duration::from_millis),
+        )?
+    } else {
+        let _ = run
+            .advance(max_until)
+            .map_err(|e| format!("advance: {e}"))?;
+        None
+    };
+    let finished_at = run.now();
+    let fp = run
+        .barrier(|b| b.world_footprint())
+        .map_err(|e| format!("footprint: {e}"))?;
+    let baseline = CleanBaseline::measure(&ready_fp, ready_at, &fp, finished_at);
+
+    // This run is the clean control, so the checks that compare against one
+    // cannot apply to it; the rest do.
+    let control_judging = Judging {
+        oracles: oracles.clone(),
+        baseline: None,
+        ..Judging::default()
+    };
+    let (mut failure, _) = control_judging
+        .detect(&mut run)
+        .map_err(|e| format!("check oracles: {e}"))?;
+    let exit = run.finished();
+    let clean_exit = matches!(
+        exit,
+        Some(seedbox_machine::machine::ExitReason::ProgramExit { code: 0 })
+    );
+    drop(run);
+
+    let mut quiet_window = None;
+    if let Some(branch) = quiet_branch {
+        let mut restorer = SessionRestore(&mut session);
+        let mut qrun = branch
+            .restore(&mut restorer)
+            .map_err(|e| format!("quiet restore: {e}"))?;
+        let (qreport, qfail) = probe_quiet_window(&mut qrun, oracles)?;
+        drop(qrun);
+        if failure.is_none() {
+            failure = qfail;
+        }
+        quiet_window = Some(qreport);
+    }
+
+    let indeterminate =
+        oracle_check_indeterminate(clean_exit, exit, max_run, oracles, quiet_window.as_ref());
+
+    Ok(OracleCheckReport {
+        prepare_wall,
+        run_wall: started.elapsed(),
+        ready_at,
+        finished_at,
+        baseline,
+        quiet_window,
+        failure,
+        indeterminate,
+    })
+}
+
 /// The offsets a candidate is checked at: the saved timing first, then the
 /// neighbourhood around it.
 ///
@@ -802,6 +912,28 @@ fn anchor_before(
         .min(horizon)
 }
 
+/// Why a runtime-oracle check reached no conclusion, if it did not.
+///
+/// A workload that never concluded was never compared against a complete run,
+/// and a requested quiet window that was never measured checked nothing. Either
+/// way the answer is undecided, never passed.
+fn oracle_check_indeterminate(
+    clean_exit: bool,
+    exit: Option<seedbox_machine::machine::ExitReason>,
+    max_run: Duration,
+    oracles: &GeneralOracleConfig,
+    quiet_window: Option<&QuietWindowReport>,
+) -> Option<String> {
+    if !clean_exit {
+        return Some(format!(
+            "the workload did not reach a clean exit within {}s of simulated time after ready \
+             (ended as {exit:?}); nothing was measured against a complete run",
+            max_run.as_secs()
+        ));
+    }
+    quiet_measurement_gap(oracles, quiet_window)
+}
+
 /// Write the arm's best failure as a reproducer and optionally confirm it from
 /// a cold boot.
 ///
@@ -833,6 +965,127 @@ fn conclude_arm(
     // so a file no tool could read back cannot be reported as verified.
     let decoded = repro.round_trip()?;
     Ok(Some(verify_cold_replay(session, &decoded, services)?))
+}
+
+/// Run an informed plain baseline on a real prepared project.
+pub fn run_project_plain(
+    inputs: &ProjectInputs,
+    config: &ScoutConfig,
+    verify_cold: bool,
+    save_reproducer: Option<&Path>,
+) -> Result<(ScoutReport, Option<ColdReplayResult>, Duration), String> {
+    let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    let services = session.service_names();
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let mut restorer = SessionRestore(&mut session);
+    let report = run_plain(run, &mut restorer, config).map_err(|e| format!("plain: {e}"))?;
+    let target_failure = report
+        .shrunk
+        .first()
+        .map(|s| &s.failure)
+        .or_else(|| report.failures.first());
+    let cold = conclude_arm(
+        &mut session,
+        &services,
+        inputs,
+        &config.judging(),
+        target_failure,
+        save_reproducer,
+        verify_cold,
+    )?;
+    Ok((report, cold, prepare_wall))
+}
+
+/// Run Scout-and-Rewind (or adaptive Reallocation when `config.reallocate` is
+/// `true`) on a real prepared project.
+pub fn run_project_scout(
+    inputs: &ProjectInputs,
+    config: &ScoutConfig,
+    verify_cold: bool,
+    save_reproducer: Option<&Path>,
+) -> Result<(ScoutReport, Option<ColdReplayResult>, Duration), String> {
+    let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    let services = session.service_names();
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let mut restorer = SessionRestore(&mut session);
+    let report = run_scout(run, &mut restorer, config).map_err(|e| format!("scout: {e}"))?;
+    let target_failure = report
+        .shrunk
+        .first()
+        .map(|s| &s.failure)
+        .or_else(|| report.failures.first());
+    let cold = conclude_arm(
+        &mut session,
+        &services,
+        inputs,
+        &config.judging(),
+        target_failure,
+        save_reproducer,
+        verify_cold,
+    )?;
+    Ok((report, cold, prepare_wall))
+}
+
+/// Run Depth-2+ Look-Back Tree Search (`chain`) on a real prepared project.
+pub fn run_project_chain(
+    inputs: &ProjectInputs,
+    config: &ChainConfig,
+    verify_cold: bool,
+    save_reproducer: Option<&Path>,
+) -> Result<(ChainReport, Option<ColdReplayResult>, Duration), String> {
+    let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    let services = session.service_names();
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let mut restorer = SessionRestore(&mut session);
+    let report = run_chain(run, &mut restorer, config).map_err(|e| format!("chain: {e}"))?;
+    let target_failure = report
+        .shrunk
+        .first()
+        .map(|s| &s.failure)
+        .or_else(|| report.failures.first());
+    let cold = conclude_arm(
+        &mut session,
+        &services,
+        inputs,
+        &config.judging(),
+        target_failure,
+        save_reproducer,
+        verify_cold,
+    )?;
+    Ok((report, cold, prepare_wall))
+}
+
+/// Run Guided Multiverse Tree Search on a real prepared project.
+pub fn run_project_explore(
+    inputs: &ProjectInputs,
+    config: &ExploreConfig,
+    verify_cold: bool,
+    save_reproducer: Option<&Path>,
+) -> Result<(ExploreReport, Option<ColdReplayResult>, Duration), String> {
+    let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    let services = session.service_names();
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let mut restorer = SessionRestore(&mut session);
+    let report = explore(run, &mut restorer, config).map_err(|e| format!("explore: {e}"))?;
+    let target_failure = report
+        .shrunk
+        .first()
+        .map(|s| &s.failure)
+        .or_else(|| report.failures.first());
+    let cold = conclude_arm(
+        &mut session,
+        &services,
+        inputs,
+        &config.judging(),
+        target_failure,
+        save_reproducer,
+        verify_cold,
+    )?;
+    Ok((report, cold, prepare_wall))
 }
 
 /// Output of `seedbox-search replay <repro.json>`.
@@ -1327,9 +1580,79 @@ fn verify_fix_report(
     }
 }
 
+/// Run a systematic structured crash-disk fork sweep across `(timestamp, target, mode)`,
+/// optionally saving each unique failing world as a replayable [`Reproducer`] JSON.
+pub fn crash_sweep_project(
+    inputs: &ProjectInputs,
+    config: &CrashSweepConfig,
+    out_dir: Option<&Path>,
+) -> Result<(CrashSweepReport, Vec<PathBuf>, Duration), String> {
+    let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    let services = session.service_names();
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let mut restorer = SessionRestore(&mut session);
+    let report =
+        crash_sweep(run, &mut restorer, config).map_err(|e| format!("crash-sweep: {e}"))?;
+
+    let mut saved_paths = Vec::new();
+    if let Some(dir) = out_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let judging = config.judging();
+        for (idx, hit) in report.unique_hits.iter().enumerate() {
+            let repro = Reproducer::from_failure(
+                inputs.seed,
+                inputs.torn_writes,
+                &judging,
+                &services,
+                &hit.failure,
+            )?;
+            let path = dir.join(format!("crash-sweep-{:02}.json", idx + 1));
+            repro.write_json(&path)?;
+            saved_paths.push(path);
+        }
+    }
+    Ok((report, saved_paths, prepare_wall))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::general_oracles::ServiceQuietStats;
+    use seedbox_machine::machine::ExitReason;
+
+    /// A complete quiet measurement: the full window the default configuration
+    /// asks for.
+    fn quiet(services: Vec<ServiceQuietStats>) -> QuietWindowReport {
+        let window = GeneralOracleConfig::all().quiet_window.as_nanos() as u64;
+        QuietWindowReport {
+            paused_at_ns: 1,
+            measured_start_ns: 1,
+            measured_end_ns: 1 + window,
+            services,
+            failure_detail: None,
+        }
+    }
+
+    /// The same window, cut short by a workload that finished inside it.
+    fn short_quiet(services: Vec<ServiceQuietStats>) -> QuietWindowReport {
+        QuietWindowReport {
+            measured_end_ns: 2,
+            ..quiet(services)
+        }
+    }
+
+    fn one_service() -> Vec<ServiceQuietStats> {
+        vec![ServiceQuietStats {
+            machine: "n1".into(),
+            busy_ns: 0,
+            busy_fraction: 0.0,
+            saturations: 0,
+            sent_packets: 0,
+            packets_per_sec: 0.0,
+            exited: false,
+        }]
+    }
 
     #[test]
     fn the_offset_grid_always_checks_the_saved_timing_first() {
@@ -1382,5 +1705,74 @@ mod tests {
         // Nor has a candidate whose baseline never reproduced the finding.
         assert_eq!(fix_verdict(false, 0, true), FixVerdict::Indeterminate);
         assert_eq!(fix_verdict(true, 0, true), FixVerdict::Fixed);
+    }
+
+    #[test]
+    fn an_oracle_check_that_measured_nothing_is_undecided_not_a_pass() {
+        let quiet_checks = GeneralOracleConfig::all();
+        let health_only = GeneralOracleConfig {
+            check_service_health: true,
+            ..GeneralOracleConfig::default()
+        };
+        let run = Duration::from_secs(45);
+        let clean = Some(ExitReason::ProgramExit { code: 0 });
+
+        // A complete workload with the quiet window it asked for is decided.
+        assert_eq!(
+            oracle_check_indeterminate(
+                true,
+                clean,
+                run,
+                &quiet_checks,
+                Some(&quiet(one_service()))
+            ),
+            None
+        );
+        // So is one that asked for no quiet window at all.
+        assert_eq!(
+            oracle_check_indeterminate(true, clean, run, &health_only, None),
+            None
+        );
+
+        // A workload that never concluded, or exited incomplete, was never
+        // measured against a complete run.
+        assert!(oracle_check_indeterminate(false, None, run, &health_only, None).is_some());
+        assert!(oracle_check_indeterminate(
+            false,
+            Some(ExitReason::ProgramExit { code: 3 }),
+            run,
+            &health_only,
+            None
+        )
+        .is_some());
+
+        // A requested quiet window that never happened, was cut short by a
+        // workload finishing inside it, measured no service, or had no service
+        // left running, checked nothing.
+        assert!(oracle_check_indeterminate(true, clean, run, &quiet_checks, None).is_some());
+        assert!(oracle_check_indeterminate(
+            true,
+            clean,
+            run,
+            &quiet_checks,
+            Some(&quiet(Vec::new()))
+        )
+        .is_some());
+        assert!(oracle_check_indeterminate(
+            true,
+            clean,
+            run,
+            &quiet_checks,
+            Some(&short_quiet(one_service()))
+        )
+        .is_some());
+        let exited = vec![ServiceQuietStats {
+            exited: true,
+            ..one_service().remove(0)
+        }];
+        assert!(
+            oracle_check_indeterminate(true, clean, run, &quiet_checks, Some(&quiet(exited)))
+                .is_some()
+        );
     }
 }

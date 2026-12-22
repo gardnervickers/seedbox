@@ -19,8 +19,8 @@ use std::time::Duration;
 
 /// Every kind but `DropConn`, which needs a live connection.
 #[rustfmt::skip]
-const KINDS: [FaultKind; 22] = [
-    Crash, CrashRecovery, Pause, Partition, QuorumSplit, BridgePartition, ClientMinority,
+const KINDS: [FaultKind; 26] = [
+    Crash, CrashRecovery, CrashPrefix, CrashSuffix, CrashDropWindow, CrashTear4k, Pause, Partition, QuorumSplit, BridgePartition, ClientMinority,
     AsymPartition, NetShape, PeerDelay, TcpReset, Stop, Throttle, Drift, ClockSkew,
     FreezeProcess, DiskLatency, DiskEio, DiskCorrupt, DiskFlushEio, Preempt, PctPreempt,
 ];
