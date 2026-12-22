@@ -43,13 +43,9 @@ fn command(program: &str, root: &Path) -> Command {
     command
 }
 fn checkout_files(root: &Path) -> Result<Vec<u8>> {
-    // Expand gitlinks into tracked files. Passing a submodule directory to tar
-    // would also copy its .git pointer and ignored local build output.
+    // List files, not directories: tar would also copy ignored build output.
     let mut files = Vec::new();
-    for options in [
-        vec!["--cached", "--recurse-submodules"],
-        vec!["--others", "--exclude-standard"],
-    ] {
+    for options in [&["--cached"][..], &["--others", "--exclude-standard"]] {
         let listed = guarded_output(
             command("git", root)
                 .arg("ls-files")
@@ -157,7 +153,6 @@ sandbox = false"
     result.and(cleanup)
 }
 fn build(root: &Path) -> Result<PathBuf> {
-    run(command("bash", root).arg(root.join("tools/bootstrap-submodules.sh")))?;
     publish(root, |output| {
         let mut names = vec!["tcgQemu"];
         if cfg!(target_os = "linux") {
@@ -296,73 +291,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checkout_archive_includes_submodule_edits_without_metadata_or_build_output() {
+    fn checkout_archive_includes_local_edits_without_metadata_or_build_output() {
         let root = tempfile::tempdir().unwrap();
         let output = tempfile::tempdir().unwrap();
-        let dr = root.path().join("vendor/dynamorio");
-        fs::create_dir_all(&dr).unwrap();
-        let git = |path: &Path, args: &[&str]| capture(command("git", path).args(args)).unwrap();
-        // Local fixture repositories only; no remote or developer identity.
-        git(root.path(), &["init", "--quiet"]);
-        git(&dr, &["init", "--quiet"]);
-        fs::write(dr.join("CMakeLists.txt"), b"original").unwrap();
-        fs::write(dr.join(".gitignore"), b"build/\n").unwrap();
-        git(&dr, &["add", "."]);
-        git(
-            &dr,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--quiet",
-                "-m",
-                "fixture",
-            ],
-        );
-        fs::write(root.path().join(".gitmodules"), b"[submodule \"vendor/dynamorio\"]\npath = vendor/dynamorio\nurl = https://example.invalid/dynamorio.git\n").unwrap();
-        git(root.path(), &["add", ".gitmodules", "vendor/dynamorio"]);
-        git(root.path(), &["submodule", "init"]);
-        git(root.path(), &["submodule", "absorbgitdirs"]);
-        fs::write(dr.join("CMakeLists.txt"), b"local edit").unwrap();
-        fs::write(dr.join("new.c"), b"new tracked source").unwrap();
-        git(&dr, &["add", "new.c"]);
-        fs::create_dir(dr.join("build")).unwrap();
-        fs::write(dr.join("build/ignored.o"), b"ignored").unwrap();
-        symlink("CMakeLists.txt", dr.join("source-link")).unwrap();
-        git(&dr, &["add", "source-link"]);
+        let git = |args: &[&str]| capture(command("git", root.path()).args(args)).unwrap();
+        // A local fixture repository only; no remote or developer identity.
+        git(&["init", "--quiet"]);
+        fs::write(root.path().join("flake.nix"), b"original").unwrap();
+        fs::write(root.path().join("removed.c"), b"removed").unwrap();
+        fs::write(root.path().join(".gitignore"), b"build/\n").unwrap();
+        git(&["add", "."]);
+        fs::write(root.path().join("flake.nix"), b"local edit").unwrap();
+        fs::remove_file(root.path().join("removed.c")).unwrap();
+        fs::write(root.path().join("new.c"), b"new source").unwrap();
+        symlink("flake.nix", root.path().join("source-link")).unwrap();
+        fs::create_dir(root.path().join("build")).unwrap();
+        fs::write(root.path().join("build/ignored.o"), b"ignored").unwrap();
         let archive = archive_checkout(root.path(), output.path()).unwrap();
         let extracted = output.path().join("extracted");
         tar::Archive::new(fs::File::open(archive).unwrap())
             .unpack(&extracted)
             .unwrap();
-        let exported = extracted.join("vendor/dynamorio");
         assert_eq!(
-            fs::read(exported.join("CMakeLists.txt")).unwrap(),
+            fs::read(extracted.join("flake.nix")).unwrap(),
             b"local edit"
         );
+        assert_eq!(fs::read(extracted.join("new.c")).unwrap(), b"new source");
         assert_eq!(
-            fs::read(exported.join("new.c")).unwrap(),
-            b"new tracked source"
+            fs::read_link(extracted.join("source-link")).unwrap(),
+            Path::new("flake.nix")
         );
-        assert_eq!(
-            fs::read_link(exported.join("source-link")).unwrap(),
-            Path::new("CMakeLists.txt")
-        );
-        assert!(!exported.join(".git").exists());
-        assert!(!exported.join("build").exists());
-        assert!(!extracted.join(".git").exists());
-    }
-
-    #[test]
-    fn failed_bootstrap_stops_before_asset_building() {
-        let root = tempfile::tempdir().unwrap();
-        let error = build(root.path()).unwrap_err().to_string();
-        assert!(error.contains("bootstrap-submodules.sh"));
-        assert!(!root.path().join("build").exists());
+        for absent in ["removed.c", "build", ".git"] {
+            assert!(!extracted.join(absent).exists(), "{absent}");
+        }
     }
 
     #[test]

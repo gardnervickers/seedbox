@@ -1,10 +1,7 @@
 //! Configured boot archive and production C-header probes. No guest, mount,
 //! chroot, sysctl, formatter or network setup is executed on the host.
 use seedbox_machine::{
-    application::{
-        self, DerivedApplication, GuestBootstrap, GuestEnvironment, GuestLimits, Kernel,
-        NamedVolume,
-    },
+    application::{self, GuestBootstrap, GuestEnvironment, GuestLimits, Kernel, NamedVolume},
     definition::{FilesystemArchive, Launch, PreparedApplication},
 };
 use seedbox_test::process::Guarded;
@@ -99,13 +96,6 @@ fn application() -> PreparedApplication {
             123,
             456,
         ),
-        (
-            "seedbox/progress/runtime",
-            &b"private-runtime-data"[..],
-            0o755,
-            0,
-            0,
-        ),
     ] {
         let mut h = tar::Header::new_gnu();
         h.set_mode(mode);
@@ -146,41 +136,12 @@ fn environment() -> GuestEnvironment {
         .insert("/etc/demo".into(), vec![0, 255, 10, 0, 128]);
     e
 }
-fn archive(e: &GuestEnvironment, runtime: bool) -> Vec<u8> {
-    let a = application();
-    let b = bootstrap();
-    let formatter = elf(62);
-    if runtime {
-        // As PV prepares it: the runtime beside the view, which it shadows.
-        let mut tar = tar::Builder::new(vec![]);
-        let data = b"private-runtime-data";
-        let mut h = tar::Header::new_gnu();
-        h.set_mode(0o755);
-        h.set_uid(0);
-        h.set_gid(0);
-        h.set_mtime(0);
-        h.set_size(data.len() as u64);
-        tar.append_data(&mut h, "seedbox/progress/runtime", &data[..])
-            .unwrap();
-        let runtime = FilesystemArchive::new(tar.into_inner().unwrap()).unwrap();
-        application::boot_runtime_configured(
-            &a,
-            &runtime,
-            &["/seedbox/progress/bin64/drrun".into()],
-            &b,
-            e,
-            Some(&formatter),
-        )
-        .unwrap()
-        .concat()
-    } else {
-        application::boot_archive_configured(&a, &b, e, Some(&formatter))
+fn record(e: &GuestEnvironment) -> Vec<u8> {
+    let archive =
+        application::boot_archive_configured(&application(), &bootstrap(), e, Some(&elf(62)))
             .unwrap()
-            .concat()
-    }
-}
-fn record(e: &GuestEnvironment, runtime: bool) -> Vec<u8> {
-    entries(&archive(e, runtime))
+            .concat();
+    entries(&archive)
         .remove("seedbox/environment.bin")
         .unwrap()
         .bytes
@@ -204,11 +165,6 @@ fn configured_archive_exact_ownership_binary_closure_and_unchanged_default() {
     let fmt = elf(62);
     let before = (app.clone(), boot.clone(), env.clone(), fmt.clone());
     let plain = application::boot_archive(&app, &boot).unwrap();
-    let derived = DerivedApplication {
-        application: app.clone(),
-        execution_prefix: vec![],
-    };
-    assert_eq!(plain, application::boot_derived(&derived, &boot).unwrap());
     let p = entries(&plain);
     assert!(!p.contains_key("seedbox/environment.bin"));
     assert!(!p.contains_key("seedbox/mke2fs"));
@@ -217,7 +173,6 @@ fn configured_archive_exact_ownership_binary_closure_and_unchanged_default() {
         .concat();
     assert_eq!((app, boot, env, fmt), before);
     drop(before);
-    drop(derived);
     drop(plain);
     drop(p);
     let e = entries(&packed);
@@ -233,7 +188,7 @@ fn configured_archive_exact_ownership_binary_closure_and_unchanged_default() {
     assert_eq!(e["rootfs/data/image-content"].bytes, b"must not copy up");
     assert!(!e.contains_key("rootfs/etc/demo"));
     let bytes = &e["seedbox/environment.bin"].bytes;
-    assert_eq!(&bytes[..8], b"SBXENV1\0");
+    assert_eq!(&bytes[..8], b"SBXENV2\0");
     assert_eq!(
         u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize,
         bytes.len() - 16
@@ -246,8 +201,8 @@ fn configured_archive_exact_ownership_binary_closure_and_unchanged_default() {
     );
     assert_eq!(u32_field(bytes, &mut at), 262144);
     assert_eq!(u32_field(bytes, &mut at), 1048576);
-    assert_eq!(&bytes[at..at + 2], &[0, 0]);
-    at += 2;
+    assert_eq!(bytes[at], 0);
+    at += 1;
     assert_eq!(u32_field(bytes, &mut at), 2);
     assert_eq!(field(bytes, &mut at), b"/cache");
     assert_eq!(field(bytes, &mut at), b"/data");
@@ -260,29 +215,15 @@ fn configured_archive_exact_ownership_binary_closure_and_unchanged_default() {
     assert_eq!(at, bytes.len());
 }
 #[test]
-fn configured_runtime_is_bootstrap_owned_and_preserves_the_application_fd_limit() {
-    let env = environment();
-    let packed = archive(&env, true);
-    let e = entries(&packed);
-    assert_eq!(e["seedbox/progress/runtime"].bytes, b"private-runtime-data");
-    assert!(!e.contains_key("rootfs/seedbox/progress/runtime"));
-    let bytes = &e["seedbox/environment.bin"].bytes;
-    let mut at = 16;
-    field(bytes, &mut at);
-    field(bytes, &mut at);
-    assert_eq!(u32_field(bytes, &mut at), 262144);
-    assert_eq!(u32_field(bytes, &mut at), 1048576);
-    assert_eq!(&bytes[at..at + 2], &[0, 1]);
-    let mut custom = env.clone();
+fn a_custom_descriptor_limit_is_recorded_and_no_volume_needs_no_formatter() {
+    let mut custom = environment();
     custom.limits.nofile = NonZeroU32::new(8192).unwrap();
-    for runtime in [false, true] {
-        let bytes = record(&custom, runtime);
-        let mut at = 16;
-        field(&bytes, &mut at);
-        field(&bytes, &mut at);
-        assert_eq!(u32_field(&bytes, &mut at), 262144);
-        assert_eq!(u32_field(&bytes, &mut at), 8192);
-    }
+    let bytes = record(&custom);
+    let mut at = 16;
+    field(&bytes, &mut at);
+    field(&bytes, &mut at);
+    assert_eq!(u32_field(&bytes, &mut at), 262144);
+    assert_eq!(u32_field(&bytes, &mut at), 8192);
     let mut no_volume = GuestEnvironment::new("app", "", true);
     no_volume.limits = GuestLimits::default();
     let p = entries(
@@ -435,7 +376,7 @@ fn position(text: &str, line: &str) -> usize {
 #[test]
 fn pure_c_setup_preserves_volume_metadata_order_binary_configs_devices_limits_and_process_restarts()
 {
-    let wire = record(&environment(), true);
+    let wire = record(&environment());
     let (ok, text) = run(&wire, "setup", "");
     assert!(ok, "{text}");
     for expected in [
@@ -447,8 +388,6 @@ fn pure_c_setup_preserves_volume_metadata_order_binary_configs_devices_limits_an
         "chmod|/seedbox/disk/data|2770",
         "fsync|/seedbox/disk",
         "mount|/seedbox/disk/data|/rootfs/data|-|4096|-",
-        "mount|/seedbox/progress|/rootfs/seedbox/progress|-|4096|-",
-        "mount|-|/rootfs/seedbox/progress|-|4135|-",
         "mount|tmpfs|/dev|tmpfs|10|mode=0755,size=65536",
         "mount|tmpfs|/dev/shm|tmpfs|14|mode=1777,size=67108864",
         "mount|devpts|/dev/pts|devpts|10|newinstance,ptmxmode=0666,mode=0620,gid=5",
@@ -469,9 +408,6 @@ fn pure_c_setup_preserves_volume_metadata_order_binary_configs_devices_limits_an
         assert!(text.contains(expected), "missing {expected}: {text}");
     }
     assert!(position(&text, "fchmod|console|0666") < position(&text, "formatter|"));
-    assert!(
-        position(&text, "mount|/seedbox/disk/data") < position(&text, "mount|/seedbox/progress")
-    );
     assert!(position(&text, "fsync|/seedbox/disk") < position(&text, "root-switch-stub"));
     assert!(position(&text, "root-switch-stub") < position(&text, "mount|tmpfs|/dev|"));
     assert!(position(&text, "mount|-|/etc/demo") < position(&text, "start-one"));
@@ -486,7 +422,7 @@ fn pure_c_setup_preserves_volume_metadata_order_binary_configs_devices_limits_an
 }
 #[test]
 fn pure_c_existing_ext4_and_volume_directory_are_not_reformatted_or_reowned() {
-    let (ok, text) = run(&record(&environment(), false), "setup", "existing");
+    let (ok, text) = run(&record(&environment()), "setup", "existing");
     assert!(ok, "{text}");
     assert!(!text.contains("formatter|"));
     assert!(!text.contains("chown|/seedbox/disk/data"));
@@ -496,7 +432,7 @@ fn pure_c_existing_ext4_and_volume_directory_are_not_reformatted_or_reowned() {
 }
 #[test]
 fn pure_c_setup_failures_stop_in_order_close_fds_and_do_not_retry_format_or_publish_start() {
-    let wire = record(&environment(), true);
+    let wire = record(&environment());
     for (flag, phase) in [
         ("preadfail", "format retained disk"),
         ("formatfail", "format retained disk"),
@@ -524,7 +460,7 @@ fn pure_c_setup_failures_stop_in_order_close_fds_and_do_not_retry_format_or_publ
 }
 #[test]
 fn c_closed_parser_rejects_all_small_prefixes_trailing_utf8_nul_tags_and_oversized_counts() {
-    let wire = record(&environment(), false);
+    let wire = record(&environment());
     assert!(run(&wire, "parse", "").0);
     for end in 0..wire.len() {
         assert!(!run(&wire[..end], "parse", "").0, "prefix {end}");
@@ -541,12 +477,10 @@ fn c_closed_parser_rejects_all_small_prefixes_trailing_utf8_nul_tags_and_oversiz
     field(&wire, &mut at);
     field(&wire, &mut at);
     at += 8;
-    for which in [at, at + 1] {
-        let mut bad = wire.clone();
-        bad[which] = 2;
-        assert!(!run(&bad, "parse", "").0);
-    }
-    at += 2;
+    let mut bad = wire.clone();
+    bad[at] = 2;
+    assert!(!run(&bad, "parse", "").0);
+    at += 1;
     let mut bad = wire.clone();
     bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     let (ok, text) = run(&bad, "parse", "");
@@ -564,7 +498,7 @@ fn c_closed_parser_rejects_all_small_prefixes_trailing_utf8_nul_tags_and_oversiz
         max < 1000,
         "count must be rejected before array allocation: {text}"
     );
-    let mut oversized = b"SBXENV1\0".to_vec();
+    let mut oversized = b"SBXENV2\0".to_vec();
     oversized.extend((u64::from(u32::MAX) - 16 + 1).to_le_bytes());
     let (ok, text) = run(&oversized, "load", "");
     assert!(!ok);
@@ -576,7 +510,7 @@ fn c_closed_parser_rejects_all_small_prefixes_trailing_utf8_nul_tags_and_oversiz
 }
 #[test]
 fn c_parser_allocation_failures_cleanup_and_absent_recipe_keep_generic_setup_unconfigured() {
-    let wire = record(&environment(), false);
+    let wire = record(&environment());
     let (_, text) = run(&wire, "parse", "");
     let n: usize = text
         .lines()
@@ -597,7 +531,7 @@ fn c_parser_allocation_failures_cleanup_and_absent_recipe_keep_generic_setup_unc
     }
     let (ok, text) = run(&[], "load", "absent");
     assert!(ok, "{text}");
-    assert!(text.contains("parsed|0|0|0|0|0|0|0"));
+    assert!(text.contains("parsed|0|0|0|0|0|0"));
     assert!(!text.contains("mount|"));
     assert!(!text.contains("formatter|"));
     assert!(!text.contains("rlimit|"));
@@ -655,12 +589,12 @@ fn replace_field(wire: &[u8], offset: usize, value: &[u8]) -> Vec<u8> {
 }
 #[test]
 fn c_parser_checks_normalized_paths_duplicate_targets_and_config_volume_ancestry_independently() {
-    let wire = record(&environment(), false);
+    let wire = record(&environment());
     let mut at = 16;
     field(&wire, &mut at);
     field(&wire, &mut at);
     let limits_at = at;
-    at += 10;
+    at += 9;
     assert_eq!(u32_field(&wire, &mut at), 2);
     field(&wire, &mut at);
     let anon_second = at;
@@ -698,7 +632,7 @@ fn c_parser_checks_normalized_paths_duplicate_targets_and_config_volume_ancestry
 fn bounded_large_setup_lists_and_two_maximum_config_fields_remain_functional() {
     let mut env = GuestEnvironment::new("app", "", true);
     env.anonymous_volumes = (0..5000).rev().map(|i| format!("/a/entry-{i}")).collect();
-    let wire = record(&env, false);
+    let wire = record(&env);
     let (ok, text) = run(&wire, "parse", "");
     assert!(ok, "{text}");
     let app = application();
@@ -771,7 +705,7 @@ fn bounded_large_setup_lists_and_two_maximum_config_fields_remain_functional() {
 
 #[test]
 fn c_setup_missing_image_target_uses_root_defaults_and_all_ordinary_devices_are_created() {
-    let (ok, text) = run(&record(&environment(), false), "setup", "missingtarget");
+    let (ok, text) = run(&record(&environment()), "setup", "missingtarget");
     assert!(ok, "{text}");
     assert!(text.contains("mkdir|/seedbox/disk/data|0755"));
     assert!(text.contains("chown|/seedbox/disk/data|0|0"));
@@ -808,7 +742,7 @@ fn c_setup_missing_image_target_uses_root_defaults_and_all_ordinary_devices_are_
 }
 #[test]
 fn c_close_owner_device_hostname_and_child_limit_failures_retain_primary_errno() {
-    let wire = record(&environment(), false);
+    let wire = record(&environment());
     for (flag, error, phase) in [
         ("configfail,closeconfig", libc::ENOSPC, "read-only config"),
         ("closeconfig", libc::EIO, "read-only config"),
@@ -842,7 +776,7 @@ fn c_close_owner_device_hostname_and_child_limit_failures_retain_primary_errno()
 }
 #[test]
 fn c_loader_failures_cleanup_after_successful_parse_and_absence_does_not_apply_setup() {
-    let wire = record(&environment(), false);
+    let wire = record(&environment());
     let (ok, text) = run(&wire, "load", "");
     assert!(ok, "{text}");
     let n: usize = text
@@ -869,7 +803,7 @@ fn c_loader_failures_cleanup_after_successful_parse_and_absence_does_not_apply_s
     }
     let (ok, text) = run(&[], "load-setup", "absent");
     assert!(ok, "{text}");
-    assert!(text.contains("parsed|0|0|0|0|0|0|0"));
+    assert!(text.contains("parsed|0|0|0|0|0|0"));
     for op in [
         "mount|",
         "formatter|",
@@ -891,7 +825,7 @@ fn c_guest_listener_flag_is_explicit_while_generic_absence_remains_enabled() {
     for enabled in [false, true] {
         let mut environment = environment();
         environment.control_socket = enabled;
-        let (ok, text) = run(&record(&environment, false), "parse", "");
+        let (ok, text) = run(&record(&environment), "parse", "");
         assert!(ok);
         assert!(text.contains(&format!("control-enabled|{}", u8::from(enabled))));
     }
@@ -917,7 +851,7 @@ fn resource_value(text: &str, column: usize) -> usize {
 }
 #[test]
 fn c_loader_checks_actual_regular_file_before_reserve_and_detects_changed_input() {
-    let wire = record(&environment(), false);
+    let wire = record(&environment());
     for (flags, error) in [
         ("fstatfail", libc::EACCES),
         ("nonregular", libc::EINVAL),
@@ -935,7 +869,7 @@ fn c_loader_checks_actual_regular_file_before_reserve_and_detects_changed_input(
             "no allocation before actual size/header validation: {text}"
         );
     }
-    let mut huge = b"SBXENV1\0".to_vec();
+    let mut huge = b"SBXENV2\0".to_vec();
     huge.extend((u64::from(u32::MAX) - 16).to_le_bytes());
     let (ok, text) = run(&huge, "load", "");
     assert!(!ok);
@@ -960,7 +894,7 @@ fn c_loader_checks_actual_regular_file_before_reserve_and_detects_changed_input(
 }
 #[test]
 fn owned_record_failure_cleanup_and_borrowed_record_lifetime_are_explicit() {
-    let wire = record(&environment(), false);
+    let wire = record(&environment());
     let (ok, text) = run(&wire, "load-setup", "compact,drop-source");
     assert!(ok, "{text}");
     assert!(text.contains("slices|1|owned|1"));

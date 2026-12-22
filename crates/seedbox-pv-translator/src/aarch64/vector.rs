@@ -10,10 +10,19 @@ pub(super) fn decode(i: &mut Instruction) -> bool {
     match w >> 24 {
         0x1e | 0x9e => {
             if w & 0x0020_0000 == 0 || w & 0xfc00 == 0 {
-                // Integer conversions and FMOV across banks.
-                match (w >> 16) & 7 {
-                    2 | 3 | 7 => i.reads = rn,
-                    _ => i.writes = rd,
+                // Conversions, which name a general register only in the
+                // combinations below. Rounding mode (bits 20:19) selects the
+                // row and opcode (bits 18:16) the operation; FEAT_FPRCVT
+                // filled the rest of the rows with conversions between two
+                // SIMD&FP registers, which have no general register at all.
+                match ((w >> 19) & 3, (w >> 16) & 7) {
+                    // SCVTF, UCVTF and FMOV from a general register, the
+                    // latter also to the upper half of a 128-bit vector.
+                    (0, 2 | 3) | (0 | 1, 7) => i.reads = rn,
+                    // FCVT*S and FCVT*U to a general register, FMOV from one
+                    // and from the upper half, and FJCVTZS.
+                    (_, 0 | 1) | (0, 4..=6) | (1 | 3, 6) => i.writes = rd,
+                    _ => {}
                 }
                 i.writes_nzcv = w & 0xffff_fc00 == 0x1e7e_0000; // FJCVTZS
             } else if w >> 24 == 0x9e {

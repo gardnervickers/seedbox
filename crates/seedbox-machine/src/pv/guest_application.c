@@ -62,7 +62,7 @@ void sbx_application_destroy(struct sbx_application *application) {
 #ifdef SBX_PV_TRANSLATOR
     free(application->compiler);
 #endif
-    free_list(application->arguments); free_list(application->execution_prefix); free_list(application->environment);
+    free_list(application->arguments); free_list(application->environment);
     free(application->working_directory); free(application->user);
     memset(application, 0, sizeof(*application));
 }
@@ -70,7 +70,7 @@ int sbx_application_load(struct sbx_application *application, const char *path) 
     memset(application, 0, sizeof(*application));
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    static const unsigned char recipe[8] = "SBXAPP2";
+    static const unsigned char recipe[8] = "SBXAPP3";
     unsigned char header[16];
     int result = exact(fd, header, sizeof(recipe));
 #ifdef SBX_PV_TRANSLATOR
@@ -89,12 +89,6 @@ int sbx_application_load(struct sbx_application *application, const char *path) 
 #endif
     if (!result && memcmp(header, recipe, sizeof(recipe))) { errno = EINVAL; result = -1; }
     if (!result) result = list(fd, &application->arguments);
-    if (!result) result = list(fd, &application->execution_prefix);
-#ifdef SBX_PV_TRANSLATOR
-    if (!result && application->period && application->execution_prefix[0]) {
-        errno = EINVAL; result = -1;
-    }
-#endif
     if (!result) result = list(fd, &application->environment);
     if (!result) result = text(fd, &application->working_directory);
     if (!result) result = text(fd, &application->user);
@@ -113,16 +107,7 @@ int sbx_application_load(struct sbx_application *application, const char *path) 
     if (result) sbx_application_destroy(application);
     errno = error; return result;
 }
-static int saved_credentials(uid_t real, uid_t effective, uid_t saved) {
-#ifdef __linux__
-    return setresuid(real, effective, saved);
-#else
-    if (real == effective && effective == saved) return setuid(real);
-    errno = ENOTSUP; return -1;
-#endif
-}
-static int credentials(const char *user, int prepare_runtime, uid_t *final_uid) {
-    *final_uid = getuid();
+static int credentials(const char *user) {
     if (!*user) return 0;
     char *copy = strdup(user);
     if (!copy) return -1;
@@ -143,102 +128,33 @@ static int credentials(const char *user, int prepare_runtime, uid_t *final_uid) 
     if (uid == (uid_t)-1 || gid == (gid_t)-1) { free(copy); errno = EINVAL; return -1; }
     int result = pw && !group ? initgroups(pw->pw_name, gid) : setgroups(0, NULL);
     free(copy);
-    *final_uid = uid;
-    if (result || setgid(gid)) return -1;
-    /* Only the private DR startup path retains saved root while selecting and
-     * opening its executable. PATH and execute checks use the target euid. */
-    if (prepare_runtime ? saved_credentials(0, uid, 0) : setuid(uid)) return -1;
-    return 0;
-}
-/* The descriptor grants the runtime startup loader exactly the read access
- * needed to instrument the already-authorized target, without changing the
- * workload inode, mode, argv or credentials. Never expose it to app code. */
-static int runtime_open(const char *path) {
-    uid_t target = geteuid();
-    if (seteuid(0)) return -1;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    int error = errno;
-    if (seteuid(target)) { if (fd >= 0) close(fd); return -1; }
-    errno = error;
-    return fd;
+    return result || setgid(gid) || setuid(uid) ? -1 : 0;
 }
 int sbx_application_exec(struct sbx_application *application) {
-    int runtime = application->execution_prefix[0] &&
-        !strcmp(application->execution_prefix[0], "/seedbox/progress/bin64/drrun");
-    int privileged_runtime = runtime && geteuid() == 0;
-    uid_t final_uid;
-    if (chdir(application->working_directory) ||
-        credentials(application->user, privileged_runtime, &final_uid)) return errno;
+    if (chdir(application->working_directory) || credentials(application->user)) return errno;
     environ = application->environment;
     /* The guest library tells an unreachable socket from running outside Seedbox. */
     if (application->guest_socket && setenv("SEEDBOX_GUEST_SOCKET", application->guest_socket, 1))
         return errno;
-    if (runtime) unsetenv("SEEDBOX_DR_EXECUTABLE_FD");
-    if (!application->execution_prefix[0]) {
 #ifdef SBX_PV_TRANSLATOR
-        /* Final credentials and environment are already installed. Normal
-         * PATH retries, interpreters and exec errors remain Linux's job. */
+    /* Final credentials and environment are already installed. Normal
+     * PATH retries, interpreters and exec errors remain Linux's job. */
 #if defined(__x86_64__)
-        if (application->period &&
-            prctl(SB_ARM_AMD64, (unsigned long)application->period, 0UL, 0UL, 0UL)) return errno;
+    if (application->period &&
+        prctl(SB_ARM_AMD64, (unsigned long)application->period, 0UL, 0UL, 0UL)) return errno;
 #else
-        if (application->compiler &&
-            prctl(SB_ARM_DYNAMIC, (unsigned long)application->period, application->compiler,
-                  (unsigned long)application->compiler_size, 0UL)) return errno;
+    if (application->compiler &&
+        prctl(SB_ARM_DYNAMIC, (unsigned long)application->period, application->compiler,
+              (unsigned long)application->compiler_size, 0UL)) return errno;
 #endif
 #endif
-        /* Native exec semantics permit execute-only ELF files and handle PATH
-         * candidates before any optional userspace header inspection. musl's
-         * execvp does not supply the legacy no-shebang shell fallback. */
-        execvp(application->arguments[0], application->arguments);
-        if (errno != ENOEXEC) return errno;
-    }
-    int executable_fd = -1;
-    char **arguments = privileged_runtime ?
-        sbx_script_arguments_open(application->arguments, runtime_open, &executable_fd) :
-        sbx_script_arguments(application->arguments);
-    int preparation_error = errno;
-    /* No privilege may survive into drrun, a wrapper, or a failure caller. */
-    if (privileged_runtime && saved_credentials(final_uid, final_uid, final_uid)) {
-        if (executable_fd >= 0) close(executable_fd);
-        return errno;
-    }
-    if (!arguments) { errno = preparation_error; return errno; }
-    if (executable_fd >= 0) {
-        char *path = sbx_executable(arguments[0], 1);
-        struct stat selected, opened;
-        int authorized = path && !access(path, X_OK) && !stat(path, &selected) &&
-            !fstat(executable_fd, &opened) && S_ISREG(opened.st_mode) &&
-            selected.st_dev == opened.st_dev && selected.st_ino == opened.st_ino;
-        free(path);
-        if (!authorized) { close(executable_fd); return EACCES; }
-        char value[32];
-        snprintf(value, sizeof(value), "%d", executable_fd);
-        if (fcntl(executable_fd, F_SETFD, 0) ||
-            setenv("SEEDBOX_DR_EXECUTABLE_FD", value, 1)) {
-            int error = errno; close(executable_fd); return error;
-        }
-    }
-    /* Resolve the original script/interpreter first. An execution runtime's
-     * ELF loader must not hide that original target from shebang resolution. */
-    size_t prefix = 0, count = 0;
-    while (application->execution_prefix[prefix]) ++prefix;
-    while (arguments[count]) ++count;
-    if (prefix) {
-        char **wrapped = calloc(prefix + count + 1, sizeof(*wrapped));
-        if (!wrapped) {
-            int error = errno;
-            if (executable_fd >= 0) close(executable_fd);
-            if (runtime) unsetenv("SEEDBOX_DR_EXECUTABLE_FD");
-            return error;
-        }
-        for (size_t i = 0; i < prefix; ++i) wrapped[i] = application->execution_prefix[i];
-        for (size_t i = 0; i < count; ++i) wrapped[prefix + i] = arguments[i];
-        arguments = wrapped;
-    }
+    /* Native exec semantics permit execute-only ELF files and handle PATH
+     * candidates before any optional userspace header inspection. musl's
+     * execvp does not supply the legacy no-shebang shell fallback. */
+    execvp(application->arguments[0], application->arguments);
+    if (errno != ENOEXEC) return errno;
+    char **arguments = sbx_script_arguments(application->arguments);
+    if (!arguments) return errno;
     execvp(arguments[0], arguments);
-    int error = errno;
-    if (executable_fd >= 0) close(executable_fd);
-    if (runtime) unsetenv("SEEDBOX_DR_EXECUTABLE_FD");
-    return error;
+    return errno;
 }

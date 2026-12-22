@@ -9,8 +9,7 @@ use std::{
 };
 
 pub(super) fn nix_outputs(root: &Path, names: &[&str]) -> Result<BTreeMap<String, PathBuf>> {
-    // Asset builds include live submodule edits on the initial fetch. The
-    // development shell deliberately uses a reference without submodules.
+    // The same URL encoding of the checkout path as tools/dev-flake.sh.
     let mut path = String::new();
     for &byte in root.as_os_str().as_encoded_bytes() {
         if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
@@ -39,7 +38,7 @@ pub(super) fn nix_outputs(root: &Path, names: &[&str]) -> Result<BTreeMap<String
         "nix/build-inputs.nix",
         "--argstr",
         "flake",
-        &format!("git+file://{path}?submodules=1"),
+        &format!("git+file://{path}"),
         "--arg",
         "names",
         &names_expression,

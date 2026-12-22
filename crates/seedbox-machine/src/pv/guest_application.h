@@ -7,7 +7,6 @@ struct sbx_application {
     void *compiler;
 #endif
     char **arguments;
-    char **execution_prefix;
     char **environment;
     char *working_directory;
     char *user;

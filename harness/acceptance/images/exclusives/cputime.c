@@ -1,9 +1,8 @@
 /* User and system CPU time follow the work that consumed them.
  *
- * Translated compute charges guest time through progress calls, which the
- * kernel handles in a syscall; ticks that land there must still count as user
- * time, or utime stays zero and ITIMER_VIRTUAL never fires. Syscall work must
- * stay system time. */
+ * Translated compute charges guest time inside the kernel; ticks that land
+ * there must still count as user time, or utime stays zero and ITIMER_VIRTUAL
+ * never fires. Syscall work must stay system time. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>

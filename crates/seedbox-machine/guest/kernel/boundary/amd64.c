@@ -21,7 +21,10 @@
 #define SB_SLOT_SIZE 512
 #define SB_PAGES (SB_SLOTS * SB_SLOT_SIZE / PAGE_SIZE)
 #define SB_LENGTH ((SB_PAGES + 1) * PAGE_SIZE)
-#define owner (current->thread.sb)
+/* Prefixed: a bare `owner` collides with the field CONFIG_DEBUG_SPINLOCK
+ * adds to raw_spinlock_t, which any ratelimited printk in this file
+ * initializes. */
+#define sb_owner (current->thread.sb)
 
 struct sb_shared;
 struct sb_thread;
@@ -106,16 +109,16 @@ long sb_arm_amd64(unsigned long period, unsigned long capacity, unsigned long re
 {
 	if (!period || period > U32_MAX || capacity > SB_SLOTS || reserved)
 		return -EINVAL;
-	if (owner.period)
+	if (sb_owner.period)
 		return -EBUSY;
-	owner.period = period;
-	owner.capacity = capacity ? capacity : SB_SLOTS;
+	sb_owner.period = period;
+	sb_owner.capacity = capacity ? capacity : SB_SLOTS;
 	return 0;
 }
 
 long sb_amd64_stats(unsigned long out, unsigned long size)
 {
-	struct sb_dynamic *d = owner.cache;
+	struct sb_dynamic *d = sb_owner.cache;
 	const struct sb_stats *stats;
 
 	if (!d || size != sizeof(*stats))
@@ -159,10 +162,10 @@ static void destroy(struct sb_mm_cache *mc)
 
 void sb_amd64_release(struct mm_struct *mm)
 {
-	struct sb_dynamic *d = owner.cache;
+	struct sb_dynamic *d = sb_owner.cache;
 
-	owner.cache = NULL;
-	owner.active = false;
+	sb_owner.cache = NULL;
+	sb_owner.active = false;
 	if (!d)
 		return;
 	if (d->shared) {
@@ -273,7 +276,7 @@ static bool prepare(unsigned long pc)
 				return false;
 			failed(pc, "cache mapping", -err);
 		}
-		sb_shared_init(mc->shared, mc->base, owner.capacity);
+		sb_shared_init(mc->shared, mc->base, sb_owner.capacity);
 		/* A sibling thread may have installed mm->sb_cache while setup() slept. */
 		if (mm->sb_cache) {
 			struct sb_mm_cache *existing = mm->sb_cache;
@@ -290,8 +293,8 @@ static bool prepare(unsigned long pc)
 	}
 	d->shared = mc;
 	d->io = mc->io;
-	sb_thread_init(d->thread, owner.period, get_random_u64());
-	owner.cache = d;
+	sb_thread_init(d->thread, sb_owner.period, get_random_u64());
+	sb_owner.cache = d;
 	return true;
 }
 
@@ -352,13 +355,13 @@ bool sb_read_code(u64 pc, u8 *out, size_t n)
 
 void sb_amd64_transfer(void)
 {
-	if (owner.cache)
-		sb_transfer(owner.cache->thread);
+	if (sb_owner.cache)
+		sb_transfer(sb_owner.cache->thread);
 }
 
 bool sb_user_enter(struct pt_regs *regs, unsigned int kind)
 {
-	struct sb_dynamic *d = owner.cache;
+	struct sb_dynamic *d = sb_owner.cache;
 	int consumed = sb_recover(d->thread, d->shared->shared, &d->io,
 				  d->shared->control, regs, kind);
 
@@ -403,11 +406,11 @@ bool sb_user_return(struct pt_regs *regs)
 	struct sb_outcome out;
 
 	local_irq_enable();
-	if (!owner.cache && !prepare(regs->ip)) {
+	if (!sb_owner.cache && !prepare(regs->ip)) {
 		local_irq_disable();
 		return false;
 	}
-	d = owner.cache;
+	d = sb_owner.cache;
 	out = sb_dispatch(d->thread, d->shared->shared, &d->io,
 			  d->shared->control, &next);
 	switch (out.reason) {
