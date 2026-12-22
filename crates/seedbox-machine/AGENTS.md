@@ -8,5 +8,5 @@
   Do not expose internals or include another crate's source to share tests.
 - Do not add `tests/main.rs`: Cargo treats it as another integration target.
 - Guest C/headers and fixtures stay in `src/pv/`: `guest.nix` collects them and tests
-  compile them by path. The root test rules apply: no sleeps, except the marked
-  syscall subjects of the `guest_translator_*.c` fixtures.
+  compile them by path. The root test rules apply, including the one on
+  sleeps as a syscall subject.

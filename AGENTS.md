@@ -87,12 +87,11 @@ We do not need to support every possible application. If someone intentionally t
   incidental host sleeps. Generous containment timeouts bound positive completion.
   Generic elapsed host-time assertions and ordering inferred from timed absence
   are forbidden.
-- In the C guest translator fixtures only (`crates/seedbox-machine/src/pv/guest_translator_*.c`),
-  a bounded `nanosleep`/`clock_nanosleep` syscall may be the regression subject after
-  faithful event/state alternatives are considered. Immediately precede each call with
-  `/* seedbox-syscall-subject: nanosleep; bound-ms=N; invariant=... */`
-  (or `clock_nanosleep`). Review must verify the actual bound and syscall-specific
-  invariant; a marker permits one call, never incidental pacing or a whole function.
+- In guest translator fixtures only (`crates/seedbox-machine/src/pv/guest_translator_*.c`
+  and `crates/seedbox-pv-translator/examples/`), a bounded `nanosleep`/`clock_nanosleep`
+  syscall may be the regression subject after faithful event/state alternatives are
+  considered. State its bound and the invariant it checks in a comment beside it, and
+  verify both in review. This never covers incidental pacing.
   The checker's lint covers Rust tests only. Review enforces the same readiness rule
   in C, assembly and every other fixture language; a move into another language is
   no exemption.
