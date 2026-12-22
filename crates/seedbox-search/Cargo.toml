@@ -12,3 +12,6 @@ seedbox-engine-protocol.workspace = true
 seedbox-machine.workspace = true
 serde.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+seedbox-driver = { workspace = true, features = ["test-support"] }
