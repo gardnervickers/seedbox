@@ -404,6 +404,28 @@ fn dynamic_republished_code() {
     assert_eq!(replay(dynamic("publish", 1, 0), 15_000).output, expected);
 }
 
+/// Processes the reap fixture reaps, one check each.
+const REAP_CHECKS: u32 = 64;
+
+/// A reaper that has to wait for the last thread of the process to finish
+/// freeing its /proc entries. The guest hangs where it does not sleep for
+/// that, without an exit that a guard here could act on.
+#[test]
+#[ignore = "requires a translator kernel, reap fixtures and native PV worker"]
+fn dynamic_reap_waits_for_an_exiting_thread() {
+    let expected = format!("DYNAMIC REAP {REAP_CHECKS} checks\nDYNAMIC PASS");
+    let reap = |period| {
+        eprintln!("reap period={period}");
+        let vm = boot(dynamic("reap", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    assert_eq!(reap(0), expected);
+    assert_eq!(reap(97), expected);
+    // Compare a restored checkpoint and another fresh boot. The floor is read
+    // off the fixture's structure: each round makes at least twenty calls.
+    assert_eq!(replay(dynamic("reap", 1, 0), 1_280).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
