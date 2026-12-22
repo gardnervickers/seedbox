@@ -379,6 +379,32 @@ fn dynamic_exec_starts_a_new_cache() {
     assert_eq!(replay(dynamic("exec", 1, 0), 18_000).output, expected);
 }
 
+/// Checks the publication fixture makes: nine on code that one writer and one
+/// executor take turns on, and one on code that other threads are running.
+const PUBLISH_CHECKS: u32 = 10;
+
+#[test]
+#[ignore = "requires a translator kernel, publication fixtures and native PV worker"]
+fn dynamic_republished_code() {
+    let expected = format!("DYNAMIC PUBLISH {PUBLISH_CHECKS} checks\nDYNAMIC PASS");
+    let publish = |period| {
+        eprintln!("publish period={period}");
+        let vm = boot(dynamic("publish", period, 0));
+        run(vm, 0, SeededRng::new(17), false).0.output
+    };
+    // Period zero execs the same binary untranslated in the same guest. The
+    // others move the charges, and with them the points where a thread can
+    // lose the processor between a publication and the next call.
+    for period in [0, 2, 97, u32::MAX] {
+        assert_eq!(publish(period), expected, "period {period}");
+    }
+    // Period one charges every logical block. Compare a restored checkpoint
+    // and another fresh boot. The floor is read off the fixture's structure:
+    // five times it publishes 1024 functions, at least three blocks each for
+    // the call, the function and its return.
+    assert_eq!(replay(dynamic("publish", 1, 0), 15_000).output, expected);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore = "requires the ARM64 translator, libc fixtures and signed PV worker"]
