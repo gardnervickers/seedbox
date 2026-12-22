@@ -355,6 +355,8 @@ static void running_threads(void)
     fprintf(stderr, "publish: %u of %u calls overlapped a version\n", overlapped,
             calls[0] + calls[1]);
     check("no call answers with a version older than the last published", !wrong);
+    /* A charge on every block can stop the writer inside a publication. */
+    check("calls overlap a publication at period one", period() != 1 || overlapped);
 }
 
 int main(void)
