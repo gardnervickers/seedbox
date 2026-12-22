@@ -1,9 +1,11 @@
 use clap::{Args, Parser, Subcommand};
 use seedbox_search::{
     oracles::{elle, linearizability},
+    repro::SweepParam,
     runner::{
-        bench_rewind, replay_project_reproducer, shrink_project_reproducer, ColdReplayResult,
-        ProjectInputs,
+        bench_rewind, replay_project_reproducer, shrink_project_reproducer,
+        sweep_project_reproducer, verify_fix_reproducer, ColdReplayResult, FixVerdict,
+        ProjectInputs, SweepPoint,
     },
     shrink::ShrinkReport,
     triage_failure, Failure,
@@ -153,6 +155,54 @@ enum Command {
         #[arg(long)]
         verify_cold: bool,
     },
+    /// Sweep one parameter (offset, duration, or latency) across a pinned reproducer via in-place rewind.
+    Sweep {
+        #[command(flatten)]
+        common: CommonArgs,
+        /// Path to pinned reproducer JSON.
+        #[arg(long)]
+        repro: PathBuf,
+        /// Parameter to sweep: offset, duration, or latency.
+        #[arg(long)]
+        param: String,
+        /// Zero-based index of the fault input to mutate.
+        #[arg(long, default_value_t = 0)]
+        fault_idx: usize,
+        /// Minimum sweep value in milliseconds (signed for offset).
+        #[arg(long, allow_hyphen_values = true)]
+        min: i64,
+        /// Maximum sweep value in milliseconds (signed for offset).
+        #[arg(long, allow_hyphen_values = true)]
+        max: i64,
+        /// Step size in milliseconds.
+        #[arg(long)]
+        step: i64,
+    },
+    /// Verify a candidate/patched project fixes a saved reproducer without merely shifting its timing window.
+    VerifyFix {
+        #[command(flatten)]
+        common: CommonArgs,
+        /// Candidate (patched) seedbox.yaml or project directory to test.
+        #[arg(long)]
+        candidate: PathBuf,
+        /// Path to pinned failing reproducer JSON.
+        #[arg(long)]
+        repro: PathBuf,
+        /// Fault index to shift across the offset neighborhood.
+        #[arg(long, default_value_t = 0)]
+        fault_idx: usize,
+        /// Offset neighborhood +/- N ms around the pinned trigger to sweep on candidate.
+        #[arg(long, default_value_t = 100)]
+        offset_range_ms: i64,
+        /// Sweep step size in ms.
+        #[arg(long, default_value_t = 25)]
+        step_ms: i64,
+        /// Skip re-confirming the baseline project fails. The verdict then
+        /// rests on a confirmation you made yourself: nothing here establishes
+        /// that the saved finding was still reproducible before the candidate.
+        #[arg(long)]
+        skip_baseline: bool,
+    },
     /// Verify a recorded JSON history with the formal Porcupine linearizability or Elle list-append isolation checker.
     #[command(
         long_about = "Verify a recorded JSON history with the formal Porcupine \
@@ -259,6 +309,25 @@ fn print_cold(cold: Option<&ColdReplayResult>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// How one swept point came out. A point that never reached a verdict has not
+/// passed: calling it `PASS` is how an undecided candidate reads as a fix.
+fn point_status(point: &SweepPoint) -> &'static str {
+    if point.failed && point.matched {
+        "FAIL"
+    } else if point.failed {
+        // Something failed here, but not the finding this reproducer is about.
+        "FAIL_OTHER"
+    } else if point.unmeasured.is_some() {
+        // A check this finding needs could not be measured here, so nothing was
+        // established either way.
+        "UNMEASURED"
+    } else if point.decided {
+        "PASS"
+    } else {
+        "UNDECIDED"
+    }
 }
 
 /// Exit codes. These tools are scripted against, so a model violation, an
@@ -431,6 +500,116 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             out!("shrink prepare={:.1}ms", prep.as_secs_f64() * 1e3);
             print_shrunk(&s)?;
             print_cold(cold.as_ref())?;
+                Ok(())
+            }),
+        Command::Sweep {
+            common,
+            repro,
+            param,
+            fault_idx,
+            min,
+            max,
+            step,
+        } => SweepParam::parse(&param).and_then(|p| {
+            sweep_project_reproducer(&common.inputs()?, &repro, p, fault_idx, min, max, step)
+                .and_then(|r| {
+                    let hits = r.points.iter().filter(|pt| pt.failed).count();
+                    let decided = r.points.iter().filter(|pt| pt.decided).count();
+                    out!(
+                        "sweep param={:?} prepare={:.1}ms anchor={:.1}ms (@{:.3}s) points={} decided={} hits={}",
+                        r.param,
+                        r.prepare_wall.as_secs_f64() * 1e3,
+                        r.anchor_wall.as_secs_f64() * 1e3,
+                        r.anchor_at_ns as f64 / 1e9,
+                        r.points.len(),
+                        decided,
+                        hits,
+                    );
+                    for pt in &r.points {
+                        out!(
+                            "  {:>6}ms : {:9} decided={:<5} class={:<28} tag={:<22} wall={:.1}ms",
+                            pt.value_ms,
+                            point_status(pt),
+                            pt.decided,
+                            pt.class
+                                .map(|c| format!("{c:?}"))
+                                .unwrap_or_else(|| "-".into()),
+                            pt.oracle_tag.as_deref().unwrap_or("-"),
+                            pt.elapsed.as_secs_f64() * 1e3,
+                        );
+                    }
+                    Ok(())
+                })
+        }),
+        Command::VerifyFix {
+            common,
+            candidate,
+            repro,
+            fault_idx,
+            offset_range_ms,
+            step_ms,
+            skip_baseline,
+        } => verify_fix_reproducer(
+            &common.inputs()?,
+            &candidate,
+            &repro,
+            fault_idx,
+            offset_range_ms,
+            step_ms,
+            skip_baseline,
+        )
+        .and_then(|r| {
+            let verdict = match r.verdict {
+                FixVerdict::Fixed => "FIXED",
+                FixVerdict::NotFixed => {
+                    *exit = EXIT_VIOLATION;
+                    "NOT_FIXED"
+                }
+                FixVerdict::Indeterminate => {
+                    *exit = EXIT_INDETERMINATE;
+                    "INDETERMINATE"
+                }
+            };
+            out!(
+                "verify-fix baseline_reproduced={} ({:.1}ms) candidate_points={} candidate_hits={} matching_hits={} verdict={verdict}",
+                r.baseline_reproduced,
+                r.baseline_wall.as_secs_f64() * 1e3,
+                r.candidate_sweep.points.len(),
+                r.candidate_hits,
+                r.matching_hits,
+            );
+            if skip_baseline {
+                out!(
+                    "  --skip-baseline: the baseline was not re-confirmed here, so FIXED rests on a confirmation made elsewhere"
+                );
+            }
+            if !r.offset_sweep_applies {
+                out!(
+                    "  no offset sweep applies: the reproducer has no fault inputs to shift, so only the unchanged program was evaluated"
+                );
+            }
+            if !r.candidate_sweep.shared_anchor {
+                out!(
+                    "  every candidate point ran from boot: this project is still starting up at the anchor, so no checkpoint could be shared"
+                );
+            }
+            for pt in &r.candidate_sweep.points {
+                out!(
+                    "  offset {:>+6}ms : {:10} decided={:<5} tag={:<22} ran_to={:.3}s wall={:.1}ms",
+                    pt.value_ms,
+                    point_status(pt),
+                    pt.decided,
+                    pt.oracle_tag.as_deref().unwrap_or("-"),
+                    pt.ran_to_ns as f64 / 1e9,
+                    pt.elapsed.as_secs_f64() * 1e3,
+                );
+                if let Some(why) = &pt.undecided_because {
+                    out!("      {why}");
+                }
+            }
+            for missing in &r.unmeasured {
+                out!("  unmeasured: {missing}");
+            }
                 Ok(())
             }),
         Command::CheckHistory {

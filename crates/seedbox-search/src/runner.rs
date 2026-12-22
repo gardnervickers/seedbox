@@ -3,9 +3,9 @@
 //! parameter sweeps.
 use crate::{
     add_duration,
-    repro::{Judging, Reproducer},
+    repro::{mutate_for_sweep, Judging, Reproducer, SweepParam},
     shrink::{shrink, ShrinkConfig, ShrinkReport},
-    sub_duration, wait_ready, Failure, Observation,
+    sub_duration, triage_failure, wait_ready, Failure, FailureClass, Observation,
 };
 use seedbox_application::{
     config,
@@ -13,8 +13,8 @@ use seedbox_application::{
     preparation::{OciPreparer, PreparationContext},
     store::ContentStore,
 };
-use seedbox_branch::{Entry, Program, Restore, Run};
-use seedbox_driver::driver::{Checkpoint, Driver, MachineId};
+use seedbox_branch::{Branch, Entry, Program, Restore, Run};
+use seedbox_driver::driver::{Checkpoint, Driver, EventKind, MachineId};
 use seedbox_driver_execution::{
     driver_world::{
         branch::{Machine as BranchMachine, RestoreStats, Retention, Session, Snapshot},
@@ -326,6 +326,10 @@ pub(crate) use world::*;
 
 /// The evaluation plumbing every reproducer tool runs on: the world it
 /// boots and restores, and the measurement plan it shares.
+///
+/// Crate-private, because nothing outside the crate drives a tool this way;
+/// `crate::test_support` re-exports it with the `test-support` feature so the
+/// integration tests can evaluate a saved finding in a scripted cluster.
 pub(crate) mod world {
     use super::*;
 
@@ -345,6 +349,12 @@ pub(crate) mod world {
         /// This world's service names, in position order. A candidate project can
         /// have renamed one, which is why each world is asked for its own.
         fn service_names(&self) -> Vec<String>;
+
+        /// Restore a checkpoint this world took.
+        fn restore(
+            &mut self,
+            branch: &Branch<<Self::Machine as Machine>::Snapshot>,
+        ) -> Result<Run<Self::Machine>, String>;
     }
 
     /// A prepared Docker-backed session, as a world the tools can evaluate in.
@@ -364,6 +374,13 @@ pub(crate) mod world {
             let driver = self.session.boot().map_err(|e| format!("boot: {e}"))?;
             Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))
         }
+
+        fn restore(&mut self, branch: &Branch<Snapshot>) -> Result<Run<BranchMachine>, String> {
+            let mut restorer = SessionRestore(&mut self.session);
+            branch
+                .restore(&mut restorer)
+                .map_err(|e| format!("restore: {e}"))
+        }
     }
 
     /// A session borrowed as a world, for a confirmation inside a session its
@@ -380,6 +397,131 @@ pub(crate) mod world {
         fn boot(&mut self) -> Result<Run<BranchMachine>, String> {
             let driver = self.0.boot().map_err(|e| format!("boot: {e}"))?;
             Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))
+        }
+
+        fn restore(&mut self, branch: &Branch<Snapshot>) -> Result<Run<BranchMachine>, String> {
+            let mut restorer = SessionRestore(self.0);
+            branch
+                .restore(&mut restorer)
+                .map_err(|e| format!("restore: {e}"))
+        }
+    }
+
+    /// How a tool evaluates one saved finding over and over: the measurement
+    /// boundary every evaluation shares, and the checkpoint it can restore.
+    ///
+    /// The boundary is always taken by the one readiness routine running from boot
+    /// on this world (see [`Judging::acquire_ready`]). A checkpoint is only reused
+    /// when it was taken at or after that boundary; an anchor inside the world's
+    /// startup is no anchor at all, and every evaluation then runs from boot
+    /// through the same routine, which is what a cold replay does.
+    pub struct EvaluationPlan<M: Machine> {
+        /// The judging each evaluation uses, carrying the shared mark where there
+        /// is one.
+        pub judging: Judging,
+        /// The checkpoint to restore, when one can be shared.
+        anchor: Option<Branch<M::Snapshot>>,
+        /// Where that checkpoint was taken.
+        pub anchor_at: Option<Timestamp>,
+    }
+
+    impl<M: Machine> EvaluationPlan<M> {
+        /// Whether every evaluation restores a shared checkpoint.
+        pub fn shares_an_anchor(&self) -> bool {
+            self.anchor.is_some()
+        }
+    }
+
+    /// Prepare the measurement boundary and the anchor for a tool that is about to
+    /// evaluate one saved finding repeatedly.
+    ///
+    /// `anchor_at` is where the caller would like to resume from; it is honoured
+    /// only if this world is ready by then.
+    pub fn prepare_evaluation_plan<W>(
+        world: &mut W,
+        judging: &Judging,
+        anchor_at: Timestamp,
+    ) -> Result<EvaluationPlan<W::Machine>, String>
+    where
+        W: BranchWorld,
+        <W::Machine as Machine>::Error: Send + std::fmt::Display + 'static,
+        <W::Machine as Machine>::Context: 'static,
+    {
+        let mut run = world.boot()?;
+        let (_, mark) = judging
+            .anchor_ready_mark(&mut run, anchor_at)
+            .map_err(|e| format!("advance to anchor: {e}"))?;
+        // A checkpoint can only be shared when the boundary is behind it and the
+        // anchor is still where the caller asked for it: readiness cannot be
+        // observed behind a restore, and a world still starting up at the anchor
+        // would have its first faults delivered before any checkpoint.
+        let usable = (!judging.needs_ready_mark() || mark.is_some()) && run.now() <= anchor_at;
+        let anchor = if usable && run.finished().is_none() && anchor_at > Timestamp::from_nanos(0) {
+            Some(run.save().map_err(|e| format!("save anchor: {e}"))?)
+        } else {
+            None
+        };
+        let anchor_at = anchor.as_ref().map(|_| run.now());
+        drop(run);
+        Ok(EvaluationPlan {
+            judging: Judging {
+                ready: mark,
+                ..judging.clone()
+            },
+            anchor,
+            anchor_at,
+        })
+    }
+
+    /// Start one evaluation of `program` under `plan`: restore the shared anchor
+    /// where there is one, and otherwise boot and take this world's own boundary
+    /// the same way a cold replay does.
+    fn start_evaluation<W>(
+        world: &mut W,
+        plan: &EvaluationPlan<W::Machine>,
+        program: &Program,
+    ) -> Result<(Run<W::Machine>, Judging), String>
+    where
+        W: BranchWorld,
+        <W::Machine as Machine>::Error: Send + std::fmt::Display + 'static,
+        <W::Machine as Machine>::Context: 'static,
+    {
+        match &plan.anchor {
+            Some(branch) => {
+                let mut run = world.restore(branch)?;
+                let pending: Vec<_> = program
+                    .pending()
+                    .iter()
+                    .filter(|i| i.at >= run.now())
+                    .cloned()
+                    .collect();
+                run.replace_pending(pending)
+                    .map_err(|e| format!("set pending: {e}"))?;
+                Ok((run, plan.judging.clone()))
+            }
+            None => {
+                let mut run = world.boot()?;
+                run.replace_pending(program.pending().to_vec())
+                    .map_err(|e| format!("set pending: {e}"))?;
+                // This run's own boundary, from its own boot, with its own inputs
+                // in place: the same routine, so the same window. Nothing waits for
+                // readiness when no check is measured against it.
+                let mark = if plan.judging.needs_ready_mark() {
+                    plan.judging
+                        .acquire_ready(&mut run)
+                        .map_err(|e| format!("wait_ready: {e}"))?
+                        .1
+                } else {
+                    None
+                };
+                Ok((
+                    run,
+                    Judging {
+                        ready: mark,
+                        ..plan.judging.clone()
+                    },
+                ))
+            }
         }
     }
 
@@ -444,6 +586,202 @@ pub(crate) mod world {
             dumped_logs,
         })
     }
+
+    /// Why a run that did not fail never faced the saved finding's faults, if
+    /// it did not: an offset moved one past the horizon, the workload was over
+    /// before it was due, or the Driver refused it, as it refuses to drop a
+    /// connection this project never opened. Faults the saved run had not
+    /// reached when it failed are not part of the question.
+    fn untested_fault<M>(repro: &Reproducer, run: &Run<M>) -> Option<String>
+    where
+        M: Machine + Send + 'static,
+        M::Context: 'static,
+        M::Error: Send + 'static,
+    {
+        let reached = repro.failure_at_ns.unwrap_or(u64::MAX).min(repro.until_ns);
+        let faults = repro
+            .inputs
+            .iter()
+            .filter(|input| input.at_ns <= reached && !input.what.is_recovery());
+        for input in faults {
+            let key = input.key.as_str();
+            let mut delivered = run.program().delivered().iter();
+            if !delivered.any(|given| given.key.as_str() == key) {
+                return Some(format!(
+                    "fault `{key}` was never delivered: it fell past the horizon, or the workload \
+                     finished first"
+                ));
+            }
+            let refused = run.trace().records().any(|record| {
+                matches!(&record.entry, Entry::Event(event)
+                    if matches!(&**event, EventKind::InputRejected { key: refused, .. }
+                        if refused.as_str() == key))
+            });
+            if refused {
+                return Some(format!(
+                    "fault `{key}` was refused by this project's cluster"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Sweep one parameter of a saved finding across `values` in any world.
+    ///
+    /// Every point is evaluated through the same plan: one measurement boundary
+    /// taken from boot, one anchor shared only when readiness precedes it, and the
+    /// saved horizon plus an optional completion allowance. What a point could not
+    /// measure travels with it.
+    pub fn sweep_in_world<W>(
+        world: &mut W,
+        repro: &Reproducer,
+        services: &[String],
+        param: SweepParam,
+        fault_idx: usize,
+        values: &[i64],
+        allowance: Duration,
+    ) -> Result<SweepReport, String>
+    where
+        W: BranchWorld,
+        <W::Machine as Machine>::Error: Send + std::fmt::Display + 'static,
+        <W::Machine as Machine>::Context: 'static,
+    {
+        let observation = repro.observation();
+        let mut mutated = Vec::with_capacity(values.len());
+        let mut earliest_ns = u64::MAX;
+        for &val in values {
+            let m = mutate_for_sweep(repro, param, fault_idx, val)?;
+            if let Some(first) = m.inputs.first() {
+                earliest_ns = earliest_ns.min(first.at_ns);
+            }
+            mutated.push((val, m));
+        }
+
+        let anchor_start = Instant::now();
+        let anchor_at = anchor_before(
+            (earliest_ns != u64::MAX).then(|| Timestamp::from_nanos(earliest_ns)),
+            Duration::from_millis(10),
+            observation.until,
+        );
+        let plan = prepare_evaluation_plan(world, &repro.judging(), anchor_at)?;
+        let anchor_wall = anchor_start.elapsed();
+
+        let mut points = Vec::with_capacity(mutated.len());
+        for (val, m) in mutated {
+            let pt_start = Instant::now();
+            let prog = m.to_program(services)?;
+            let (mut run, judging) = start_evaluation(world, &plan, &prog)?;
+            let evaluation = judging
+                .observe_to_completion(&mut run, observation, allowance)
+                .map_err(|e| format!("sweep point {val}: {e}"))?;
+            let (failed, matched, class, oracle_tag) = match &evaluation.failure {
+                Some(f) => {
+                    let t = triage_failure(f);
+                    (true, repro.matches(f), Some(t.class), t.oracle_tag)
+                }
+                None => (false, false, None, None),
+            };
+            // Without its faults a clean run has not tested the finding.
+            let untested = if failed {
+                None
+            } else {
+                untested_fault(repro, &run)
+            };
+            drop(run);
+            points.push(SweepPoint {
+                value_ms: val,
+                decided: evaluation.decided() && untested.is_none(),
+                failed,
+                matched,
+                unmeasured: evaluation.coverage.gap(),
+                undecided_because: untested.or_else(|| evaluation.undecided_because()),
+                ran_to_ns: evaluation.ran_to.as_nanos(),
+                allowance_used: evaluation.allowance_used,
+                class,
+                oracle_tag,
+                elapsed: pt_start.elapsed(),
+            });
+        }
+
+        Ok(SweepReport {
+            prepare_wall: Duration::ZERO,
+            anchor_wall,
+            anchor_at_ns: plan.anchor_at.map(|at| at.as_nanos()).unwrap_or(0),
+            shared_anchor: plan.shares_an_anchor(),
+            param,
+            points,
+        })
+    }
+
+    /// Verify a candidate against a saved finding in two worlds of any kind.
+    #[cfg(any(test, feature = "test-support"))]
+    ///
+    /// This is what `verify-fix` decides with: the baseline replay, the candidate
+    /// points and the verdict all come from here, so a scripted cluster exercises
+    /// the same decision a prepared project does.
+    pub fn verify_fix_in_worlds<W>(
+        baseline_world: &mut W,
+        candidate_world: &mut W,
+        repro: &Reproducer,
+        fault_idx: usize,
+        offset_range_ms: i64,
+        step_ms: i64,
+        skip_baseline: bool,
+    ) -> Result<VerifyFixReport, String>
+    where
+        W: BranchWorld,
+        <W::Machine as Machine>::Error: Send + std::fmt::Display + 'static,
+        <W::Machine as Machine>::Context: 'static,
+    {
+        let baseline = if skip_baseline {
+            None
+        } else {
+            let names = baseline_world.service_names();
+            Some(replay_in_world(baseline_world, repro, &names, None, None)?)
+        };
+        let offset_sweep_applies = !repro.inputs.is_empty();
+        let values = offset_grid(offset_range_ms, step_ms, offset_sweep_applies);
+        let candidate_names = candidate_world.service_names();
+        let candidate_sweep = sweep_in_world(
+            candidate_world,
+            repro,
+            &candidate_names,
+            SweepParam::OffsetMs,
+            fault_idx,
+            &values,
+            completion_allowance(repro),
+        )?;
+        Ok(verify_fix_report(
+            baseline.as_ref(),
+            skip_baseline,
+            candidate_sweep,
+            offset_sweep_applies,
+        ))
+    }
+}
+
+/// The offsets a candidate is checked at: the saved timing first, then the
+/// neighbourhood around it.
+///
+/// Zero is always included and always first. A grid that only stepped from
+/// `-range` would step over the saved timing whenever the range is not a
+/// multiple of the step, which is the one offset the finding is known at.
+fn offset_grid(range_ms: i64, step_ms: i64, neighbourhood: bool) -> Vec<i64> {
+    let mut values = vec![0i64];
+    if neighbourhood {
+        let range = range_ms.abs();
+        let step = step_ms.max(1);
+        let mut value = -range;
+        while value <= range {
+            if value != 0 {
+                values.push(value);
+            }
+            value = value.saturating_add(step);
+        }
+        values[1..].sort_unstable();
+        values.dedup();
+    }
+    values
 }
 
 /// Where a tool anchors before it evaluates: `lead` before the earliest input
@@ -699,9 +1037,280 @@ pub fn shrink_project_reproducer(
     Ok((report, cold, prepare_wall))
 }
 
+/// One data point in a [`SweepReport`].
+#[derive(Clone, Debug)]
+pub struct SweepPoint {
+    pub value_ms: i64,
+    pub decided: bool,
+    pub failed: bool,
+    /// Whether what failed here is the finding the reproducer was saved for.
+    /// Any failure counts against a candidate, but only a matching one says the
+    /// saved defect is still there.
+    pub matched: bool,
+    /// What this point could not measure, if a required check had no
+    /// measurement available here.
+    pub unmeasured: Option<String>,
+    /// Why this point reached no verdict, if it did not.
+    pub undecided_because: Option<String>,
+    /// Where the evaluation stopped, which a completion allowance can push past
+    /// the saved horizon.
+    pub ran_to_ns: u64,
+    /// How much of that allowance it used.
+    pub allowance_used: Duration,
+    pub class: Option<FailureClass>,
+    pub oracle_tag: Option<String>,
+    pub elapsed: Duration,
+}
+
+/// Result of sweeping one parameter across a pinned reproducer via in-place rewind.
+#[derive(Debug)]
+pub struct SweepReport {
+    pub prepare_wall: Duration,
+    pub anchor_wall: Duration,
+    pub anchor_at_ns: u64,
+    /// Whether the points shared one anchor, or each ran from boot because the
+    /// world is not ready by then.
+    pub shared_anchor: bool,
+    pub param: SweepParam,
+    pub points: Vec<SweepPoint>,
+}
+
+/// Sweep `param` across `[min_ms..=max_ms]` by `step_ms` on `fault_idx` of a
+/// saved [`Reproducer`], rewinding in place from a single anchor checkpoint
+/// just before the earliest swept fault time.
+pub fn sweep_project_reproducer(
+    base_inputs: &ProjectInputs,
+    repro_path: &Path,
+    param: SweepParam,
+    fault_idx: usize,
+    min_ms: i64,
+    max_ms: i64,
+    step_ms: i64,
+) -> Result<SweepReport, String> {
+    if step_ms <= 0 || max_ms < min_ms {
+        return Err("sweep requires step_ms > 0 and max_ms >= min_ms".into());
+    }
+    let mut values = Vec::new();
+    let mut v = min_ms;
+    while v <= max_ms {
+        values.push(v);
+        v = v.saturating_add(step_ms);
+    }
+    sweep_project_values(base_inputs, repro_path, param, fault_idx, &values)
+}
+
+/// Evaluate a saved [`Reproducer`] at each of `values` for `param`, rewinding
+/// in place from a single anchor just before the earliest swept fault time.
+pub fn sweep_project_values(
+    base_inputs: &ProjectInputs,
+    repro_path: &Path,
+    param: SweepParam,
+    fault_idx: usize,
+    values: &[i64],
+) -> Result<SweepReport, String> {
+    let repro = Reproducer::read_json(repro_path)?;
+    // A plain sweep maps the saved experiment exactly: no completion allowance.
+    sweep_decoded(
+        base_inputs,
+        &repro,
+        param,
+        fault_idx,
+        values,
+        Duration::ZERO,
+    )
+}
+
+/// Sweep a reproducer that has already been decoded.
+fn sweep_decoded(
+    base_inputs: &ProjectInputs,
+    repro: &Reproducer,
+    param: SweepParam,
+    fault_idx: usize,
+    values: &[i64],
+    allowance: Duration,
+) -> Result<SweepReport, String> {
+    let mut inputs = base_inputs.clone();
+    inputs.seed = repro.seed;
+    inputs.torn_writes = repro.torn_writes;
+    let (session, work, prepare_wall) = open_project(&inputs)?;
+    let mut world = SessionWorld {
+        session,
+        _work: work,
+    };
+    let services = world.service_names();
+    let mut report = sweep_in_world(
+        &mut world, repro, &services, param, fault_idx, values, allowance,
+    )?;
+    report.prepare_wall = prepare_wall;
+    Ok(report)
+}
+
+/// What `verify-fix` concluded about a candidate project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixVerdict {
+    /// The saved finding was confirmed on the unchanged project and the
+    /// candidate reached a decided verdict at every offset without failing.
+    Fixed,
+    /// The candidate still fails somewhere in the neighbourhood.
+    NotFixed,
+    /// Nothing was proven either way: the baseline did not reproduce the saved
+    /// finding, or a candidate point never reached a verdict.
+    Indeterminate,
+}
+
+/// Decide a verify-fix run.
+///
+/// One rule, in this order: a candidate that still fails anywhere in the
+/// neighbourhood is not fixed, whether it failed with the saved finding or with
+/// something else — that is positive evidence and it decides; without a
+/// baseline that reproduced the saved finding, and could measure it, there is
+/// nothing for the candidate to have fixed; a point that reached no verdict,
+/// because it never concluded or because a check it needed could not be
+/// measured there, has not passed. Only then is it fixed.
+pub fn fix_verdict(baseline_reproduced: bool, hits: usize, all_decided: bool) -> FixVerdict {
+    if hits > 0 {
+        FixVerdict::NotFixed
+    } else if !baseline_reproduced || !all_decided {
+        FixVerdict::Indeterminate
+    } else {
+        FixVerdict::Fixed
+    }
+}
+
+/// Outcome of verifying a candidate/patched project against a pinned
+/// [`Reproducer`] and an offset neighborhood around it.
+#[derive(Debug)]
+pub struct VerifyFixReport {
+    pub baseline_reproduced: bool,
+    pub baseline_wall: Duration,
+    /// Everything a required check could not measure, over the baseline replay
+    /// and every candidate point. A candidate with any of these is never fixed.
+    pub unmeasured: Vec<String>,
+    pub candidate_sweep: SweepReport,
+    pub candidate_hits: usize,
+    /// Of those, the ones that failed with the saved finding rather than with
+    /// something else.
+    pub matching_hits: usize,
+    /// Whether neighbouring offsets were swept at all. A reproducer with no
+    /// fault inputs has nothing to shift, so only the unchanged program runs.
+    pub offset_sweep_applies: bool,
+    pub verdict: FixVerdict,
+}
+
+/// Verify whether `candidate_project` fixes a pinned [`Reproducer`] without
+/// merely shifting its race window.
+///
+/// The unchanged program is always evaluated, then the neighbouring offsets
+/// `[-offset_range_ms..=+offset_range_ms]`: a step that steps over zero would
+/// otherwise never try the timing the finding was actually saved at.
+pub fn verify_fix_reproducer(
+    baseline_inputs: &ProjectInputs,
+    candidate_project: &Path,
+    repro_path: &Path,
+    fault_idx: usize,
+    offset_range_ms: i64,
+    step_ms: i64,
+    skip_baseline: bool,
+) -> Result<VerifyFixReport, String> {
+    let repro = Reproducer::read_json(repro_path)?;
+    let baseline = if skip_baseline {
+        // The caller took the baseline confirmation on themselves; the verdict
+        // says so rather than claiming one was made.
+        None
+    } else {
+        // The baseline has to reproduce *the saved finding*. Another failure on
+        // the unchanged project is not what the candidate is being asked about,
+        // and accepting it reports a fix nobody confirmed.
+        Some(replay_decoded_project(baseline_inputs, &repro, None, None)?)
+    };
+
+    let mut cand_inputs = baseline_inputs.clone();
+    cand_inputs.project = candidate_project.to_path_buf();
+    let offset_sweep_applies = !repro.inputs.is_empty();
+    let values = offset_grid(offset_range_ms, step_ms, offset_sweep_applies);
+    let candidate_sweep = sweep_decoded(
+        &cand_inputs,
+        &repro,
+        SweepParam::OffsetMs,
+        fault_idx,
+        &values,
+        completion_allowance(&repro),
+    )?;
+    Ok(verify_fix_report(
+        baseline.as_ref(),
+        skip_baseline,
+        candidate_sweep,
+        offset_sweep_applies,
+    ))
+}
+
+/// How long a candidate point or a healed cut may run past the saved horizon to
+/// show that it concluded.
+///
+/// The judge's patience is what the search itself was willing to wait for a
+/// verdict on this workload, so it is what a candidate gets to conclude in. No
+/// new knob, and nothing the reproducer does not already carry.
+pub fn completion_allowance(repro: &Reproducer) -> Duration {
+    repro.judging().patience
+}
+
+/// Decide a verify-fix run from its baseline replay and its candidate points.
+fn verify_fix_report(
+    baseline: Option<&ReplayReport>,
+    skip_baseline: bool,
+    candidate_sweep: SweepReport,
+    offset_sweep_applies: bool,
+) -> VerifyFixReport {
+    let baseline_reproduced = match baseline {
+        Some(r) => r.reproduced && r.matched_kind && r.unmeasured.is_none(),
+        None => skip_baseline,
+    };
+    let baseline_unmeasured = baseline.and_then(|r| r.unmeasured.clone());
+    let baseline_wall = baseline.map(|r| r.replay_wall).unwrap_or(Duration::ZERO);
+    let candidate_hits = candidate_sweep.points.iter().filter(|p| p.failed).count();
+    let matching_hits = candidate_sweep.points.iter().filter(|p| p.matched).count();
+    let all_decided = candidate_sweep.points.iter().all(|p| p.decided);
+    let unmeasured: Vec<String> = baseline_unmeasured
+        .into_iter()
+        .chain(
+            candidate_sweep
+                .points
+                .iter()
+                .filter_map(|p| p.unmeasured.clone()),
+        )
+        .collect();
+    VerifyFixReport {
+        baseline_reproduced,
+        baseline_wall,
+        candidate_hits,
+        matching_hits,
+        offset_sweep_applies,
+        verdict: fix_verdict(baseline_reproduced, candidate_hits, all_decided),
+        unmeasured,
+        candidate_sweep,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_offset_grid_always_checks_the_saved_timing_first() {
+        // A range that is not a multiple of the step used to step over zero
+        // entirely: -100, -40, +20, +80 never tries the timing the finding was
+        // saved at.
+        assert_eq!(
+            offset_grid(100, 60, true),
+            vec![0, -100, -40, 20, 80],
+            "zero comes first, then the neighbourhood"
+        );
+        assert_eq!(offset_grid(100, 50, true), vec![0, -100, -50, 50, 100]);
+        // With nothing to shift there is one point: the program as saved.
+        assert_eq!(offset_grid(100, 60, false), vec![0]);
+        // A range inside one step is still the saved timing alone.
+        assert_eq!(offset_grid(0, 60, true), vec![0]);
+    }
 
     #[test]
     fn an_anchor_never_starts_an_evaluation_past_its_horizon() {
@@ -723,5 +1332,19 @@ mod tests {
             anchor_before(Some(ms(5)), lead, ms(2_000)),
             Timestamp::from_nanos(0)
         );
+    }
+
+    #[test]
+    fn a_fix_is_only_confirmed_by_decided_points_over_a_confirmed_baseline() {
+        // Anything still failing is not fixed: that is positive evidence.
+        assert_eq!(fix_verdict(true, 1, true), FixVerdict::NotFixed);
+        assert_eq!(fix_verdict(false, 2, false), FixVerdict::NotFixed);
+        // Without a confirmed baseline and no hit, nothing is established.
+        assert_eq!(fix_verdict(false, 0, true), FixVerdict::Indeterminate);
+        // A point that never reached a verdict has not passed.
+        assert_eq!(fix_verdict(true, 0, false), FixVerdict::Indeterminate);
+        // Nor has a candidate whose baseline never reproduced the finding.
+        assert_eq!(fix_verdict(false, 0, true), FixVerdict::Indeterminate);
+        assert_eq!(fix_verdict(true, 0, true), FixVerdict::Fixed);
     }
 }

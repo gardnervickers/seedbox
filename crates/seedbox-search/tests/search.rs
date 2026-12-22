@@ -1,0 +1,1671 @@
+//! Deterministic tests of Scout-and-Rewind, Automatic Fault Shrinking, and
+//! Novelty-Guided Multiverse Tree Search over scripted machines.
+use seedbox_branch::{Input, Program, Run, Stop};
+use seedbox_driver::{
+    driver::{faults::Engine, Action, Checkpoint, Driver, InputKey, Target},
+    pv::{Output, Request, Response, Stream},
+    test_support::definition,
+};
+use seedbox_machine::machine::{ExitReason, Machine, RunContext, StopReason, Timestamp};
+use seedbox_search::{
+    repro::Judging,
+    shrink::{shrink, ShrinkConfig},
+    FailureKind, Observation,
+};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+fn at(ns: u64) -> Timestamp {
+    Timestamp::from_nanos(ns)
+}
+
+fn key(text: &str) -> InputKey {
+    InputKey::new(text).unwrap()
+}
+
+fn engine() -> Engine {
+    Engine {
+        backend: seedbox_spec::backend::CpuBackend::Pv,
+        architecture: seedbox_spec::definition::Architecture::Aarch64,
+    }
+}
+
+/// Live snapshots and their cap, decremented on drop, mirroring PV's CoW store.
+struct LiveQuota {
+    live: AtomicUsize,
+    limit: usize,
+}
+
+struct QuotaLease(Arc<LiveQuota>);
+
+impl Drop for QuotaLease {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone)]
+struct BuggySnapshot {
+    node: BuggyNode,
+    _lease: Option<Arc<QuotaLease>>,
+}
+
+/// One scripted cluster machine. What it does is decided by the [`BugMode`] it
+/// shares with its peers; the modes are documented on that enum. Every machine
+/// reports `Ready` at t=10 whatever its mode.
+#[derive(Clone)]
+struct BuggyNode {
+    role: Role,
+    crashed: bool,
+    boot: u64,
+    emitted_ready: bool,
+    emitted_milestone: bool,
+    emitted_rare: bool,
+    crashed_in_window: bool,
+    paused_seen: bool,
+    shutdown_seen: bool,
+    shared_bug: Arc<std::sync::Mutex<SharedBugState>>,
+    quota: Option<Arc<LiveQuota>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Oracle,
+    Service(usize),
+}
+
+#[derive(Default)]
+struct SharedBugState {
+    mode: BugMode,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BugMode {
+    #[default]
+    CrashDuringElection,
+    /// `m1` panics in its log after any crash+reboot while the oracle still
+    /// exits 0, so only the service-health runtime oracle sees the failure.
+    SilentServiceCrash,
+    /// `m1` exits 143: on request if it was asked to shut down, otherwise on
+    /// its own at t=300.
+    ExitOnShutdown,
+    /// `m1` fails as a machine — not as an application — once time passes 100,
+    /// which poisons the Driver.
+    ErrorsOnDemand,
+    /// Like `BusyAfterCrash`, but `m2` only reports ready at 900ms, after the
+    /// point a tool would take its anchor: readiness straddles the anchor.
+    StaggeredReadyBusyAfterCrash,
+    /// The repaired version of the busy world: `m1` parks after coming back
+    /// from a crash instead of spinning, and the workload still concludes at 3s.
+    ParkedAfterCrash,
+    /// Like `BusyAfterCrash`, but `m2` never reports ready at all, so no
+    /// measurement boundary can be established.
+    NeverReadyBusyAfterCrash,
+    /// `m1` spins from its first boot, so the finding needs no fault at all.
+    BusyFromBoot,
+    /// `m1` violates a property once it comes back from a crash. Whatever
+    /// happens, it also logs a panic at 2.6s, and the oracle exits 0 at 3.3s, so
+    /// with a horizon of 2.5s that panic falls inside the completion allowance
+    /// of any evaluation that gets one.
+    FailsOnCrashAndPanicsLate,
+    /// The repaired version of that world: a crash no longer violates the
+    /// property, and `m1` still logs the same panic at 2.6s.
+    PanicsLateOnly,
+    /// Every machine parks until it is woken, so a clean run charges almost no
+    /// machine time; once `m1` has been crashed and rebooted it spins for the
+    /// rest of the run while the oracle still exits 0. Only the run-wide busy
+    /// oracle, which compares against a clean control from each run's own
+    /// `ready` mark, can see that.
+    BusyAfterCrash,
+}
+
+impl BuggyNode {
+    fn oracle(mode: BugMode) -> Self {
+        Self {
+            role: Role::Oracle,
+            crashed: false,
+            boot: 0,
+            emitted_ready: false,
+            emitted_milestone: false,
+            emitted_rare: false,
+            crashed_in_window: false,
+            paused_seen: false,
+            shutdown_seen: false,
+            shared_bug: Arc::new(std::sync::Mutex::new(SharedBugState { mode })),
+            quota: None,
+        }
+    }
+
+    fn service(idx: usize, mode: BugMode, quota: Option<Arc<LiveQuota>>) -> Self {
+        Self {
+            role: Role::Service(idx),
+            crashed: false,
+            boot: 0,
+            emitted_ready: false,
+            emitted_milestone: false,
+            emitted_rare: false,
+            crashed_in_window: false,
+            paused_seen: false,
+            shutdown_seen: false,
+            shared_bug: Arc::new(std::sync::Mutex::new(SharedBugState { mode })),
+            quota,
+        }
+    }
+}
+
+impl Machine for BuggyNode {
+    type Context = ();
+    type Error = String;
+    type Snapshot = BuggySnapshot;
+
+    fn run(
+        &mut self,
+        context: &mut RunContext<'_, ()>,
+        upto: Timestamp,
+    ) -> Result<StopReason, Self::Error> {
+        let now = context.clock.now();
+        let mode = self.shared_bug.lock().unwrap().mode;
+        while let Some(input) = context.inbox.take() {
+            match input.payload {
+                Request::Crash => {
+                    self.crashed = true;
+                    if mode == BugMode::CrashDuringElection && (150..=210).contains(&now) {
+                        self.crashed_in_window = true;
+                    }
+                }
+                Request::Reboot => {
+                    self.crashed = false;
+                    self.boot += 1;
+                    self.emitted_ready = false;
+                }
+                Request::Shutdown => self.shutdown_seen = true,
+                _ => {}
+            }
+        }
+        if mode == BugMode::ErrorsOnDemand && matches!(self.role, Role::Service(1)) && now >= 100 {
+            return Err("scripted machine failure".to_owned());
+        }
+        if self.crashed {
+            return Ok(StopReason::Exited {
+                reached: at(now),
+                reason: ExitReason::Crashed,
+            });
+        }
+        // The latest output this call emitted: a machine that parks has to
+        // report a position at or after anything it just said.
+        let emitted_upto = std::cell::Cell::new(now);
+        let mut emit = |time: u64, payload| {
+            emitted_upto.set(emitted_upto.get().max(time));
+            context
+                .outbox
+                .emit(Output {
+                    at: at(time),
+                    payload,
+                })
+                .unwrap()
+        };
+
+        // Detect a pause jump (time jumped past a gap while not crashed).
+        if matches!(self.role, Role::Service(1)) && now >= 80 && !self.paused_seen {
+            // Track that we reached past 80 after boot.
+            self.paused_seen = self.boot > 0;
+        }
+
+        // When the world staggers readiness, `m2` comes up late; everything else
+        // reports at t=10.
+        let ready_at = match mode {
+            BugMode::StaggeredReadyBusyAfterCrash if matches!(self.role, Role::Service(2)) => {
+                900_000_000
+            }
+            // Never: past every horizon these worlds are run to.
+            BugMode::NeverReadyBusyAfterCrash if matches!(self.role, Role::Service(2)) => u64::MAX,
+            _ => 10,
+        };
+        if !self.emitted_ready && upto.as_nanos() >= ready_at {
+            self.emitted_ready = true;
+            emit(ready_at.max(now), Response::Ready);
+        }
+
+        match (self.role, mode) {
+            (Role::Service(1), BugMode::CrashDuringElection) => {
+                if !self.emitted_milestone && upto.as_nanos() >= 200 {
+                    self.emitted_milestone = true;
+                    emit(
+                        200u64.max(now),
+                        Response::ApplicationOutput {
+                            stream: Stream::Stdout,
+                            bytes: b"electing leader term=1\n".to_vec(),
+                        },
+                    );
+                }
+                if self.crashed_in_window && self.boot >= 1 && upto.as_nanos() >= 250 {
+                    // Self-report a crash-induced bug via a nonzero exit on oracle-checked property,
+                    // modeled here as the service emitting a fatal line and the oracle failing on reboot.
+                    emit(
+                        250u64.max(now),
+                        Response::ApplicationOutput {
+                            stream: Stream::Stdout,
+                            bytes: b"SPLIT_BRAIN_DETECTED\n".to_vec(),
+                        },
+                    );
+                }
+            }
+            (Role::Service(1), BugMode::SilentServiceCrash) => {
+                if !self.emitted_milestone && upto.as_nanos() >= 200 {
+                    self.emitted_milestone = true;
+                    emit(
+                        200u64.max(now),
+                        Response::ApplicationOutput {
+                            stream: Stream::Stdout,
+                            bytes: b"electing leader term=1\n".to_vec(),
+                        },
+                    );
+                }
+                if self.boot >= 1 && !self.emitted_rare {
+                    self.emitted_rare = true;
+                    emit(
+                        now,
+                        Response::ApplicationOutput {
+                            stream: Stream::Stdout,
+                            bytes: b"thread 'raft' panicked at src/log.rs:42:5: log diverged\n"
+                                .to_vec(),
+                        },
+                    );
+                }
+            }
+            (Role::Oracle, BugMode::CrashDuringElection | BugMode::SilentServiceCrash)
+                if upto.as_nanos() >= 1000 =>
+            {
+                emit(1000u64.max(now), Response::ApplicationOutcome { code: 0 });
+            }
+            (Role::Service(1), BugMode::ExitOnShutdown) => {
+                // Exit 143 when asked to shut down, or unprompted at t=300.
+                if !self.emitted_rare && (self.shutdown_seen || upto.as_nanos() >= 300) {
+                    self.emitted_rare = true;
+                    emit(now, Response::ApplicationOutcome { code: 143 });
+                }
+            }
+            (Role::Oracle, BugMode::ExitOnShutdown) if upto.as_nanos() >= 1000 => {
+                emit(1000u64.max(now), Response::ApplicationOutcome { code: 0 });
+            }
+            (Role::Oracle, BugMode::FailsOnCrashAndPanicsLate | BugMode::PanicsLateOnly)
+                if upto.as_nanos() >= 3_300_000_000 =>
+            {
+                emit(
+                    3_300_000_000u64.max(now),
+                    Response::ApplicationOutcome { code: 0 },
+                );
+            }
+            (
+                Role::Oracle,
+                BugMode::BusyAfterCrash
+                | BugMode::StaggeredReadyBusyAfterCrash
+                | BugMode::ParkedAfterCrash
+                | BugMode::NeverReadyBusyAfterCrash
+                | BugMode::BusyFromBoot,
+            ) if upto.as_nanos() >= 3_000_000_000 => {
+                emit(
+                    3_000_000_000u64.max(now),
+                    Response::ApplicationOutcome { code: 0 },
+                );
+            }
+            _ => {}
+        }
+
+        // In CrashDuringElection mode, if m1 was crashed inside [150, 210] and rebooted,
+        // m1 itself crashes cleanly (unallowed crash -> PropertyViolated / seedbox.no_crashing_processes or fatal).
+        // Even simpler: emit a guest property violation on m1!
+        if self.role == Role::Service(1)
+            && mode == BugMode::CrashDuringElection
+            && self.crashed_in_window
+            && self.boot >= 1
+        {
+            emit(
+                now,
+                Response::Property {
+                    frame: seedbox_engine_protocol::property::Frame {
+                        session: 1,
+                        seq: 1,
+                        payload:
+                            br#"{"assert":{"id":"split_brain","kind":"never","condition":true}}"#
+                                .to_vec(),
+                    },
+                },
+            );
+        }
+
+        if self.role == Role::Service(1)
+            && mode == BugMode::FailsOnCrashAndPanicsLate
+            && self.boot >= 1
+        {
+            emit(
+                now,
+                Response::Property {
+                    frame: seedbox_engine_protocol::property::Frame {
+                        session: 1,
+                        seq: 1,
+                        payload:
+                            br#"{"assert":{"id":"late_panic_bug","kind":"never","condition":true}}"#
+                                .to_vec(),
+                    },
+                },
+            );
+        }
+
+        if matches!(
+            mode,
+            BugMode::FailsOnCrashAndPanicsLate | BugMode::PanicsLateOnly
+        ) {
+            // Whatever else happens, `m1` logs this panic at 2.6s: past the
+            // horizon these worlds are judged at, inside the allowance.
+            if matches!(self.role, Role::Service(1))
+                && !self.emitted_rare
+                && upto.as_nanos() >= 2_600_000_000
+            {
+                self.emitted_rare = true;
+                emit(
+                    2_600_000_000u64.max(now),
+                    Response::ApplicationOutput {
+                        stream: Stream::Stdout,
+                        bytes: b"thread 'raft' panicked at src/log.rs:42:5: log diverged\n"
+                            .to_vec(),
+                    },
+                );
+            }
+        }
+
+        if matches!(
+            mode,
+            BugMode::BusyAfterCrash
+                | BugMode::StaggeredReadyBusyAfterCrash
+                | BugMode::ParkedAfterCrash
+                | BugMode::NeverReadyBusyAfterCrash
+                | BugMode::BusyFromBoot
+                | BugMode::FailsOnCrashAndPanicsLate
+                | BugMode::PanicsLateOnly
+        ) {
+            // A parked machine charges no machine time: it reports where it
+            // stopped, not where it was asked to run to. `m1` stops parking
+            // once it has come back from a crash, and spins instead.
+            let spinning = matches!(self.role, Role::Service(1))
+                && (self.boot >= 1 || mode == BugMode::BusyFromBoot)
+                && matches!(
+                    mode,
+                    BugMode::BusyAfterCrash
+                        | BugMode::StaggeredReadyBusyAfterCrash
+                        | BugMode::NeverReadyBusyAfterCrash
+                        | BugMode::BusyFromBoot
+                );
+            // When this world has something left to say, it has to be woken for
+            // it: a parked machine charges no time and runs nothing.
+            let next_word = match mode {
+                BugMode::FailsOnCrashAndPanicsLate | BugMode::PanicsLateOnly => match self.role {
+                    Role::Service(1) if !self.emitted_rare => Some(2_600_000_000),
+                    Role::Oracle => Some(3_300_000_000),
+                    _ => None,
+                },
+                _ => (matches!(self.role, Role::Oracle) && now < 3_000_000_000)
+                    .then_some(3_000_000_000),
+            };
+            if !spinning {
+                let deadline = if !self.emitted_ready {
+                    // Still starting up: wake at the moment it reports ready.
+                    Some(at(ready_at))
+                } else {
+                    next_word.filter(|t| *t > now).map(at)
+                };
+                return Ok(StopReason::Blocked {
+                    reached: at(emitted_upto.get()),
+                    deadline,
+                });
+            }
+        }
+
+        Ok(StopReason::BoundaryReached)
+    }
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, Self::Error> {
+        let lease = if let Some(quota) = &self.quota {
+            let current = quota.live.load(Ordering::SeqCst);
+            if current >= quota.limit {
+                return Err("PV snapshot store is full (quota exceeded)".into());
+            }
+            quota.live.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::new(QuotaLease(quota.clone())))
+        } else {
+            None
+        };
+        Ok(BuggySnapshot {
+            node: self.clone(),
+            _lease: lease,
+        })
+    }
+}
+
+fn make_driver(mode: BugMode, quota: Option<Arc<LiveQuota>>) -> Driver<BuggyNode> {
+    make_driver_with_slice(mode, quota, Duration::from_nanos(10))
+}
+
+/// The scripted cluster with an explicit execution slice. A coarser slice keeps
+/// a scenario that has to cover milliseconds of simulated time cheap; the
+/// nanosecond slice is what the timing-window scenarios need.
+fn make_driver_with_slice(
+    mode: BugMode,
+    quota: Option<Arc<LiveQuota>>,
+    slice: Duration,
+) -> Driver<BuggyNode> {
+    make_driver_full(mode, quota, slice, &["m1", "m2"])
+}
+/// The same cluster under other service names, as a candidate project that
+/// renamed one of its services would come up.
+fn make_driver_named(mode: BugMode, slice: Duration, names: &[&str]) -> Driver<BuggyNode> {
+    make_driver_full(mode, None, slice, names)
+}
+fn make_driver_full(
+    mode: BugMode,
+    quota: Option<Arc<LiveQuota>>,
+    slice: Duration,
+    names: &[&str],
+) -> Driver<BuggyNode> {
+    let mut nodes = vec![
+        BuggyNode::oracle(mode),
+        BuggyNode::service(1, mode, quota.clone()),
+        BuggyNode::service(2, mode, quota),
+    ]
+    .into_iter();
+    let mut driver = Driver::new_seeded(
+        at(0),
+        slice,
+        42,
+        || Ok(()),
+        definition("oracle"),
+        names.iter().map(|n| definition(*n)).collect(),
+        vec![],
+        seedbox_driver::test_support::floor(slice),
+        move |_| Ok(nodes.next().unwrap()),
+    )
+    .unwrap();
+    driver.set_engine(engine());
+    driver
+}
+
+fn restore_driver(
+    cp: &Checkpoint<BuggySnapshot>,
+) -> Result<Driver<BuggyNode>, seedbox_driver::driver::Error<String>> {
+    let mut driver = Driver::from_checkpoint(
+        cp,
+        || Ok(()),
+        |saved: &BuggySnapshot| Ok(saved.node.clone()),
+        |_| unreachable!("no spawns"),
+    )?;
+    driver.set_engine(engine());
+    Ok(driver)
+}
+
+#[test]
+fn shrinker_minimizes_noisy_program_to_single_causal_fault() {
+    let mut run = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::default(),
+    )
+    .unwrap();
+    run.advance(at(30)).unwrap();
+    let anchor = run.save().unwrap();
+    drop(run);
+
+    // Build a noisy 10-input program (5 fault pairs): only the 3rd pair
+    // (crash m1 at 180, reboot at 260) is causal!
+    let noisy = vec![
+        Input::action(
+            at(50),
+            key("n1-start"),
+            Action::Pause(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(70),
+            key("n1-end"),
+            Action::Resume(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(90),
+            key("n2-start"),
+            Action::Crash(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(120),
+            key("n2-end"),
+            Action::Reboot(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(180),
+            key("causal-start"),
+            Action::Crash(Target::Name("m1".into())),
+        ),
+        Input::action(
+            at(260),
+            key("causal-end"),
+            Action::Reboot(Target::Name("m1".into())),
+        ),
+        Input::action(
+            at(300),
+            key("n4-start"),
+            Action::Pause(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(340),
+            key("n4-end"),
+            Action::Resume(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(360),
+            key("n5-start"),
+            Action::Crash(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(390),
+            key("n5-end"),
+            Action::Reboot(Target::Name("m2".into())),
+        ),
+    ];
+
+    let mut failing = anchor.restore(&mut restore_driver).unwrap();
+    failing.replace_pending(noisy).unwrap();
+    failing.advance(at(450)).unwrap();
+    let failure = seedbox_search::detect_failure(&failing).expect("noisy program fails");
+    drop(failing);
+
+    let report = shrink(
+        &anchor,
+        &failure,
+        &mut restore_driver,
+        &ShrinkConfig {
+            observation: Observation::at(at(450)),
+            min_duration: Duration::from_nanos(10),
+            ..ShrinkConfig::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.original_inputs, 10);
+    assert_eq!(
+        report.minimized_inputs, 2,
+        "must shrink 10 inputs down to the 1 causal crash+reboot pair"
+    );
+    let keys: Vec<&str> = report
+        .failure
+        .program
+        .delivered()
+        .iter()
+        .map(|i| i.key.as_str())
+        .collect();
+    assert_eq!(keys, ["causal-start", "causal-end"]);
+    // Duration should also have tightened from 80ns down toward min_duration (10ns)!
+    let t0 = report.failure.program.delivered()[0].at.as_nanos();
+    let t1 = report.failure.program.delivered()[1].at.as_nanos();
+    assert!(
+        t1 - t0 < 80,
+        "expected shortened duration, got {}ns",
+        t1 - t0
+    );
+
+    // Verify cold replay from boot reproduces the exact failure!
+    let mut cold = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::new(report.failure.program.delivered().to_vec()).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(cold.advance(at(450)).unwrap(), Stop::Watched);
+    assert_eq!(
+        seedbox_search::detect_failure(&cold).unwrap().kind,
+        failure.kind
+    );
+}
+
+#[test]
+fn wire_coverage_footprint_and_pct_preempt_work_end_to_end() {
+    use seedbox_driver::driver::WorldFootprint;
+    use seedbox_search::faults::{build_fault, FaultKind};
+    use seedbox_search::signals::Novelty;
+
+    let parsed = FaultKind::parse_list("pct-preempt,pct").unwrap();
+    assert_eq!(parsed, vec![FaultKind::PctPreempt, FaultKind::PctPreempt]);
+
+    let mut driver = make_driver(BugMode::CrashDuringElection, None);
+    let view = driver.with_barrier(|b| b.view()).unwrap();
+    let svc_id = view.machines[1].id;
+    let mut rng = seedbox_search::Rng::new(7);
+    let span = build_fault(
+        FaultKind::PctPreempt,
+        svc_id,
+        &[svc_id],
+        Timestamp::from_nanos(1_000_000_000),
+        Duration::from_millis(400),
+        "pct1",
+        &mut rng,
+    )
+    .unwrap();
+    // A generated fault finishes when its own last input says so, not when the
+    // duration it was asked for runs out: a PCT burst is milliseconds inside a
+    // 400ms request, so anything watching for the recovery has to ask the span.
+    assert!(
+        span.ends_at() < Timestamp::from_nanos(1_000_000_000 + 400_000_000),
+        "a pct-preempt span ends with its last burst, not at its nominal end: {:?}",
+        span.ends_at()
+    );
+    let inputs = span.into_inputs();
+    assert!(
+        inputs.len() >= 2 && inputs.len().is_multiple_of(2) && inputs.len() <= 6,
+        "PCT preempt must emit 2*d (d in 1..=3) paired install/heal inputs, got {}",
+        inputs.len()
+    );
+
+    // A crash-recovery span can finish *after* its nominal end instead: two
+    // downtimes and a boot window do not fit inside a 40ms request.
+    let recovery = build_fault(
+        FaultKind::CrashRecovery,
+        svc_id,
+        &[svc_id],
+        Timestamp::from_nanos(1_000_000_000),
+        Duration::from_millis(40),
+        "cr1",
+        &mut rng,
+    )
+    .unwrap();
+    assert!(
+        recovery.ends_at() > Timestamp::from_nanos(1_000_000_000 + 40_000_000),
+        "a crash-recovery span reboots at its own pace, past its nominal end: {:?}",
+        recovery.ends_at()
+    );
+
+    // Wire-protocol edge coverage & post-heal residual footprint IJON watermarks.
+    let mut nov = Novelty::new();
+    let empty_f = std::collections::BTreeSet::new();
+    let empty_m = std::collections::BTreeMap::new();
+    let fp1 = WorldFootprint {
+        open_connections: 4,
+        in_flight_frames: 2,
+        total_delivered: 100,
+        total_dropped: 1,
+        per_machine_sent: vec![10, 40, 40, 38],
+        wire_edges: vec![(0x1234, 1), (0x5678, 2)],
+        ..WorldFootprint::default()
+    };
+    let s1 = nov.observe_with_footprint(&empty_f, &empty_m, Some(&fp1));
+    assert!(s1.brand_new >= 5, "expected new edges + watermarks");
+    assert_eq!(nov.unique_wire_edges(), 2);
+
+    // Identical footprint yields zero new novelty.
+    let s2 = nov.observe_with_footprint(&empty_f, &empty_m, Some(&fp1));
+    assert_eq!(s2.brand_new, 0);
+
+    // New hit-count bucket on an existing edge + higher open_connections watermark awards novelty.
+    let fp2 = WorldFootprint {
+        open_connections: 9,
+        wire_edges: vec![(0x1234, 4), (0x9abc, 1)],
+        ..fp1
+    };
+    let s3 = nov.observe_with_footprint(&empty_f, &empty_m, Some(&fp2));
+    assert!(s3.brand_new >= 3);
+    assert_eq!(nov.unique_wire_edges(), 3);
+}
+
+/// A finding only a runtime oracle can see must survive the whole reproducer
+/// pipeline: the saved file has to carry the oracle configuration, shrinking
+/// has to minimize against the same oracle, and a cold replay has to re-judge
+/// it the same way. Using the bare detector anywhere in that chain reports the
+/// finding as not reproduced.
+#[test]
+fn runtime_oracle_finding_is_shrunk_saved_and_replayed_with_its_own_oracles() {
+    use seedbox_search::{general_oracles::GeneralOracleConfig, repro::Reproducer};
+
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let judging = Judging {
+        oracles: GeneralOracleConfig {
+            check_service_health: true,
+            ..GeneralOracleConfig::default()
+        },
+        ..Judging::default()
+    };
+
+    let mut run = Run::new(
+        make_driver(BugMode::SilentServiceCrash, None),
+        Program::default(),
+    )
+    .unwrap();
+    run.advance(at(30)).unwrap();
+    let anchor = run.save().unwrap();
+    drop(run);
+
+    // Five fault pairs; only the m1 crash+reboot makes m1 panic in its log.
+    let noisy = vec![
+        Input::action(
+            at(50),
+            key("n1-start"),
+            Action::Pause(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(70),
+            key("n1-end"),
+            Action::Resume(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(90),
+            key("n2-start"),
+            Action::Crash(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(120),
+            key("n2-end"),
+            Action::Reboot(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(180),
+            key("causal-start"),
+            Action::Crash(Target::Name("m1".into())),
+        ),
+        Input::action(
+            at(260),
+            key("causal-end"),
+            Action::Reboot(Target::Name("m1".into())),
+        ),
+        Input::action(
+            at(300),
+            key("n4-start"),
+            Action::Pause(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(340),
+            key("n4-end"),
+            Action::Resume(Target::Name("m2".into())),
+        ),
+    ];
+
+    let mut failing = anchor.restore(&mut restore_driver).unwrap();
+    failing.replace_pending(noisy).unwrap();
+    failing.advance(at(1100)).unwrap();
+    assert!(
+        seedbox_search::detect_failure(&failing).is_none(),
+        "the oracle exits 0: only the service-health oracle sees this failure"
+    );
+    let failure = judging
+        .detect(&mut failing)
+        .unwrap()
+        .0
+        .expect("service health oracle fires");
+    assert!(matches!(failure.kind, FailureKind::ServiceUnhealthy { .. }));
+    drop(failing);
+
+    let report = shrink(
+        &anchor,
+        &failure,
+        &mut restore_driver,
+        &ShrinkConfig {
+            observation: Observation::at(at(1100)),
+            judging: judging.clone(),
+            min_duration: Duration::from_nanos(10),
+            ..ShrinkConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.original_inputs, 8);
+    assert_eq!(
+        report.minimized_inputs, 2,
+        "shrinking must evaluate candidates with the oracle that found the failure"
+    );
+
+    let repro = Reproducer::from_failure(1, false, &judging, &services, &report.failure).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bucket-01.json");
+    repro.write_json(&path).unwrap();
+    let loaded = Reproducer::read_json(&path).unwrap();
+    assert!(loaded.oracles.check_service_health);
+
+    // Replay exactly as the `replay` tool does: cold boot, the saved program,
+    // and the saved judging taking the run to its saved observation point.
+    let mut cold = Run::new(
+        make_driver(BugMode::SilentServiceCrash, None),
+        loaded.to_program(&services).unwrap(),
+    )
+    .unwrap();
+    let replayed = loaded
+        .judging()
+        .observe(&mut cold, loaded.observation())
+        .unwrap()
+        .failure
+        .expect("saved reproducer must reproduce under its own oracles");
+    assert!(
+        seedbox_search::detect_failure(&cold).is_none(),
+        "the bare detector is what made saved oracle findings look unreproducible"
+    );
+    assert!(loaded.matches(&replayed));
+}
+
+/// `--faults client-minority` partitions the oracle machine away from the
+/// majority, so the saved program names machine index 0. A finding from that
+/// fault is only reproducible if the file resolves index 0 back to the oracle,
+/// which is what cold verification now replays.
+#[test]
+fn a_client_minority_reproducer_resolves_the_oracle_and_replays() {
+    use seedbox_driver::driver::{MachineId, Target as DriverTarget};
+    use seedbox_search::{
+        faults::{build_fault_with_connections, FaultKind},
+        repro::Reproducer,
+    };
+
+    let mut driver = make_driver(BugMode::CrashDuringElection, None);
+    let view = driver.with_barrier(|b| b.view()).unwrap();
+    let peers: Vec<_> = view.machines.iter().skip(1).map(|m| m.id).collect();
+    let mut rng = seedbox_search::Rng::new(3);
+    let span = build_fault_with_connections(
+        FaultKind::ClientMinority,
+        peers[0],
+        &peers,
+        &[],
+        at(100),
+        Duration::from_nanos(60),
+        "cm1",
+        &mut rng,
+    )
+    .expect("client-minority span");
+    let program = Program::new(span.into_inputs()).unwrap();
+
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let failure = seedbox_search::Failure {
+        at: at(200),
+        kind: FailureKind::OracleFailed { code: 1 },
+        program,
+        detail: "client minority".into(),
+        oracle_tail: Vec::new(),
+        service_alerts: Vec::new(),
+        oracle_class: None,
+        observed: Observation::at(at(500)),
+    };
+    let repro =
+        Reproducer::from_failure(4, false, &Judging::default(), &services, &failure).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bucket-01.json");
+    repro.write_json(&path).unwrap();
+    let loaded = Reproducer::read_json(&path).expect("saved reproducer reads back");
+
+    let replayed = loaded
+        .to_program(&services)
+        .expect("the saved partition must resolve against this project's services");
+    let partition_targets: Vec<DriverTarget> = replayed
+        .pending()
+        .iter()
+        .filter_map(|i| match &i.what {
+            seedbox_branch::What::Action {
+                action: Action::Partition { left, .. },
+                ..
+            } => Some(left.clone()),
+            _ => None,
+        })
+        .next()
+        .expect("a partition input");
+    assert!(
+        partition_targets.contains(&DriverTarget::Machine(MachineId::ORACLE)),
+        "the oracle side of the partition must survive the file: {partition_targets:?}"
+    );
+
+    // The decoded program is the one every tool runs, so it has to drive a real
+    // world from a cold boot.
+    let mut cold = Run::new(make_driver(BugMode::CrashDuringElection, None), replayed).unwrap();
+    cold.advance(loaded.until()).expect("decoded program runs");
+}
+
+/// A document from another reproducer version is refused by its version, not by
+/// whichever field a later version happened to add.
+#[test]
+fn a_reproducer_from_another_version_is_refused_by_version() {
+    use seedbox_search::repro::Reproducer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.json");
+    std::fs::write(&path, r#"{"version":2,"seed":1,"inputs":[]}"#).unwrap();
+    let err = Reproducer::read_json(&path).unwrap_err();
+    assert!(err.contains("version 2"), "{err}");
+}
+
+/// A Driver that cannot answer is not a run that passed. The runtime oracles
+/// read the world's counters through a barrier, and swallowing that error
+/// reported every broken world as a clean one.
+#[test]
+fn a_broken_driver_is_not_a_clean_verdict() {
+    let mut run = Run::new(
+        make_driver(BugMode::ErrorsOnDemand, None),
+        Program::default(),
+    )
+    .unwrap();
+    assert!(
+        run.advance(at(200)).is_err(),
+        "the scripted machine fails past t=100"
+    );
+    let judging = Judging {
+        oracles: seedbox_search::general_oracles::GeneralOracleConfig {
+            check_service_health: true,
+            ..seedbox_search::general_oracles::GeneralOracleConfig::default()
+        },
+        ..Judging::default()
+    };
+    let err = judging
+        .detect(&mut run)
+        .expect_err("a poisoned Driver has to be reported, not read as no finding");
+    assert!(!err.to_string().is_empty());
+}
+
+/// The service-health oracle must not call a requested shutdown a failure. A
+/// `Stop`/`Shutdown` fault is exactly how the search asks a service to exit, so
+/// charging its non-zero exit to the service would report every such probe.
+#[test]
+fn service_health_suppresses_a_requested_shutdown_but_not_a_spontaneous_exit() {
+    use seedbox_search::general_oracles::check_service_health;
+
+    let mut asked = Run::new(
+        make_driver(BugMode::ExitOnShutdown, None),
+        Program::new(vec![Input::action(
+            at(100),
+            key("stop-m1"),
+            Action::Shutdown(Target::Name("m1".into())),
+        )])
+        .unwrap(),
+    )
+    .unwrap();
+    asked.advance(at(1100)).unwrap();
+    assert!(
+        check_service_health(&mut asked).is_none(),
+        "a service that exited because it was asked to is not unhealthy"
+    );
+
+    let mut unprompted = Run::new(
+        make_driver(BugMode::ExitOnShutdown, None),
+        Program::default(),
+    )
+    .unwrap();
+    unprompted.advance(at(1100)).unwrap();
+    let failure = check_service_health(&mut unprompted)
+        .expect("an unrequested non-zero exit is a silent service failure");
+    match failure.kind {
+        FailureKind::ServiceUnhealthy { machine, reason } => {
+            assert_eq!(machine, "m1");
+            assert!(reason.contains("143"), "{reason}");
+        }
+        other => panic!("unexpected kind: {other:?}"),
+    }
+}
+
+/// An evaluation that already stands past the horizon it has to be judged at is
+/// refused rather than silently extended: the saved finding was observed at that
+/// point, and so was every measurement behind it.
+#[test]
+fn an_evaluation_past_its_horizon_is_refused() {
+    let mut run = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::default(),
+    )
+    .unwrap();
+    run.advance(at(300)).unwrap();
+    let err = Judging::default()
+        .observe(&mut run, Observation::at(at(200)))
+        .expect_err("a run past the horizon cannot be judged at it");
+    assert!(err.to_string().contains("past the 200ns horizon"), "{err}");
+    // At or before the horizon it evaluates as usual.
+    assert!(Judging::default()
+        .observe(&mut run, Observation::at(at(300)))
+        .is_ok());
+}
+
+/// A clean control of the busy world, and the campaign judging whose run-wide
+/// busy oracle compares against it.
+fn busy_control() -> (seedbox_search::general_oracles::CleanBaseline, Judging) {
+    busy_control_for(BugMode::BusyAfterCrash, ms(3_500))
+}
+fn busy_control_for(
+    mode: BugMode,
+    horizon: Timestamp,
+) -> (seedbox_search::general_oracles::CleanBaseline, Judging) {
+    use seedbox_search::{
+        general_oracles::{CleanBaseline, GeneralOracleConfig},
+        Readiness,
+    };
+
+    let judging = Judging {
+        oracles: GeneralOracleConfig {
+            idle_threshold: Some(0.5),
+            ..GeneralOracleConfig::default()
+        },
+        // Long enough for a cluster whose services report ready at different
+        // times, and longer than the workload, as a real one often is.
+        ready_timeout: Duration::from_millis(1_500),
+        ..Judging::default()
+    };
+    let mut clean = Run::new(busy_driver_for(mode), Program::default()).unwrap();
+    let (readiness, mark) = judging.acquire_ready(&mut clean).unwrap();
+    assert_eq!(readiness, Readiness::Ready);
+    assert!(
+        mark.is_none(),
+        "the control measures the baseline; it has none to compare against"
+    );
+    let ready_at = clean.now();
+    let ready_fp = clean.barrier(|b| b.world_footprint()).unwrap();
+    clean.advance(horizon).unwrap();
+    let finish_fp = clean.barrier(|b| b.world_footprint()).unwrap();
+    let baseline = CleanBaseline::measure(&ready_fp, ready_at, &finish_fp, clean.now());
+    assert!(
+        baseline.busy_fraction(1) < 0.01,
+        "the clean control parks: {:?}",
+        baseline.busy_fraction(1)
+    );
+    let judging = Judging {
+        baseline: Some(baseline.clone()),
+        ..judging
+    };
+    (baseline, judging)
+}
+
+fn busy_driver_for(mode: BugMode) -> Driver<BuggyNode> {
+    make_driver_with_slice(mode, None, Duration::from_millis(1))
+}
+
+fn ms(n: u64) -> Timestamp {
+    Timestamp::from_nanos(n * 1_000_000)
+}
+
+/// The crash that makes `m1` spin, and the horizon the finding is observed at.
+fn busy_program() -> Program {
+    Program::new(vec![
+        Input::action(
+            ms(1_000),
+            key("busy-start"),
+            Action::Crash(Target::Name("m1".into())),
+        ),
+        Input::action(
+            ms(1_050),
+            key("busy-end"),
+            Action::Reboot(Target::Name("m1".into())),
+        ),
+    ])
+    .unwrap()
+}
+
+/// Find the busy-spin, the way an arm does: its own boot, its own `ready` mark.
+fn busy_finding(judging: &Judging) -> seedbox_search::Failure {
+    busy_finding_for(BugMode::BusyAfterCrash, judging, busy_program(), ms(3_500))
+}
+fn busy_finding_for(
+    mode: BugMode,
+    judging: &Judging,
+    program: Program,
+    horizon: Timestamp,
+) -> seedbox_search::Failure {
+    let mut judging = judging.clone();
+    let mut run = Run::new(busy_driver_for(mode), program).unwrap();
+    let (_, mark) = judging.acquire_ready(&mut run).unwrap();
+    assert!(mark.is_some(), "a baseline-backed arm takes its own mark");
+    judging.ready = mark;
+    let found = judging
+        .observe(&mut run, seedbox_search::Observation::at(horizon))
+        .unwrap()
+        .failure
+        .expect("only the run-wide busy oracle sees this");
+    assert!(
+        matches!(found.kind, FailureKind::BusySpin { ref machine, .. } if machine == "m1"),
+        "{:?}",
+        found.kind
+    );
+    assert!(
+        seedbox_search::detect_failure(&run).is_none(),
+        "the workload's own oracle exits 0"
+    );
+    found
+}
+
+/// A finding only the baseline-backed busy oracle can see has to survive every
+/// path that re-evaluates it: a cold boot, an anchor taken after the world was
+/// ready, an anchor taken before it was, and a candidate check at the saved
+/// timing. Each of those restores a world whose measurement window starts at
+/// readiness, and measuring from wherever the restore happened to land instead
+/// drops the window's first part — enough to make the finding vanish and a
+/// candidate check pass against the unchanged project.
+#[test]
+fn a_busy_spin_finding_survives_cold_replay_and_both_anchors() {
+    use seedbox_search::repro::{mutate_for_sweep, Reproducer, SweepParam};
+
+    let (_, judging) = busy_control();
+    let failure = busy_finding(&judging);
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let repro = Reproducer::from_failure(1, false, &judging, &services, &failure)
+        .unwrap()
+        .round_trip()
+        .unwrap();
+    assert!(
+        repro.baseline.is_some(),
+        "the control travels with the file"
+    );
+
+    // Cold boot, exactly as `replay` evaluates a saved file.
+    let replayed = seedbox_search::test_support::replay_in_world(
+        &mut ScriptedWorld::new(BugMode::BusyAfterCrash),
+        &repro,
+        &services,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        replayed.reproduced && replayed.matched_kind,
+        "the saved finding reproduces from a cold boot: {replayed:?}"
+    );
+    assert!(replayed.unmeasured.is_none(), "{replayed:?}");
+
+    // An anchor taken after readiness, as `shrink`, `sweep` and `verify-fix`
+    // take theirs, and the candidate check at the saved timing: the program is
+    // unchanged, so a sweep of the same project through the production entry
+    // point must still see the finding, and its measurement boundary must be
+    // the cold one.
+    use seedbox_search::test_support::sweep_in_world;
+    let mut world = ScriptedWorld::new(BugMode::BusyAfterCrash);
+    let swept = sweep_in_world(
+        &mut world,
+        &repro,
+        &services,
+        SweepParam::OffsetMs,
+        0,
+        &[0],
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert!(
+        swept.shared_anchor,
+        "this cluster is ready long before the first fault"
+    );
+    assert!(
+        swept.points[0].matched,
+        "the finding has to survive the shared anchor: {:?}",
+        swept.points[0]
+    );
+    let _ = mutate_for_sweep(&repro, SweepParam::OffsetMs, 0, 0).unwrap();
+}
+
+/// The scripted cluster as a world the reproducer tools evaluate in.
+///
+/// The tools are generic over [`BranchWorld`], so these tests drive the same
+/// code a prepared Docker project drives and assert the verdict the tool
+/// itself reports, rather than a hand-assembled copy of its steps.
+struct ScriptedWorld {
+    mode: BugMode,
+    /// The service names this world's cluster boots with, which a candidate can
+    /// have renamed.
+    names: Vec<String>,
+}
+
+impl ScriptedWorld {
+    fn new(mode: BugMode) -> Self {
+        Self {
+            mode,
+            names: vec!["m1".to_owned(), "m2".to_owned()],
+        }
+    }
+
+    fn renaming(mode: BugMode, names: &[&str]) -> Self {
+        Self {
+            mode,
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+        }
+    }
+}
+
+impl seedbox_search::test_support::BranchWorld for ScriptedWorld {
+    type Machine = BuggyNode;
+
+    fn service_names(&self) -> Vec<String> {
+        self.names.clone()
+    }
+
+    fn boot(&mut self) -> Result<Run<BuggyNode>, String> {
+        let driver = make_driver_named(
+            self.mode,
+            Duration::from_millis(1),
+            &self.names.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        Run::new(driver, Program::default()).map_err(|e| e.to_string())
+    }
+
+    fn restore(
+        &mut self,
+        branch: &seedbox_branch::Branch<BuggySnapshot>,
+    ) -> Result<Run<BuggyNode>, String> {
+        branch
+            .restore(&mut restore_driver)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// A saved busy-spin finding, its control and the services it was found on.
+fn busy_reproducer(
+    mode: BugMode,
+    program: Program,
+    horizon: Timestamp,
+) -> (seedbox_search::repro::Reproducer, Vec<String>) {
+    busy_reproducer_with_control(mode, mode, program, horizon)
+}
+/// The same, with the clean control measured in another world — a finding whose
+/// faults start at or before readiness has no control of its own, because that
+/// control would show the same spin.
+fn busy_reproducer_with_control(
+    mode: BugMode,
+    control_mode: BugMode,
+    program: Program,
+    horizon: Timestamp,
+) -> (seedbox_search::repro::Reproducer, Vec<String>) {
+    let (_, judging) = busy_control_for(control_mode, horizon);
+    let failure = busy_finding_for(mode, &judging, program, horizon);
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let repro =
+        seedbox_search::repro::Reproducer::from_failure(1, false, &judging, &services, &failure)
+            .unwrap()
+            .round_trip()
+            .unwrap();
+    assert!(
+        repro.baseline.is_some(),
+        "the control travels with the file"
+    );
+    (repro, services)
+}
+
+/// Verify a saved finding against a candidate world, through the entry point
+/// `verify-fix` itself uses.
+fn verify_against(
+    repro: &seedbox_search::repro::Reproducer,
+    services: &[String],
+    baseline_mode: BugMode,
+    candidate: ScriptedWorld,
+) -> seedbox_search::runner::VerifyFixReport {
+    let mut baseline = ScriptedWorld::new(baseline_mode);
+    let mut candidate = candidate;
+    let _ = services;
+    seedbox_search::test_support::verify_fix_in_worlds(
+        &mut baseline,
+        &mut candidate,
+        repro,
+        0,
+        0,
+        1,
+        false,
+    )
+    .expect("verify-fix reaches a verdict")
+}
+
+/// An anchor that splits the cluster's readiness must not change what a
+/// candidate is measured over.
+///
+/// Here `m2` only reports ready at 900ms, after the point every tool would take
+/// its anchor. The project is unchanged, so `verify-fix` has to report the
+/// finding is still there; if the anchor moved the measurement boundary — or
+/// lost it — the busy window would shrink or vanish and the unchanged project
+/// would be called FIXED.
+#[test]
+fn an_unchanged_candidate_with_staggered_readiness_is_not_fixed() {
+    use seedbox_search::{
+        runner::FixVerdict,
+        test_support::{prepare_evaluation_plan, BranchWorld},
+    };
+
+    let mode = BugMode::StaggeredReadyBusyAfterCrash;
+    // The faults land just after `m2` reports ready at 900ms, so the anchor a
+    // tool would take — ten milliseconds before the first of them — falls
+    // inside the cluster's startup, between one service's ready and the other's.
+    let program = Program::new(vec![
+        Input::action(
+            ms(905),
+            key("busy-start"),
+            Action::Crash(Target::Name("m1".into())),
+        ),
+        Input::action(
+            ms(955),
+            key("busy-end"),
+            Action::Reboot(Target::Name("m1".into())),
+        ),
+    ])
+    .unwrap();
+    let (repro, services) = busy_reproducer(mode, program, ms(3_500));
+
+    // The boundary a cold replay takes, and the boundary the plan shares.
+    let mut world = ScriptedWorld::new(mode);
+    let mut cold = world.boot().unwrap();
+    let (cold_readiness, cold_mark) = repro.judging().acquire_ready(&mut cold).unwrap();
+    assert_eq!(cold_readiness, seedbox_search::Readiness::Ready);
+    drop(cold);
+    let plan = prepare_evaluation_plan(&mut world, &repro.judging(), ms(895)).unwrap();
+    assert_eq!(
+        plan.judging.ready, cold_mark,
+        "the measurement boundary has to be the cold one, wherever the anchor fell"
+    );
+    assert!(
+        !plan.shares_an_anchor(),
+        "an anchor inside the cluster's startup cannot be shared"
+    );
+
+    let report = verify_against(&repro, &services, mode, ScriptedWorld::new(mode));
+    assert_eq!(
+        report.verdict,
+        FixVerdict::NotFixed,
+        "the unchanged project still has the bug: {report:?}"
+    );
+    assert_eq!(report.matching_hits, 1, "and it is the saved finding");
+}
+
+/// A candidate whose cluster never comes up cannot be measured, and an
+/// unmeasurable candidate is not a fixed one.
+#[test]
+fn a_candidate_whose_readiness_times_out_is_never_fixed() {
+    use seedbox_search::runner::FixVerdict;
+
+    let (repro, services) = busy_reproducer(BugMode::BusyAfterCrash, busy_program(), ms(3_500));
+    let report = verify_against(
+        &repro,
+        &services,
+        BugMode::BusyAfterCrash,
+        ScriptedWorld::new(BugMode::NeverReadyBusyAfterCrash),
+    );
+    assert_eq!(
+        report.verdict,
+        FixVerdict::Indeterminate,
+        "a world that never reported ready has not shown anything: {report:?}"
+    );
+    assert!(
+        report
+            .unmeasured
+            .iter()
+            .any(|m| m.contains("ready") || m.contains("boundary")),
+        "and it says what was missing: {:?}",
+        report.unmeasured
+    );
+}
+
+/// A candidate that renames the service the finding was measured on leaves the
+/// comparison with nothing to compare, which is not a pass either.
+#[test]
+fn a_candidate_that_renames_the_busy_service_is_never_fixed() {
+    use seedbox_search::{repro::SavedTarget, runner::FixVerdict};
+
+    let (mut repro, services) = busy_reproducer(BugMode::BusyAfterCrash, busy_program(), ms(3_500));
+    // Target the machine by position, as a fault on a service whose name the
+    // candidate changed still resolves.
+    for input in repro.inputs.iter_mut() {
+        match &mut input.what {
+            seedbox_search::repro::SavedWhat::Crash { target }
+            | seedbox_search::repro::SavedWhat::Reboot { target } => {
+                *target = SavedTarget::MachineIndex { index: 1 };
+            }
+            _ => {}
+        }
+    }
+    let report = verify_against(
+        &repro,
+        &services,
+        BugMode::BusyAfterCrash,
+        ScriptedWorld::renaming(BugMode::BusyAfterCrash, &["store", "m2"]),
+    );
+    assert_eq!(
+        report.verdict,
+        FixVerdict::Indeterminate,
+        "the busy comparison had no counterpart for the renamed service: {report:?}"
+    );
+    assert!(
+        report.unmeasured.iter().any(|m| m.contains("store")),
+        "and it names it: {:?}",
+        report.unmeasured
+    );
+}
+
+/// A repair that lets the workload finish later than the finding did is still a
+/// repair. The bounded completion allowance decides such a candidate, in both
+/// directions, without stretching the window the finding was measured over.
+#[test]
+fn the_completion_allowance_decides_a_candidate_that_finishes_late() {
+    use seedbox_search::{runner::FixVerdict, test_support::sweep_in_world};
+
+    // A horizon inside the workload: the clean world exits at 3s.
+    let horizon = ms(2_500);
+    let (repro, services) = busy_reproducer(BugMode::BusyAfterCrash, busy_program(), horizon);
+
+    // Without an allowance the repaired candidate is still going at the saved
+    // horizon, so the sweep's point reaches no verdict.
+    let mut repaired = ScriptedWorld::new(BugMode::ParkedAfterCrash);
+    let plain = sweep_in_world(
+        &mut repaired,
+        &repro,
+        &services,
+        seedbox_search::repro::SweepParam::OffsetMs,
+        0,
+        &[0],
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert!(
+        !plain.points[0].decided,
+        "at the saved horizon the repaired world has not concluded: {:?}",
+        plain.points[0]
+    );
+
+    // With it, the repair is confirmed...
+    let fixed = verify_against(
+        &repro,
+        &services,
+        BugMode::BusyAfterCrash,
+        ScriptedWorld::new(BugMode::ParkedAfterCrash),
+    );
+    assert_eq!(fixed.verdict, FixVerdict::Fixed, "{fixed:?}");
+    assert!(
+        fixed.candidate_sweep.points[0].allowance_used > Duration::ZERO,
+        "the allowance is what let it conclude: {:?}",
+        fixed.candidate_sweep.points[0]
+    );
+    assert!(
+        fixed.candidate_sweep.points[0].ran_to_ns > horizon.as_nanos(),
+        "and the extended horizon is reported"
+    );
+
+    // ...and the unchanged world is still not fixed: the allowance delivers no
+    // further inputs and never re-measures the busy window, so it cannot dilute
+    // the finding away.
+    let not_fixed = verify_against(
+        &repro,
+        &services,
+        BugMode::BusyAfterCrash,
+        ScriptedWorld::new(BugMode::BusyAfterCrash),
+    );
+    assert_eq!(not_fixed.verdict, FixVerdict::NotFixed, "{not_fixed:?}");
+    assert_eq!(
+        not_fixed.candidate_sweep.points[0].allowance_used,
+        Duration::ZERO,
+        "a decided point never uses it"
+    );
+}
+
+/// A reproducer judged with the service-health check, saved from a world whose
+/// property breaks after a crash.
+fn late_panic_reproducer(
+    mode: BugMode,
+    horizon: Timestamp,
+) -> (seedbox_search::repro::Reproducer, Vec<String>, Judging) {
+    use seedbox_search::general_oracles::GeneralOracleConfig;
+
+    let judging = Judging {
+        oracles: GeneralOracleConfig {
+            check_service_health: true,
+            ..GeneralOracleConfig::default()
+        },
+        ready_timeout: Duration::from_millis(500),
+        ..Judging::default()
+    };
+    let program = Program::new(vec![
+        Input::action(
+            ms(1_000),
+            key("p-start"),
+            Action::Crash(Target::Name("m1".into())),
+        ),
+        Input::action(
+            ms(1_050),
+            key("p-end"),
+            Action::Reboot(Target::Name("m1".into())),
+        ),
+    ])
+    .unwrap();
+    let mut run = Run::new(busy_driver_for(mode), program).unwrap();
+    let failure = judging
+        .observe(&mut run, seedbox_search::Observation::at(horizon))
+        .unwrap()
+        .failure
+        .expect("the crash breaks the property before the horizon");
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let repro =
+        seedbox_search::repro::Reproducer::from_failure(1, false, &judging, &services, &failure)
+            .unwrap()
+            .round_trip()
+            .unwrap();
+    (repro, services, judging)
+}
+
+/// A candidate passes a point by surviving the fault there. One whose fault
+/// never happened has survived nothing, and a clean exit without it must not
+/// confirm a fix.
+#[test]
+fn a_point_whose_fault_never_happened_is_not_a_pass() {
+    use seedbox_search::{
+        repro::{SavedInput, SavedWhat},
+        runner::FixVerdict,
+        test_support::verify_fix_in_worlds,
+    };
+
+    let verify = |repro: &seedbox_search::repro::Reproducer, candidate, range| {
+        verify_fix_in_worlds(
+            &mut ScriptedWorld::new(BugMode::FailsOnCrashAndPanicsLate),
+            &mut ScriptedWorld::new(candidate),
+            repro,
+            0,
+            range,
+            100,
+            false,
+        )
+        .unwrap()
+    };
+    // The crash is at 1s and the finding was observed at 1.1s.
+    let (repro, ..) = late_panic_reproducer(BugMode::FailsOnCrashAndPanicsLate, ms(1_100));
+
+    // This candidate is repaired, and at the saved timing that is confirmed.
+    let report = verify(&repro, BugMode::ParkedAfterCrash, 0);
+    assert_eq!(report.verdict, FixVerdict::Fixed, "{report:?}");
+    // 200ms later the crash falls past the horizon, so nothing was tested there.
+    let report = verify(&repro, BugMode::ParkedAfterCrash, 200);
+    assert_eq!(report.verdict, FixVerdict::Indeterminate, "{report:?}");
+    let undecided: Vec<_> = report
+        .candidate_sweep
+        .points
+        .iter()
+        .filter(|p| !p.decided)
+        .collect();
+    assert_eq!(undecided.len(), 1, "{undecided:?}");
+    assert_eq!(undecided[0].value_ms, 200);
+    let why = undecided[0].undecided_because.as_deref().unwrap();
+    assert!(why.contains("never delivered"), "{why}");
+
+    // This candidate's workload is over long before the crash is due.
+    let report = verify(&repro, BugMode::CrashDuringElection, 0);
+    assert_eq!(report.verdict, FixVerdict::Indeterminate, "{report:?}");
+
+    // A fault the candidate's cluster refuses did not happen either: it has no
+    // such connection to drop.
+    let mut refused = repro.clone();
+    refused.inputs.insert(
+        0,
+        SavedInput {
+            at_ns: ms(990).as_nanos(),
+            key: "d-start".into(),
+            what: SavedWhat::DropConnection {
+                connection: seedbox_driver::driver::Connection {
+                    from: "m1".into(),
+                    src_addr: [10, 0, 0, 2].into(),
+                    src_port: 40_000,
+                    to: "m2".into(),
+                    dst_addr: [10, 0, 0, 3].into(),
+                    dst_port: 80,
+                    incarnation: 1,
+                },
+                handle: Some("h-d".into()),
+            },
+        },
+    );
+    let report = verify(&refused, BugMode::ParkedAfterCrash, 0);
+    assert_eq!(report.verdict, FixVerdict::Indeterminate, "{report:?}");
+}
+
+/// The completion allowance is the execution a candidate is certified by, so a
+/// failure inside it counts. A candidate whose service panics between the saved
+/// horizon and its clean exit is not a fixed candidate.
+#[test]
+fn a_candidate_that_fails_during_the_allowance_is_not_fixed() {
+    use seedbox_search::runner::FixVerdict;
+
+    let (repro, services, _) = late_panic_reproducer(BugMode::FailsOnCrashAndPanicsLate, ms(2_500));
+    let report = verify_against(
+        &repro,
+        &services,
+        BugMode::FailsOnCrashAndPanicsLate,
+        ScriptedWorld::new(BugMode::PanicsLateOnly),
+    );
+    assert_eq!(
+        report.verdict,
+        FixVerdict::NotFixed,
+        "the candidate panicked inside the very execution that certified it: {report:?}"
+    );
+    let point = &report.candidate_sweep.points[0];
+    assert!(
+        point.ran_to_ns > ms(2_500).as_nanos(),
+        "the allowance is where it was seen: {point:?}"
+    );
+}
+
+/// An oracle that does not conclude when the judge asks it is an ordinary
+/// timeout, not a broken invocation: the evaluation says it reached no verdict.
+/// Asking a second time during the completion allowance reuses the judge's own
+/// input keys, which the branch API rejects, and that aborted the whole tool.
+#[test]
+fn a_judge_timeout_is_a_verdict_not_a_refused_evaluation() {
+    use seedbox_search::general_oracles::GeneralOracleConfig;
+
+    let judging = Judging {
+        oracles: GeneralOracleConfig {
+            check_service_health: true,
+            ..GeneralOracleConfig::default()
+        },
+        ready_timeout: Duration::from_millis(500),
+        // A breakpoint this workload never declares, so the judge asks, waits
+        // and gives up.
+        finish_break: Some("never-declared".to_owned()),
+        settle: Duration::from_millis(10),
+        patience: Duration::from_millis(50),
+        baseline: None,
+        ready: None,
+    };
+    let mut run = Run::new(busy_driver_for(BugMode::PanicsLateOnly), Program::default()).unwrap();
+    let evaluation = judging
+        .observe_to_completion(
+            &mut run,
+            seedbox_search::Observation {
+                until: ms(2_000),
+                judged: true,
+            },
+            Duration::from_millis(200),
+        )
+        .expect("a judge that timed out is a verdict about the run, not an error");
+    assert!(
+        !evaluation.decided(),
+        "nothing failed and nothing concluded: {evaluation:?}"
+    );
+}

@@ -20,9 +20,14 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 
+[features]
+test-support = []
+
+[dev-dependencies]
+# Integration tests drive this crate's own evaluation plumbing.
+seedbox-search = { workspace = true, features = ["test-support"] }
+seedbox-driver = { workspace = true, features = ["test-support"] }
+
 [[bin]]
 name = "seedbox-search"
 path = "src/bin/seedbox-search.rs"
-
-[dev-dependencies]
-seedbox-driver = { workspace = true, features = ["test-support"] }

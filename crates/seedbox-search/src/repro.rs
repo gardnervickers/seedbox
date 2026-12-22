@@ -184,6 +184,21 @@ pub enum SavedWhat {
     },
 }
 
+impl SavedWhat {
+    /// Whether this ends an earlier fault rather than starting one.
+    pub fn is_recovery(&self) -> bool {
+        matches!(
+            self,
+            Self::Reboot { .. }
+                | Self::Resume { .. }
+                | Self::Restart { .. }
+                | Self::ResumeProcess { .. }
+                | Self::HealHandle { .. }
+                | Self::HealInput { .. }
+        )
+    }
+}
+
 /// One timed input inside a [`Reproducer`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

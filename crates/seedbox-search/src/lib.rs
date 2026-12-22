@@ -27,6 +27,17 @@ pub mod runner;
 pub mod shrink;
 pub mod signals;
 
+/// The evaluation plumbing the integration tests drive, which is crate-private
+/// otherwise: a tool is reached through its project entry point in `runner`, and
+/// only a test boots a world of its own.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    pub use crate::runner::world::{
+        prepare_evaluation_plan, replay_in_world, sweep_in_world, verify_fix_in_worlds,
+        BranchWorld, EvaluationPlan, SessionRef, SessionWorld,
+    };
+}
+
 use seedbox_branch::{Entry, Error as BranchError, Program, Run, Stop, What};
 use seedbox_driver::{
     driver::{Action, MachineId},
