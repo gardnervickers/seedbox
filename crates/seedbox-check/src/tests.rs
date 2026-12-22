@@ -328,65 +328,6 @@ fn test_missing_tcg_list_exits_two_without_probing_kvm_or_building() {
     assert!(c.commands.jobs.is_empty());
 }
 #[test]
-fn dynamorio_suite_is_unprivileged_native_and_requires_prepared_inputs() {
-    let temp = fixture();
-    let mut c = checks(&temp.0);
-    let options = options(strings(&["dynamorio", "--list"])).unwrap();
-    assert_eq!(options.suites, [Suite::Portable, Suite::Dynamorio]);
-    let observed = observe(&mut c, &options.suites).unwrap();
-    assert!(c.commands.jobs.is_empty(), "must not probe KVM or sudo");
-    assert_eq!(coordinate(&mut c, &observed, &options).unwrap(), 2);
-    assert!(
-        c.commands.jobs.is_empty(),
-        "missing fixtures fail before builds"
-    );
-    let mut h = host();
-    h.kvm = None;
-    h.tools.clear();
-    h.root_prefix = None;
-    let release_only = env(&[("SEEDBOX_DYNAMORIO_FIXTURES", temp.0.to_str().unwrap())]);
-    fs::create_dir_all(temp.0.join("bin")).unwrap();
-    fs::create_dir_all(temp.0.join("runtime/bin64")).unwrap();
-    fs::create_dir_all(temp.0.join("lib")).unwrap();
-    install_executable(&temp.0.join("runtime/bin64/drrun"), "fixture");
-    install_executable(&temp.0.join("bin/application"), "fixture");
-    fs::write(temp.0.join("lib/libpreserve.so"), "fixture").unwrap();
-    assert!(requirements(Suite::Dynamorio, &h, &release_only, &temp.0)
-        .iter()
-        .any(|reason| reason.contains("SEEDBOX_DYNAMORIO_DEBUG_FIXTURES")));
-    fs::create_dir_all(temp.0.join("runtime/lib64/debug")).unwrap();
-    fs::write(
-        temp.0.join("runtime/lib64/debug/libdynamorio.so"),
-        "fixture",
-    )
-    .unwrap();
-    install_executable(&temp.0.join("bin/unix-supervisor"), "fixture");
-    install_executable(&temp.0.join("bin/unix-signal-models-itimer"), "fixture");
-    assert!(
-        requirements(Suite::Dynamorio, &h, &release_only, &temp.0)
-            .iter()
-            .any(|reason| reason.contains("SEEDBOX_DYNAMORIO_DEBUG_FIXTURES")),
-        "release input never implicitly supplies debug fixtures"
-    );
-    let env = env(&[
-        ("SEEDBOX_DYNAMORIO_FIXTURES", temp.0.to_str().unwrap()),
-        ("SEEDBOX_DYNAMORIO_DEBUG_FIXTURES", temp.0.to_str().unwrap()),
-    ]);
-    h.machine = "aarch64".into();
-    assert!(requirements(Suite::Dynamorio, &h, &env, &temp.0)
-        .iter()
-        .any(|reason| reason.contains("unix-lifecycle_model")));
-    install_executable(&temp.0.join("bin/unix-lifecycle_model"), "fixture");
-    for arch in ["x86_64", "aarch64"] {
-        h.machine = arch.into();
-        assert!(requirements(Suite::Dynamorio, &h, &env, &temp.0).is_empty());
-    }
-    h.system = "Darwin".into();
-    assert!(requirements(Suite::Dynamorio, &h, &env, &temp.0)
-        .contains(&"requires Linux x86-64 or ARM64".into()));
-}
-
-#[test]
 fn test_default_is_portable_only() {
     assert_eq!(options(vec![]).unwrap().suites, [Suite::Portable]);
     assert_eq!(suites(&["portable"]), [Suite::Portable]);
@@ -437,22 +378,6 @@ fn test_workspace_suite_targets_preserve_portable_linux_mac_and_pause_selection(
             .is_empty());
     }
     for (names, expected) in [
-        (
-            vec!["dynamorio"],
-            vec![SuiteTests {
-                package: "seedbox-machine".into(),
-                features: strings(&["dynamorio-tests"]),
-                targets: strings(&["dynamorio"]),
-            }],
-        ),
-        (
-            vec!["dynamorio-isolated"],
-            vec![SuiteTests {
-                package: "seedbox-machine".into(),
-                features: strings(&["dynamorio-isolated-tests"]),
-                targets: strings(&["dynamorio_isolated"]),
-            }],
-        ),
         (
             vec!["linux"],
             vec![
@@ -1394,8 +1319,7 @@ fn standalone_packages_are_their_own_workspaces_in_this_checkout() {
 fn every_nested_workspace_in_this_checkout_is_a_standalone_package() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // Ask Git, as portable's shell discovery does, rather than walk the tree:
-    // it lists tracked and new unignored files, so it skips target dirs and
-    // does not descend into submodules (vendor/dynamorio), which are not ours.
+    // it lists tracked and new unignored files, so it skips target dirs.
     let mut git = std::process::Command::new("git");
     git.current_dir(&root).args([
         "ls-files",
@@ -2003,51 +1927,6 @@ fn scan_only_stage_reports_success_findings_and_parse_failure() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn isolated_dr_requires_positive_preflights_without_root_or_kvm_probes() {
-    let temp = fixture();
-    for name in ["bin", "lib", "runtime/bin64", "cgroup"] {
-        fs::create_dir_all(temp.0.join(name)).unwrap();
-    }
-    for name in [
-        "bin/seedbox-dr-isolate",
-        "bin/unix-pid1",
-        "bin/unix-eagain",
-        "bin/unix-supervisor",
-        "bin/application",
-        "runtime/bin64/drrun",
-    ] {
-        install_executable(&temp.0.join(name), "fixture");
-    }
-    fs::write(temp.0.join("lib/libpreserve.so"), "fixture").unwrap();
-    let mut c = checks(&temp.0);
-    c.environment = env(&[
-        ("SEEDBOX_DYNAMORIO_FIXTURES", temp.0.to_str().unwrap()),
-        (
-            "SEEDBOX_DYNAMORIO_CGROUP_ROOT",
-            temp.0.join("cgroup").to_str().unwrap(),
-        ),
-    ]);
-    c.commands.replies.push_back(Outcome {
-        code: 2,
-        ..Outcome::default()
-    });
-    c.commands.replies.push_back(Outcome::default());
-    let options = options(strings(&["dynamorio-isolated", "--list"])).unwrap();
-    let h = observe(&mut c, &options.suites).unwrap();
-    assert_eq!(coordinate(&mut c, &h, &options).unwrap(), 2);
-    assert_eq!(c.commands.jobs.len(), 2);
-    assert!(c.commands.jobs.iter().all(|j| j.args[1] == "preflight"));
-    assert!(
-        requirements(Suite::DynamorioIsolated, &h, &c.environment, &temp.0)
-            .iter()
-            .any(|s| s.contains("pid1 capability preflight"))
-    );
-    let h = observe(&mut c, &options.suites).unwrap();
-    assert_eq!(coordinate(&mut c, &h, &options).unwrap(), 0);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
 fn process_tree_boundary_reaps_nested_new_groups() {
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -2105,8 +1984,8 @@ fn process_tree_boundary_reaps_nested_new_groups() {
         listener.set_nonblocking(true).unwrap();
         let expired = Arc::new(AtomicBool::new(false));
         let trigger = expired.clone();
-        let cancel = mode.starts_with("cancel");
-        let timeout = mode.starts_with("timeout");
+        let cancel = mode == "cancel";
+        let timeout = mode == "timeout";
         let owner = std::process::id();
         let observer = std::thread::spawn(move || {
             let mut identities = Vec::new();
@@ -2144,24 +2023,6 @@ fn process_tree_boundary_reaps_nested_new_groups() {
             identities
         });
         let mut real = Real::install_signals().unwrap();
-        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../vendor/dynamorio/seedbox-tests/dynamorio/unix/supervisor.c");
-        let compile = Job::new(
-            "actual fixture supervisor",
-            vec![
-                "cc".into(),
-                "-Wall".into(),
-                "-Wextra".into(),
-                "-Werror".into(),
-                source.to_string_lossy().into(),
-                "-o".into(),
-                "supervisor".into(),
-            ],
-            &std::env::vars().collect(),
-            &std::env::current_dir().unwrap(),
-        );
-        assert_eq!(real.execute(&compile).unwrap().code, 0);
-
         let mut environment: Environment = std::env::vars().collect();
         environment.insert(MODE.into(), "fixture".into());
         if mode == "success" || mode == "failure" {
@@ -2173,7 +2034,6 @@ fn process_tree_boundary_reaps_nested_new_groups() {
         let mut job = Job::new(
             "tree",
             vec![
-                "./supervisor".into(),
                 std::env::current_exe().unwrap().to_string_lossy().into(),
                 "--exact".into(),
                 "tests::process_tree_boundary_reaps_nested_new_groups".into(),
@@ -2182,9 +2042,6 @@ fn process_tree_boundary_reaps_nested_new_groups() {
             &environment,
             &std::env::current_dir().unwrap(),
         );
-        if mode.ends_with("direct") {
-            job.args.remove(0);
-        }
         job.capture = true;
         let result = real.execute_until(&job, |start| {
             expired.load(Ordering::Acquire) || start.elapsed() >= Duration::from_secs(30)
@@ -2243,14 +2100,7 @@ fn process_tree_boundary_reaps_nested_new_groups() {
         );
         return;
     }
-    for mode in [
-        "timeout",
-        "cancel",
-        "timeout-direct",
-        "cancel-direct",
-        "success",
-        "failure",
-    ] {
+    for mode in ["timeout", "cancel", "success", "failure"] {
         let t = fixture();
         let mut environment: Environment = std::env::vars().collect();
         environment.insert(MODE.into(), mode.into());
@@ -2272,57 +2122,15 @@ fn process_tree_boundary_reaps_nested_new_groups() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn process_phase_output_is_bounded_and_survives_timeout() {
-    let t = fixture();
-    fs::create_dir(t.0.join("bin")).unwrap();
-    let sources = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../vendor/dynamorio/seedbox-tests/dynamorio");
-    let environment = std::env::vars().collect();
-    let mut compile = Job::new(
-        "phase supervisor",
-        vec![
-            "cc".into(),
-            "-Wall".into(),
-            "-Wextra".into(),
-            "-Werror".into(),
-            sources.join("unix/supervisor.c").to_string_lossy().into(),
-            "-o".into(),
-            t.0.join("bin/unix-supervisor").to_string_lossy().into(),
-        ],
-        &environment,
-        &t.0,
-    );
-    compile.timeout = Some(Duration::from_secs(30));
-    assert_eq!(Real.execute(&compile).unwrap().code, 0);
-    let mut job = Job::new(
-        "phase output",
-        vec![
-            "python3".into(),
-            "-B".into(),
-            sources
-                .join("translator/phase_test.py")
-                .to_string_lossy()
-                .into(),
-            t.0.to_string_lossy().into(),
-        ],
-        &environment,
-        &t.0,
-    );
-    job.timeout = Some(Duration::from_secs(60));
-    assert_eq!(Real.execute(&job).unwrap().code, 0);
-}
-
-#[test]
-fn dr_failures_stream_before_a_later_target_timeout() {
+fn application_suites_stream_and_have_no_target_timeout() {
     let t = fixture();
     let mut c = checks(&t.0);
     c.commands.replies.push_back(Outcome {
         code: 0,
         stdout: [
-            "dynamorio",
-            "dynamorio_isolated",
+            "determinism",
+            "long_applications",
             "ordinary",
             "applications",
         ]
@@ -2331,7 +2139,7 @@ fn dr_failures_stream_before_a_later_target_timeout() {
     });
     cargo_tests(
         &mut c,
-        "seedbox-machine",
+        "seedbox",
         words(&["cargo", "test"]),
         &[],
         None,
@@ -2345,9 +2153,8 @@ fn dr_failures_stream_before_a_later_target_timeout() {
             !job.name.ends_with("/ordinary")
         );
         let expected = match job.name.as_str() {
-            "seedbox-machine/dynamorio" => Some(Duration::from_secs(5400)),
-            "seedbox-machine/applications" => None,
-            _ => Some(Duration::from_secs(1800)),
+            "seedbox/ordinary" => Some(Duration::from_secs(1800)),
+            _ => None,
         };
         assert_eq!(job.timeout, expected);
     }
@@ -2357,24 +2164,20 @@ fn dr_failures_stream_before_a_later_target_timeout() {
 #[test]
 fn skip_portable_selects_native_suites_explicitly() {
     assert_eq!(
-        options(strings(&["dynamorio", "dynamorio-isolated", "dynamorio"]))
+        options(strings(&["machine-tcg", "linux-oci", "machine-tcg"]))
             .unwrap()
             .suites,
-        [Suite::Portable, Suite::Dynamorio, Suite::DynamorioIsolated]
+        [Suite::Portable, Suite::MachineTcg, Suite::LinuxOci]
     );
     assert_eq!(
-        options(strings(&[
-            "--skip-portable",
-            "dynamorio",
-            "dynamorio-isolated"
-        ]))
-        .unwrap()
-        .suites,
-        [Suite::Dynamorio, Suite::DynamorioIsolated]
+        options(strings(&["--skip-portable", "machine-tcg", "linux-oci"]))
+            .unwrap()
+            .suites,
+        [Suite::MachineTcg, Suite::LinuxOci]
     );
     for args in [
         vec!["--skip-portable"],
-        vec!["--skip-portable", "portable", "dynamorio"],
+        vec!["--skip-portable", "portable", "machine-tcg"],
         vec!["--skip-portable", "--test-time-policy"],
     ] {
         assert!(options(strings(&args)).is_err());
@@ -2383,77 +2186,39 @@ fn skip_portable_selects_native_suites_explicitly() {
 
 #[cfg(unix)]
 #[test]
-fn skip_portable_runs_only_selected_dr_target_without_portable_jobs() {
-    for (suite, feature, target) in [
-        ("dynamorio", "dynamorio-tests", "dynamorio"),
-        (
-            "dynamorio-isolated",
-            "dynamorio-isolated-tests",
-            "dynamorio_isolated",
-        ),
-    ] {
-        let t = fixture();
-        for file in [
-            "runtime/bin64/drrun",
-            "bin/application",
-            "lib/libpreserve.so",
-            "runtime/lib64/debug/libdynamorio.so",
-            "bin/unix-supervisor",
-            "bin/unix-signal-models-itimer",
-            "bin/unix-pid1",
-            "bin/unix-eagain",
-            "bin/seedbox-dr-isolate",
-        ] {
-            let path = t.0.join(file);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            install_executable(&path, "fixture");
-        }
-        fs::create_dir(t.0.join("cgroup")).unwrap();
-        let mut c = checks(&t.0);
-        c.environment = env(&[
-            ("SEEDBOX_DYNAMORIO_FIXTURES", t.0.to_str().unwrap()),
-            ("SEEDBOX_DYNAMORIO_DEBUG_FIXTURES", t.0.to_str().unwrap()),
-            (
-                "SEEDBOX_DYNAMORIO_CGROUP_ROOT",
-                t.0.join("cgroup").to_str().unwrap(),
-            ),
-        ]);
-        let mut h = host();
-        h.tools.extend(strings(&[
-            "dynamorio-isolate-pid1",
-            "dynamorio-isolate-pids",
-        ]));
-        c.commands.replies.extend([
-            Outcome {
-                code: 0,
-                stdout: json!({"packages": [{
-                    "name": "seedbox-machine",
-                    "features": {feature: []},
-                    "metadata": {"seedbox-check": {"suites": {suite: [feature]}}},
-                    "targets": [{"name": target, "kind": ["test"], "required-features": [feature]}]
-                }]})
-                .to_string(),
-            },
-            Outcome {
-                code: 0,
-                stdout: artifact(std::path::Path::new("/fixture/test"), target, true),
-            },
-            Outcome::default(),
-        ]);
-        let o = options(strings(&["--skip-portable", suite])).unwrap();
-        assert_eq!(coordinate(&mut c, &h, &o).unwrap(), 0);
-        assert_eq!(
-            c.commands
-                .jobs
-                .iter()
-                .map(|j| j.name.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "test-targets",
-                "seedbox-machine-build",
-                &format!("seedbox-machine/{target}")
-            ]
-        );
-        assert!(c.commands.jobs[1].args.contains(&feature.into()));
-    }
+fn skip_portable_runs_only_selected_target_without_portable_jobs() {
+    let t = fixture();
+    let mut c = checks(&t.0);
+    c.commands.replies.extend([
+        Outcome {
+            code: 0,
+            stdout: json!({"packages": [{
+                "name": "seedbox-application",
+                "features": {"oci-tests": []},
+                "metadata": {"seedbox-check": {"suites": {"linux-oci": ["oci-tests"]}}},
+                "targets": [{"name": "oci_engine", "kind": ["test"], "required-features": ["oci-tests"]}]
+            }]})
+            .to_string(),
+        },
+        Outcome {
+            code: 0,
+            stdout: artifact(std::path::Path::new("/fixture/test"), "oci_engine", true),
+        },
+        Outcome::default(),
+    ]);
+    let o = options(strings(&["--skip-portable", "linux-oci"])).unwrap();
+    assert_eq!(coordinate(&mut c, &host(), &o).unwrap(), 0);
+    assert_eq!(
+        c.commands
+            .jobs
+            .iter()
+            .map(|j| j.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "test-targets",
+            "seedbox-application-build",
+            "seedbox-application/oci_engine"
+        ]
+    );
+    assert!(c.commands.jobs[1].args.contains(&"oci-tests".into()));
 }

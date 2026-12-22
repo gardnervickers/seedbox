@@ -227,8 +227,6 @@
         in {
           tcgQemu = machineTcg.qemu;
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          dynamorioTestFixtures = import ./crates/seedbox-machine/dynamorio-test-fixtures.nix { inherit pkgs; };
-          dynamorioDebugTestFixtures = import ./crates/seedbox-machine/dynamorio-test-fixtures.nix { inherit pkgs; debug = true; };
           machineTcgAssets = machineTcg.assets;
           # The x86-64 PV guest, also available to Linux AArch64 cross-builders
           # for guest tests; on an x86-64 host it is machinePvAssets itself.
