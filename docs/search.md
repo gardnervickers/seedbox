@@ -11,8 +11,9 @@ a world takes `--engine`, `--runtime` and a cache directory.
 The code is in [`crates/seedbox-search`](../crates/seedbox-search/src):
 `scout`, `chain`, `explore` and `crash_sweep` are the search arms, `hunt` the
 campaign runner, `repro` judging and the reproducer format, `runner` the
-reproducer tools, `general_oracles` the runtime oracles, and `oracles` the
-history checkers.
+reproducer tools and `general_oracles` the runtime oracles. The history checkers
+are in [`seedbox-oracle`](../crates/seedbox-oracle/src/lib.rs), so an oracle can
+also run them inside the guest.
 
 ## Worlds, checkpoints and rewinding
 

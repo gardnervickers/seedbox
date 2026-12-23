@@ -25,8 +25,6 @@
 //!
 //! - [`general_oracles`]: the opt-in runtime oracles — service health, busy
 //!   spin and network storms — and the clean control they compare against.
-//! - [`oracles`]: formal consistency checkers for a recorded history
-//!   (linearizability and Elle list-append isolation).
 //! - [`repro`]: the self-contained reproducer format and the `Judging` every
 //!   arm and tool reaches a verdict through.
 //! - [`shrink`]: automatic pair-aware delta debugging and duration tightening
@@ -43,7 +41,6 @@ pub mod explore;
 pub mod faults;
 pub mod general_oracles;
 pub mod hunt;
-pub mod oracles;
 pub mod repro;
 pub mod runner;
 pub mod scout;
