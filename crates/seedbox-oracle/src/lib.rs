@@ -23,11 +23,14 @@
 //! The library supplies the [`run`]ner, the in-memory [`Recorder`] history,
 //! the seeded [`Rng`], the guest control socket's [`GuestWorld`], Jepsen's
 //! standard fault [`patterns`], fault profiles written as data
-//! ([`nemesis::Profile`]) and the [`queue`] checker. [`main`] runs a
+//! ([`nemesis::Profile`]) and the [`queue`], [`linearizability`] and [`elle`]
+//! checkers. [`main`] runs a
 //! scenario as an oracle program.
 pub mod checker;
 pub mod client;
+pub mod elle;
 pub mod history;
+pub mod linearizability;
 pub mod nemesis;
 pub mod patterns;
 pub mod queue;

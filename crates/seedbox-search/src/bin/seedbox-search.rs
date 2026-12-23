@@ -1,4 +1,5 @@
 use clap::{Args, Parser, Subcommand};
+use seedbox_oracle::{elle, linearizability};
 use seedbox_search::{
     bisect::Window,
     chain::ChainConfig,
@@ -10,7 +11,6 @@ use seedbox_search::{
         DEFAULT_QUIET_MAX_PACKETS_PER_SEC, DEFAULT_QUIET_WINDOW_MS, DEFAULT_STORM_MULTIPLIER,
     },
     hunt::{format_hunt_summary, parse_seeds, run_hunt, HuntArm, HuntConfig},
-    oracles::{elle, linearizability},
     repro::SweepParam,
     runner::{
         bench_rewind, bisect_project_reproducer, check_project_oracles, crash_sweep_project,

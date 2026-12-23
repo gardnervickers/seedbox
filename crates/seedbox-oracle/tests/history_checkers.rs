@@ -1,16 +1,32 @@
 //! The history checkers against brute-force references that try every order,
 //! over small seeded random histories.
 
-use seedbox_search::{
-    oracles::{
-        elle::{check_list_append, IsolationLevel, ListOp, Txn},
-        linearizability::{check_history, HistoryOp, RegOp, Verdict},
-    },
-    Rng,
+use seedbox_oracle::RandomExt;
+use seedbox_oracle::{
+    elle::{check_list_append, IsolationLevel, ListOp, Txn},
+    linearizability::{check_history, HistoryOp, RegOp, Verdict},
 };
 use std::collections::BTreeMap;
 
 const CASES: usize = 10_000;
+
+/// Small draws for the generators below.
+struct Rng(seedbox_oracle::Rng);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seedbox_oracle::Rng::new(seed))
+    }
+    fn range_usize(&mut self, below: usize) -> usize {
+        self.0.below(below as u64) as usize
+    }
+    fn range_u64(&mut self, low: u64, high: u64) -> u64 {
+        self.0.range(low, high)
+    }
+    fn chance(&mut self, n: u64, of: u64) -> bool {
+        self.0.below(of) < n
+    }
+}
 
 /// The register after `op` runs on `state`, or `None` if it cannot run there.
 fn step(op: &RegOp, state: &Option<String>) -> Option<Option<String>> {
