@@ -129,17 +129,17 @@ fn is_indeterminate(op: &RegOp) -> bool {
 }
 
 /// What one key's search may use before it gives up. The defaults keep it
-/// within about 300 MiB, so an oracle can run it in a small guest.
+/// under about 400 MiB, so an oracle can run it in a small guest.
 #[derive(Clone, Copy)]
 struct Limits {
-    /// Positions remembered, which bounds memory.
-    positions: usize,
+    /// Bytes held by remembered positions and pending choices, estimated high.
+    bytes: usize,
     /// Positions compared, which bounds time.
     comparisons: usize,
 }
 
 const LIMITS: Limits = Limits {
-    positions: 500_000,
+    bytes: 300 << 20,
     comparisons: 200_000_000,
 };
 
@@ -244,7 +244,10 @@ struct Search<'a> {
     unwanted: Vec<usize>,
     /// Per known position and register, the smallest unknown sets that led there.
     seen: HashMap<(usize, Vec<u64>, Value), Vec<Bits>>,
-    positions: usize,
+    /// Distinct positions entered.
+    explored: usize,
+    /// What [`Limits`] bounds.
+    bytes: usize,
     comparisons: usize,
 }
 
@@ -255,6 +258,16 @@ struct Choice {
     state: Value,
     next: Vec<Placed>,
 }
+
+impl Choice {
+    fn bytes(&self) -> usize {
+        2 * size_of::<Self>() + self.next.capacity() * size_of::<Placed>()
+    }
+}
+
+/// What a remembered position takes beyond its bits, with the table's spare
+/// room and the allocations' own.
+const POSITION_BYTES: usize = 320;
 
 impl Search<'_> {
     fn op(&self, placed: Placed) -> Step {
@@ -374,13 +387,15 @@ impl Search<'_> {
     /// Whether this position is new, by the third rule; remembers it if so.
     fn enter(&mut self) -> bool {
         // Every known operation before `first` is placed, and none is far past it.
-        let mut window = self.placed.0[self.first / 64..].to_vec();
-        while window.last() == Some(&0) {
-            window.pop();
+        let mut window = &self.placed.0[self.first / 64..];
+        while let [rest @ .., 0] = window {
+            window = rest;
         }
+        let words = window.len() + self.used.0.len();
+        let bytes = POSITION_BYTES + words * size_of::<u64>();
         let sets = self
             .seen
-            .entry((self.first, window, self.state))
+            .entry((self.first, window.to_vec(), self.state))
             .or_default();
         self.comparisons += 1 + sets.len();
         if sets.iter().any(|set| set.within(&self.used)) {
@@ -388,9 +403,10 @@ impl Search<'_> {
         }
         let before = sets.len();
         sets.retain(|set| !self.used.within(set));
-        self.positions -= before - sets.len();
+        self.bytes -= (before - sets.len()) * bytes;
         sets.push(self.used.clone());
-        self.positions += 1;
+        self.bytes += bytes;
+        self.explored += 1;
         true
     }
 
@@ -403,14 +419,16 @@ impl Search<'_> {
                 return Some(true);
             }
             if self.enter() {
-                if self.positions >= limits.positions || self.comparisons >= limits.comparisons {
-                    return None;
-                }
-                stack.push(Choice {
+                let choice = Choice {
                     depth: self.order.len(),
                     state: self.state,
                     next,
-                });
+                };
+                self.bytes += choice.bytes();
+                stack.push(choice);
+            }
+            if self.bytes >= limits.bytes || self.comparisons >= limits.comparisons {
+                return None;
             }
             loop {
                 let Some(choice) = stack.last_mut() else {
@@ -423,6 +441,7 @@ impl Search<'_> {
                     self.place(placed, state);
                     break;
                 }
+                self.bytes -= choice.bytes();
                 stack.pop();
             }
         }
@@ -481,7 +500,8 @@ fn check_single_key<'a>(key: &str, ops: &[&'a HistoryOp], limits: Limits) -> Ver
         needed: vec![0; values.len() + 1],
         unwanted: vec![0; values.len() + 1],
         seen: HashMap::new(),
-        positions: 0,
+        explored: 0,
+        bytes: 0,
         comparisons: 0,
     };
     for op in known.iter().chain(&unknown) {
@@ -504,7 +524,7 @@ fn check_single_key<'a>(key: &str, ops: &[&'a HistoryOp], limits: Limits) -> Ver
             key: key.to_owned(),
             detail: format!(
                 "non-linearizable register history on key `{key}` ({n} ops, explored {} states)",
-                search.positions
+                search.explored
             ),
             op_count: n,
         }),
@@ -590,6 +610,43 @@ mod tests {
     /// look at the other keys before giving up.
 
     #[test]
+    fn a_limit_reached_on_a_known_position_still_counts() {
+        let op = |id: usize, call_ns, ret_ns, op| HistoryOp {
+            id,
+            client: id,
+            key: "k".into(),
+            call_ns,
+            ret_ns,
+            op,
+        };
+        let write = RegOp::Write {
+            value: "1".into(),
+            indeterminate: false,
+        };
+        let read = RegOp::Read {
+            observed: Some("2".into()),
+        };
+        // The search ends by reaching the position after both writes again, by
+        // the other order, which is its sixth comparison.
+        let history = [
+            op(0, 0, 1, write.clone()),
+            op(1, 0, 1, write),
+            op(2, 2, 3, read),
+        ];
+        let within = |comparisons| {
+            check_within(
+                &history,
+                Limits {
+                    comparisons,
+                    ..LIMITS
+                },
+            )
+        };
+        assert!(matches!(within(6), Verdict::Indeterminate { .. }));
+        assert!(matches!(within(7), Verdict::Violation(_)));
+    }
+
+    #[test]
     fn an_exhausted_key_cannot_hide_a_violation_on_another() {
         let mut ops = Vec::new();
         // Key `a`: concurrent writes of distinct values, with every order to try.
@@ -618,7 +675,7 @@ mod tests {
             },
         });
         let few = Limits {
-            positions: 1_000,
+            bytes: 1 << 20,
             ..LIMITS
         };
         let exhausted = check_within(&ops, few);
