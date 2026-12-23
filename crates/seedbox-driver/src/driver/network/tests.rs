@@ -283,3 +283,66 @@ fn each_policy_draws_only_its_own_stream_and_lost_frames_still_draw_jitter() {
     let all_lost = NetworkConfig::new(ms(1), Duration::from_nanos(10), 1_000_000).unwrap();
     assert_eq!(route(all_lost, 8), (fresh(7, "m1", [8, 8]), 0));
 }
+
+/// An Ethernet, IPv4 and TCP header with the given ports and no payload.
+fn tcp_frame(from_port: u16, to_port: u16, flags: u8) -> Vec<u8> {
+    let mut bytes = vec![0; 54];
+    bytes[12..14].copy_from_slice(&[0x08, 0x00]);
+    bytes[14] = 0x45;
+    bytes[23] = 6;
+    bytes[34..36].copy_from_slice(&from_port.to_be_bytes());
+    bytes[36..38].copy_from_slice(&to_port.to_be_bytes());
+    bytes[46] = 0x50;
+    bytes[47] = flags;
+    bytes
+}
+
+const SYN: u8 = 0x02;
+const ACK: u8 = 0x10;
+
+fn handshake(coverage: &mut WireCoverage, client: MachineId, server: MachineId, port: u16) {
+    coverage.observe(client, server, &tcp_frame(port, 9000, SYN));
+    coverage.observe(server, client, &tcp_frame(9000, port, SYN | ACK));
+    coverage.observe(client, server, &tcp_frame(port, 9000, ACK));
+}
+
+#[test]
+fn a_connection_from_another_client_port_covers_no_new_wire_edge() {
+    let (client, server) = (MachineId(1), MachineId(2));
+    let mut coverage = WireCoverage::default();
+    // The second connection also covers the step from one to the next.
+    handshake(&mut coverage, client, server, 40_001);
+    handshake(&mut coverage, client, server, 40_002);
+    let edges = coverage.edges.len();
+    handshake(&mut coverage, client, server, 51_234);
+    assert_eq!(coverage.edges.len(), edges);
+}
+
+#[test]
+fn interleaving_unrelated_conversations_covers_no_new_wire_edge() {
+    let mut apart = WireCoverage::default();
+    handshake(&mut apart, MachineId(1), MachineId(2), 40_001);
+    handshake(&mut apart, MachineId(3), MachineId(4), 40_001);
+    let mut mixed = WireCoverage::default();
+    for (from_client, flags) in [(true, SYN), (false, SYN | ACK), (true, ACK)] {
+        for (client, server) in [(1, 2), (3, 4)] {
+            let (client, server) = (MachineId(client), MachineId(server));
+            if from_client {
+                mixed.observe(client, server, &tcp_frame(40_001, 9000, flags));
+            } else {
+                mixed.observe(server, client, &tcp_frame(9000, 40_001, flags));
+            }
+        }
+    }
+    assert_eq!(apart.edges, mixed.edges);
+}
+
+#[test]
+fn an_unusual_reply_covers_a_new_wire_edge() {
+    let (client, server) = (MachineId(1), MachineId(2));
+    let mut coverage = WireCoverage::default();
+    handshake(&mut coverage, client, server, 40_001);
+    let edges = coverage.edges.len();
+    coverage.observe(server, client, &tcp_frame(9000, 40_001, 0x04));
+    assert_eq!(coverage.edges.len(), edges + 1);
+}

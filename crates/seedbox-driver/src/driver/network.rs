@@ -206,14 +206,17 @@ pub(crate) struct Network {
 #[derive(Clone, Default)]
 struct WireCoverage {
     edges: BTreeMap<u16, u8>,
-    last_token: u16,
+    /// The last frame's token in each conversation: two machines and a service
+    /// port. Unrelated conversations interleave differently in every run, so a
+    /// frame follows only the one before it in its own.
+    last_token: BTreeMap<(MachineId, MachineId, u16), u16>,
 }
 
 impl WireCoverage {
     fn observe(&mut self, from: MachineId, to: MachineId, frame: &[u8]) {
         // Parse Ethernet + IPv4 + TCP/UDP header safely without allocation.
         let mut proto = 0u8;
-        let mut dst_port = 0u16;
+        let mut service_port = 0u16;
         let mut tcp_flags = 0u8;
         let mut payload_len = frame.len();
         if frame.len() >= 14 {
@@ -223,7 +226,10 @@ impl WireCoverage {
                 proto = frame[23];
                 let l4 = 14 + ihl;
                 if ihl >= 20 && frame.len() >= l4 + 4 {
-                    dst_port = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
+                    // The client's port is an ephemeral one, new for every
+                    // connection, and those are above the ports services use.
+                    let port = |at: usize| u16::from_be_bytes([frame[at], frame[at + 1]]);
+                    service_port = port(l4).min(port(l4 + 2));
                     if proto == 6 && frame.len() >= l4 + 14 {
                         // FIN/SYN/RST/PSH/ACK/URG
                         tcp_flags = frame[l4 + 13] & 0x3f;
@@ -248,12 +254,16 @@ impl WireCoverage {
         mix(&mut h, from.0 as u64);
         mix(&mut h, to.0 as u64);
         mix(&mut h, proto as u64);
-        mix(&mut h, dst_port as u64);
+        mix(&mut h, service_port as u64);
         mix(&mut h, tcp_flags as u64);
         mix(&mut h, size_bucket as u64);
         let cur = ((h ^ (h >> 16) ^ (h >> 32)) & 0xffff) as u16;
-        let edge = (self.last_token >> 1) ^ cur;
-        self.last_token = cur;
+        let last = self
+            .last_token
+            .entry((from.min(to), from.max(to), service_port))
+            .or_default();
+        let edge = (*last >> 1) ^ cur;
+        *last = cur;
         let slot = self.edges.entry(edge).or_insert(0);
         *slot = slot.saturating_add(1);
     }
