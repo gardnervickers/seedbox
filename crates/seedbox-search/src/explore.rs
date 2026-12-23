@@ -122,11 +122,14 @@ impl Rank {
         }
     }
 
-    /// Move the score halfway to what a step from this state just found. The
-    /// first state to reach new behaviour scores in the hundreds, so without
-    /// this one that leads nowhere is chosen for the rest of the budget.
+    /// Move the score halfway down to what a step from this state just found.
+    /// The first state to reach new behaviour scores in the hundreds, so without
+    /// this one that leads nowhere is chosen for the rest of the budget. A step
+    /// never raises it: features seen before still score a little, and a verbose
+    /// state would live on repeating them. What a step newly reached is the
+    /// child's score.
     fn credit(&mut self, found: f64) {
-        self.score = (self.score + found) / 2.0;
+        self.score = (self.score + found.min(self.score)) / 2.0;
     }
 }
 
@@ -476,6 +479,27 @@ mod tests {
             frontier[idx].credit(if idx == 0 { 20.0 } else { 0.0 });
         }
         assert!(picks[0] > picks[1], "{picks:?}");
+    }
+
+    #[test]
+    fn a_state_that_repeats_itself_verbosely_is_not_favoured() {
+        let mut novelty = Novelty::new();
+        let verbose = (0..1_000).collect();
+        // The child was unremarkable; every step from it logs the same lines.
+        let mut frontier = [Rank::new(0, 6.0), Rank::new(1, 6.5)];
+        let mut rng = Rng::new(3);
+        let mut picks = [0; 2];
+        for _ in 0..16 {
+            let idx = pick_node(frontier, 5, &mut rng);
+            picks[idx] += 1;
+            frontier[idx].visits += 1;
+            frontier[idx].credit(if idx == 0 {
+                6.0
+            } else {
+                novelty.observe(&verbose).score
+            });
+        }
+        assert!(picks[0] >= 6, "{picks:?}");
     }
 
     #[test]
