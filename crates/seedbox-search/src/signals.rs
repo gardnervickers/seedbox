@@ -228,6 +228,8 @@ pub struct NoveltyScore {
     pub brand_new: usize,
     /// Rarity-weighted novelty score (higher = more unusual state).
     pub score: f64,
+    /// The part of `score` that came from features seen before.
+    pub repeated: f64,
     /// Total distinct features in this slice.
     pub total_features: usize,
 }
@@ -252,19 +254,21 @@ impl Novelty {
     pub fn observe(&mut self, features: &BTreeSet<u64>) -> NoveltyScore {
         let mut brand_new = 0usize;
         let mut score = 0.0f64;
+        let mut repeated = 0.0f64;
         for &feature in features {
             let entry = self.counts.entry(feature).or_insert(0);
             if *entry == 0 {
                 brand_new += 1;
                 score += 2.0;
             } else {
-                score += 1.0 / (1.0 + f64::from(*entry));
+                repeated += 1.0 / (1.0 + f64::from(*entry));
             }
             *entry = entry.saturating_add(1);
         }
         NoveltyScore {
             brand_new,
-            score,
+            score: score + repeated,
+            repeated,
             total_features: features.len(),
         }
     }

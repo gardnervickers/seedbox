@@ -12,7 +12,7 @@ use crate::{
     general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
-    signals::{extract_features, extract_metrics, Novelty},
+    signals::{extract_features, extract_metrics, Novelty, NoveltyScore},
     Failure, Observation, Rng,
 };
 use seedbox_branch::{Branch, Error as BranchError, Restore, Run};
@@ -122,14 +122,12 @@ impl Rank {
         }
     }
 
-    /// Move the score halfway down to what a step from this state just found.
-    /// The first state to reach new behaviour scores in the hundreds, so without
-    /// this one that leads nowhere is chosen for the rest of the budget. A step
-    /// never raises it: features seen before still score a little, and a verbose
-    /// state would live on repeating them. What a step newly reached is the
-    /// child's score.
-    fn credit(&mut self, found: f64) {
-        self.score = (self.score + found.min(self.score)) / 2.0;
+    /// Move the score halfway to what a step from this state newly reached. The
+    /// first state to reach new behaviour scores in the hundreds, so without this
+    /// one that leads nowhere is chosen for the rest of the budget. Features seen
+    /// before do not count, or a verbose state would live on repeating them.
+    fn credit(&mut self, found: &NoveltyScore) {
+        self.score = (self.score + found.score - found.repeated) / 2.0;
     }
 }
 
@@ -324,7 +322,7 @@ where
         let features = extract_features(candidate.trace(), trace_start, Some(&end_view));
         let metrics = extract_metrics(candidate.trace(), trace_start);
         let score = novelty.observe_with_footprint(&features, &metrics, Some(&footprint));
-        frontier[parent_idx].rank.credit(score.score);
+        frontier[parent_idx].rank.credit(&score);
         let next_depth = parent_depth + 1;
         max_depth_reached = max_depth_reached.max(next_depth);
 
@@ -466,6 +464,13 @@ where
 mod tests {
     use super::*;
 
+    fn found(new: f64) -> NoveltyScore {
+        NoveltyScore {
+            score: new,
+            ..NoveltyScore::default()
+        }
+    }
+
     #[test]
     fn a_state_whose_steps_find_nothing_new_stops_being_chosen() {
         let mut frontier = [Rank::new(0, 20.0), Rank::new(1, 600.0)];
@@ -476,7 +481,7 @@ mod tests {
             picks[idx] += 1;
             frontier[idx].visits += 1;
             // The root still leads somewhere; the high scorer is a dead end.
-            frontier[idx].credit(if idx == 0 { 20.0 } else { 0.0 });
+            frontier[idx].credit(&found(if idx == 0 { 20.0 } else { 0.0 }));
         }
         assert!(picks[0] > picks[1], "{picks:?}");
     }
@@ -493,13 +498,20 @@ mod tests {
             let idx = pick_node(frontier, 5, &mut rng);
             picks[idx] += 1;
             frontier[idx].visits += 1;
-            frontier[idx].credit(if idx == 0 {
-                6.0
+            frontier[idx].credit(&if idx == 0 {
+                found(6.0)
             } else {
-                novelty.observe(&verbose).score
+                novelty.observe(&verbose)
             });
         }
         assert!(picks[0] >= 6, "{picks:?}");
+    }
+
+    #[test]
+    fn a_state_that_leads_to_more_than_it_showed_is_favoured() {
+        let mut rank = Rank::new(1, 6.0);
+        rank.credit(&found(600.0));
+        assert!(rank.score > 6.0);
     }
 
     #[test]
