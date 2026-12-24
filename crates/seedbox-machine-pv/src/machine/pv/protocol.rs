@@ -132,6 +132,11 @@ pub(super) enum Request {
         id: u64,
         path: PathBuf,
     },
+    /// Drain strictly observational PV translator PC coverage recorded since
+    /// the previous drain (or rewind/boot), writing compact binary records to `out`.
+    TakeCoverage {
+        out: PathBuf,
+    },
 }
 /// The device faults a boot starts with. Streams draw on `boot`, the
 /// physical boot ordinal; counts start at zero, holds at their `seen`.
@@ -240,6 +245,7 @@ pub(super) enum Response {
         pages: u64,
     },
     Released,
+    Coverage,
     Error(String),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

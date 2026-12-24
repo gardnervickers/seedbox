@@ -2,8 +2,10 @@ memcpy
 memset
 sb_boundary_charge
 sb_linux_clear_index
+sb_linux_mapping_info
 sb_linux_mapping_range
 sb_linux_observe
+sb_linux_observe_block
 sb_linux_page
 sb_linux_pinned
 sb_linux_read

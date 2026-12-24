@@ -2,6 +2,82 @@
 
 use crate::{clock::Clock, execution::ExecutionConfig, rng::RngStream};
 
+/// Strictly observational ELF/mapping descriptor reported by a PV translator.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CoverageModule {
+    pub hash: u64,
+    pub name: String,
+    pub exec_file: bool,
+    pub vdso: bool,
+    pub boot_file: bool,
+}
+
+/// Strictly observational basic-block entry reported by a PV translator.
+/// `file_offset` is `(pc - vm_start) + (vm_pgoff << 12)`, invariant to ASLR
+/// and machine reboots for file-backed mappings.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct CoverageBlock {
+    pub module_hash: u64,
+    pub file_offset: u64,
+    pub flags: u32,
+    pub count: u16,
+}
+
+/// Observational guest basic-block PC coverage drained from a stopped machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BlockCoverage {
+    pub modules: Vec<CoverageModule>,
+    pub blocks: Vec<CoverageBlock>,
+}
+
+impl BlockCoverage {
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty() && self.modules.is_empty()
+    }
+
+    /// Merge another observational batch into `self`, deduplicating modules and blocks.
+    pub fn merge(&mut self, other: Self) {
+        if !other.modules.is_empty() {
+            let mut seen: std::collections::BTreeMap<u64, usize> = self
+                .modules
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.hash, i))
+                .collect();
+            for m in other.modules {
+                if let std::collections::btree_map::Entry::Vacant(entry) = seen.entry(m.hash) {
+                    entry.insert(self.modules.len());
+                    self.modules.push(m);
+                }
+            }
+        }
+        if !other.blocks.is_empty() {
+            let mut seen: std::collections::BTreeSet<(u64, u64)> = self
+                .blocks
+                .iter()
+                .map(|b| (b.module_hash, b.file_offset))
+                .collect();
+            for b in other.blocks {
+                if seen.insert((b.module_hash, b.file_offset)) {
+                    self.blocks.push(b);
+                }
+            }
+        }
+    }
+}
+
 /// Dependencies supplied for one stopped execution interval.
 /// `worker` is the host execution context of the thread that steps the
 /// Driver; clock and RNG belong to the driver. The execution rate is a copied driver-owned setting. The clock
@@ -342,6 +418,13 @@ pub trait Machine {
         &mut self,
         _id: u64,
     ) -> Result<Option<crate::pv::FaultCounts>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Drain strictly observational guest basic-block PC coverage recorded
+    /// since the previous drain (or rewind/boot). Must not execute code,
+    /// advance time, draw RNG, or affect evidence/witnesses.
+    fn take_coverage(&mut self) -> Result<Option<BlockCoverage>, Self::Error> {
         Ok(None)
     }
 }

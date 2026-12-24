@@ -67,6 +67,7 @@ void sb_linux_clear_index(struct sb_guest *, u32);
 void sb_linux_sync(const u8 *, size_t);
 int sb_linux_read(u64, u32 *, u32);
 struct sb_observation sb_linux_observe(void);
+void sb_linux_observe_block(u64, u64, u32, u32);
 
 static_assert(PAGE_SIZE == 4096);
 static_assert(PROT_READ == 1 && PROT_WRITE == 2 && PROT_EXEC == 4);
@@ -390,6 +391,21 @@ int sb_linux_read(u64 pc, u32 *source, u32 count)
 	if (!copy_from_user(source, (const void __user *)pc, bytes))
 		return bytes;
 	return access_process_vm(current, pc, source, bytes, FOLL_FORCE);
+}
+
+#define SB_HVC_COV_BLOCK 0x86005b01ULL
+
+void sb_linux_observe_block(u64 module_hash, u64 file_offset, u32 flags, u32 count)
+{
+	register u64 x0 asm("x0") = SB_HVC_COV_BLOCK;
+	register u64 x1 asm("x1") = module_hash;
+	register u64 x2 asm("x2") = file_offset;
+	register u64 x3 asm("x3") = ((u64)flags) | ((u64)count << 32);
+
+	asm volatile("hvc #0"
+		     :
+		     : "r"(x0), "r"(x1), "r"(x2), "r"(x3)
+		     : "memory");
 }
 
 struct sb_observation sb_linux_observe(void)

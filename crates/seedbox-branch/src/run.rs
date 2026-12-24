@@ -119,6 +119,16 @@ where
         Ok(self.driver.with_barrier(|barrier| read(barrier))?)
     }
 
+    /// Drain strictly observational guest basic-block PC coverage from every
+    /// stopped machine. Advances no time, executes no code, and draws no RNG.
+    pub fn take_coverage(
+        &mut self,
+    ) -> Result<Vec<seedbox_driver::driver::MachineCoverage>, Error<M::Error>> {
+        Ok(self
+            .driver
+            .with_barrier(|barrier| barrier.take_coverage())?)
+    }
+
     /// Replace everything the program has not yet delivered.
     pub fn replace_pending(&mut self, inputs: Vec<Input>) -> Result<(), Error<M::Error>> {
         Ok(self.program.replace_pending(inputs, self.now)?)

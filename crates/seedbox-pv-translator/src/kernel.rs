@@ -56,7 +56,14 @@ unsafe extern "C" {
     safe fn sb_linux_page(io: &mut LinuxGuest, at: Location, allocate: bool) -> Option<&mut Page>;
     safe fn sb_linux_clear_index(io: &mut LinuxGuest, count: u32);
     fn sb_linux_sync(start: *const u8, len: usize);
-    safe fn sb_linux_mapping_range(pc: u64, start: &mut u64, end: &mut u64) -> Mapping;
+    safe fn sb_linux_mapping_info(
+        pc: u64,
+        start: &mut u64,
+        end: &mut u64,
+        file_base: &mut u64,
+        module_hash: &mut u64,
+    ) -> Mapping;
+    safe fn sb_linux_observe_block(module_hash: u64, file_offset: u64, flags: u32, count: u32);
     safe fn sb_linux_read(pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
     safe fn sb_linux_observe() -> Return;
     safe fn sb_boundary_charge();
@@ -127,12 +134,27 @@ impl LinuxGuest {
 
 impl Guest for LinuxGuest {
     fn mapping(&mut self, pc: u64) -> Mapping {
-        self.mapping_range(pc).0
+        self.mapping_info(pc).0
     }
     fn mapping_range(&mut self, pc: u64) -> (Mapping, u64, u64) {
-        let (mut start, mut end) = (0, 0);
-        let m = sb_linux_mapping_range(pc, &mut start, &mut end);
+        let (m, start, end, _) = self.mapping_info(pc);
         (m, start, end)
+    }
+    fn mapping_info(&mut self, pc: u64) -> (Mapping, u64, u64, text::VmaMeta) {
+        let (mut start, mut end, mut file_base, mut module_hash) = (0, 0, 0, 0);
+        let m = sb_linux_mapping_info(pc, &mut start, &mut end, &mut file_base, &mut module_hash);
+        (
+            m,
+            start,
+            end,
+            text::VmaMeta {
+                file_base,
+                module_hash,
+            },
+        )
+    }
+    fn observe_block(&mut self, module_hash: u64, file_offset: u64, flags: u32, count: u32) {
+        sb_linux_observe_block(module_hash, file_offset, flags, count);
     }
     fn read(&mut self, pc: u64, source: &mut [u32; WORDS], count: u32) -> i32 {
         sb_linux_read(pc, source, count)

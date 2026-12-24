@@ -125,6 +125,16 @@ impl Mapping {
     }
 }
 
+/// Observational file-mapping metadata cached beside a VMA so compiled blocks
+/// can be attributed to ASLR-independent `(module_hash, file_offset)` pairs
+/// without taking `mmap_lock` again.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmaMeta {
+    pub file_base: u64,
+    pub module_hash: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct VmaEntry {
@@ -132,6 +142,7 @@ struct VmaEntry {
     end: u64,
     text_generation: u64,
     mapping: Mapping,
+    meta: VmaMeta,
 }
 
 /// Small per-address-space cache of executable VMAs. Valid in zeroed storage.
@@ -145,19 +156,40 @@ pub struct VmaCache {
 
 impl VmaCache {
     pub fn lookup(&self, pc: u64, generation: u64, text_generation: u64) -> Option<Mapping> {
+        self.lookup_with_meta(pc, generation, text_generation)
+            .map(|(m, _, _)| m)
+    }
+
+    pub fn lookup_with_meta(
+        &self,
+        pc: u64,
+        generation: u64,
+        text_generation: u64,
+    ) -> Option<(Mapping, u64, VmaMeta)> {
         for entry in &self.entries {
             if pc >= entry.start
                 && pc < entry.end
                 && entry.mapping.generation == generation
                 && entry.text_generation == text_generation
             {
-                return Some(entry.mapping);
+                return Some((entry.mapping, entry.start, entry.meta));
             }
         }
         None
     }
 
     pub fn insert(&mut self, start: u64, end: u64, text_generation: u64, mapping: Mapping) {
+        self.insert_with_meta(start, end, text_generation, mapping, VmaMeta::default());
+    }
+
+    pub fn insert_with_meta(
+        &mut self,
+        start: u64,
+        end: u64,
+        text_generation: u64,
+        mapping: Mapping,
+        meta: VmaMeta,
+    ) {
         if start < end && mapping.cacheable() {
             let slot = (self.next as usize) & (self.entries.len() - 1);
             self.next = self.next.wrapping_add(1);
@@ -166,6 +198,7 @@ impl VmaCache {
                 end,
                 text_generation,
                 mapping,
+                meta,
             };
         }
     }
@@ -242,5 +275,26 @@ mod tests {
         for i in 1..=8u64 {
             assert!(cache.lookup(0x1_0000 * i + 4, 7, 3).is_some());
         }
+    }
+
+    #[test]
+    fn vma_cache_preserves_file_offset_metadata_across_hits() {
+        let mut cache = VmaCache::default();
+        let m = stable_exec(11);
+        let meta = VmaMeta {
+            file_base: 0x2000,
+            module_hash: 0xdead_beef_cafe_babe,
+        };
+        cache.insert_with_meta(0x5555_0000, 0x5555_4000, 5, m, meta);
+        let (got_m, start, got_meta) = cache
+            .lookup_with_meta(0x5555_1234, 11, 5)
+            .expect("cached mapping");
+        assert_eq!(got_m.generation, 11);
+        assert_eq!(start, 0x5555_0000);
+        assert_eq!(got_meta, meta);
+        let file_offset = 0x5555_1234u64
+            .wrapping_sub(start)
+            .wrapping_add(got_meta.file_base);
+        assert_eq!(file_offset, 0x3234);
     }
 }

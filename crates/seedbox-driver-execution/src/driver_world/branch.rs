@@ -125,6 +125,12 @@ impl MachineTrait for Machine {
     ) -> std::result::Result<Option<seedbox_machine::pv::FaultCounts>, String> {
         self.0.take_fault_counts(id)
     }
+
+    fn take_coverage(
+        &mut self,
+    ) -> std::result::Result<Option<seedbox_machine::machine::BlockCoverage>, String> {
+        self.0.take_coverage()
+    }
 }
 
 /// Summary of how the machines in the most recent [`Session::restore`] restored.

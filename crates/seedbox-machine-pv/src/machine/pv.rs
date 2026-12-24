@@ -416,6 +416,9 @@ pub struct PVMachine {
     in_flight: Option<InFlight>,
     /// The worker of the next boot, loading ([`PVMachine::load_ahead`]).
     ahead: Option<Ahead>,
+    /// Strictly observational PV translator PC coverage accumulated across
+    /// boot teardowns until drained by [`Machine::take_coverage`].
+    pending_coverage: seedbox_machine::machine::BlockCoverage,
 }
 /// A worker starting and loading a machine's boot images on its own thread.
 /// Dropped unjoined, it waits for the thread and the worker then exits.
@@ -808,6 +811,7 @@ impl PVMachine {
             aux: Default::default(),
             in_flight: None,
             ahead: None,
+            pending_coverage: Default::default(),
         })
     }
     /// Write the boot inputs every worker of this machine reads, once. A
@@ -1059,6 +1063,11 @@ impl PVMachine {
             discard(disk.forget_handoff());
             disk.store = Some(next);
             disk.handoff = handoff;
+        }
+        if let Some(worker) = self.worker.as_mut() {
+            if let Ok(cov) = drain_worker_coverage(worker, self.directory.path()) {
+                self.pending_coverage.merge(cov);
+            }
         }
         if let Some(worker) = self.worker.take() {
             worker.leave()?;
@@ -1750,6 +1759,61 @@ fn priced_syscall_ns(factor_permille: u32) -> u64 {
     (1000u128 * u128::from(factor_permille)).div_ceil(1000) as u64
 }
 
+fn drain_worker_coverage(
+    worker: &mut Occupant,
+    scratch: &Path,
+) -> Result<seedbox_machine::machine::BlockCoverage, String> {
+    let dir = tempfile::Builder::new()
+        .prefix("cov-")
+        .tempdir_in(scratch)
+        .map_err(|e| format!("PV coverage tempdir: {e}"))?;
+    let path = dir.path().join("blocks.bin");
+    let response = worker.call(Request::TakeCoverage { out: path.clone() })?;
+    let Response::Coverage = response else {
+        return Err("PV unexpected response to TakeCoverage".into());
+    };
+    let bytes = fs::read(&path).map_err(|e| format!("PV coverage read {}: {e}", path.display()))?;
+    let mut cur = bytes.as_slice();
+    fn take<'a>(cur: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
+        if cur.len() < n {
+            return Err("PV coverage file truncated".into());
+        }
+        let (head, tail) = cur.split_at(n);
+        *cur = tail;
+        Ok(head)
+    }
+    let n_mods = u32::from_le_bytes(take(&mut cur, 4)?.try_into().unwrap()) as usize;
+    let mut modules = Vec::with_capacity(n_mods);
+    for _ in 0..n_mods {
+        let hash = u64::from_le_bytes(take(&mut cur, 8)?.try_into().unwrap());
+        let flags = take(&mut cur, 1)?[0];
+        let nlen = u32::from_le_bytes(take(&mut cur, 4)?.try_into().unwrap()) as usize;
+        let name = String::from_utf8_lossy(take(&mut cur, nlen)?).into_owned();
+        modules.push(seedbox_machine::machine::CoverageModule {
+            hash,
+            name,
+            exec_file: flags & 1 != 0,
+            vdso: flags & 2 != 0,
+            boot_file: flags & 4 != 0,
+        });
+    }
+    let n_blocks = u32::from_le_bytes(take(&mut cur, 4)?.try_into().unwrap()) as usize;
+    let mut blocks = Vec::with_capacity(n_blocks);
+    for _ in 0..n_blocks {
+        let module_hash = u64::from_le_bytes(take(&mut cur, 8)?.try_into().unwrap());
+        let file_offset = u64::from_le_bytes(take(&mut cur, 8)?.try_into().unwrap());
+        let flags = u32::from_le_bytes(take(&mut cur, 4)?.try_into().unwrap());
+        let count = u16::from_le_bytes(take(&mut cur, 2)?.try_into().unwrap());
+        blocks.push(seedbox_machine::machine::CoverageBlock {
+            module_hash,
+            file_offset,
+            flags,
+            count,
+        });
+    }
+    Ok(seedbox_machine::machine::BlockCoverage { modules, blocks })
+}
+
 impl Machine for PVMachine {
     /// The worker stops the guest at each timed frame's time and delivers
     /// it there, as a new run from that time would.
@@ -1805,6 +1869,19 @@ impl Machine for PVMachine {
         id: u64,
     ) -> Result<Option<seedbox_machine::pv::FaultCounts>, Self::Error> {
         Ok(self.aux.faults.take(id))
+    }
+    fn take_coverage(
+        &mut self,
+    ) -> Result<Option<seedbox_machine::machine::BlockCoverage>, Self::Error> {
+        if self.state == State::Invalid {
+            return Err(std::io::Error::other("PV machine is invalid"));
+        }
+        if let Some(worker) = self.worker.as_mut() {
+            let cov = drain_worker_coverage(worker, self.directory.path())
+                .map_err(std::io::Error::other)?;
+            self.pending_coverage.merge(cov);
+        }
+        Ok(Some(std::mem::take(&mut self.pending_coverage)))
     }
 }
 impl SplitRun<(), std::io::Error> for PVMachine {

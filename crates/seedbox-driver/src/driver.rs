@@ -33,7 +33,7 @@ mod lanes;
 mod round;
 pub use crate::persistence::{CodecError, DecodeLimits, SnapshotReference};
 pub use checkpoint::{Checkpoint, CheckpointMapError};
-pub use execution_evidence::ExecutionEvidenceRead;
+pub use execution_evidence::{ExecutionEvidenceRead, MachineCoverage};
 mod control;
 mod controller;
 mod due;

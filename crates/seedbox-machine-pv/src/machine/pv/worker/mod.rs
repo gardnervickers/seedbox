@@ -167,6 +167,111 @@ struct Effect {
     /// A disk notify that reached a hold: [`Stop::Held`].
     held: Option<seedbox_machine::machine::disk::fault::Hold>,
 }
+/// Strictly observational PV translator basic-block PC collector.
+/// Lives outside [`State`], snapshots, evidence, and witness chains.
+#[derive(Default)]
+pub(super) struct CoverageCollector {
+    modules: std::collections::BTreeMap<u64, seedbox_machine::machine::CoverageModule>,
+    blocks: std::collections::BTreeMap<(u64, u64), (u32, u16)>,
+}
+
+impl CoverageCollector {
+    #[cfg(any(test, target_arch = "aarch64"))]
+    pub(super) fn record_module(&mut self, hash: u64, flags: u32, name: String) {
+        self.modules
+            .entry(hash)
+            .or_insert_with(|| seedbox_machine::machine::CoverageModule {
+                hash,
+                name,
+                exec_file: flags & 1 != 0,
+                vdso: flags & 2 != 0,
+                boot_file: flags & 4 != 0,
+            });
+    }
+
+    #[cfg(any(test, target_arch = "aarch64"))]
+    pub(super) fn record_block(
+        &mut self,
+        module_hash: u64,
+        file_offset: u64,
+        flags: u32,
+        count: u16,
+    ) {
+        self.blocks
+            .entry((module_hash, file_offset))
+            .or_insert((flags, count));
+    }
+
+    pub(super) fn clear_blocks(&mut self) {
+        self.blocks.clear();
+    }
+
+    pub(super) fn take(&mut self) -> seedbox_machine::machine::BlockCoverage {
+        let taken = std::mem::take(&mut self.blocks);
+        let mut needed = std::collections::BTreeSet::new();
+        let mut blocks = Vec::with_capacity(taken.len());
+        for ((module_hash, file_offset), (flags, count)) in taken {
+            needed.insert(module_hash);
+            blocks.push(seedbox_machine::machine::CoverageBlock {
+                module_hash,
+                file_offset,
+                flags,
+                count,
+            });
+        }
+        let mut modules = Vec::with_capacity(needed.len());
+        for hash in needed {
+            if let Some(m) = self.modules.get(&hash) {
+                modules.push(m.clone());
+            } else if hash == 1 {
+                modules.push(seedbox_machine::machine::CoverageModule {
+                    hash,
+                    name: "[vdso]".into(),
+                    exec_file: false,
+                    vdso: true,
+                    boot_file: false,
+                });
+            } else if hash == 2 {
+                modules.push(seedbox_machine::machine::CoverageModule {
+                    hash,
+                    name: "[anon]".into(),
+                    exec_file: false,
+                    vdso: false,
+                    boot_file: false,
+                });
+            }
+        }
+        seedbox_machine::machine::BlockCoverage { modules, blocks }
+    }
+}
+
+fn write_coverage_file(path: &Path, cov: &seedbox_machine::machine::BlockCoverage) -> Result<()> {
+    let mut buf = Vec::with_capacity(8 + cov.blocks.len() * 22);
+    buf.extend_from_slice(&(cov.modules.len() as u32).to_le_bytes());
+    for m in &cov.modules {
+        let flags = u8::from(m.exec_file) | (u8::from(m.vdso) << 1) | (u8::from(m.boot_file) << 2);
+        buf.extend_from_slice(&m.hash.to_le_bytes());
+        buf.push(flags);
+        let name = m.name.as_bytes();
+        buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        buf.extend_from_slice(name);
+    }
+    buf.extend_from_slice(&(cov.blocks.len() as u32).to_le_bytes());
+    for b in &cov.blocks {
+        buf.extend_from_slice(&b.module_hash.to_le_bytes());
+        buf.extend_from_slice(&b.file_offset.to_le_bytes());
+        buf.extend_from_slice(&b.flags.to_le_bytes());
+        buf.extend_from_slice(&b.count.to_le_bytes());
+    }
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("PV coverage open {}: {e}", path.display()))?;
+    file.write_all(&buf)
+        .map_err(|e| format!("PV coverage write {}: {e}", path.display()))
+}
+
 struct Machine<B: Backend = Native> {
     native: B,
     /// Where the loaded boot starts: a rewind resets the vCPU to it before
@@ -197,6 +302,8 @@ struct Machine<B: Backend = Native> {
     /// The same for the disk's registers.
     #[cfg(target_arch = "aarch64")]
     disk_view: Option<Rc<Memory>>,
+    /// Strictly observational PV translator PC coverage; never part of state or snapshots.
+    coverage: CoverageCollector,
 }
 impl<B: Backend> Machine<B> {
     #[cfg(test)]
@@ -321,6 +428,7 @@ impl<B: Backend> Machine<B> {
             net_view: None,
             #[cfg(target_arch = "aarch64")]
             disk_view: None,
+            coverage: CoverageCollector::default(),
         };
         #[cfg(target_arch = "aarch64")]
         machine.map_views()?;
@@ -1816,6 +1924,14 @@ pub(crate) fn serve() -> Result<()> {
                     .export(id, &path)?;
                 Ok(Response::Exported)
             }
+            Request::TakeCoverage { out } => {
+                let cov = match machine.as_mut() {
+                    Some(vm) => vm.coverage.take(),
+                    None => seedbox_machine::machine::BlockCoverage::default(),
+                };
+                write_coverage_file(&out, &cov)?;
+                Ok(Response::Coverage)
+            }
         })();
         let response = match result {
             Ok(answer) => answer,
@@ -2013,4 +2129,38 @@ fn preempt_seed(seed: u64, boot: u64) -> u64 {
     h.update(format!("preempt/{boot}").as_bytes());
     let value = u64::from_le_bytes(h.finalize()[..8].try_into().expect("eight digest bytes"));
     value.max(1)
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::CoverageCollector;
+
+    #[test]
+    fn collector_records_dedupes_rewinds_and_attaches_module_metadata() {
+        let mut cov = CoverageCollector::default();
+        cov.record_module(0x1234, 1, "app".into());
+        cov.record_block(0x1234, 0x100, 1, 8);
+        cov.record_block(0x1234, 0x100, 1, 99);
+        cov.record_block(1, 0x40, 2, 4);
+        cov.record_block(2, 0x80, 0, 3);
+
+        let batch = cov.take();
+        assert_eq!(batch.blocks.len(), 3);
+        assert_eq!(batch.modules.len(), 3);
+        assert!(batch.modules.iter().any(|m| m.name == "app" && m.exec_file));
+        assert!(batch.modules.iter().any(|m| m.name == "[vdso]" && m.vdso));
+        assert!(batch.modules.iter().any(|m| m.name == "[anon]"));
+        // Subsequent take is empty until new blocks arrive.
+        assert!(cov.take().blocks.is_empty());
+
+        // Rewind clears pending blocks while preserving cached module names.
+        cov.record_block(0x1234, 0x200, 1, 5);
+        cov.clear_blocks();
+        assert!(cov.take().blocks.is_empty());
+        cov.record_block(0x1234, 0x300, 1, 6);
+        let after = cov.take();
+        assert_eq!(after.blocks.len(), 1);
+        assert_eq!(after.modules.len(), 1);
+        assert_eq!(after.modules[0].name, "app");
+    }
 }

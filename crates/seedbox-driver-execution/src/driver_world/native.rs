@@ -161,6 +161,16 @@ impl Machine for Native {
                 .map_err(|error| error.to_string()),
         }
     }
+    fn take_coverage(&mut self) -> Result<Option<seedbox_machine::machine::BlockCoverage>, String> {
+        match self {
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            ))]
+            Self::Pv { machine, .. } => machine.take_coverage().map_err(|error| error.to_string()),
+            Self::Tcg { machine, .. } => machine.take_coverage().map_err(|error| error.to_string()),
+        }
+    }
     fn snapshot(&mut self) -> Result<Snapshot, String> {
         match self {
             #[cfg(any(
