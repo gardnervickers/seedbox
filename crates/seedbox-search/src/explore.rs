@@ -12,7 +12,7 @@ use crate::{
     general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
-    signals::{extract_features, extract_metrics, Novelty},
+    signals::{extract_features, extract_metrics, Novelty, NoveltyScore},
     Failure, Observation, Rng,
 };
 use seedbox_branch::{Branch, Error as BranchError, Restore, Run};
@@ -102,9 +102,33 @@ impl ExploreConfig {
 
 struct Node<S> {
     branch: Branch<S>,
+    rank: Rank,
+}
+
+/// What decides whether a frontier state is stepped from again.
+#[derive(Clone, Copy, Debug)]
+struct Rank {
     depth: usize,
     score: f64,
     visits: u32,
+}
+
+impl Rank {
+    fn new(depth: usize, score: f64) -> Self {
+        Self {
+            depth,
+            score,
+            visits: 0,
+        }
+    }
+
+    /// Move the score halfway to what a step from this state newly reached. The
+    /// first state to reach new behaviour scores in the hundreds, so without this
+    /// one that leads nowhere is chosen for the rest of the budget. Features seen
+    /// before do not count, or a verbose state would live on repeating them.
+    fn credit(&mut self, found: &NoveltyScore) {
+        self.score = (self.score + found.score - found.repeated) / 2.0;
+    }
 }
 
 #[derive(Debug)]
@@ -132,10 +156,10 @@ fn is_store_full<E: std::fmt::Display>(err: &BranchError<E>) -> bool {
 }
 
 /// Select the highest-priority frontier node using novelty + exploration bonus.
-fn pick_node<S>(frontier: &[Node<S>], max_depth: usize, rng: &mut Rng) -> usize {
+fn pick_node(frontier: impl IntoIterator<Item = Rank>, max_depth: usize, rng: &mut Rng) -> usize {
     let mut best_idx = 0;
     let mut best_val = f64::NEG_INFINITY;
-    for (idx, node) in frontier.iter().enumerate() {
+    for (idx, node) in frontier.into_iter().enumerate() {
         if node.depth >= max_depth {
             continue;
         }
@@ -157,7 +181,7 @@ fn evict_coldest<S>(frontier: &mut Vec<Node<S>>) -> bool {
     let mut worst_idx = 1;
     let mut worst_val = f64::INFINITY;
     for (idx, node) in frontier.iter().enumerate().skip(1) {
-        let val = (node.score + 0.5) / (1.0 + f64::from(node.visits));
+        let val = (node.rank.score + 0.5) / (1.0 + f64::from(node.rank.visits));
         if val < worst_val {
             worst_val = val;
             worst_idx = idx;
@@ -230,9 +254,7 @@ where
     let search_start = Instant::now();
     let mut frontier: Vec<Node<M::Snapshot>> = vec![Node {
         branch: root_branch,
-        depth: 0,
-        score: root_score,
-        visits: 0,
+        rank: Rank::new(0, root_score),
     }];
 
     let mut rng = Rng::new(config.seed);
@@ -250,9 +272,9 @@ where
         .max(dur_min_ns);
 
     for step in 0..config.budget {
-        let parent_idx = pick_node(&frontier, config.max_depth, &mut rng);
-        frontier[parent_idx].visits += 1;
-        let parent_depth = frontier[parent_idx].depth;
+        let parent_idx = pick_node(frontier.iter().map(|n| n.rank), config.max_depth, &mut rng);
+        frontier[parent_idx].rank.visits += 1;
+        let parent_depth = frontier[parent_idx].rank.depth;
         let trace_start = frontier[parent_idx].branch.trace().len();
 
         let mut candidate = frontier[parent_idx].branch.restore(world)?;
@@ -300,6 +322,7 @@ where
         let features = extract_features(candidate.trace(), trace_start, Some(&end_view));
         let metrics = extract_metrics(candidate.trace(), trace_start);
         let score = novelty.observe_with_footprint(&features, &metrics, Some(&footprint));
+        frontier[parent_idx].rank.credit(&score);
         let next_depth = parent_depth + 1;
         max_depth_reached = max_depth_reached.max(next_depth);
 
@@ -348,9 +371,7 @@ where
                 } else {
                     frontier.push(Node {
                         branch,
-                        depth: next_depth,
-                        score: score.score,
-                        visits: 0,
+                        rank: Rank::new(next_depth, score.score),
                     });
                 }
             }
@@ -395,9 +416,7 @@ where
         if let Some(branch) = saved_for_judge.filter(|_| failure.is_none()) {
             frontier.push(Node {
                 branch,
-                depth: next_depth,
-                score: score.score,
-                visits: 0,
+                rank: Rank::new(next_depth, score.score),
             });
         }
 
@@ -439,4 +458,65 @@ where
         boot_wall,
         search_wall: search_start.elapsed(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(new: f64) -> NoveltyScore {
+        NoveltyScore {
+            score: new,
+            ..NoveltyScore::default()
+        }
+    }
+
+    #[test]
+    fn a_state_whose_steps_find_nothing_new_stops_being_chosen() {
+        let mut frontier = [Rank::new(0, 20.0), Rank::new(1, 600.0)];
+        let mut rng = Rng::new(3);
+        let mut picks = [0; 2];
+        for _ in 0..16 {
+            let idx = pick_node(frontier, 5, &mut rng);
+            picks[idx] += 1;
+            frontier[idx].visits += 1;
+            // The root still leads somewhere; the high scorer is a dead end.
+            frontier[idx].credit(&found(if idx == 0 { 20.0 } else { 0.0 }));
+        }
+        assert!(picks[0] > picks[1], "{picks:?}");
+    }
+
+    #[test]
+    fn a_state_that_repeats_itself_verbosely_is_not_favoured() {
+        let mut novelty = Novelty::new();
+        let verbose = (0..1_000).collect();
+        // The child was unremarkable; every step from it logs the same lines.
+        let mut frontier = [Rank::new(0, 6.0), Rank::new(1, 6.5)];
+        let mut rng = Rng::new(3);
+        let mut picks = [0; 2];
+        for _ in 0..16 {
+            let idx = pick_node(frontier, 5, &mut rng);
+            picks[idx] += 1;
+            frontier[idx].visits += 1;
+            frontier[idx].credit(&if idx == 0 {
+                found(6.0)
+            } else {
+                novelty.observe(&verbose)
+            });
+        }
+        assert!(picks[0] >= 6, "{picks:?}");
+    }
+
+    #[test]
+    fn a_state_that_leads_to_more_than_it_showed_is_favoured() {
+        let mut rank = Rank::new(1, 6.0);
+        rank.credit(&found(600.0));
+        assert!(rank.score > 6.0);
+    }
+
+    #[test]
+    fn a_state_at_full_depth_is_never_chosen() {
+        let frontier = [Rank::new(0, 1.0), Rank::new(5, 900.0)];
+        assert_eq!(pick_node(frontier, 5, &mut Rng::new(1)), 0);
+    }
 }
