@@ -219,6 +219,16 @@ pub struct Novelty {
     watermarks: BTreeMap<String, i64>,
     wire_edges: BTreeSet<(u16, u8)>,
     seen_edge_ids: BTreeSet<u16>,
+    pc_counts: BTreeMap<(u64, u64), u32>,
+}
+
+/// Detailed breakdown from [`Novelty::observe_guided`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GuidedScore {
+    pub score: NoveltyScore,
+    pub log_new: usize,
+    pub wire_new: usize,
+    pub pc_new: usize,
 }
 
 /// Result of scoring a branch's extracted features against [`Novelty`].
@@ -240,9 +250,14 @@ impl Novelty {
     }
 
     /// Number of unique observational features seen across the entire search
-    /// (including distinct wire-protocol edges).
+    /// (including distinct wire-protocol edges and PV PC blocks).
     pub fn unique_features(&self) -> usize {
-        self.counts.len() + self.seen_edge_ids.len()
+        self.counts.len() + self.seen_edge_ids.len() + self.pc_counts.len()
+    }
+
+    /// Number of distinct PV translator basic-block PCs observed.
+    pub fn unique_pcs(&self) -> usize {
+        self.pc_counts.len()
     }
 
     /// Number of distinct AFL-style wire-protocol edges observed.
@@ -351,6 +366,131 @@ impl Novelty {
             }
         }
         res
+    }
+
+    /// Score a branch under the chosen [`crate::coverage::Guidance`] mode while
+    /// always tracking log, wire, and PV PC counts independently for telemetry.
+    pub fn observe_guided(
+        &mut self,
+        guide: crate::coverage::Guidance,
+        features: &BTreeSet<u64>,
+        metrics: &BTreeMap<String, i64>,
+        footprint: Option<&seedbox_driver::driver::WorldFootprint>,
+        service_exec_pcs: &[(u64, u64)],
+    ) -> GuidedScore {
+        // Always update all three corpora so per-step diagnostics are comparable,
+        // then combine only the signals active under `guide`.
+        let log_res = self.observe(features);
+        let mut metric_new = 0usize;
+        let mut metric_score = 0.0f64;
+        for (name, &val) in metrics {
+            let is_new_high = match self.watermarks.get(name) {
+                None => true,
+                Some(&prev) => val > prev,
+            };
+            if is_new_high {
+                self.watermarks.insert(name.to_owned(), val);
+                metric_new += 1;
+                metric_score += 6.0;
+            }
+        }
+
+        let mut wire_new = 0usize;
+        let mut wire_score = 0.0f64;
+        let mut wire_total = 0usize;
+        if let Some(fp) = footprint {
+            wire_total = fp.wire_edges.len();
+            for &(edge_id, bucket) in &fp.wire_edges {
+                if self.seen_edge_ids.insert(edge_id) {
+                    self.wire_edges.insert((edge_id, bucket));
+                    wire_new += 1;
+                    wire_score += 2.0;
+                } else if self.wire_edges.insert((edge_id, bucket)) {
+                    wire_new += 1;
+                    wire_score += 0.5;
+                }
+            }
+            let mut record_fp_wm = |name: &str, val: i64, bonus: f64| {
+                let is_new_high = match self.watermarks.get(name) {
+                    None => true,
+                    Some(&prev) => val > prev,
+                };
+                if is_new_high {
+                    self.watermarks.insert(name.to_owned(), val);
+                    wire_new += 1;
+                    wire_score += bonus;
+                }
+            };
+            if fp.open_connections > 0 {
+                record_fp_wm("fp:open_conns", fp.open_connections as i64, 3.0);
+            }
+            if fp.in_flight_frames > 0 {
+                record_fp_wm("fp:in_flight", fp.in_flight_frames as i64, 3.0);
+            }
+            if fp.total_dropped > 0 {
+                record_fp_wm(
+                    "fp:dropped",
+                    fp.total_dropped.min(i64::MAX as u64) as i64,
+                    2.0,
+                );
+            }
+            if fp.per_machine_sent.len() > 2 {
+                let svc = &fp.per_machine_sent[1..];
+                let min_tx = svc.iter().copied().min().unwrap_or(0);
+                let max_tx = svc.iter().copied().max().unwrap_or(0);
+                let imbalance = max_tx.saturating_sub(min_tx);
+                if imbalance > 0 {
+                    let bucket = (u64::BITS - imbalance.leading_zeros()) as i64;
+                    record_fp_wm("fp:tx_imbalance_log2", bucket, 3.0);
+                }
+            }
+        }
+
+        let mut pc_new = 0usize;
+        let mut per_module_new: BTreeMap<u64, usize> = BTreeMap::new();
+        for &(module_hash, file_offset) in service_exec_pcs {
+            let entry = self
+                .pc_counts
+                .entry((module_hash, file_offset))
+                .or_insert(0);
+            if *entry == 0 {
+                pc_new += 1;
+                *per_module_new.entry(module_hash).or_insert(0) += 1;
+            }
+            *entry = entry.saturating_add(1);
+        }
+        // Per-module logarithmic novelty on brand-new blocks only:
+        // - Zero repeat-block inflation when a crashed binary reboots and recompiles boot code.
+        // - Keeps smaller SUT binaries (e.g. jepsen-node) balanced against larger dependencies
+        //   (e.g. rustfs) and on the same scale as log/metric novelty.
+        let pc_score: f64 = per_module_new
+            .values()
+            .map(|&n| 10.0 * (1.0 + n as f64).ln())
+            .sum();
+
+        let mut combined = NoveltyScore::default();
+        if guide.uses_logs() {
+            combined.brand_new += log_res.brand_new + metric_new;
+            combined.score += log_res.score + metric_score;
+            combined.repeated += log_res.repeated;
+            combined.total_features += log_res.total_features;
+        }
+        if guide.uses_wire() {
+            combined.brand_new += wire_new;
+            combined.score += wire_score;
+            combined.total_features += wire_total;
+        }
+        if guide.uses_pc() {
+            combined.brand_new += pc_new;
+            combined.score += pc_score;
+            combined.total_features += service_exec_pcs.len();
+        }
+        GuidedScore {
+            score: combined,
+            log_new: log_res.brand_new + metric_new,
+            wire_new,
+            pc_new,
+        }
     }
 }
 

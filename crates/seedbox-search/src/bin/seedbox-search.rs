@@ -3,6 +3,7 @@ use seedbox_oracle::{elle, linearizability};
 use seedbox_search::{
     bisect::Window,
     chain::ChainConfig,
+    coverage::Guidance,
     crash_sweep::{mode_label, CrashSweepConfig},
     explore::ExploreConfig,
     faults::FaultKind,
@@ -13,9 +14,9 @@ use seedbox_search::{
     hunt::{format_hunt_summary, parse_seeds, run_hunt, HuntArm, HuntConfig},
     repro::SweepParam,
     runner::{
-        bench_rewind, bisect_project_reproducer, check_project_oracles, crash_sweep_project,
-        replay_project_reproducer, run_project_chain, run_project_explore, run_project_plain,
-        run_project_scout, shrink_project_reproducer, sweep_project_reproducer,
+        bench_rewind, bisect_project_reproducer, check_project_oracles_with_coverage,
+        crash_sweep_project, replay_project_reproducer, run_project_chain, run_project_explore,
+        run_project_plain, run_project_scout, shrink_project_reproducer, sweep_project_reproducer,
         verify_fix_reproducer, ColdReplayResult, FixVerdict, ProjectInputs, SweepPoint,
     },
     scout::{ScoutConfig, ScoutReport},
@@ -371,6 +372,18 @@ struct ProbeArgs {
     judge_patience_ms: u64,
     #[arg(long)]
     reproducer: Option<PathBuf>,
+    /// Minimum newly-compiled service exec blocks in a checkpoint window to emit a PC-burst trigger (0 = off).
+    #[arg(long, default_value_t = 0)]
+    pc_triggers: usize,
+    /// Guidance signal mode for bandit/root scoring: log+wire (default), pc, log+pc, all.
+    #[arg(long, default_value = "log+wire")]
+    guidance: String,
+    /// Optional comma-separated machine names to scope PC guidance & triggers (e.g. n1,n2,n3,seq).
+    #[arg(long)]
+    cov_machines: Option<String>,
+    /// Optional path to write observational PV PC coverage JSON dump.
+    #[arg(long)]
+    coverage_out: Option<PathBuf>,
 }
 
 impl ProbeArgs {
@@ -385,6 +398,17 @@ impl ProbeArgs {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
+        let guide = Guidance::parse(&self.guidance)?;
+        let cov_machines: Vec<String> = self
+            .cov_machines
+            .as_deref()
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_owned())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(ScoutConfig {
             seed: self.common.seed,
             ready_timeout: Duration::from_secs(self.ready_timeout_s),
@@ -403,6 +427,10 @@ impl ProbeArgs {
             judge_settle: Duration::from_millis(self.judge_settle_ms),
             judge_patience: Duration::from_millis(self.judge_patience_ms),
             general_oracles,
+            pc_burst_threshold: self.pc_triggers,
+            guidance: guide,
+            cov_machines,
+            coverage_out: self.coverage_out.clone(),
             ..ScoutConfig::default()
         })
     }
@@ -486,6 +514,18 @@ enum Command {
         finish_break: Option<String>,
         #[arg(long)]
         reproducer: Option<PathBuf>,
+        /// Guidance signal mode: log+wire (default), pc, log+pc, all.
+        #[arg(long, default_value = "log+wire")]
+        guidance: String,
+        /// Optional comma-separated machine names to scope PC guidance (e.g. n1,n2,n3,seq).
+        #[arg(long)]
+        cov_machines: Option<String>,
+        /// Enable UCB1 `(target, fault_kind)` bandit rewarded by new SUT PC blocks.
+        #[arg(long)]
+        pc_bandit: bool,
+        /// Optional path to write observational PV PC coverage JSON dump.
+        #[arg(long)]
+        coverage_out: Option<PathBuf>,
     },
     /// Automated multi-lane portfolio campaign with preflight, deduplication, auto-triage, and cold verification.
     Hunt {
@@ -540,6 +580,18 @@ enum Command {
         /// Directory to write report.json and bucket-*.json reproducers.
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// Guidance signal mode for all lanes: log+wire (default), pc, log+pc, all.
+        #[arg(long, default_value = "log+wire")]
+        guidance: String,
+        /// Optional comma-separated machine names to scope PC guidance & triggers.
+        #[arg(long)]
+        cov_machines: Option<String>,
+        /// Minimum newly-compiled service exec blocks in a checkpoint window to emit a PC-burst trigger (0 = off).
+        #[arg(long, default_value_t = 0)]
+        pc_triggers: usize,
+        /// Enable factored UCB1 `(target, fault_kind)` bandit in explore lanes.
+        #[arg(long)]
+        pc_bandit: bool,
         #[command(flatten)]
         oracles: OracleArgs,
     },
@@ -689,6 +741,9 @@ enum Command {
         quiet_at_ms: Option<u64>,
         #[arg(long, default_value_t = 45)]
         max_run_s: u64,
+        /// Optional path to write observational PV PC coverage JSON dump.
+        #[arg(long)]
+        coverage_out: Option<PathBuf>,
     },
     /// Verify a recorded JSON history with the formal Porcupine linearizability or Elle list-append isolation checker.
     #[command(
@@ -871,6 +926,10 @@ fn chain_config(
         judge_patience: scout.judge_patience,
         general_oracles: scout.general_oracles,
         baseline: scout.baseline,
+        pc_burst_threshold: scout.pc_burst_threshold,
+        guidance: scout.guidance,
+        cov_machines: scout.cov_machines,
+        coverage_out: scout.coverage_out,
     }
 }
 
@@ -1118,7 +1177,21 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             judge_settle_ms,
             finish_break,
             reproducer,
+            guidance,
+            cov_machines,
+            pc_bandit,
+            coverage_out,
         } => FaultKind::parse_list(&faults).and_then(|fault_kinds| {
+            let guide = Guidance::parse(&guidance)?;
+            let cov_machines: Vec<String> = cov_machines
+                .as_deref()
+                .map(|s| {
+                    s.split(',')
+                        .map(|p| p.trim().to_owned())
+                        .filter(|p| !p.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             let general_oracles = oracles.config_without_baseline("explore")?;
             let cfg = ExploreConfig {
                 seed: common.seed,
@@ -1139,12 +1212,17 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 judge_patience: Duration::from_millis(judge_patience_ms),
                 no_break_window: Duration::from_millis(judge_patience_ms),
                 general_oracles,
+                guidance: guide,
+                cov_machines,
+                pc_bandit,
+                coverage_out,
                 ..ExploreConfig::default()
             };
             run_project_explore(&common.inputs()?, &cfg, verify_cold, reproducer.as_deref())
                 .and_then(|(r, cold, prep)| {
                     out!(
-                        "arm=explore prepare={:.1}ms boot={:.1}ms search={:.1}ms steps={} decided={} saved={} evicted={} features={} max_depth={} failures={} shrunk={}",
+                        "arm=explore guide={} prepare={:.1}ms boot={:.1}ms search={:.1}ms steps={} decided={} saved={} evicted={} features={} pc_boot={} pc_total={} max_depth={} failures={} shrunk={}",
+                        guide.as_str(),
                         prep.as_secs_f64() * 1e3,
                         r.boot_wall.as_secs_f64() * 1e3,
                         r.search_wall.as_secs_f64() * 1e3,
@@ -1153,6 +1231,8 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                         r.branches_saved,
                         r.branches_evicted,
                         r.unique_features,
+                        r.boot_pc_blocks,
+                        r.unique_pc_blocks,
                         r.max_depth_reached,
                         r.failures.len(),
                         r.shrunk.len(),
@@ -1187,11 +1267,25 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             damaged_project,
             no_verify_cold,
             out_dir,
+            guidance,
+            cov_machines,
+            pc_triggers,
+            pc_bandit,
             oracles,
         } => HuntArm::parse_list(&arms)
             .and_then(|arm_list| {
                 let seed_list = parse_seeds(&seeds)?;
                 let fault_list = FaultKind::parse_list(&faults)?;
+                let guide = Guidance::parse(&guidance)?;
+                let cov_machines: Vec<String> = cov_machines
+                    .as_deref()
+                    .map(|s| {
+                        s.split(',')
+                            .map(|p| p.trim().to_owned())
+                            .filter(|p| !p.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let kw = keywords.map(|k| {
                     k.split(',')
                         .map(|s| s.trim().to_ascii_lowercase())
@@ -1240,6 +1334,10 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     verify_cold: !no_verify_cold,
                     out_dir,
                     general_oracles,
+                    guidance: guide,
+                    cov_machines,
+                    pc_burst_threshold: pc_triggers,
+                    pc_bandit,
                 };
                 run_hunt(&common.inputs()?, &cfg)
             })
@@ -1576,6 +1674,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             ready_timeout_s,
             quiet_at_ms,
             max_run_s,
+            coverage_out,
         } => {
             // check-oracles measures the control itself, so the run-wide
             // comparisons have nothing to compare against here; its quiet
@@ -1592,23 +1691,26 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                             --quiet-at-ms"
                     .to_owned());
             }
-            check_project_oracles(
+            check_project_oracles_with_coverage(
                 &common.inputs()?,
                 &ocfg,
                 Duration::from_secs(ready_timeout_s),
                 quiet_at_ms,
                 Duration::from_secs(max_run_s),
+                coverage_out.as_deref(),
             )
             .and_then(|r| {
                 let dur_s = r.baseline.duration_ns as f64 / 1e9;
                 out!(
-                    "check-oracles prepare={:.1}ms wall={:.1}ms ready={:.3}s finish={:.3}s active={:.3}s total_svc_pkts={}",
+                    "check-oracles prepare={:.1}ms wall={:.1}ms ready={:.3}s finish={:.3}s active={:.3}s total_svc_pkts={} pc_boot={} pc_total={}",
                     r.prepare_wall.as_secs_f64() * 1e3,
                     r.run_wall.as_secs_f64() * 1e3,
                     r.ready_at.as_nanos() as f64 / 1e9,
                     r.finished_at.as_nanos() as f64 / 1e9,
                     dur_s,
                     r.baseline.total_service_sent,
+                    r.boot_pc_blocks,
+                    r.total_pc_blocks,
                 );
                 out!("  active workload baseline (since ready):");
                 for (i, name) in r.baseline.per_machine_names.iter().enumerate() {

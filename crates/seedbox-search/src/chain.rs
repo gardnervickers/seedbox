@@ -15,6 +15,7 @@
 use crate::{
     add_duration,
     bandit::{focused_lead_ns, pick_ucb1, record_outcome, warmup_lead_ns, Arm},
+    coverage::{CoverageTracker, Guidance},
     faults::{all_service_targets, build_fault_with_connections, running_targets, FaultKind},
     general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
@@ -29,6 +30,7 @@ use seedbox_driver::driver::MachineId;
 use seedbox_machine::machine::{ExitReason, Machine, Timestamp};
 use std::{
     collections::BTreeSet,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -58,6 +60,10 @@ pub struct ChainConfig {
     pub judge_patience: Duration,
     pub general_oracles: GeneralOracleConfig,
     pub baseline: Option<CleanBaseline>,
+    pub pc_burst_threshold: usize,
+    pub guidance: Guidance,
+    pub cov_machines: Vec<String>,
+    pub coverage_out: Option<PathBuf>,
 }
 
 impl Default for ChainConfig {
@@ -83,6 +89,10 @@ impl Default for ChainConfig {
             judge_patience: Duration::from_secs(5),
             general_oracles: GeneralOracleConfig::default(),
             baseline: None,
+            pc_burst_threshold: 0,
+            guidance: Guidance::LogAndWire,
+            cov_machines: Vec::new(),
+            coverage_out: None,
         }
     }
 }
@@ -293,10 +303,37 @@ where
     // Stage 0: clean scout with sparse checkpoints. One persistent failure is
     // still one finding, however many checkpoints re-detect it.
     checkpoints.push(run.save()?);
+    let track_pc =
+        config.pc_burst_threshold > 0 || config.guidance.uses_pc() || config.coverage_out.is_some();
+    let mut cov_tracker = CoverageTracker::with_targets(&config.cov_machines);
+    let mut stage0_pc_events: Vec<InterestingEvent> = Vec::new();
+    if track_pc {
+        let boot_pc = cov_tracker.observe(run.take_coverage()?);
+        cov_tracker.mark_boot_complete();
+        let _ = novelty.observe_guided(
+            config.guidance,
+            &BTreeSet::new(),
+            &Default::default(),
+            None,
+            &boot_pc.service_exec_pcs,
+        );
+    }
     let mut baseline_sigs: BTreeSet<String> = BTreeSet::new();
     while run.finished().is_none() && run.now() < horizon_at {
         let next = add_duration(run.now(), config.checkpoint_interval).min(horizon_at);
         let stop = run.advance(next)?;
+        if track_pc {
+            let at = run.now();
+            for (id, new_blocks) in
+                cov_tracker.observe_bursts(run.take_coverage()?, config.pc_burst_threshold)
+            {
+                stage0_pc_events.push(InterestingEvent {
+                    at,
+                    machine: Some(id),
+                    reason: format!("pc-burst:{new_blocks}"),
+                });
+            }
+        }
         if let Some(failure) = judging.detect(&mut run)?.0 {
             if baseline_sigs.insert(triage_failure(&failure).signature) {
                 failures.push(failure);
@@ -326,9 +363,22 @@ where
     }
 
     let _ = novelty.observe(&extract_features(run.trace(), 0, None));
+    let stage0_seen_pcs = cov_tracker.seen_service_exec_snapshot();
+    if track_pc {
+        let stage0_pcs: Vec<(u64, u64)> = stage0_seen_pcs.iter().copied().collect();
+        let _ = novelty.observe_guided(
+            config.guidance,
+            &BTreeSet::new(),
+            &Default::default(),
+            None,
+            &stage0_pcs,
+        );
+    }
     let mut detector = config.detector.clone();
     detector.after_ns = detector.after_ns.max(ready_at.as_nanos());
-    let stage0_events = detector.detect(run.trace(), 0);
+    let mut stage0_events = detector.detect(run.trace(), 0);
+    stage0_events.extend(stage0_pc_events);
+    stage0_events.sort_by_key(|e| e.at);
     let (scout_program, scout_trace) = run.into_parts();
     let scout_history = History {
         program: &scout_program,
@@ -433,9 +483,33 @@ where
         let settle_before_saving = config.checkpoint_interval.min(Duration::from_millis(50));
         let save_from = add_duration(rewind_to, settle_before_saving);
         let mut post_checkpoints: Vec<Branch<M::Snapshot>> = Vec::new();
+        let mut root_recovery_seen = BTreeSet::new();
+        let mut pc_rec_events: Vec<InterestingEvent> = Vec::new();
+        let rec_threshold = if config.pc_burst_threshold > 0 {
+            (config.pc_burst_threshold / 4).max(5)
+        } else {
+            0
+        };
         while branch_run.finished().is_none() && branch_run.now() < rec_end {
             let next = add_duration(branch_run.now(), config.checkpoint_interval).min(rec_end);
             let stop = branch_run.advance(next)?;
+            if track_pc {
+                let at = branch_run.now();
+                let drained = branch_run.take_coverage()?;
+                let bursts = cov_tracker.recovery_bursts(
+                    drained,
+                    &stage0_seen_pcs,
+                    &mut root_recovery_seen,
+                    if at >= save_from { rec_threshold } else { 0 },
+                );
+                for (id, new_blocks) in bursts {
+                    pc_rec_events.push(InterestingEvent {
+                        at,
+                        machine: Some(id),
+                        reason: format!("pc-recovery:{new_blocks}"),
+                    });
+                }
+            }
             if judging.detect(&mut branch_run)?.0.is_some() || matches!(stop, Stop::Finished(_)) {
                 break;
             }
@@ -452,7 +526,9 @@ where
         // point fault #1 heals rather than from a fixed offset that can land
         // after the whole recovery window on a short workload.
         let rec_det = recovery_detector(&config.detector, fault_healed_at.as_nanos());
-        let rec_events = rec_det.detect(branch_run.trace(), trace_base);
+        let mut rec_events = rec_det.detect(branch_run.trace(), trace_base);
+        rec_events.extend(pc_rec_events);
+        rec_events.sort_by_key(|e| e.at);
 
         // Empty-suffix health screen: run to probe_window with NO further faults!
         let screen_until = add_duration(rewind_to, config.probe_window);
@@ -471,12 +547,26 @@ where
         };
         let (end_view, footprint) =
             branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+        let mut stage1_pcs: Vec<(u64, u64)> = root_recovery_seen.into_iter().collect();
+        if track_pc {
+            let screen_delta = cov_tracker.observe(branch_run.take_coverage()?);
+            stage1_pcs.extend(screen_delta.service_exec_pcs);
+        }
         let metrics = extract_metrics(branch_run.trace(), trace_base);
-        let score = novelty.observe_with_footprint(
-            &extract_features(branch_run.trace(), trace_base, Some(&end_view)),
-            &metrics,
-            Some(&footprint),
-        );
+        let features = extract_features(branch_run.trace(), trace_base, Some(&end_view));
+        let score = if config.guidance == Guidance::LogAndWire {
+            novelty.observe_with_footprint(&features, &metrics, Some(&footprint))
+        } else {
+            novelty
+                .observe_guided(
+                    config.guidance,
+                    &features,
+                    &metrics,
+                    Some(&footprint),
+                    &stage1_pcs,
+                )
+                .score
+        };
         let failure = judging.detect_at(&mut branch_run, screen_observation)?.0;
         let decided = is_decided(&branch_run, &failure);
         if decided {
@@ -652,12 +742,26 @@ where
             };
             let (end_view, footprint) =
                 branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+            let pc_delta = if track_pc {
+                cov_tracker.observe(branch_run.take_coverage()?)
+            } else {
+                Default::default()
+            };
             let metrics = extract_metrics(branch_run.trace(), trace_base);
-            let score = novelty.observe_with_footprint(
-                &extract_features(branch_run.trace(), trace_base, Some(&end_view)),
-                &metrics,
-                Some(&footprint),
-            );
+            let features = extract_features(branch_run.trace(), trace_base, Some(&end_view));
+            let score = if config.guidance == Guidance::LogAndWire {
+                novelty.observe_with_footprint(&features, &metrics, Some(&footprint))
+            } else {
+                novelty
+                    .observe_guided(
+                        config.guidance,
+                        &features,
+                        &metrics,
+                        Some(&footprint),
+                        &pc_delta.service_exec_pcs,
+                    )
+                    .score
+            };
             let failure = judging.detect_at(&mut branch_run, observation)?.0;
             let decided = is_decided(&branch_run, &failure);
             if decided {
@@ -702,6 +806,10 @@ where
                 }
             }
         }
+    }
+
+    if let Some(path) = config.coverage_out.as_deref() {
+        let _ = cov_tracker.write_json(path, config.guidance);
     }
 
     Ok(ChainReport {

@@ -14,6 +14,7 @@
 use crate::{
     add_duration,
     chain::{run_chain, ChainConfig},
+    coverage::Guidance,
     explore::{explore, ExploreConfig},
     faults::FaultKind,
     general_oracles::{
@@ -116,6 +117,10 @@ pub struct HuntConfig {
     pub verify_cold: bool,
     pub out_dir: Option<PathBuf>,
     pub general_oracles: GeneralOracleConfig,
+    pub guidance: Guidance,
+    pub cov_machines: Vec<String>,
+    pub pc_burst_threshold: usize,
+    pub pc_bandit: bool,
 }
 
 impl HuntConfig {
@@ -678,6 +683,13 @@ struct LaneSizing {
 /// sizing, and its `judging()` is the campaign's judging: a lane that judged
 /// differently from the file it writes is a lane whose findings cannot be
 /// replayed.
+fn task_coverage_out(config: &HuntConfig, arm: HuntArm, seed: u64) -> Option<PathBuf> {
+    config
+        .out_dir
+        .as_ref()
+        .map(|dir| dir.join(format!("cov-{}-s{seed}.json", arm.as_str())))
+}
+
 fn scout_arm_config(
     config: &HuntConfig,
     arm: HuntArm,
@@ -704,6 +716,10 @@ fn scout_arm_config(
         judge_patience: config.judge_patience,
         general_oracles: config.general_oracles.clone(),
         baseline: baseline.cloned(),
+        pc_burst_threshold: config.pc_burst_threshold,
+        guidance: config.guidance,
+        cov_machines: config.cov_machines.clone(),
+        coverage_out: task_coverage_out(config, arm, lane.seed),
     }
 }
 
@@ -736,6 +752,10 @@ fn chain_arm_config(
         judge_patience: config.judge_patience,
         general_oracles: config.general_oracles.clone(),
         baseline: baseline.cloned(),
+        pc_burst_threshold: config.pc_burst_threshold,
+        guidance: config.guidance,
+        cov_machines: config.cov_machines.clone(),
+        coverage_out: task_coverage_out(config, HuntArm::Chain, lane.seed),
     }
 }
 
@@ -771,6 +791,10 @@ fn explore_arm_config(
         no_break_window: lane.probe_window,
         general_oracles: config.general_oracles.clone(),
         baseline: baseline.cloned(),
+        guidance: config.guidance,
+        cov_machines: config.cov_machines.clone(),
+        pc_bandit: config.pc_bandit,
+        coverage_out: task_coverage_out(config, HuntArm::Explore, lane.seed),
     }
 }
 
@@ -1122,6 +1146,10 @@ mod tests {
             verify_cold: true,
             out_dir: None,
             general_oracles: GeneralOracleConfig::default(),
+            guidance: Guidance::LogAndWire,
+            cov_machines: Vec::new(),
+            pc_burst_threshold: 0,
+            pc_bandit: false,
         }
     }
 

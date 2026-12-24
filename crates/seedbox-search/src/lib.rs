@@ -36,6 +36,7 @@
 pub(crate) mod bandit;
 pub mod bisect;
 pub mod chain;
+pub mod coverage;
 pub mod crash_sweep;
 pub mod explore;
 pub mod faults;

@@ -14,7 +14,7 @@ use std::num::NonZeroI64;
 use std::time::Duration;
 
 /// Fault families available to search probes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FaultKind {
     Crash,
     /// Double crash: crashes target, reboots it, then crashes again mid-boot/recovery.
