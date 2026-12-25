@@ -42,7 +42,7 @@ use std::{
 
 /// Search arm available in a [`HuntConfig`] portfolio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum HuntArm {
     Plain,
     Scout,
@@ -124,7 +124,7 @@ pub struct HuntConfig {
     pub coverage: CoverageConfig,
     /// Maximum faults injected per step in `explore`-family arms.
     pub max_faults_per_step: usize,
-    /// Stop each task on its first discovered failure (useful for time-to-first-hit benchmarks).
+    /// Stop each task on its first [hit](crate::first_hit).
     pub stop_on_first_failure: bool,
     /// Automatically minimize discovered failures within each task.
     pub auto_shrink: bool,
@@ -177,9 +177,10 @@ pub struct TaskSummary {
     pub findings: usize,
     pub unique_features: usize,
     pub wall_ms: f64,
-    /// Elapsed wall ms from boot start to the first genuine failure (before shrinking).
+    /// Host time from the start of the arm to its first hit, before shrinking.
+    /// `None` when nothing it found counts as a [hit](crate::first_hit).
     pub first_hit_wall_ms: Option<f64>,
-    /// Step index when the first genuine failure was detected.
+    /// Which attempt that was; zero is the run before any fault.
     pub first_hit_step: Option<usize>,
     pub error: Option<String>,
 }
@@ -816,7 +817,7 @@ fn explore_arm_config(
         step_window: Duration::from_millis(step_ms),
         fault_duration_min: config.fault_duration / 3,
         fault_duration_max: config.fault_duration.saturating_mul(2),
-        max_faults_per_step: config.max_faults_per_step.max(1),
+        max_faults_per_step: config.max_faults_per_step,
         faults: config.faults.clone(),
         stop_on_first_failure: config.stop_on_first_failure,
         auto_shrink: config.auto_shrink,
@@ -902,63 +903,54 @@ fn run_single_task(
         probe_window,
     };
 
-    let (
-        attempts,
-        decided,
-        failed_attempts,
-        found,
-        unique_features,
-        coverage,
-        first_hit_wall_ms,
-        first_hit_step,
-    ) = match arm {
-        HuntArm::Plain | HuntArm::Scout | HuntArm::Reallocate => {
-            let cfg = scout_arm_config(config, arm, lane, detector, baseline);
-            let report = if arm == HuntArm::Plain {
-                run_plain(run, &mut restorer, &cfg).map_err(|e| format!("plain: {e}"))?
-            } else {
-                run_scout(run, &mut restorer, &cfg).map_err(|e| format!("scout: {e}"))?
-            };
-            (
-                report.probes.len(),
-                report.decided_probes,
-                report.probes.iter().filter(|p| p.failed).count(),
-                found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
-                report.unique_features,
-                report.coverage,
-                None,
-                None,
-            )
-        }
-        HuntArm::Chain => {
-            let cfg = chain_arm_config(config, lane, detector, baseline);
-            let report = run_chain(run, &mut restorer, &cfg).map_err(|e| format!("chain: {e}"))?;
-            (
-                report.probes.len(),
-                report.decided_probes,
-                report.probes.iter().filter(|p| p.failed).count(),
-                found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
-                report.unique_features,
-                report.coverage,
-                None,
-                None,
-            )
-        }
-        HuntArm::Explore | HuntArm::ExplorePcBandit => {
-            let cfg = explore_arm_config(config, arm, lane, baseline);
-            let report = explore(run, &mut restorer, &cfg).map_err(|e| format!("explore: {e}"))?;
-            (
-                report.steps_run,
-                report.decided_branches,
-                report.failed_steps,
-                found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
-                report.unique_features,
-                report.coverage,
-                report.first_hit_wall.map(|d| d.as_secs_f64() * 1e3),
-                report.first_hit_step,
-            )
-        }
-    };
+    let (attempts, decided, failed_attempts, found, unique_features, coverage, first_hit) =
+        match arm {
+            HuntArm::Plain | HuntArm::Scout | HuntArm::Reallocate => {
+                let cfg = scout_arm_config(config, arm, lane, detector, baseline);
+                let report = if arm == HuntArm::Plain {
+                    run_plain(run, &mut restorer, &cfg).map_err(|e| format!("plain: {e}"))?
+                } else {
+                    run_scout(run, &mut restorer, &cfg).map_err(|e| format!("scout: {e}"))?
+                };
+                (
+                    report.probes.len(),
+                    report.decided_probes,
+                    report.probes.iter().filter(|p| p.failed).count(),
+                    found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
+                    report.unique_features,
+                    report.coverage,
+                    report.first_hit,
+                )
+            }
+            HuntArm::Chain => {
+                let cfg = chain_arm_config(config, lane, detector, baseline);
+                let report =
+                    run_chain(run, &mut restorer, &cfg).map_err(|e| format!("chain: {e}"))?;
+                (
+                    report.probes.len(),
+                    report.decided_probes,
+                    report.probes.iter().filter(|p| p.failed).count(),
+                    found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
+                    report.unique_features,
+                    report.coverage,
+                    report.first_hit,
+                )
+            }
+            HuntArm::Explore | HuntArm::ExplorePcBandit => {
+                let cfg = explore_arm_config(config, arm, lane, baseline);
+                let report =
+                    explore(run, &mut restorer, &cfg).map_err(|e| format!("explore: {e}"))?;
+                (
+                    report.steps_run,
+                    report.decided_branches,
+                    report.failed_steps,
+                    found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
+                    report.unique_features,
+                    report.coverage,
+                    report.first_hit,
+                )
+            }
+        };
 
     // The findings stand even if this cannot be written.
     let error = write_task_coverage(config, arm, seed, &coverage).err();
@@ -972,8 +964,8 @@ fn run_single_task(
             findings: found.len(),
             unique_features,
             wall_ms: started.elapsed().as_secs_f64() * 1e3,
-            first_hit_wall_ms,
-            first_hit_step,
+            first_hit_wall_ms: first_hit.map(|hit| hit.wall.as_secs_f64() * 1e3),
+            first_hit_step: first_hit.map(|hit| hit.step),
             error,
         },
         found,
@@ -1333,7 +1325,11 @@ mod tests {
                 HuntArm::ExplorePcBandit,
             ]
         );
-        assert_eq!(HuntArm::ExplorePcBandit.as_str(), "explore-pc-bandit");
+        // A report names an arm the way `--arms` does.
+        for arm in [HuntArm::Explore, HuntArm::ExplorePcBandit] {
+            assert_eq!(serde_json::to_value(arm).unwrap(), arm.as_str());
+            assert_eq!(HuntArm::parse_list(arm.as_str()).unwrap(), vec![arm]);
+        }
         assert!(HuntArm::parse_list("").is_err());
         let err = HuntArm::parse_list("plain,wander").unwrap_err();
         assert!(err.contains("wander"), "{err}");

@@ -619,7 +619,8 @@ enum Command {
         /// Maximum faults injected per step in `explore`-family arms.
         #[arg(long, default_value_t = 2)]
         max_faults_per_step: usize,
-        /// Stop each task on its first discovered failure.
+        /// Stop each task on its first failure, other than a service stopping on
+        /// an injected I/O error.
         #[arg(long)]
         stop_on_first_failure: bool,
         /// Disable automatic delta-debugging shrinkage inside each task.
@@ -1325,6 +1326,11 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             .and_then(|arm_list| {
                 let seed_list = parse_seeds(&seeds)?;
                 let fault_list = FaultKind::parse_list(&faults)?;
+                if max_faults_per_step == 0 {
+                    return Err("--max-faults-per-step must be at least 1; use `--faults none` \
+                                for a campaign without faults"
+                        .to_owned());
+                }
                 let uses = |arms: &[HuntArm]| arm_list.iter().any(|arm| arms.contains(arm));
                 if pc_bandit && !uses(&[HuntArm::Explore]) {
                     return Err("--pc-bandit does nothing without the `explore` arm".into());

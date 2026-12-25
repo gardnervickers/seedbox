@@ -19,6 +19,7 @@ use crate::{
     faults::{
         all_service_targets, build_fault_with_connections, draw_fault, running_targets, FaultKind,
     },
+    first_hit::{FirstHit, FirstHitClock},
     general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
@@ -127,6 +128,7 @@ pub struct ScoutReport {
     pub shrunk: Vec<ShrinkReport>,
     pub scout_wall: Duration,
     pub probes_wall: Duration,
+    pub first_hit: Option<FirstHit>,
 }
 
 struct Cell {
@@ -234,6 +236,7 @@ where
     M::Error: Send + 'static,
 {
     let scout_start = Instant::now();
+    let mut hits = FirstHitClock::new(scout_start);
     let (judging, unmeasurable) = judging_at_ready(&mut run, config)?;
     let ready_at = run.now();
 
@@ -250,6 +253,7 @@ where
         return Err(BranchError::Held(why));
     }
     if let Some(failure) = boot_failure {
+        hits.record(0, &failure);
         failures.push(failure);
         return Ok(ScoutReport {
             ready_at,
@@ -264,6 +268,7 @@ where
             shrunk: Vec::new(),
             scout_wall: scout_start.elapsed(),
             probes_wall: Duration::ZERO,
+            first_hit: hits.first(),
         });
     }
 
@@ -311,6 +316,9 @@ where
             let ran_for = branch_run.now().as_nanos() - ready_at.as_nanos();
             drop(branch_run);
             let failed = failure.is_some();
+            if let Some(failure) = &failure {
+                hits.record(0, failure);
+            }
             failures.extend(failure);
             if ran_for == 0 || (failed && config.stop_on_first_failure) {
                 break;
@@ -372,6 +380,7 @@ where
         drop(branch_run);
 
         if let Some(f) = failure {
+            hits.record(probes.len(), &f);
             if config.auto_shrink && shrunk.is_empty() {
                 let shrink_cfg = ShrinkConfig {
                     observation: f.observed,
@@ -400,7 +409,7 @@ where
             elapsed: probe_timer.elapsed(),
         });
 
-        if failed && config.stop_on_first_failure {
+        if config.stop_on_first_failure && hits.first().is_some() {
             break;
         }
     }
@@ -418,6 +427,7 @@ where
         shrunk,
         scout_wall,
         probes_wall: probes_start.elapsed(),
+        first_hit: hits.first(),
     })
 }
 
@@ -437,6 +447,7 @@ where
     M::Error: Send + 'static,
 {
     let scout_start = Instant::now();
+    let mut hits = FirstHitClock::new(scout_start);
     let (judging, unmeasurable) = judging_at_ready(&mut run, config)?;
     let ready_at = run.now();
 
@@ -454,6 +465,7 @@ where
         return Err(BranchError::Held(why));
     }
     if let Some(failure) = boot_failure {
+        hits.record(0, &failure);
         failures.push(failure);
         return Ok(ScoutReport {
             ready_at,
@@ -468,6 +480,7 @@ where
             shrunk,
             scout_wall: scout_start.elapsed(),
             probes_wall: Duration::ZERO,
+            first_hit: hits.first(),
         });
     }
 
@@ -484,6 +497,7 @@ where
         let stop = run.advance(next)?;
         bursts.extend(coverage.observe_bursts(run.take_coverage()?));
         if let Some(failure) = judging.detect(&mut run)?.0 {
+            hits.record(0, &failure);
             if baseline_sigs.insert(triage_failure(&failure).signature) {
                 failures.push(failure);
             }
@@ -543,6 +557,7 @@ where
             shrunk,
             scout_wall,
             probes_wall: probes_start.elapsed(),
+            first_hit: hits.first(),
         });
     }
 
@@ -666,6 +681,7 @@ where
         );
 
         if let Some(f) = failure {
+            hits.record(probes.len(), &f);
             if config.auto_shrink && shrunk.is_empty() {
                 if let Some(root_anchor) = checkpoints.first() {
                     let shrink_cfg = ShrinkConfig {
@@ -692,7 +708,7 @@ where
             elapsed: probe_timer.elapsed(),
         });
 
-        if failed && config.stop_on_first_failure {
+        if config.stop_on_first_failure && hits.first().is_some() {
             break;
         }
     }
@@ -710,5 +726,6 @@ where
         shrunk,
         scout_wall,
         probes_wall: probes_start.elapsed(),
+        first_hit: hits.first(),
     })
 }

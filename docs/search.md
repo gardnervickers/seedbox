@@ -86,6 +86,12 @@ threads, then deduplication. Its default arms are `reallocate`, `chain`,
   chosen by a fixed order (shrunk before unshrunk, fewest inputs, then arm,
   seed and failure time), so lane completion order never changes the output.
   The representative is verified from a cold boot.
+- **Comparing arms.** Each task in `report.json` has `first_hit_step` and
+  `first_hit_wall_ms`: which attempt first found something, and the host time
+  it took before any shrinking. A service that stops on an injected I/O error is
+  not a hit. `--stop-on-first-failure` ends a task at its first hit,
+  `--no-auto-shrink` skips shrinking, `--max-faults-per-step` limits how many
+  faults `explore` makes at once, and `--faults none` runs without any.
 
 ### Guiding a search by application code
 
@@ -99,7 +105,7 @@ On other hosts the flags are refused.
 | --- | --- |
 | `--guidance` | What counts as new behaviour: `log+wire` (the default: log lines, metrics and network frames), `pc` (application code), `log+pc` or `all`. |
 | `--pc-triggers N` | Adds a moment wherever one service first ran `N` new blocks within a checkpoint interval, and in `chain`'s recoveries a quarter of that. This finds something to aim at in a service that logs nothing. |
-| `--pc-bandit` | `explore` chooses the machine and the kind of fault with UCB1, rewarding new code and failures. |
+| `--pc-bandit` | `explore` chooses the machine and the kind of fault with UCB1, rewarding new code and failures. In `hunt`, the arm `explore-pc-bandit` does the same, so it can run beside a plain `explore`. |
 | `--cov-machines` | The services whose code counts for the three above. |
 | `--coverage-out FILE`, `hunt --coverage-dumps` | Writes every block that ran, on every machine, as JSON; `hunt` writes one file per task. |
 

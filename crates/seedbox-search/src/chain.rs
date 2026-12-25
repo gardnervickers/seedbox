@@ -17,6 +17,7 @@ use crate::{
     bandit::{focused_lead_ns, pick_ucb1, record_outcome, warmup_lead_ns, Arm},
     coverage::{add_bursts, CoverageConfig, CoverageTracker},
     faults::{all_service_targets, build_fault_with_connections, running_targets, FaultKind},
+    first_hit::{FirstHit, FirstHitClock},
     general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
@@ -155,6 +156,7 @@ pub struct ChainReport {
     pub failures: Vec<Failure>,
     pub shrunk: Vec<ShrinkReport>,
     pub total_wall: Duration,
+    pub first_hit: Option<FirstHit>,
 }
 
 struct PromotedRoot<S> {
@@ -251,6 +253,7 @@ where
     M::Error: Send + 'static,
 {
     let started = Instant::now();
+    let mut hits = FirstHitClock::new(started);
     // Every Stage-1 and Stage-2 probe rewinds into this boot, so its own
     // `ready` mark is the measurement boundary for all of them.
     let mut judging = config.judging();
@@ -281,6 +284,7 @@ where
         return Err(BranchError::Held(why));
     }
     if let Some(failure) = boot_failure {
+        hits.record(0, &failure);
         failures.push(failure);
         probes.push(baseline_probe(ready_at, true, true, started_walk.elapsed()));
         return Ok(ChainReport {
@@ -296,6 +300,7 @@ where
             failures,
             shrunk,
             total_wall: started.elapsed(),
+            first_hit: hits.first(),
         });
     }
 
@@ -309,6 +314,7 @@ where
         let stop = run.advance(next)?;
         stage0_bursts.extend(coverage.observe_bursts(run.take_coverage()?));
         if let Some(failure) = judging.detect(&mut run)?.0 {
+            hits.record(0, &failure);
             if baseline_sigs.insert(triage_failure(&failure).signature) {
                 failures.push(failure);
             }
@@ -363,6 +369,7 @@ where
             failures,
             shrunk,
             total_wall: started.elapsed(),
+            first_hit: hits.first(),
         });
     }
 
@@ -529,6 +536,7 @@ where
         if let Some(f) = failure {
             let sig = triage_failure(&f).signature;
             let _ = seen_sigs.insert(sig);
+            hits.record(probes.len() - 1, &f);
             if config.auto_shrink && shrunk.is_empty() {
                 let shrink_cfg = ShrinkConfig {
                     observation: f.observed,
@@ -541,7 +549,7 @@ where
                 }
             }
             failures.push(f);
-            if config.stop_on_first_failure {
+            if config.stop_on_first_failure && hits.first().is_some() {
                 break;
             }
             // Do NOT promote a broken depth-1 root to Stage 2!
@@ -576,7 +584,7 @@ where
     let mut stage2_run = 0usize;
 
     // Stage 2: Online UCB1 look-back into post-fault recovery events of healthy Stage-1 roots!
-    if (!config.stop_on_first_failure || failures.is_empty()) && !promoted.is_empty() {
+    if (!config.stop_on_first_failure || hits.first().is_none()) && !promoted.is_empty() {
         struct Stage2Cell {
             root_idx: usize,
             ev_idx: usize,
@@ -716,6 +724,7 @@ where
             });
 
             if let Some(f) = failure {
+                hits.record(probes.len() - 1, &f);
                 if config.auto_shrink && shrunk.is_empty() {
                     let shrink_cfg = ShrinkConfig {
                         observation: f.observed,
@@ -728,7 +737,7 @@ where
                     }
                 }
                 failures.push(f);
-                if config.stop_on_first_failure {
+                if config.stop_on_first_failure && hits.first().is_some() {
                     break;
                 }
             }
@@ -748,5 +757,6 @@ where
         failures,
         shrunk,
         total_wall: started.elapsed(),
+        first_hit: hits.first(),
     })
 }
