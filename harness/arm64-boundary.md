@@ -35,6 +35,11 @@ application, determinism and long application suites. Narrower runs:
 | `cargo xtask arm64 verify REFERENCE_DIR [CASE…]` | Everything, plus host microbenchmarks and paired guest timings against another guest's assets. |
 | `cargo xtask arm64 bench CASE…` | Guest microbenchmarks; `rerun` repeats them without rebuilding. |
 
+`native` also runs on a Linux ARM64 host with read and write access to
+`/dev/kvm`, where Nix builds the guest directly and no image engine is needed.
+KVM cannot snapshot an ARM64 machine, so there each run is compared only with
+another fresh boot.
+
 The full pass and `verify` size their parallelism from the machine
 (`SEEDBOX_ARM64_JOBS` overrides it). `debug` still compares restores and fresh
 runs, but skips the full-RAM digest because the sanitizers record data that

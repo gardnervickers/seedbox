@@ -9,6 +9,10 @@ use seedbox_machine::{
 use seedbox_test_time::HangGuard;
 use std::time::Duration;
 
+/// ARM64 KVM cannot snapshot a machine, so there a run is compared only with
+/// another fresh boot.
+const SNAPSHOTS: bool = !cfg!(all(target_os = "linux", target_arch = "aarch64"));
+
 fn boot(initrd: Vec<u8>) -> PVMachine {
     boot_with_args(initrd, TEST_COMMAND_LINE.into())
 }
@@ -70,8 +74,9 @@ fn look(outcome: &Outcome) -> stop_scenario::Look {
     }
 }
 
-/// A snapshot, when it was taken, the RNG there and the coverage before it.
-type Checkpoint = (Snapshot, u64, SeededRng, Option<BlockCoverage>);
+/// A snapshot where the host can take one, when it was due, the RNG there and
+/// the coverage before it.
+type Checkpoint = (Option<Snapshot>, u64, SeededRng, Option<BlockCoverage>);
 
 /// The blocks and modules of both parts of a run, in one order.
 fn joined(first: Option<BlockCoverage>, rest: Option<BlockCoverage>) -> Option<BlockCoverage> {
@@ -123,7 +128,8 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
             assert!(!console.contains("BOUNDARY CHARGED"));
             assert!(!console.contains("DYNAMIC HOT"));
             let before = PVMachine::take_coverage(&mut env).unwrap();
-            snapshot = Some((env.snapshot().unwrap(), now, env.rng.clone(), before));
+            let taken = SNAPSHOTS.then(|| env.snapshot().unwrap());
+            snapshot = Some((taken, now, env.rng.clone(), before));
         }
     };
     let console = String::from_utf8_lossy(&env.console);
@@ -657,31 +663,33 @@ fn replay_as(
             ));
         }
     };
-    let restore = || {
-        let mut vm =
-            PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
-        resume(&mut vm);
-        vm
-    };
-    let restored = |vm, rng| {
-        let (mut outcome, _) = run(vm, now, rng, false);
-        outcome.coverage = joined(before.clone(), outcome.coverage);
-        outcome
-    };
-    let branch = restore();
-    if RETAINS {
-        assert!(
-            matches!(branch.restored(), Some(Restored::Rewound { pages }) if pages > 0),
-            "expected in-place rewind on retaining backend, got {:?}",
-            branch.restored()
-        );
-    }
-    check("the restored branch", restored(branch, rng.clone()));
-    if RETAINS {
-        // Rewind a second time in the same parked worker to verify repeated reuse.
-        let second = restore();
-        assert!(matches!(second.restored(), Some(Restored::Rewound { .. })));
-        check("the second rewind", restored(second, rng));
+    if let Some(snapshot) = snapshot {
+        let restore = || {
+            let mut vm =
+                PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
+            resume(&mut vm);
+            vm
+        };
+        let restored = |vm, rng| {
+            let (mut outcome, _) = run(vm, now, rng, false);
+            outcome.coverage = joined(before.clone(), outcome.coverage);
+            outcome
+        };
+        let branch = restore();
+        if RETAINS {
+            assert!(
+                matches!(branch.restored(), Some(Restored::Rewound { pages }) if pages > 0),
+                "expected in-place rewind on retaining backend, got {:?}",
+                branch.restored()
+            );
+        }
+        check("the restored branch", restored(branch, rng.clone()));
+        if RETAINS {
+            // Rewind a second time in the same parked worker to verify repeated reuse.
+            let second = restore();
+            assert!(matches!(second.restored(), Some(Restored::Rewound { .. })));
+            check("the second rewind", restored(second, rng));
+        }
     }
     check("a fresh boot", run(boot(), 0, SeededRng::new(17), false).0);
     assert!(
