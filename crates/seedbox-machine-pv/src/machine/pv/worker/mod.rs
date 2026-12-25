@@ -25,7 +25,7 @@ mod versions;
 mod virtio;
 mod witness;
 use super::{
-    boot,
+    boot, coverage,
     protocol::{self, BootDisk, Request, Response, Stop},
 };
 use arch::{Architecture, Backend, Devices, Exit, Native};
@@ -197,6 +197,8 @@ struct Machine<B: Backend = Native> {
     /// The same for the disk's registers.
     #[cfg(target_arch = "aarch64")]
     disk_view: Option<Rc<Memory>>,
+    /// Never part of the state or a snapshot.
+    coverage: coverage::Collector,
 }
 impl<B: Backend> Machine<B> {
     #[cfg(test)]
@@ -321,6 +323,7 @@ impl<B: Backend> Machine<B> {
             net_view: None,
             #[cfg(target_arch = "aarch64")]
             disk_view: None,
+            coverage: Default::default(),
         };
         #[cfg(target_arch = "aarch64")]
         machine.map_views()?;
@@ -1815,6 +1818,16 @@ pub(crate) fn serve() -> Result<()> {
                     .ok_or("PV export before boot")?
                     .export(id, &path)?;
                 Ok(Response::Exported)
+            }
+            Request::TakeCoverage { out } => {
+                let vm = machine.as_mut().ok_or("PV coverage before boot")?;
+                coverage::write(&out, &vm.coverage.take())?;
+                Ok(Response::Coverage)
+            }
+            Request::RecordCoverage => {
+                let vm = machine.as_mut().ok_or("PV coverage before boot")?;
+                vm.coverage.recording = true;
+                Ok(Response::Coverage)
             }
         })();
         let response = match result {

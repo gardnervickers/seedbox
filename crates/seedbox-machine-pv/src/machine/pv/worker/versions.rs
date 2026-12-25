@@ -185,6 +185,7 @@ impl<B: Backend> Machine<B> {
             _ => None,
         };
         self.output.clear();
+        self.coverage.rewind();
         self.ended = false;
         self.resume = false;
         arch::reset(&mut self.native, &self.entry)?;

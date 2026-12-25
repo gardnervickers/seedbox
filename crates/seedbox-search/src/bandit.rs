@@ -1,12 +1,13 @@
-//! Shared UCB1 bookkeeping for the look-back bandits in [`scout`](crate::scout)
-//! and [`chain`](crate::chain).
+//! UCB1 bookkeeping for the look-back bandits in [`scout`](crate::scout) and
+//! [`chain`](crate::chain), and for the fault bandit in [`explore`](crate::explore).
 //!
-//! Both arms score `(event, fault kind)` cells the same way, so the selection
+//! The look-back bandits score `(event, fault kind)` cells the same way, so the selection
 //! rule, the look-back spread and the reward shaping live here once. Every
 //! draw comes from the caller's seeded [`Rng`], so arm choice stays a pure
 //! function of `(seed, outcomes)`.
-use crate::{signals::NoveltyScore, triage_failure, Failure, FailureClass, Rng};
-use std::collections::BTreeSet;
+use crate::{faults::FaultKind, signals::NoveltyScore, triage_failure, Failure, FailureClass, Rng};
+use seedbox_driver::driver::MachineId;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Exploration constant of the UCB1 confidence term.
 const EXPLORATION: f64 = 1.4;
@@ -41,6 +42,108 @@ impl Arm {
     }
 }
 
+/// What a probe's failure is worth, whichever arms chose the probe.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Finding {
+    /// No failure, or an expected fail-stop on injected EIO.
+    Nothing,
+    New,
+    Repeat,
+}
+
+impl Finding {
+    /// Classify `failure` and remember its signature.
+    fn of(failure: Option<&Failure>, seen_signatures: &mut BTreeSet<String>) -> Self {
+        let Some(failure) = failure else {
+            return Self::Nothing;
+        };
+        let triage = triage_failure(failure);
+        let is_new = seen_signatures.insert(triage.signature);
+        match triage.class {
+            FailureClass::ExpectedFailStopOnEio => Self::Nothing,
+            _ if is_new => Self::New,
+            _ => Self::Repeat,
+        }
+    }
+}
+
+impl Arm {
+    /// Add one attempt worth `novelty` that ended in `finding`. Returns whether
+    /// the finding earned a reward.
+    fn credit(&mut self, novelty: f64, finding: Finding) -> bool {
+        self.attempts += 1;
+        self.reward_sum += novelty;
+        let reward = match finding {
+            Finding::New => NEW_SIGNATURE_REWARD,
+            Finding::Repeat if self.hits < MAX_REWARDED_HITS => REPEAT_SIGNATURE_REWARD,
+            _ => return false,
+        };
+        self.reward_sum += reward;
+        self.hits += 1;
+        true
+    }
+
+    fn ucb1(&self, ln_pulls: f64) -> f64 {
+        if self.attempts == 0 {
+            return UNTRIED_SCORE;
+        }
+        let attempts = self.attempts as f64;
+        self.reward_sum / attempts + EXPLORATION * (ln_pulls / attempts).sqrt()
+    }
+}
+
+/// Which faults to try in [`explore`](crate::explore): one bandit over the
+/// machine a fault hits and one over its kind, whose scores add up. A bandit
+/// over pairs would spend a whole budget trying each pair once.
+#[derive(Default)]
+pub(crate) struct FaultBandit {
+    targets: BTreeMap<MachineId, Arm>,
+    kinds: BTreeMap<FaultKind, Arm>,
+    pulls: usize,
+    seen_signatures: BTreeSet<String>,
+}
+
+impl FaultBandit {
+    /// Every fault that could be made, the most promising first.
+    pub(crate) fn rank(
+        &self,
+        targets: &[MachineId],
+        kinds: &[FaultKind],
+        rng: &mut Rng,
+    ) -> Vec<(MachineId, FaultKind)> {
+        let ln_pulls = (self.pulls.max(1) as f64 + 1.0).ln();
+        let score = |arm: Option<&Arm>| arm.map_or(UNTRIED_SCORE, |arm| arm.ucb1(ln_pulls));
+        let mut faults = Vec::with_capacity(targets.len() * kinds.len());
+        for target in targets {
+            for kind in kinds {
+                let jitter = (rng.next_u64() & 0xffff) as f64 / 65536.0 * 0.25;
+                let score = score(self.targets.get(target)) + score(self.kinds.get(kind)) + jitter;
+                faults.push((score, (*target, *kind)));
+            }
+        }
+        faults.sort_by(|a, b| b.0.total_cmp(&a.0));
+        faults.into_iter().map(|(_, fault)| fault).collect()
+    }
+
+    /// Credit one step to each fault it injected.
+    pub(crate) fn credit(
+        &mut self,
+        faults: &[(MachineId, FaultKind)],
+        new_blocks: usize,
+        failure: Option<&Failure>,
+    ) {
+        let novelty = (1.0 + new_blocks as f64).ln();
+        let finding = Finding::of(failure, &mut self.seen_signatures);
+        for &(target, kind) in faults {
+            self.pulls += 1;
+            let target = self.targets.entry(target).or_insert_with(|| Arm::new(0));
+            target.credit(novelty, finding);
+            let kind = self.kinds.entry(kind).or_insert_with(|| Arm::new(0));
+            kind.credit(novelty, finding);
+        }
+    }
+}
+
 /// Pick the next arm by UCB1, breaking ties with a small seeded jitter.
 pub(crate) fn pick_ucb1(arms: &[&Arm], total_pulls: usize, rng: &mut Rng) -> usize {
     let ln_n = ((total_pulls.max(1) as f64) + 1.0).ln();
@@ -48,12 +151,7 @@ pub(crate) fn pick_ucb1(arms: &[&Arm], total_pulls: usize, rng: &mut Rng) -> usi
     let mut best_score = f64::NEG_INFINITY;
     for (idx, arm) in arms.iter().enumerate() {
         let jitter = (rng.next_u64() & 0xffff) as f64 / 65536.0 * 0.05;
-        let score = if arm.attempts == 0 {
-            UNTRIED_SCORE + jitter
-        } else {
-            let mean = arm.reward_sum / (arm.attempts as f64);
-            mean + EXPLORATION * (ln_n / (arm.attempts as f64)).sqrt() + jitter
-        };
+        let score = arm.ucb1(ln_n) + jitter;
         if score > best_score {
             best_score = score;
             best_idx = idx;
@@ -95,26 +193,11 @@ pub(crate) fn record_outcome(
     seen_signatures: &mut BTreeSet<String>,
     lead_ns: u64,
 ) {
-    arm.attempts += 1;
-    let mut reward = (1.0 + score.score).ln() * 0.4;
-    if let Some(f) = failure {
-        let triage = triage_failure(f);
-        let is_new_signature = seen_signatures.insert(triage.signature);
-        if triage.class != FailureClass::ExpectedFailStopOnEio {
-            if is_new_signature {
-                reward += NEW_SIGNATURE_REWARD;
-                arm.hits += 1;
-                arm.best_lead_ns = lead_ns;
-            } else if arm.hits < MAX_REWARDED_HITS {
-                reward += REPEAT_SIGNATURE_REWARD;
-                arm.hits += 1;
-                arm.best_lead_ns = lead_ns;
-            }
-        }
-    } else if score.brand_new > 0 && arm.hits == 0 {
+    let novelty = (1.0 + score.score).ln() * 0.4;
+    let rewarded = arm.credit(novelty, Finding::of(failure, seen_signatures));
+    if rewarded || failure.is_none() && score.brand_new > 0 && arm.hits == 0 {
         arm.best_lead_ns = lead_ns;
     }
-    arm.reward_sum += reward;
 }
 
 #[cfg(test)]
@@ -186,11 +269,7 @@ mod tests {
         }
     }
 
-    /// A node that fail-stops on the disk error the search injected is doing
-    /// what it should, so the cell that produced it earns no hit: the budget
-    /// belongs on cells that find something else.
-    #[test]
-    fn an_expected_fail_stop_on_injected_eio_earns_no_hit() {
+    fn injected_eio() -> seedbox_branch::Program {
         use seedbox_branch::{Input, Program};
         use seedbox_driver::{
             driver::{Action, InputKey, Target},
@@ -198,7 +277,7 @@ mod tests {
         };
         use seedbox_engine_protocol::control::{DiskEffect, DiskOp, DiskScope};
 
-        let injected = Program::new(vec![Input::action(
+        Program::new(vec![Input::action(
             seedbox_machine::machine::Timestamp::from_nanos(1),
             InputKey::new("eio-start").unwrap(),
             Action::DeviceFault {
@@ -211,8 +290,15 @@ mod tests {
                 },
             },
         )])
-        .unwrap();
-        let failure = unhealthy(injected);
+        .unwrap()
+    }
+
+    /// A node that fail-stops on the disk error the search injected is doing
+    /// what it should, so the cell that produced it earns no hit: the budget
+    /// belongs on cells that find something else.
+    #[test]
+    fn an_expected_fail_stop_on_injected_eio_earns_no_hit() {
+        let failure = unhealthy(injected_eio());
         assert_eq!(
             triage_failure(&failure).class,
             FailureClass::ExpectedFailStopOnEio
@@ -248,5 +334,47 @@ mod tests {
         record_outcome(&mut arm, &score(0.0, 0), Some(&failure), &mut seen, 70);
         assert_eq!(arm.hits, 1);
         assert_eq!(arm.best_lead_ns, 70);
+    }
+
+    #[test]
+    fn the_fault_bandit_returns_to_new_code_and_not_to_an_expected_fail_stop() {
+        let machines = [MachineId::at(1), MachineId::at(2)];
+        let kinds = [FaultKind::Crash, FaultKind::Pause, FaultKind::Partition];
+        let mut bandit = FaultBandit::default();
+        let mut rng = Rng::new(5);
+        let stopped = unhealthy(injected_eio());
+        let mut picks = BTreeMap::new();
+        for _ in 0..60 {
+            let fault = bandit.rank(&machines, &kinds, &mut rng)[0];
+            *picks.entry(fault).or_insert(0) += 1;
+            // Crashing one machine only ever fail-stops it; pausing the other
+            // keeps reaching new code.
+            let (new, failure) = match fault {
+                (machine, FaultKind::Crash) if machine == machines[0] => (0, Some(&stopped)),
+                (machine, FaultKind::Pause) if machine == machines[1] => (40, None),
+                _ => (0, None),
+            };
+            bandit.credit(&[fault], new, failure);
+        }
+        let best = picks[&(machines[1], FaultKind::Pause)];
+        assert!(best > 30, "{picks:?}");
+        let expected = picks.get(&(machines[0], FaultKind::Crash));
+        assert!(expected.is_none_or(|&n| n <= 5), "{picks:?}");
+    }
+
+    #[test]
+    fn repeating_one_failure_stops_paying() {
+        let mut bandit = FaultBandit::default();
+        let fault = (MachineId::at(1), FaultKind::Crash);
+        let failure = unhealthy(seedbox_branch::Program::default());
+        for _ in 0..50 {
+            bandit.credit(&[fault], 0, Some(&failure));
+        }
+        let arm = &bandit.kinds[&FaultKind::Crash];
+        assert_eq!(arm.hits, MAX_REWARDED_HITS);
+        assert_eq!(
+            arm.reward_sum,
+            NEW_SIGNATURE_REWARD + REPEAT_SIGNATURE_REWARD
+        );
     }
 }

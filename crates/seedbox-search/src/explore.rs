@@ -8,6 +8,8 @@
 //! non-root branches automatically if the snapshot store hits its byte cap).
 use crate::{
     add_duration,
+    bandit::FaultBandit,
+    coverage::{CoverageConfig, CoverageStep, CoverageTracker},
     faults::{all_service_targets, build_fault_with_connections, running_targets, FaultKind},
     general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
@@ -55,6 +57,7 @@ pub struct ExploreConfig {
     pub no_break_window: Duration,
     pub general_oracles: GeneralOracleConfig,
     pub baseline: Option<CleanBaseline>,
+    pub coverage: CoverageConfig,
 }
 
 impl Default for ExploreConfig {
@@ -79,6 +82,7 @@ impl Default for ExploreConfig {
             no_break_window: Duration::from_secs(5),
             general_oracles: GeneralOracleConfig::default(),
             baseline: None,
+            coverage: CoverageConfig::default(),
         }
     }
 }
@@ -143,6 +147,7 @@ pub struct ExploreReport {
     pub branches_saved: usize,
     pub branches_evicted: usize,
     pub unique_features: usize,
+    pub coverage: CoverageTracker,
     pub max_depth_reached: usize,
     pub failures: Vec<Failure>,
     pub shrunk: Vec<ShrinkReport>,
@@ -215,9 +220,22 @@ where
     let ready_at = run.now();
 
     let mut novelty = Novelty::new();
+    let mut coverage = CoverageTracker::new(&config.coverage);
+    let guidance = config.coverage.guidance;
     let root_view = run.barrier(|b| b.view())?;
+    let root_pc = coverage.observe(run.take_coverage()?);
+    coverage.mark_boot_complete();
     let root_features = extract_features(run.trace(), 0, Some(&root_view));
-    let root_score = novelty.observe(&root_features).score;
+    let mut root_score = novelty
+        .observe_guided(
+            guidance,
+            &root_features,
+            &Default::default(),
+            None,
+            &root_pc.pcs,
+        )
+        .score
+        .score;
 
     let mut failures = Vec::new();
     let mut shrunk = Vec::new();
@@ -238,6 +256,7 @@ where
             branches_saved: 0,
             branches_evicted: 0,
             unique_features: novelty.unique_features(),
+            coverage,
             max_depth_reached: 0,
             failures,
             shrunk,
@@ -247,6 +266,41 @@ where
     }
 
     let root_branch = run.save()?;
+    let mut steps_run = 0usize;
+    let mut decided_branches = 0usize;
+    let mut failed_steps = 0usize;
+    // Before new code counts for anything, run on without a fault and mark what
+    // that covers as seen. Otherwise the first steps are credited with the
+    // workload's ordinary code, and so are the faults they happened to inject.
+    let mut stop = false;
+    if guidance.uses_pc() || config.coverage.bandit {
+        let steps = u32::try_from(config.max_depth.max(1)).unwrap_or(1);
+        let mut horizon = config.step_window.saturating_mul(steps);
+        if config.finish_break.is_none() {
+            horizon = horizon.saturating_add(config.no_break_window);
+        }
+        let trace_start = run.trace().len();
+        let _ = run.advance(add_duration(ready_at, horizon))?;
+        let (view, footprint) = run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+        let _ = novelty.observe_guided(
+            guidance,
+            &extract_features(run.trace(), trace_start, Some(&view)),
+            &extract_metrics(run.trace(), trace_start),
+            Some(&footprint),
+            &coverage.observe(run.take_coverage()?).pcs,
+        );
+        // This is not a step of the budget unless it fails: then it is a
+        // finding that needed no fault, and has to have an attempt behind it.
+        if let Some(failure) = judging.detect(&mut run)?.0 {
+            failures.push(failure);
+            steps_run += 1;
+            decided_branches += 1;
+            failed_steps += 1;
+            stop = config.stop_on_first_failure;
+        }
+        // Everything the root can still show is known, so extend its children.
+        root_score = 1.0;
+    }
     let boot_wall = boot_start.elapsed();
     // Release the initial run so workers park and rewind in place on step 0.
     drop(run);
@@ -258,20 +312,19 @@ where
     }];
 
     let mut rng = Rng::new(config.seed);
-    let mut steps_run = 0usize;
-    let mut decided_branches = 0usize;
-    let mut failed_steps = 0usize;
     let mut branches_saved = 1usize;
     let mut branches_evicted = 0usize;
     let mut max_depth_reached = 0usize;
     let mut fault_seq = 0usize;
+    let mut bandit = FaultBandit::default();
 
     let dur_min_ns = u64::try_from(config.fault_duration_min.as_nanos()).unwrap_or(1);
     let dur_max_ns = u64::try_from(config.fault_duration_max.as_nanos())
         .unwrap_or(dur_min_ns)
         .max(dur_min_ns);
 
-    for step in 0..config.budget {
+    let budget = if stop { 0 } else { config.budget };
+    for step in 0..budget {
         let parent_idx = pick_node(frontier.iter().map(|n| n.rank), config.max_depth, &mut rng);
         frontier[parent_idx].rank.visits += 1;
         let parent_depth = frontier[parent_idx].rank.depth;
@@ -291,24 +344,48 @@ where
             1 + rng.range_usize(config.max_faults_per_step.max(1).min(running.len()))
         };
         let mut injected = Vec::new();
+        let mut faults = Vec::new();
         for _ in 0..count {
-            let pick = rng.range_usize(running.len());
-            let target = running.swap_remove(pick);
+            // A quarter of the bandit's draws stay random.
+            let ranked = if config.coverage.bandit && !rng.chance(1, 4) {
+                bandit.rank(&running, &config.faults, &mut rng)
+            } else {
+                Vec::new()
+            };
+            let random = ranked
+                .is_empty()
+                .then(|| running.swap_remove(rng.range_usize(running.len())));
             let dur = Duration::from_nanos(rng.range_u64(dur_min_ns, dur_max_ns));
             let offset_max = u64::try_from(config.step_window.as_nanos()).unwrap_or(0) / 4;
             let at = add_duration(now, Duration::from_nanos(rng.range_u64(0, offset_max)));
             let id = format!("e{step}-{fault_seq}");
             fault_seq += 1;
-            // Draw again when a kind cannot be made here, so the step is not
-            // spent on a world with fewer faults than it chose, or none.
-            let mut menu = config.faults.clone();
-            while !menu.is_empty() {
-                let kind = menu.swap_remove(rng.range_usize(menu.len()));
-                if let Some(span) = build_fault_with_connections(
-                    kind, target, &peers, &conns, at, dur, &id, &mut rng,
-                ) {
+            // Take the next fault when one cannot be made here, so the step is
+            // not spent on a world with fewer faults than it chose, or none.
+            let mut inject = |target, kind, rng: &mut Rng| {
+                let span =
+                    build_fault_with_connections(kind, target, &peers, &conns, at, dur, &id, rng);
+                let made = span.is_some();
+                if let Some(span) = span {
+                    faults.push((target, kind));
                     injected.extend(span.into_inputs());
-                    break;
+                }
+                made
+            };
+            if let Some(target) = random {
+                let mut menu = config.faults.clone();
+                while !menu.is_empty() {
+                    let kind = menu.swap_remove(rng.range_usize(menu.len()));
+                    if inject(target, kind, &mut rng) {
+                        break;
+                    }
+                }
+            } else {
+                let mut ranked = ranked.into_iter();
+                if let Some((hit, _)) =
+                    ranked.find(|&(target, kind)| inject(target, kind, &mut rng))
+                {
+                    running.retain(|&machine| machine != hit);
                 }
             }
         }
@@ -319,9 +396,17 @@ where
         let until = add_duration(now, config.step_window);
         let _ = candidate.advance(until)?;
         let (end_view, footprint) = candidate.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+        let pc_delta = coverage.observe(candidate.take_coverage()?);
         let features = extract_features(candidate.trace(), trace_start, Some(&end_view));
         let metrics = extract_metrics(candidate.trace(), trace_start);
-        let score = novelty.observe_with_footprint(&features, &metrics, Some(&footprint));
+        let guided = novelty.observe_guided(
+            guidance,
+            &features,
+            &metrics,
+            Some(&footprint),
+            &pc_delta.pcs,
+        );
+        let score = guided.score;
         frontier[parent_idx].rank.credit(&score);
         let next_depth = parent_depth + 1;
         max_depth_reached = max_depth_reached.max(next_depth);
@@ -378,6 +463,7 @@ where
         }
 
         // Judge `candidate` in place on leaves or periodic judge steps before dropping it.
+        let mut judge_pc_new = 0usize;
         if failure.is_none() && candidate.finished().is_none() {
             let should_judge = saved_for_judge.is_some()
                 || next_depth >= config.max_depth
@@ -399,8 +485,29 @@ where
                     observation = Observation::at(candidate.now());
                     failure = judging.detect_at(&mut candidate, observation)?.0;
                 }
+                judge_pc_new = coverage.observe_judged(candidate.take_coverage()?);
             }
         }
+
+        if config.coverage.bandit {
+            bandit.credit(&faults, pc_delta.new + judge_pc_new, failure.as_ref());
+        }
+
+        coverage.steps.push(CoverageStep {
+            step,
+            parent_idx,
+            depth: next_depth,
+            sim_ms: candidate.now().as_nanos() / 1_000_000,
+            log_new: guided.log_new,
+            wire_new: guided.wire_new,
+            pc_service_exec_new: pc_delta.new,
+            pc_all_new: pc_delta.all_new,
+            pc_service_exec_batch: pc_delta.pcs.len(),
+            score: score.score,
+            brand_new: score.brand_new,
+            kept: keep_child,
+            failed: failure.is_some(),
+        });
 
         if failure.is_some()
             || matches!(
@@ -452,6 +559,7 @@ where
         branches_saved,
         branches_evicted,
         unique_features: novelty.unique_features(),
+        coverage,
         max_depth_reached,
         failures,
         shrunk,

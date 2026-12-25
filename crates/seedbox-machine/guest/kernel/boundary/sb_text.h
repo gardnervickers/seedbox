@@ -15,5 +15,7 @@ struct sb_invalidation {
 };
 
 struct sb_mapping sb_linux_mapping_range(u64, u64 *, u64 *);
+struct sb_mapping sb_linux_mapping_info(u64, u64 *, u64 *, u64 *, u64 *);
+void sb_linux_observe_block(u64, u64, u32, u32);
 u64 sb_text_generation(void);
 #endif

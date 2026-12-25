@@ -125,6 +125,12 @@ impl MachineTrait for Machine {
     ) -> std::result::Result<Option<seedbox_machine::pv::FaultCounts>, String> {
         self.0.take_fault_counts(id)
     }
+
+    fn take_coverage(
+        &mut self,
+    ) -> std::result::Result<Option<seedbox_machine::machine::BlockCoverage>, String> {
+        self.0.take_coverage()
+    }
 }
 
 /// Summary of how the machines in the most recent [`Session::restore`] restored.
@@ -144,6 +150,7 @@ pub struct Session {
     seed: u64,
     scratch: PathBuf,
     retention: Option<Retention>,
+    coverage: bool,
     last_restore: RestoreStats,
 }
 
@@ -189,8 +196,28 @@ impl Session {
             seed,
             scratch,
             retention,
+            coverage: false,
             last_restore: RestoreStats::default(),
         })
+    }
+
+    /// Have every machine this session boots or restores from now on record
+    /// which application code it runs, for `take_coverage`. Costs host time in
+    /// each block a guest compiles. It moves no guest and no witness, but the
+    /// guest keeps a note of it in RAM, so a digest of all of RAM differs.
+    ///
+    /// Only the ARM64 PV translator reports coverage; any other machine is an
+    /// error here, not a run that records none.
+    pub fn record_coverage(&mut self) -> Result<()> {
+        if !cfg!(target_arch = "aarch64")
+            || !matches!(self.prepared.inventory, wire::Inventory::Pv { .. })
+        {
+            return Err(bad(
+                "code coverage needs PV machines on an ARM64 host: nothing else reports it",
+            ));
+        }
+        self.coverage = true;
+        Ok(())
     }
 
     pub fn seed(&self) -> u64 {
@@ -277,6 +304,7 @@ impl Session {
             self.prepared.network.latency_ns,
         )?
         .configure(network)?;
+        let coverage = self.coverage;
         let mut driver = Driver::new_seeded(
             Timestamp::from_nanos(0),
             Duration::from_nanos(self.prepared.quantum_ns),
@@ -288,6 +316,9 @@ impl Session {
             network,
             move |definition| {
                 let mut machine = factory.create(definition)?;
+                if coverage {
+                    machine.record_coverage()?;
+                }
                 if ahead.remove(&definition.name) {
                     machine.load_ahead();
                 }
@@ -327,6 +358,7 @@ impl Session {
         let executable = &self.assets.executable;
         let scratch = &self.scratch;
         let retention = self.retention;
+        let coverage = self.coverage;
         let mut driver = Driver::<Machine>::from_checkpoint(
             checkpoint,
             || Ok(()),
@@ -364,9 +396,18 @@ impl Session {
                     all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
                 )))]
                 let _ = retention;
+                if coverage {
+                    native.record_coverage()?;
+                }
                 Ok(Machine(native))
             },
-            move |definition| factory.create(definition).map(Machine),
+            move |definition| {
+                let mut machine = factory.create(definition)?;
+                if coverage {
+                    machine.record_coverage()?;
+                }
+                Ok(Machine(machine))
+            },
         )?;
         driver.set_engine(super::actions::engine(&self.prepared.inventory));
         self.last_restore = stats;

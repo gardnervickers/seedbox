@@ -37,6 +37,7 @@
 mod boot;
 mod client;
 mod codec;
+mod coverage;
 mod evidence;
 mod execution;
 mod factory;
@@ -416,6 +417,9 @@ pub struct PVMachine {
     in_flight: Option<InFlight>,
     /// The worker of the next boot, loading ([`PVMachine::load_ahead`]).
     ahead: Option<Ahead>,
+    /// What ended boots reported since the last [`Machine::take_coverage`];
+    /// `None` if this machine records no coverage.
+    coverage: Option<seedbox_machine::machine::BlockCoverage>,
 }
 /// A worker starting and loading a machine's boot images on its own thread.
 /// Dropped unjoined, it waits for the thread and the worker then exits.
@@ -598,6 +602,34 @@ impl PVMachine {
     /// workers from now on.
     pub fn retain_snapshots(&mut self, retention: Retention) {
         self.retention = Some(retention);
+    }
+    /// Record which application code this machine runs from now on, for
+    /// [`Machine::take_coverage`]. A boot that has already started its
+    /// application is not recorded, except one restored from a boot that was.
+    /// Like snapshot retention, this is not a snapshot field.
+    #[cfg(target_arch = "aarch64")]
+    pub fn record_coverage(&mut self) -> Result<(), String> {
+        if let Some(worker) = &mut self.worker {
+            record_coverage(worker)?;
+        }
+        self.coverage.get_or_insert_default();
+        Ok(())
+    }
+    /// Fetch what the live boot reported since this was last called.
+    fn collect_coverage(&mut self) -> Result<(), String> {
+        let (Some(pending), Some(worker)) = (&mut self.coverage, &mut self.worker) else {
+            return Ok(());
+        };
+        let file = tempfile::Builder::new()
+            .prefix("coverage-")
+            .tempfile_in(self.directory.path())
+            .map_err(|e| format!("PV coverage file: {e}"))?;
+        let out = file.path().to_owned();
+        match worker.call(Request::TakeCoverage { out })? {
+            Response::Coverage => pending.merge(coverage::read(file.path())?),
+            _ => return Err("PV unexpected coverage response".into()),
+        }
+        Ok(())
     }
     /// How this machine came out of a snapshot; `None` if it did not.
     pub fn restored(&self) -> Option<Restored> {
@@ -808,6 +840,7 @@ impl PVMachine {
             aux: Default::default(),
             in_flight: None,
             ahead: None,
+            coverage: None,
         })
     }
     /// Write the boot inputs every worker of this machine reads, once. A
@@ -943,6 +976,9 @@ impl PVMachine {
             selected.as_ref(),
             &witness,
         )?;
+        if self.coverage.is_some() {
+            record_coverage(&mut worker)?;
+        }
         self.worker = Some(worker);
         self.aux.active = Some(owner);
         self.seed = seed;
@@ -1060,6 +1096,7 @@ impl PVMachine {
             disk.store = Some(next);
             disk.handoff = handoff;
         }
+        self.collect_coverage()?;
         if let Some(worker) = self.worker.take() {
             worker.leave()?;
         }
@@ -1682,6 +1719,12 @@ impl PVMachine {
         Ok(machine)
     }
 }
+fn record_coverage(worker: &mut Occupant) -> Result<(), String> {
+    match worker.call(Request::RecordCoverage)? {
+        Response::Coverage => Ok(()),
+        _ => Err("PV unexpected coverage response".into()),
+    }
+}
 /// Validate the effective path, not just the supplied spelling: an ASCII relative
 /// root or TMPDIR can resolve beneath a non-UTF-8 working directory. No cwd/env
 /// mutation or lossy substitution is allowed in this host authority.
@@ -1805,6 +1848,15 @@ impl Machine for PVMachine {
         id: u64,
     ) -> Result<Option<seedbox_machine::pv::FaultCounts>, Self::Error> {
         Ok(self.aux.faults.take(id))
+    }
+    fn take_coverage(
+        &mut self,
+    ) -> Result<Option<seedbox_machine::machine::BlockCoverage>, Self::Error> {
+        if self.state == State::Invalid {
+            return Err(std::io::Error::other("PV machine is invalid"));
+        }
+        self.collect_coverage().map_err(std::io::Error::other)?;
+        Ok(self.coverage.as_mut().map(std::mem::take))
     }
 }
 impl SplitRun<(), std::io::Error> for PVMachine {

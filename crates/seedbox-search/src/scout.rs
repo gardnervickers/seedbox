@@ -15,6 +15,7 @@
 use crate::{
     add_duration,
     bandit::{focused_lead_ns, pick_ucb1, record_outcome, warmup_lead_ns, Arm},
+    coverage::{add_bursts, CoverageConfig, CoverageTracker},
     faults::{
         all_service_targets, build_fault_with_connections, draw_fault, running_targets, FaultKind,
     },
@@ -55,6 +56,7 @@ pub struct ScoutConfig {
     pub judge_patience: Duration,
     pub general_oracles: GeneralOracleConfig,
     pub baseline: Option<CleanBaseline>,
+    pub coverage: CoverageConfig,
 }
 
 impl Default for ScoutConfig {
@@ -78,6 +80,7 @@ impl Default for ScoutConfig {
             judge_patience: Duration::from_secs(5),
             general_oracles: GeneralOracleConfig::default(),
             baseline: None,
+            coverage: CoverageConfig::default(),
         }
     }
 }
@@ -118,6 +121,7 @@ pub struct ScoutReport {
     pub events_detected: usize,
     pub decided_probes: usize,
     pub unique_features: usize,
+    pub coverage: CoverageTracker,
     pub probes: Vec<ProbeRecord>,
     pub failures: Vec<Failure>,
     pub shrunk: Vec<ShrinkReport>,
@@ -234,8 +238,11 @@ where
     let ready_at = run.now();
 
     let mut novelty = Novelty::new();
+    let mut coverage = CoverageTracker::new(&config.coverage);
     let root_view = run.barrier(|b| b.view())?;
     let _ = novelty.observe(&extract_features(run.trace(), 0, Some(&root_view)));
+    novelty.prime_pcs(coverage.observe(run.take_coverage()?).pcs);
+    coverage.mark_boot_complete();
 
     let mut failures = Vec::new();
     let boot_failure = judging.detect(&mut run)?.0;
@@ -251,6 +258,7 @@ where
             events_detected: 0,
             decided_probes: 1,
             unique_features: novelty.unique_features(),
+            coverage,
             probes: vec![baseline_probe(ready_at, true, true, scout_start.elapsed())],
             failures,
             shrunk: Vec::new(),
@@ -299,6 +307,7 @@ where
             }
             probes[0].decided |= decided;
             probes[0].failed |= failure.is_some();
+            novelty.prime_pcs(coverage.observe(branch_run.take_coverage()?).pcs);
             let ran_for = branch_run.now().as_nanos() - ready_at.as_nanos();
             drop(branch_run);
             let failed = failure.is_some();
@@ -347,12 +356,13 @@ where
         };
         let (end_view, footprint) =
             branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+        let pcs = coverage.observe(branch_run.take_coverage()?).pcs;
         let metrics = extract_metrics(branch_run.trace(), trace_base);
-        let score = novelty.observe_with_footprint(
-            &extract_features(branch_run.trace(), trace_base, Some(&end_view)),
-            &metrics,
-            Some(&footprint),
-        );
+        let features = extract_features(branch_run.trace(), trace_base, Some(&end_view));
+        let guidance = config.coverage.guidance;
+        let score = novelty
+            .observe_guided(guidance, &features, &metrics, Some(&footprint), &pcs)
+            .score;
         let failure = judging.detect_at(&mut branch_run, observation)?.0;
         let decided = is_decided(&branch_run, &failure);
         if decided {
@@ -402,6 +412,7 @@ where
         events_detected: 0,
         decided_probes,
         unique_features: novelty.unique_features(),
+        coverage,
         probes,
         failures,
         shrunk,
@@ -433,6 +444,9 @@ where
     let mut failures = Vec::new();
     let mut shrunk = Vec::new();
     let mut novelty = Novelty::new();
+    let mut coverage = CoverageTracker::new(&config.coverage);
+    let _ = coverage.observe(run.take_coverage()?);
+    coverage.mark_boot_complete();
     let horizon_at = add_duration(ready_at, config.horizon);
 
     let boot_failure = judging.detect(&mut run)?.0;
@@ -448,6 +462,7 @@ where
             events_detected: 0,
             decided_probes: 1,
             unique_features: 0,
+            coverage,
             probes: vec![baseline_probe(ready_at, true, true, scout_start.elapsed())],
             failures,
             shrunk,
@@ -459,12 +474,15 @@ where
     // Save post-boot checkpoint so every event after ready has a fast rewind anchor.
     checkpoints.push(run.save()?);
 
+    let mut bursts: Vec<InterestingEvent> = Vec::new();
+
     // One persistent failure is still one finding, however many checkpoints
     // the walk re-detects it at.
     let mut baseline_sigs: BTreeSet<String> = BTreeSet::new();
     while run.finished().is_none() && run.now() < horizon_at {
         let next = add_duration(run.now(), config.checkpoint_interval).min(horizon_at);
         let stop = run.advance(next)?;
+        bursts.extend(coverage.observe_bursts(run.take_coverage()?));
         if let Some(failure) = judging.detect(&mut run)?.0 {
             if baseline_sigs.insert(triage_failure(&failure).signature) {
                 failures.push(failure);
@@ -485,9 +503,11 @@ where
     let scout_finished_cleanly =
         matches!(run.finished(), Some(ExitReason::ProgramExit { code: 0 }));
     let _ = novelty.observe(&extract_features(run.trace(), 0, None));
+    novelty.prime_pcs(coverage.seen().iter().copied());
     let mut detector = config.detector.clone();
     detector.after_ns = detector.after_ns.max(ready_at.as_nanos());
-    let events = detector.detect(run.trace(), 0);
+    let mut events = detector.detect(run.trace(), 0);
+    add_bursts(&mut events, bursts);
     // Drop the scout Driver before rewinding so parked workers rewind in place.
     let (scout_program, scout_trace) = run.into_parts();
     let scout_history = seedbox_branch::History {
@@ -517,6 +537,7 @@ where
             events_detected: events.len(),
             decided_probes,
             unique_features: novelty.unique_features(),
+            coverage,
             probes,
             failures,
             shrunk,
@@ -620,12 +641,13 @@ where
 
         let (end_view, footprint) =
             branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+        let pcs = coverage.observe(branch_run.take_coverage()?).pcs;
         let metrics = extract_metrics(branch_run.trace(), trace_base);
-        let score = novelty.observe_with_footprint(
-            &extract_features(branch_run.trace(), trace_base, Some(&end_view)),
-            &metrics,
-            Some(&footprint),
-        );
+        let features = extract_features(branch_run.trace(), trace_base, Some(&end_view));
+        let guidance = config.coverage.guidance;
+        let score = novelty
+            .observe_guided(guidance, &features, &metrics, Some(&footprint), &pcs)
+            .score;
         let failure = judging.detect_at(&mut branch_run, observation)?.0;
         let decided = is_decided(&branch_run, &failure);
         if decided {
@@ -682,6 +704,7 @@ where
         events_detected: events.len(),
         decided_probes,
         unique_features: novelty.unique_features(),
+        coverage,
         probes,
         failures,
         shrunk,

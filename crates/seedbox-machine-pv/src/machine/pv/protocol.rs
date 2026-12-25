@@ -132,6 +132,14 @@ pub(super) enum Request {
         id: u64,
         path: PathBuf,
     },
+    /// Have the guest report the application code it runs ([`super::coverage`]);
+    /// it asks before its first block. Answered with [`Response::Coverage`].
+    RecordCoverage,
+    /// Write what the guest reported since the last of these requests, its
+    /// boot or a rewind to `out`; answered with [`Response::Coverage`].
+    TakeCoverage {
+        out: PathBuf,
+    },
 }
 /// The device faults a boot starts with. Streams draw on `boot`, the
 /// physical boot ordinal; counts start at zero, holds at their `seen`.
@@ -240,6 +248,7 @@ pub(super) enum Response {
         pages: u64,
     },
     Released,
+    Coverage,
     Error(String),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

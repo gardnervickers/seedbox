@@ -2,6 +2,82 @@
 
 use crate::{clock::Clock, execution::ExecutionConfig, rng::RngStream};
 
+/// A file, or a kind of mapping without one, that a guest ran code from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CoverageModule {
+    /// Derived from the file's name and size and `exec_file`, so it is the
+    /// same on every machine and in every run.
+    pub hash: u64,
+    pub name: String,
+    /// The file the process was started from, not a library.
+    pub exec_file: bool,
+    pub vdso: bool,
+    pub boot_file: bool,
+}
+
+/// A block of application code the first time a boot ran it. `file_offset` is `(pc - vm_start) + (vm_pgoff << 12)`, invariant to ASLR
+/// and machine reboots for file-backed mappings.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct CoverageBlock {
+    pub module_hash: u64,
+    pub file_offset: u64,
+    /// The module's kind: 1 for `exec_file`, 2 for `vdso`, 4 for `boot_file`.
+    pub flags: u32,
+    /// Its instructions.
+    pub count: u16,
+    /// The machine's simulated time when it was compiled.
+    pub at_ns: u64,
+}
+
+impl CoverageBlock {
+    pub fn in_exec_file(&self) -> bool {
+        self.flags & 1 != 0
+    }
+}
+
+/// The application code a machine ran, from [`Machine::take_coverage`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BlockCoverage {
+    pub modules: Vec<CoverageModule>,
+    pub blocks: Vec<CoverageBlock>,
+}
+
+impl BlockCoverage {
+    /// Add a later batch, keeping the first report of each module and block.
+    pub fn merge(&mut self, other: Self) {
+        let known: std::collections::BTreeSet<_> = self.modules.iter().map(|m| m.hash).collect();
+        let seen: std::collections::BTreeSet<_> = self
+            .blocks
+            .iter()
+            .map(|b| (b.module_hash, b.file_offset))
+            .collect();
+        self.modules.extend(
+            other
+                .modules
+                .into_iter()
+                .filter(|m| !known.contains(&m.hash)),
+        );
+        self.blocks.extend(
+            other
+                .blocks
+                .into_iter()
+                .filter(|b| !seen.contains(&(b.module_hash, b.file_offset))),
+        );
+    }
+}
+
 /// Dependencies supplied for one stopped execution interval.
 /// `worker` is the host execution context of the thread that steps the
 /// Driver; clock and RNG belong to the driver. The execution rate is a copied driver-owned setting. The clock
@@ -342,6 +418,13 @@ pub trait Machine {
         &mut self,
         _id: u64,
     ) -> Result<Option<crate::pv::FaultCounts>, Self::Error> {
+        Ok(None)
+    }
+
+    /// The application code run since this was last called, across boots;
+    /// `None` if this machine does not record it. Runs no guest code and
+    /// changes nothing a run or its evidence can show.
+    fn take_coverage(&mut self) -> Result<Option<BlockCoverage>, Self::Error> {
         Ok(None)
     }
 }

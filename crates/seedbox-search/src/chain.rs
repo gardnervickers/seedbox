@@ -15,6 +15,7 @@
 use crate::{
     add_duration,
     bandit::{focused_lead_ns, pick_ucb1, record_outcome, warmup_lead_ns, Arm},
+    coverage::{add_bursts, CoverageConfig, CoverageTracker},
     faults::{all_service_targets, build_fault_with_connections, running_targets, FaultKind},
     general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
@@ -58,6 +59,7 @@ pub struct ChainConfig {
     pub judge_patience: Duration,
     pub general_oracles: GeneralOracleConfig,
     pub baseline: Option<CleanBaseline>,
+    pub coverage: CoverageConfig,
 }
 
 impl Default for ChainConfig {
@@ -83,6 +85,7 @@ impl Default for ChainConfig {
             judge_patience: Duration::from_secs(5),
             general_oracles: GeneralOracleConfig::default(),
             baseline: None,
+            coverage: CoverageConfig::default(),
         }
     }
 }
@@ -147,6 +150,7 @@ pub struct ChainReport {
     pub stage2_probes: usize,
     pub decided_probes: usize,
     pub unique_features: usize,
+    pub coverage: CoverageTracker,
     pub probes: Vec<ChainProbeRecord>,
     pub failures: Vec<Failure>,
     pub shrunk: Vec<ShrinkReport>,
@@ -268,6 +272,10 @@ where
 
     let horizon_at = add_duration(ready_at, config.horizon);
     let started_walk = Instant::now();
+    let mut coverage = CoverageTracker::new(&config.coverage);
+    let guidance = config.coverage.guidance;
+    let _ = coverage.observe(run.take_coverage()?);
+    coverage.mark_boot_complete();
     let boot_failure = judging.detect(&mut run)?.0;
     if let Some(why) = unmeasurable.filter(|_| boot_failure.is_none()) {
         return Err(BranchError::Held(why));
@@ -283,6 +291,7 @@ where
             stage2_probes: 0,
             decided_probes: 1,
             unique_features: 0,
+            coverage,
             probes,
             failures,
             shrunk,
@@ -293,10 +302,12 @@ where
     // Stage 0: clean scout with sparse checkpoints. One persistent failure is
     // still one finding, however many checkpoints re-detect it.
     checkpoints.push(run.save()?);
+    let mut stage0_bursts: Vec<InterestingEvent> = Vec::new();
     let mut baseline_sigs: BTreeSet<String> = BTreeSet::new();
     while run.finished().is_none() && run.now() < horizon_at {
         let next = add_duration(run.now(), config.checkpoint_interval).min(horizon_at);
         let stop = run.advance(next)?;
+        stage0_bursts.extend(coverage.observe_bursts(run.take_coverage()?));
         if let Some(failure) = judging.detect(&mut run)?.0 {
             if baseline_sigs.insert(triage_failure(&failure).signature) {
                 failures.push(failure);
@@ -326,9 +337,12 @@ where
     }
 
     let _ = novelty.observe(&extract_features(run.trace(), 0, None));
+    let stage0_pcs = coverage.seen().clone();
+    novelty.prime_pcs(stage0_pcs.iter().copied());
     let mut detector = config.detector.clone();
     detector.after_ns = detector.after_ns.max(ready_at.as_nanos());
-    let stage0_events = detector.detect(run.trace(), 0);
+    let mut stage0_events = detector.detect(run.trace(), 0);
+    add_bursts(&mut stage0_events, stage0_bursts);
     let (scout_program, scout_trace) = run.into_parts();
     let scout_history = History {
         program: &scout_program,
@@ -344,6 +358,7 @@ where
             stage2_probes: 0,
             decided_probes,
             unique_features: novelty.unique_features(),
+            coverage,
             probes,
             failures,
             shrunk,
@@ -433,9 +448,22 @@ where
         let settle_before_saving = config.checkpoint_interval.min(Duration::from_millis(50));
         let save_from = add_duration(rewind_to, settle_before_saving);
         let mut post_checkpoints: Vec<Branch<M::Snapshot>> = Vec::new();
+        let mut recovery_pcs = BTreeSet::new();
+        let mut bursts: Vec<InterestingEvent> = Vec::new();
         while branch_run.finished().is_none() && branch_run.now() < rec_end {
-            let next = add_duration(branch_run.now(), config.checkpoint_interval).min(rec_end);
+            let mut next = add_duration(branch_run.now(), config.checkpoint_interval).min(rec_end);
+            // A burst can follow the heal at once, and is only worth finding
+            // with a checkpoint before it.
+            if config.coverage.burst_threshold > 0 && branch_run.now() < fault_healed_at {
+                next = next.min(fault_healed_at);
+            }
             let stop = branch_run.advance(next)?;
+            bursts.extend(coverage.observe_recovery(
+                branch_run.take_coverage()?,
+                fault_healed_at,
+                &stage0_pcs,
+                &mut recovery_pcs,
+            ));
             if judging.detect(&mut branch_run)?.0.is_some() || matches!(stop, Stop::Finished(_)) {
                 break;
             }
@@ -452,7 +480,8 @@ where
         // point fault #1 heals rather than from a fixed offset that can land
         // after the whole recovery window on a short workload.
         let rec_det = recovery_detector(&config.detector, fault_healed_at.as_nanos());
-        let rec_events = rec_det.detect(branch_run.trace(), trace_base);
+        let mut rec_events = rec_det.detect(branch_run.trace(), trace_base);
+        add_bursts(&mut rec_events, bursts);
 
         // Empty-suffix health screen: run to probe_window with NO further faults!
         let screen_until = add_duration(rewind_to, config.probe_window);
@@ -471,12 +500,14 @@ where
         };
         let (end_view, footprint) =
             branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+        let screened = coverage.observe(branch_run.take_coverage()?);
+        recovery_pcs.extend(screened.pcs);
+        let pcs: Vec<_> = recovery_pcs.into_iter().collect();
         let metrics = extract_metrics(branch_run.trace(), trace_base);
-        let score = novelty.observe_with_footprint(
-            &extract_features(branch_run.trace(), trace_base, Some(&end_view)),
-            &metrics,
-            Some(&footprint),
-        );
+        let features = extract_features(branch_run.trace(), trace_base, Some(&end_view));
+        let score = novelty
+            .observe_guided(guidance, &features, &metrics, Some(&footprint), &pcs)
+            .score;
         let failure = judging.detect_at(&mut branch_run, screen_observation)?.0;
         let decided = is_decided(&branch_run, &failure);
         if decided {
@@ -652,12 +683,12 @@ where
             };
             let (end_view, footprint) =
                 branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+            let pcs = coverage.observe(branch_run.take_coverage()?).pcs;
             let metrics = extract_metrics(branch_run.trace(), trace_base);
-            let score = novelty.observe_with_footprint(
-                &extract_features(branch_run.trace(), trace_base, Some(&end_view)),
-                &metrics,
-                Some(&footprint),
-            );
+            let features = extract_features(branch_run.trace(), trace_base, Some(&end_view));
+            let score = novelty
+                .observe_guided(guidance, &features, &metrics, Some(&footprint), &pcs)
+                .score;
             let failure = judging.detect_at(&mut branch_run, observation)?.0;
             let decided = is_decided(&branch_run, &failure);
             if decided {
@@ -712,6 +743,7 @@ where
         stage2_probes: stage2_run,
         decided_probes,
         unique_features: novelty.unique_features(),
+        coverage,
         probes,
         failures,
         shrunk,

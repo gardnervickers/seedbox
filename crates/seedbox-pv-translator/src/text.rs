@@ -125,6 +125,17 @@ impl Mapping {
     }
 }
 
+/// Where a mapping's code comes from, kept beside it so that a compiled block
+/// can be reported by its place in a file, which no address space layout
+/// changes. Zero unless the host records coverage.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Origin {
+    pub module: u64,
+    /// What to add, wrapping, to an address to get its file offset.
+    pub bias: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct VmaEntry {
@@ -132,6 +143,7 @@ struct VmaEntry {
     end: u64,
     text_generation: u64,
     mapping: Mapping,
+    origin: Origin,
 }
 
 /// Small per-address-space cache of executable VMAs. Valid in zeroed storage.
@@ -145,19 +157,40 @@ pub struct VmaCache {
 
 impl VmaCache {
     pub fn lookup(&self, pc: u64, generation: u64, text_generation: u64) -> Option<Mapping> {
+        self.lookup_with_origin(pc, generation, text_generation)
+            .map(|(mapping, _)| mapping)
+    }
+
+    pub fn lookup_with_origin(
+        &self,
+        pc: u64,
+        generation: u64,
+        text_generation: u64,
+    ) -> Option<(Mapping, Origin)> {
         for entry in &self.entries {
             if pc >= entry.start
                 && pc < entry.end
                 && entry.mapping.generation == generation
                 && entry.text_generation == text_generation
             {
-                return Some(entry.mapping);
+                return Some((entry.mapping, entry.origin));
             }
         }
         None
     }
 
     pub fn insert(&mut self, start: u64, end: u64, text_generation: u64, mapping: Mapping) {
+        self.insert_with_origin(start, end, text_generation, mapping, Origin::default());
+    }
+
+    pub fn insert_with_origin(
+        &mut self,
+        start: u64,
+        end: u64,
+        text_generation: u64,
+        mapping: Mapping,
+        origin: Origin,
+    ) {
         if start < end && mapping.cacheable() {
             let slot = (self.next as usize) & (self.entries.len() - 1);
             self.next = self.next.wrapping_add(1);
@@ -166,6 +199,7 @@ impl VmaCache {
                 end,
                 text_generation,
                 mapping,
+                origin,
             };
         }
     }
@@ -242,5 +276,18 @@ mod tests {
         for i in 1..=8u64 {
             assert!(cache.lookup(0x1_0000 * i + 4, 7, 3).is_some());
         }
+    }
+
+    #[test]
+    fn a_cached_mapping_keeps_its_origin() {
+        let mut cache = VmaCache::default();
+        let origin = Origin {
+            module: 0xdead_beef_cafe_babe,
+            bias: 0x2000u64.wrapping_sub(0x5555_0000),
+        };
+        cache.insert_with_origin(0x5555_0000, 0x5555_4000, 5, stable_exec(11), origin);
+        let (_, found) = cache.lookup_with_origin(0x5555_1234, 11, 5).unwrap();
+        assert_eq!(found, origin);
+        assert_eq!(0x5555_1234u64.wrapping_add(found.bias), 0x3234);
     }
 }

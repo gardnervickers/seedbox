@@ -66,6 +66,12 @@ impl Projection {
         u64::try_from(exact.div_euclid(DENOMINATOR)).map_err(|_| Error::Overflow)
     }
 
+    /// When, in simulation time, a machine reached the past time `machine`. One
+    /// from before the most recent rate change is reported as that change.
+    pub(crate) fn reached(self, machine: u64) -> Result<u64, Error> {
+        self.deadline(self.anchor, machine)
+    }
+
     /// Reanchor at `at` without rounding away accrued drift. A nominal rate of
     /// zero ends further drift and preserves the adjustment already accumulated.
     /// Failure leaves the mapping unchanged.

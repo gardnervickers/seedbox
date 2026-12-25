@@ -5,6 +5,9 @@
 #include <linux/mm.h>
 #include <linux/sched.h>
 #include "sb_text.h"
+#ifdef CONFIG_ARM64
+#include <linux/arm-smccc.h>
+#endif
 
 static_assert(sizeof(struct sb_mapping) == 40);
 static_assert(offsetof(struct sb_mapping, generation) == 0);
@@ -71,14 +74,84 @@ void sb_vma_change(const struct vm_area_struct *vma, bool mapping_change)
 		mm->sb_generation++;
 }
 
+#ifdef CONFIG_ARM64
+/* Which application code runs, for a host that records it: pv/coverage.rs
+ * answers these. Any hypercall may change x0 to x3, whether or not a host
+ * knows it, so use Linux's wrapper, which tells the compiler. */
+#define SB_COVERAGE_QUERY 0x86005b00U
+#define SB_COVERAGE_BLOCK 0x86005b01U
+#define SB_COVERAGE_MODULE 0x86005b02U
+
+/* Ask once per boot, so that one nobody records costs one exit in all. */
+static bool sb_recording(void)
+{
+	static s8 recording;
+
+	if (!recording) {
+		struct arm_smccc_res res;
+
+		arm_smccc_1_1_hvc(SB_COVERAGE_QUERY, &res);
+		recording = res.a0 == 1 ? 1 : -1;
+	}
+	return recording > 0;
+}
+
+void sb_linux_observe_block(u64 module, u64 file_offset, u32 flags, u32 count)
+{
+	struct arm_smccc_res res;
+
+	if (sb_recording())
+		arm_smccc_1_1_hvc(SB_COVERAGE_BLOCK, module, file_offset,
+				  (u64)count << 32 | flags, &res);
+}
+
+static u64 sb_fnv1a(u64 hash, const void *bytes, size_t len)
+{
+	const u8 *byte = bytes;
+
+	while (len--)
+		hash = (hash ^ *byte++) * 0x100000001b3ULL;
+	return hash;
+}
+
+/* Name the file and return its hash, which has to be the same on every
+ * machine and in every run. An inode number is not, and a name alone is
+ * shared by every program called "server", so add the size. */
+static u64 sb_report_module(struct file *file, u64 flags)
+{
+	const struct qstr *name = &file->f_path.dentry->d_name;
+	size_t len = min_t(size_t, name->len, 40);
+	loff_t size = i_size_read(file_inode(file));
+	struct arm_smccc_res res;
+	u64 hash = 0xcbf29ce484222325ULL ^ (flags & 1);
+	u64 w[5] = {};
+
+	memcpy(w, name->name, len);
+	hash = sb_fnv1a(hash, w, len);
+	hash = sb_fnv1a(hash, &size, sizeof(size));
+	/* 1 is the vDSO and 2 is memory with no file. */
+	hash = hash > 2 ? hash : ~hash;
+	arm_smccc_1_1_hvc(SB_COVERAGE_MODULE, hash, (u64)len << 8 | flags,
+			  w[0], w[1], w[2], w[3], w[4], &res);
+	return hash;
+}
+#else
+static bool sb_recording(void) { return false; }
+static u64 sb_report_module(struct file *file, u64 flags) { return 0; }
+#endif
+
 /* Only Linux interprets VMAs and file ownership. The policy checks the
- * supplied facts before any force-read, including execute-only pages. */
-struct sb_mapping sb_linux_mapping_range(u64 pc, u64 *start, u64 *end)
+ * supplied facts before any force-read, including execute-only pages. For a
+ * host that records coverage, also say which file this maps and from where;
+ * otherwise those two are left alone. */
+struct sb_mapping sb_linux_mapping_info(u64 pc, u64 *start, u64 *end,
+					u64 *file_base, u64 *module_hash)
 {
 	struct mm_struct *mm = current->mm;
 	struct sb_mapping m = {};
 	struct vm_area_struct *vma;
 	struct file *file;
+	bool record = module_hash && sb_recording();
 
 	mmap_read_lock(mm);
 	vma = vma_lookup(mm, pc);
@@ -109,10 +182,22 @@ struct sb_mapping sb_linux_mapping_range(u64 pc, u64 *start, u64 *end)
 		m.writable_alias = mapping_writably_mapped(file->f_mapping);
 		m.private_copy = vma->anon_vma != NULL;
 		m.hsm = !!FMODE_FSNOTIFY_HSM(file->f_mode);
+		if (record) {
+			*file_base = (u64)vma->vm_pgoff << PAGE_SHIFT;
+			*module_hash = sb_report_module(file, m.exec_file | m.vdso << 1 |
+							m.boot_file << 2);
+		}
+	} else if (record) {
+		*module_hash = m.vdso ? 1 : 2;
 	}
 out:
 	mmap_read_unlock(mm);
 	return m;
+}
+
+struct sb_mapping sb_linux_mapping_range(u64 pc, u64 *start, u64 *end)
+{
+	return sb_linux_mapping_info(pc, start, end, NULL, NULL);
 }
 
 u64 sb_text_generation(void)

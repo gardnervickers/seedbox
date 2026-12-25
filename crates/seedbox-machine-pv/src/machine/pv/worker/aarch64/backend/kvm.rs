@@ -1,6 +1,6 @@
-//! Linux arm64 KVM adapter, with forwarded PSCI and an in-kernel GICv3.
+//! Linux arm64 KVM adapter, with forwarded hypercalls and an in-kernel GICv3.
 use super::{Architecture, Backend, Exit, Memory, Result};
-use crate::machine::pv::worker::evidence::arm;
+use crate::machine::pv::{coverage, worker::evidence::arm};
 use kvm_bindings::*;
 use kvm_ioctls::{DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
 use std::{collections::BTreeMap, mem::offset_of, rc::Rc};
@@ -181,15 +181,18 @@ impl Backend for Native {
             action: u8,
             pad: [u8; 15],
         }
-        for base in [0x8400_0000, 0xc400_0000] {
+        // PSCI in both widths, and the translator's coverage calls. KVM answers
+        // any other call itself.
+        let coverage = coverage::QUERY as u32;
+        for (base, count) in [(0x8400_0000, 32), (0xc400_0000, 32), (coverage, 3)] {
             let filter = Filter {
                 base,
-                count: 32,
+                count,
                 action: 2,
                 pad: [0; 15],
             };
             checked(
-                "forward PSCI",
+                "forward hypercalls",
                 vm.set_device_attr(&kvm_device_attr {
                     group: KVM_ARM_VM_SMCCC_CTRL,
                     attr: KVM_ARM_VM_SMCCC_FILTER as u64,

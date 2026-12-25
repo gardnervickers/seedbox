@@ -1,6 +1,9 @@
 //! Specific guarded native witness read, not arbitrary mutable inspection.
 use super::{Barrier, Error, Machine, MachineId};
-use seedbox_machine::machine::ExecutionEvidence;
+use seedbox_machine::machine::{BlockCoverage, ExecutionEvidence};
+/// The application code one machine ran, with the machine's name if it has one.
+pub type MachineCoverage = (MachineId, Option<String>, BlockCoverage);
+
 impl<M> Barrier<'_, M>
 where
     M: Machine,
@@ -67,6 +70,38 @@ where
                 }
             })
             .collect())
+    }
+
+    /// The application code each machine that records it ran since this was last
+    /// called ([`Machine::take_coverage`]), in insertion order. The blocks'
+    /// times are simulation times here, not the machine's: a block from before
+    /// the last change to the machine's clock rate has the time of that change.
+    pub fn take_coverage(&mut self) -> Result<Vec<MachineCoverage>, Error<M::Error>> {
+        self.driver.check_valid()?;
+        let execution = &mut self.driver.execution;
+        let view = execution
+            .control
+            .world_view(&execution.machines)
+            .map_err(Error::Control)?;
+        let mut out = Vec::new();
+        for (index, (entry, view)) in execution.machines.iter_mut().zip(view.machines).enumerate() {
+            let id = MachineId(index);
+            let Some(machine) = entry.machine.as_mut() else {
+                continue;
+            };
+            let Some(mut coverage) = machine
+                .take_coverage()
+                .map_err(|source| Error::Machine { id, source })?
+            else {
+                continue;
+            };
+            for block in &mut coverage.blocks {
+                block.at_ns =
+                    (entry.time.reached(block.at_ns)).map_err(|_| Error::ClockOverflow { id })?;
+            }
+            out.push((id, view.name, coverage));
+        }
+        Ok(out)
     }
 }
 

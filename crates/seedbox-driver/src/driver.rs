@@ -33,7 +33,7 @@ mod lanes;
 mod round;
 pub use crate::persistence::{CodecError, DecodeLimits, SnapshotReference};
 pub use checkpoint::{Checkpoint, CheckpointMapError};
-pub use execution_evidence::ExecutionEvidenceRead;
+pub use execution_evidence::{ExecutionEvidenceRead, MachineCoverage};
 mod control;
 mod controller;
 mod due;
@@ -93,6 +93,11 @@ impl MachineId {
     /// Construction order: the oracle, the initial machines, then each spawn.
     pub const fn index(self) -> usize {
         self.0
+    }
+    /// The machine constructed at `index`, for a test without a driver.
+    #[cfg(feature = "test-support")]
+    pub const fn at(index: usize) -> Self {
+        Self(index)
     }
 }
 

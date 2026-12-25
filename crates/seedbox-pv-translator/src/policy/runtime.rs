@@ -8,7 +8,7 @@ use super::{
     Block, Task, COMPILER, SYSCALL, WORDS,
 };
 
-use crate::text::VmaCache;
+use crate::text::{Origin, VmaCache};
 
 const RUNTIME: u64 = crate::launch::RUNTIME as u64;
 /// Byte offset of the compiler scratch block within the pinned control page.
@@ -52,6 +52,14 @@ pub trait Guest: Stopped + Pages {
     fn mapping_range(&mut self, pc: u64) -> (Mapping, u64, u64) {
         (self.mapping(pc), 0, 0)
     }
+    /// The mapping, its bounds and where its code comes from.
+    fn mapping_info(&mut self, pc: u64) -> (Mapping, u64, u64, Origin) {
+        let (mapping, start, end) = self.mapping_range(pc);
+        (mapping, start, end, Origin::default())
+    }
+    /// Tell a host that records coverage about a newly published block. This
+    /// changes nothing the guest can see.
+    fn observe_block(&mut self, _module: u64, _file_offset: u64, _flags: u32, _count: u32) {}
     fn read(&mut self, pc: u64, source: &mut [u32; WORDS], count: u32) -> i32;
     fn stage(&mut self, block: &Block);
     fn compiled(&self) -> Block;
@@ -157,6 +165,9 @@ pub struct ThreadState {
     stats: Stats,
     saved: Frame,
     scratch: Block,
+    /// The origin of the block being compiled.
+    origin: Origin,
+    kind: u32,
 }
 
 /// Access to the process-wide state. Every thread of the same `mm_struct`
@@ -215,12 +226,14 @@ impl Shared {
     /// Executable mapping facts already proved for this text generation.
     /// Asking Linux for a fresh one takes the mapping lock and can sleep,
     /// so the caller does that between borrows and reports the answer back.
-    fn cached_mapping(&self, info: Return, pc: u64) -> Option<Mapping> {
-        self.vma.lookup(pc, info.generation, info.text_generation)
+    fn cached_mapping(&self, info: Return, pc: u64) -> Option<(Mapping, Origin)> {
+        self.vma
+            .lookup_with_origin(pc, info.generation, info.text_generation)
     }
 
-    fn cache_mapping(&mut self, start: u64, end: u64, generation: u64, m: Mapping) {
-        self.vma.insert(start, end, generation, m);
+    fn cache_mapping(&mut self, start: u64, end: u64, generation: u64, m: Mapping, origin: Origin) {
+        self.vma
+            .insert_with_origin(start, end, generation, m, origin);
     }
 }
 
@@ -476,20 +489,24 @@ impl ThreadState {
 
     fn miss(&mut self, shared: &mut impl Mm, guest: &mut impl Guest, pc: u64) -> Outcome {
         let before = guest.observe();
-        let mapping = match shared.with(|s| s.cached_mapping(before, pc)) {
-            Some(m) => m,
+        let (mapping, origin) = match shared.with(|s| s.cached_mapping(before, pc)) {
+            Some(hit) => hit,
             None => {
                 // Linux walks its own structures under the mapping lock.
-                let (m, start, end) = guest.mapping_range(pc);
+                let (m, start, end, origin) = guest.mapping_info(pc);
                 let stable = guest.observe().text_generation == before.text_generation;
                 shared.with(|s| {
                     if stable {
-                        s.cache_mapping(start, end, before.text_generation, m);
+                        s.cache_mapping(start, end, before.text_generation, m, origin);
                     }
                 });
-                m
+                (m, origin)
             }
         };
+        self.origin = origin;
+        self.kind = u32::from(mapping.exec_file)
+            | u32::from(mapping.vdso) << 1
+            | u32::from(mapping.boot_file) << 2;
         let mut fetch = shared.with(|s| {
             s.cache
                 .fetch(&mut self.task, &mut self.scratch, pc, mapping)
@@ -525,6 +542,7 @@ impl ThreadState {
                         pc,
                         error,
                         &self.scratch,
+                        (self.origin, self.kind),
                     );
                 }
                 guest.stage(&self.scratch);
@@ -591,6 +609,7 @@ impl ThreadState {
         pc: u64,
         error: u32,
         b: &Block,
+        (origin, kind): (Origin, u32),
     ) -> Outcome {
         let now = guest.observe();
         let stale = |task: &Task, info: Return| {
@@ -630,6 +649,7 @@ impl ThreadState {
         {
             return invalid;
         }
+        guest.observe_block(origin.module, pc.wrapping_add(origin.bias), kind, b.count);
         // A decoder that classified a live instruction as undefined would
         // look like an application bug, so count every undefined word and
         // report the first one in this block for a rate-limited warning.
@@ -654,7 +674,15 @@ impl ThreadState {
         error: u32,
         b: &Block,
     ) -> Outcome {
-        Self::publish_block(shared, &mut self.task, guest, pc, error, b)
+        Self::publish_block(
+            shared,
+            &mut self.task,
+            guest,
+            pc,
+            error,
+            b,
+            (self.origin, self.kind),
+        )
     }
 }
 
