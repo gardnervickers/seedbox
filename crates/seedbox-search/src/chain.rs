@@ -18,9 +18,8 @@ use crate::{
     coverage::{add_bursts, CoverageConfig, CoverageTracker},
     faults::FaultKind,
     first_hit::FirstHit,
-    general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
-    search::{ProbeRecord, Scene, Search, Shrink, Walk, World},
+    search::{Outcome, ProbeRecord, Scene, Search, SearchReport, Shrink, Walk, World},
     shrink::ShrinkReport,
     signals::{Detector, InterestingEvent},
     triage_failure, Failure, Rng,
@@ -33,7 +32,6 @@ use std::{collections::BTreeSet, time::Duration};
 #[derive(Clone, Debug)]
 pub struct ChainConfig {
     pub seed: u64,
-    pub ready_timeout: Duration,
     pub horizon: Duration,
     pub checkpoint_interval: Duration,
     pub lead_time: Duration,
@@ -51,19 +49,20 @@ pub struct ChainConfig {
     pub detector: Detector,
     pub stop_on_first_failure: bool,
     pub auto_shrink: bool,
-    pub finish_break: Option<String>,
-    pub judge_settle: Duration,
-    pub judge_patience: Duration,
-    pub general_oracles: GeneralOracleConfig,
-    pub baseline: Option<CleanBaseline>,
     pub coverage: CoverageConfig,
+    /// How every attempt reaches a verdict. Shrinking and any saved reproducer
+    /// re-judge a finding with the same value.
+    pub judging: Judging,
 }
 
 impl Default for ChainConfig {
     fn default() -> Self {
         Self {
+            judging: Judging {
+                ready_timeout: Duration::from_secs(15),
+                ..Judging::default()
+            },
             seed: 1,
-            ready_timeout: Duration::from_secs(15),
             horizon: Duration::from_secs(6),
             checkpoint_interval: Duration::from_millis(500),
             lead_time: Duration::from_millis(30),
@@ -77,29 +76,7 @@ impl Default for ChainConfig {
             detector: Detector::default(),
             stop_on_first_failure: true,
             auto_shrink: true,
-            finish_break: None,
-            judge_settle: Duration::from_millis(200),
-            judge_patience: Duration::from_secs(5),
-            general_oracles: GeneralOracleConfig::default(),
-            baseline: None,
             coverage: CoverageConfig::default(),
-        }
-    }
-}
-
-impl ChainConfig {
-    /// How this arm reaches a verdict, so shrinking and any saved reproducer
-    /// re-judge a finding exactly the way the probe that found it did.
-    pub fn judging(&self) -> Judging {
-        Judging {
-            finish_break: self.finish_break.clone(),
-            settle: self.judge_settle,
-            patience: self.judge_patience,
-            oracles: self.general_oracles.clone(),
-            baseline: self.baseline.clone(),
-            // Filled in from the run's own `ready`, which only the run knows.
-            ready: None,
-            ready_timeout: self.ready_timeout,
         }
     }
 }
@@ -210,6 +187,31 @@ impl ChainReport {
     }
 }
 
+impl From<ChainReport> for Outcome {
+    fn from(report: ChainReport) -> Self {
+        Self {
+            attempts: report.probes.len(),
+            decided: report.decided_probes,
+            failed_attempts: report.probes.iter().filter(|probe| probe.failed).count(),
+            unique_features: report.unique_features,
+            coverage: report.coverage,
+            failures: report.failures,
+            shrunk: report.shrunk,
+            first_hit: report.first_hit,
+        }
+    }
+}
+
+impl SearchReport for ChainReport {
+    fn failures(&self) -> &[Failure] {
+        &self.failures
+    }
+
+    fn shrunk(&self) -> &[ShrinkReport] {
+        &self.shrunk
+    }
+}
+
 /// Execute Depth-2+ Look-Back Tree Search from a freshly booted `run`.
 pub fn run_chain<M: World>(
     mut run: Run<M>,
@@ -218,7 +220,7 @@ pub fn run_chain<M: World>(
 ) -> Result<ChainReport, BranchError<M::Error>> {
     let (mut search, _) = Search::boot(
         &mut run,
-        config.judging(),
+        config.judging.clone(),
         &config.coverage,
         config.stop_on_first_failure,
         Shrink::first(config.auto_shrink),

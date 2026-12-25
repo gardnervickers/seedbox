@@ -19,11 +19,12 @@ use crate::{
     faults::FaultKind,
     general_oracles::{
         advance_capturing_quiet_branch, probe_quiet_window, quiet_measurement_gap, CleanBaseline,
-        GeneralOracleConfig, QuietWindowReport, ReadyMark,
+        QuietWindowReport, ReadyMark,
     },
     repro::{Judging, Reproducer},
-    runner::{verify_cold_replay, PreparedProject, ProjectInputs, SessionRestore},
+    runner::{boot_run, verify_cold_replay, PreparedProject, ProjectInputs, SessionRestore},
     scout::{run_plain, run_scout, ScoutConfig},
+    search::Outcome,
     shrink::ShrinkReport,
     signals::Detector,
     triage_failure, wait_ready, Failure, FailureClass, FailureTriage, Observation, Readiness,
@@ -103,7 +104,6 @@ pub struct HuntConfig {
     pub lanes: usize,
     pub faults: Vec<FaultKind>,
     pub keywords: Option<Vec<String>>,
-    pub ready_timeout: Duration,
     /// Optional explicit scout/fault horizon; if `None`, auto-sized from preflight.
     pub horizon: Option<Duration>,
     /// Optional explicit post-fault probe window; if `None`, auto-sized from preflight.
@@ -112,14 +112,10 @@ pub struct HuntConfig {
     pub lead_time: Duration,
     pub fault_duration: Duration,
     pub probes_per_task: usize,
-    pub finish_break: Option<String>,
-    pub judge_settle: Duration,
-    pub judge_patience: Duration,
     pub skip_preflight: bool,
     pub damaged_project: Option<PathBuf>,
     pub verify_cold: bool,
     pub out_dir: Option<PathBuf>,
-    pub general_oracles: GeneralOracleConfig,
     /// With `dump`, each task writes its coverage to `out_dir`.
     pub coverage: CoverageConfig,
     /// Maximum faults injected per step in `explore`-family arms.
@@ -128,23 +124,10 @@ pub struct HuntConfig {
     pub stop_on_first_failure: bool,
     /// Automatically minimize discovered failures within each task.
     pub auto_shrink: bool,
-}
-
-impl HuntConfig {
     /// How every lane, the preflight controls and the bucket verification reach
-    /// a verdict. `baseline` comes from the clean preflight control, so a
-    /// campaign that skips preflight has no baseline-backed oracle.
-    pub fn judging(&self, baseline: Option<CleanBaseline>) -> Judging {
-        Judging {
-            finish_break: self.finish_break.clone(),
-            settle: self.judge_settle,
-            patience: self.judge_patience,
-            oracles: self.general_oracles.clone(),
-            baseline,
-            ready: None,
-            ready_timeout: self.ready_timeout,
-        }
-    }
+    /// a verdict. The clean control fills in the baseline, so a campaign that
+    /// skips preflight has no baseline-backed oracle.
+    pub judging: Judging,
 }
 
 /// Measured clean (and optional damaged) preflight check.
@@ -358,11 +341,11 @@ fn run_preflight(
     // baseline it is itself measuring.
     let clean = evaluate_control(
         &mut run,
-        &config.judging(None),
-        config.ready_timeout,
+        &config.judging,
+        config.judging.ready_timeout,
         CONTROL_MAX_RUN,
         |run, ready_at, until| {
-            quiet_branch = if config.general_oracles.needs_quiet_probe() {
+            quiet_branch = if config.judging.oracles.needs_quiet_probe() {
                 advance_capturing_quiet_branch(run, ready_at, until, None)?
             } else {
                 let _ = run
@@ -392,7 +375,7 @@ fn run_preflight(
             f.kind, f.detail, f.oracle_tail
         ));
     }
-    if config.general_oracles.needs_baseline() && clean.readiness != Readiness::Ready {
+    if config.judging.oracles.needs_baseline() && clean.readiness != Readiness::Ready {
         // The busy and storm checks measure from the point every service
         // reported ready. Without that point there is no window to compare, so
         // the campaign would run with checks that can never fire.
@@ -421,7 +404,7 @@ fn run_preflight(
         let mut qrun = branch
             .restore(&mut restorer)
             .map_err(|e| format!("preflight quiet restore: {e}"))?;
-        let (qreport, qfail) = probe_quiet_window(&mut qrun, &config.general_oracles)?;
+        let (qreport, qfail) = probe_quiet_window(&mut qrun, &config.judging.oracles)?;
         drop(qrun);
         if let Some(f) = qfail {
             return Err(format!(
@@ -433,7 +416,7 @@ fn run_preflight(
     } else {
         None
     };
-    if let Some(gap) = quiet_measurement_gap(&config.general_oracles, quiet_window.as_ref()) {
+    if let Some(gap) = quiet_measurement_gap(&config.judging.oracles, quiet_window.as_ref()) {
         // The campaign asked for a quiet check and the control could not
         // measure one, so the baseline it would compare against was never
         // established. Calibrating anyway hands every lane a check that cannot
@@ -461,8 +444,11 @@ fn run_preflight(
         // and the clean control's measurements to compare against.
         let damaged = evaluate_control(
             &mut d_run,
-            &config.judging(Some(baseline.clone())),
-            config.ready_timeout,
+            &Judging {
+                baseline: Some(baseline.clone()),
+                ..config.judging.clone()
+            },
+            config.judging.ready_timeout,
             CONTROL_MAX_RUN,
             |run, _ready_at, until| {
                 let _ = run
@@ -536,6 +522,10 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
     } else {
         Some(run_preflight(&prepared, base_inputs, config)?)
     };
+    let judging = Judging {
+        baseline: preflight.as_ref().map(|p| p.baseline.clone()),
+        ..config.judging.clone()
+    };
 
     let horizon = config.horizon.unwrap_or_else(|| {
         preflight
@@ -585,7 +575,7 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
                     probe_window,
                     &detector,
                     config,
-                    preflight.as_ref().map(|p| &p.baseline),
+                    &judging,
                 );
                 match res {
                     Ok((summary, items)) => {
@@ -716,7 +706,7 @@ struct LaneSizing {
 /// Build the scout-family configuration for one lane.
 ///
 /// Every arm's configuration is a pure function of the campaign plus this
-/// sizing, and its `judging()` is the campaign's judging: a lane that judged
+/// sizing, and its judging is the campaign's: a lane that judged
 /// differently from the file it writes is a lane whose findings cannot be
 /// replayed.
 fn scout_arm_config(
@@ -724,11 +714,10 @@ fn scout_arm_config(
     arm: HuntArm,
     lane: LaneSizing,
     detector: &Detector,
-    baseline: Option<&CleanBaseline>,
+    judging: &Judging,
 ) -> ScoutConfig {
     ScoutConfig {
         seed: lane.seed,
-        ready_timeout: config.ready_timeout,
         horizon: lane.horizon,
         checkpoint_interval: config.checkpoint_interval,
         lead_time: config.lead_time,
@@ -740,11 +729,7 @@ fn scout_arm_config(
         stop_on_first_failure: config.stop_on_first_failure,
         auto_shrink: config.auto_shrink,
         reallocate: arm == HuntArm::Reallocate,
-        finish_break: config.finish_break.clone(),
-        judge_settle: config.judge_settle,
-        judge_patience: config.judge_patience,
-        general_oracles: config.general_oracles.clone(),
-        baseline: baseline.cloned(),
+        judging: judging.clone(),
         coverage: task_coverage(&config.coverage, arm),
     }
 }
@@ -754,12 +739,11 @@ fn chain_arm_config(
     config: &HuntConfig,
     lane: LaneSizing,
     detector: &Detector,
-    baseline: Option<&CleanBaseline>,
+    judging: &Judging,
 ) -> ChainConfig {
     let stage1 = (config.probes_per_task / 3).clamp(3, 8);
     ChainConfig {
         seed: lane.seed,
-        ready_timeout: config.ready_timeout,
         horizon: lane.horizon,
         checkpoint_interval: config.checkpoint_interval,
         lead_time: config.lead_time,
@@ -773,11 +757,7 @@ fn chain_arm_config(
         detector: detector.clone(),
         stop_on_first_failure: config.stop_on_first_failure,
         auto_shrink: config.auto_shrink,
-        finish_break: config.finish_break.clone(),
-        judge_settle: config.judge_settle,
-        judge_patience: config.judge_patience,
-        general_oracles: config.general_oracles.clone(),
-        baseline: baseline.cloned(),
+        judging: judging.clone(),
         coverage: task_coverage(&config.coverage, HuntArm::Chain),
     }
 }
@@ -805,12 +785,11 @@ fn explore_arm_config(
     config: &HuntConfig,
     arm: HuntArm,
     lane: LaneSizing,
-    baseline: Option<&CleanBaseline>,
+    judging: &Judging,
 ) -> ExploreConfig {
     let step_ms = ((lane.horizon.as_millis() as u64) / 4).clamp(600, 2000);
     ExploreConfig {
         seed: lane.seed,
-        ready_timeout: config.ready_timeout,
         budget: config.probes_per_task,
         max_depth: 5,
         max_frontier: 8,
@@ -821,13 +800,9 @@ fn explore_arm_config(
         faults: config.faults.clone(),
         stop_on_first_failure: config.stop_on_first_failure,
         auto_shrink: config.auto_shrink,
-        finish_break: config.finish_break.clone(),
         judge_every: 2,
-        judge_settle: config.judge_settle,
-        judge_patience: config.judge_patience,
         no_break_window: lane.probe_window,
-        general_oracles: config.general_oracles.clone(),
-        baseline: baseline.cloned(),
+        judging: judging.clone(),
         coverage: task_coverage(&config.coverage, arm),
     }
 }
@@ -889,13 +864,12 @@ fn run_single_task(
     probe_window: Duration,
     detector: &Detector,
     config: &HuntConfig,
-    baseline: Option<&CleanBaseline>,
+    judging: &Judging,
 ) -> Result<(TaskSummary, Vec<FoundItem>), String> {
     let started = Instant::now();
     let (mut session, _lane_dir) = prepared.open_session(seed)?;
     task_coverage(&config.coverage, arm).enable(&mut session)?;
-    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
-    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let run = boot_run(&session)?;
     let mut restorer = SessionRestore(&mut session);
     let lane = LaneSizing {
         seed,
@@ -903,69 +877,42 @@ fn run_single_task(
         probe_window,
     };
 
-    let (attempts, decided, failed_attempts, found, unique_features, coverage, first_hit) =
-        match arm {
-            HuntArm::Plain | HuntArm::Scout | HuntArm::Reallocate => {
-                let cfg = scout_arm_config(config, arm, lane, detector, baseline);
-                let report = if arm == HuntArm::Plain {
-                    run_plain(run, &mut restorer, &cfg).map_err(|e| format!("plain: {e}"))?
-                } else {
-                    run_scout(run, &mut restorer, &cfg).map_err(|e| format!("scout: {e}"))?
-                };
-                (
-                    report.probes.len(),
-                    report.decided_probes,
-                    report.probes.iter().filter(|p| p.failed).count(),
-                    found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
-                    report.unique_features,
-                    report.coverage,
-                    report.first_hit,
-                )
-            }
-            HuntArm::Chain => {
-                let cfg = chain_arm_config(config, lane, detector, baseline);
-                let report =
-                    run_chain(run, &mut restorer, &cfg).map_err(|e| format!("chain: {e}"))?;
-                (
-                    report.probes.len(),
-                    report.decided_probes,
-                    report.probes.iter().filter(|p| p.failed).count(),
-                    found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
-                    report.unique_features,
-                    report.coverage,
-                    report.first_hit,
-                )
-            }
-            HuntArm::Explore | HuntArm::ExplorePcBandit => {
-                let cfg = explore_arm_config(config, arm, lane, baseline);
-                let report =
-                    explore(run, &mut restorer, &cfg).map_err(|e| format!("explore: {e}"))?;
-                (
-                    report.steps_run,
-                    report.decided_branches,
-                    report.failed_steps,
-                    found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
-                    report.unique_features,
-                    report.coverage,
-                    report.first_hit,
-                )
-            }
-        };
+    let world = &mut restorer;
+    let outcome: Outcome = match arm {
+        HuntArm::Plain => {
+            let cfg = scout_arm_config(config, arm, lane, detector, judging);
+            run_plain(run, world, &cfg).map(Into::into)
+        }
+        HuntArm::Scout | HuntArm::Reallocate => {
+            let cfg = scout_arm_config(config, arm, lane, detector, judging);
+            run_scout(run, world, &cfg).map(Into::into)
+        }
+        HuntArm::Chain => {
+            let cfg = chain_arm_config(config, lane, detector, judging);
+            run_chain(run, world, &cfg).map(Into::into)
+        }
+        HuntArm::Explore | HuntArm::ExplorePcBandit => {
+            let cfg = explore_arm_config(config, arm, lane, judging);
+            explore(run, world, &cfg).map(Into::into)
+        }
+    }
+    .map_err(|e| format!("{}: {e}", arm.as_str()))?;
+    let found = found_items(arm, seed, judging, outcome.failures, &outcome.shrunk);
 
     // The findings stand even if this cannot be written.
-    let error = write_task_coverage(config, arm, seed, &coverage).err();
+    let error = write_task_coverage(config, arm, seed, &outcome.coverage).err();
     Ok((
         TaskSummary {
             arm,
             seed,
-            attempts,
-            decided,
-            failed_attempts,
+            attempts: outcome.attempts,
+            decided: outcome.decided,
+            failed_attempts: outcome.failed_attempts,
             findings: found.len(),
-            unique_features,
+            unique_features: outcome.unique_features,
             wall_ms: started.elapsed().as_secs_f64() * 1e3,
-            first_hit_wall_ms: first_hit.map(|hit| hit.wall.as_secs_f64() * 1e3),
-            first_hit_step: first_hit.map(|hit| hit.step),
+            first_hit_wall_ms: outcome.first_hit.map(|hit| hit.wall.as_secs_f64() * 1e3),
+            first_hit_step: outcome.first_hit.map(|hit| hit.step),
             error,
         },
         found,
@@ -1193,25 +1140,27 @@ mod tests {
             lanes: 1,
             faults: Vec::new(),
             keywords: None,
-            ready_timeout: Duration::from_secs(15),
             horizon: None,
             probe_window: None,
             checkpoint_interval: Duration::from_millis(500),
             lead_time: Duration::from_millis(30),
             fault_duration: Duration::from_millis(600),
             probes_per_task: 16,
-            finish_break: Some("done".into()),
-            judge_settle: Duration::from_millis(200),
-            judge_patience: Duration::from_secs(5),
             skip_preflight: false,
             damaged_project: None,
             verify_cold: true,
             out_dir: None,
-            general_oracles: GeneralOracleConfig::default(),
             coverage: CoverageConfig::default(),
             max_faults_per_step: 2,
             stop_on_first_failure: false,
             auto_shrink: true,
+            judging: Judging {
+                ready_timeout: Duration::from_secs(15),
+                finish_break: Some("done".into()),
+                settle: Duration::from_millis(200),
+                patience: Duration::from_secs(5),
+                ..Judging::default()
+            },
         }
     }
 
@@ -1227,32 +1176,32 @@ mod tests {
             probe_window: Duration::from_secs(20),
         };
         let detector = Detector::default();
-        let expected = config.judging(None);
 
-        let scout = scout_arm_config(&config, HuntArm::Scout, lane, &detector, None);
-        assert_eq!(scout.judging(), expected);
+        let scout = scout_arm_config(&config, HuntArm::Scout, lane, &detector, &config.judging);
+        assert_eq!(scout.judging, config.judging);
         assert!(scout.stop_on_first_failure);
         assert!(!scout.auto_shrink);
 
-        let chain = chain_arm_config(&config, lane, &detector, None);
-        assert_eq!(chain.judging(), expected);
+        let chain = chain_arm_config(&config, lane, &detector, &config.judging);
+        assert_eq!(chain.judging, config.judging);
         assert!(chain.stop_on_first_failure);
         assert!(!chain.auto_shrink);
 
         // Explore's long advancement window is not the judge's patience: a
         // reproducer saved with a five-second patience has to have been found
         // with one.
-        let explore = explore_arm_config(&config, HuntArm::Explore, lane, None);
-        assert_eq!(explore.judging(), expected);
-        assert_eq!(explore.judge_patience, config.judge_patience);
+        let explore = explore_arm_config(&config, HuntArm::Explore, lane, &config.judging);
+        assert_eq!(explore.judging, config.judging);
+        assert_eq!(explore.judging.patience, config.judging.patience);
         assert_eq!(explore.no_break_window, lane.probe_window);
         assert_eq!(explore.max_faults_per_step, 1);
         assert!(explore.stop_on_first_failure);
         assert!(!explore.auto_shrink);
         assert!(!explore.coverage.records());
 
-        let pc_bandit = explore_arm_config(&config, HuntArm::ExplorePcBandit, lane, None);
-        assert_eq!(pc_bandit.judging(), expected);
+        let pc_bandit =
+            explore_arm_config(&config, HuntArm::ExplorePcBandit, lane, &config.judging);
+        assert_eq!(pc_bandit.judging, config.judging);
         assert!(pc_bandit.coverage.bandit);
         assert!(pc_bandit.coverage.records());
     }

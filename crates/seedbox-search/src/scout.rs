@@ -18,9 +18,8 @@ use crate::{
     coverage::{CoverageConfig, CoverageTracker},
     faults::FaultKind,
     first_hit::FirstHit,
-    general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
-    search::{finished_cleanly, ProbeRecord, Scene, Search, Shrink, World},
+    search::{finished_cleanly, Outcome, ProbeRecord, Scene, Search, SearchReport, Shrink, World},
     shrink::ShrinkReport,
     signals::{extract_features, Detector, InterestingEvent},
     Failure, Rng,
@@ -35,7 +34,6 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct ScoutConfig {
     pub seed: u64,
-    pub ready_timeout: Duration,
     pub horizon: Duration,
     pub checkpoint_interval: Duration,
     pub lead_time: Duration,
@@ -51,20 +49,20 @@ pub struct ScoutConfig {
     /// cells for half the budget, then focus on hitting/novel cells with
     /// narrowed look-back offsets).
     pub reallocate: bool,
-    /// Optional host breakpoint name for [`Run::judge`] (e.g. `Some("finish")`).
-    pub finish_break: Option<String>,
-    pub judge_settle: Duration,
-    pub judge_patience: Duration,
-    pub general_oracles: GeneralOracleConfig,
-    pub baseline: Option<CleanBaseline>,
     pub coverage: CoverageConfig,
+    /// How every attempt reaches a verdict. Shrinking and any saved reproducer
+    /// re-judge a finding with the same value.
+    pub judging: Judging,
 }
 
 impl Default for ScoutConfig {
     fn default() -> Self {
         Self {
+            judging: Judging {
+                ready_timeout: Duration::from_secs(10),
+                ..Judging::default()
+            },
             seed: 1,
-            ready_timeout: Duration::from_secs(10),
             horizon: Duration::from_secs(10),
             checkpoint_interval: Duration::from_secs(2),
             lead_time: Duration::from_millis(50),
@@ -76,29 +74,7 @@ impl Default for ScoutConfig {
             stop_on_first_failure: true,
             auto_shrink: true,
             reallocate: false,
-            finish_break: None,
-            judge_settle: Duration::from_millis(200),
-            judge_patience: Duration::from_secs(5),
-            general_oracles: GeneralOracleConfig::default(),
-            baseline: None,
             coverage: CoverageConfig::default(),
-        }
-    }
-}
-
-impl ScoutConfig {
-    /// How this arm reaches a verdict, so shrinking and any saved reproducer
-    /// re-judge a finding exactly the way the probe that found it did.
-    pub fn judging(&self) -> Judging {
-        Judging {
-            finish_break: self.finish_break.clone(),
-            settle: self.judge_settle,
-            patience: self.judge_patience,
-            oracles: self.general_oracles.clone(),
-            baseline: self.baseline.clone(),
-            // Filled in from the run's own `ready`, which only the run knows.
-            ready: None,
-            ready_timeout: self.ready_timeout,
         }
     }
 }
@@ -140,6 +116,31 @@ impl ScoutReport {
     }
 }
 
+impl From<ScoutReport> for Outcome {
+    fn from(report: ScoutReport) -> Self {
+        Self {
+            attempts: report.probes.len(),
+            decided: report.decided_probes,
+            failed_attempts: report.probes.iter().filter(|probe| probe.failed).count(),
+            unique_features: report.unique_features,
+            coverage: report.coverage,
+            failures: report.failures,
+            shrunk: report.shrunk,
+            first_hit: report.first_hit,
+        }
+    }
+}
+
+impl SearchReport for ScoutReport {
+    fn failures(&self) -> &[Failure] {
+        &self.failures
+    }
+
+    fn shrunk(&self) -> &[ShrinkReport] {
+        &self.shrunk
+    }
+}
+
 /// Run an informed plain baseline starting from a single post-boot checkpoint:
 /// each attempt places one fault uniformly inside `[ready_at, ready_at + horizon]`,
 /// runs for `probe_window` (or until oracle finish), and checks/judges.
@@ -150,7 +151,7 @@ pub fn run_plain<M: World>(
 ) -> Result<ScoutReport, BranchError<M::Error>> {
     let (mut search, booted) = Search::boot(
         &mut run,
-        config.judging(),
+        config.judging.clone(),
         &config.coverage,
         config.stop_on_first_failure,
         Shrink::first(config.auto_shrink),
@@ -264,7 +265,7 @@ pub fn run_scout<M: World>(
 ) -> Result<ScoutReport, BranchError<M::Error>> {
     let (mut search, _) = Search::boot(
         &mut run,
-        config.judging(),
+        config.judging.clone(),
         &config.coverage,
         config.stop_on_first_failure,
         Shrink::first(config.auto_shrink),

@@ -8,9 +8,8 @@
 use crate::{
     add_duration,
     faults::{build_crash_disk_span, build_crash_recovery_disk_span, running_targets},
-    general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
-    search::{self, checkpoint_before, finished_cleanly, World},
+    search::{checkpoint_before, finished_cleanly, judging_at_ready, World},
     sub_duration, triage_failure, Failure, FailureClass, FailureTriage, Observation,
 };
 use seedbox_branch::{Branch, Error as BranchError, Program, Restore, Run, Stop};
@@ -21,7 +20,6 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct CrashSweepConfig {
-    pub ready_timeout: Duration,
     /// Simulated time to scout for write activity after `ready`, as in every
     /// other arm: a sweep of a slow-booting cluster must not shrink because
     /// boot ate the window.
@@ -36,17 +34,18 @@ pub struct CrashSweepConfig {
     pub double_crash: bool,
     /// Structured crash modes to sweep at every `(timestamp, target)` point.
     pub modes: Vec<CrashDiskMode>,
-    pub finish_break: Option<String>,
-    pub judge_settle: Duration,
-    pub judge_patience: Duration,
-    pub general_oracles: GeneralOracleConfig,
-    pub baseline: Option<CleanBaseline>,
+    /// How every attempt reaches a verdict. Shrinking and any saved reproducer
+    /// re-judge a finding with the same value.
+    pub judging: Judging,
 }
 
 impl Default for CrashSweepConfig {
     fn default() -> Self {
         Self {
-            ready_timeout: Duration::from_secs(15),
+            judging: Judging {
+                ready_timeout: Duration::from_secs(15),
+                ..Judging::default()
+            },
             horizon: Duration::from_secs(12),
             probe_window: Duration::from_secs(20),
             checkpoint_interval: Duration::from_millis(500),
@@ -54,11 +53,6 @@ impl Default for CrashSweepConfig {
             crash_duration: Duration::from_millis(40),
             double_crash: true,
             modes: default_crash_modes(),
-            finish_break: None,
-            judge_settle: Duration::from_millis(200),
-            judge_patience: Duration::from_secs(5),
-            general_oracles: GeneralOracleConfig::default(),
-            baseline: None,
         }
     }
 }
@@ -94,23 +88,6 @@ pub fn mode_label(mode: CrashDiskMode) -> String {
             } else {
                 "tear4k-lower".to_owned()
             }
-        }
-    }
-}
-
-impl CrashSweepConfig {
-    /// How each forked world reaches a verdict, so a saved reproducer is
-    /// re-judged exactly the way the sweep judged it.
-    pub fn judging(&self) -> Judging {
-        Judging {
-            finish_break: self.finish_break.clone(),
-            settle: self.judge_settle,
-            patience: self.judge_patience,
-            oracles: self.general_oracles.clone(),
-            baseline: self.baseline.clone(),
-            // Filled in from the run's own `ready`, which only the run knows.
-            ready: None,
-            ready_timeout: self.ready_timeout,
         }
     }
 }
@@ -184,7 +161,7 @@ pub fn crash_sweep<M: World>(
 ) -> Result<CrashSweepReport, BranchError<M::Error>> {
     let total_started = Instant::now();
     let scout_started = Instant::now();
-    let (judging, unmeasurable) = search::boot(&mut scout, config.judging())?;
+    let (judging, unmeasurable) = judging_at_ready(&mut scout, config.judging.clone())?;
     if let Some(why) = unmeasurable {
         if judging.detect(&mut scout)?.0.is_none() {
             return Err(BranchError::Held(why));

@@ -76,6 +76,31 @@ pub struct ProbeRecord {
     pub elapsed: Duration,
 }
 
+/// What any arm's report comes down to.
+#[derive(Debug)]
+pub struct Outcome {
+    pub attempts: usize,
+    /// Attempts that reached a verdict.
+    pub decided: usize,
+    pub failed_attempts: usize,
+    pub unique_features: usize,
+    pub coverage: CoverageTracker,
+    pub failures: Vec<Failure>,
+    pub shrunk: Vec<ShrinkReport>,
+    pub first_hit: Option<FirstHit>,
+}
+
+/// An arm's own report, which says more about how it searched.
+pub trait SearchReport: Into<Outcome> {
+    fn failures(&self) -> &[Failure];
+    fn shrunk(&self) -> &[ShrinkReport];
+
+    /// The failure to save: the first one, minimized if any was.
+    fn best_failure(&self) -> Option<&Failure> {
+        (self.shrunk().first().map(|report| &report.failure)).or(self.failures().first())
+    }
+}
+
 /// Wait for this world's services and fill in its own `ready` mark. Everything
 /// an arm tries goes back into this boot, so the mark is theirs too.
 ///
@@ -83,7 +108,7 @@ pub struct ProbeRecord {
 /// no boundary here. That is not an answer on its own: a boot whose oracle,
 /// property or service health has already failed is an attempt with a finding,
 /// and only a boot that nothing decided is refused.
-pub(crate) fn boot<M: World>(
+pub(crate) fn judging_at_ready<M: World>(
     run: &mut Run<M>,
     mut judging: Judging,
 ) -> Result<(Judging, Option<String>), BranchError<M::Error>> {
@@ -269,7 +294,7 @@ impl Search {
         shrink: Shrink,
     ) -> Result<(Self, PcDelta), BranchError<M::Error>> {
         let started = Instant::now();
-        let (judging, unmeasurable) = boot(run, judging)?;
+        let (judging, unmeasurable) = judging_at_ready(run, judging)?;
         let mut coverage = CoverageTracker::new(coverage_config);
         let booted = coverage.observe(run.take_coverage()?);
         coverage.mark_boot_complete();

@@ -12,9 +12,8 @@ use crate::{
     coverage::{CoverageConfig, CoverageStep, CoverageTracker},
     faults::{FaultKind, FaultSpan},
     first_hit::FirstHit,
-    general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
-    search::{finished_cleanly, Scene, Search, Shrink, World},
+    search::{finished_cleanly, Outcome, Scene, Search, SearchReport, Shrink, World},
     shrink::ShrinkReport,
     signals::{extract_features, extract_metrics, NoveltyScore},
     Failure, Observation, Rng,
@@ -26,7 +25,6 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub struct ExploreConfig {
     pub seed: u64,
-    pub ready_timeout: Duration,
     /// Maximum number of branch steps to evaluate.
     pub budget: usize,
     /// Maximum depth (fault steps) from the post-boot root.
@@ -44,29 +42,26 @@ pub struct ExploreConfig {
     pub stop_on_first_failure: bool,
     /// Automatically minimize discovered failures using in-place rewind.
     pub auto_shrink: bool,
-    /// Optional host breakpoint for periodic [`Run::judge`] liveness checks.
-    pub finish_break: Option<String>,
     pub judge_every: usize,
-    pub judge_settle: Duration,
-    /// Simulated time the `finish_break` judge waits for a verdict. This is the
-    /// patience a saved finding is re-judged with, so it is the campaign's
-    /// patience and nothing else.
-    pub judge_patience: Duration,
     /// Extra simulated time a judged step advances when there is **no**
     /// `finish_break` to judge at. Without a breakpoint there is no verdict to
     /// wait for, only more world to run, so this is a separate window rather
     /// than the judge's patience.
     pub no_break_window: Duration,
-    pub general_oracles: GeneralOracleConfig,
-    pub baseline: Option<CleanBaseline>,
     pub coverage: CoverageConfig,
+    /// How every attempt reaches a verdict. Shrinking and any saved reproducer
+    /// re-judge a finding with the same value.
+    pub judging: Judging,
 }
 
 impl Default for ExploreConfig {
     fn default() -> Self {
         Self {
+            judging: Judging {
+                ready_timeout: Duration::from_secs(10),
+                ..Judging::default()
+            },
             seed: 1,
-            ready_timeout: Duration::from_secs(10),
             budget: 32,
             max_depth: 5,
             max_frontier: 12,
@@ -77,31 +72,9 @@ impl Default for ExploreConfig {
             faults: FaultKind::standard(),
             stop_on_first_failure: true,
             auto_shrink: true,
-            finish_break: None,
             judge_every: 4,
-            judge_settle: Duration::from_millis(200),
-            judge_patience: Duration::from_secs(5),
             no_break_window: Duration::from_secs(5),
-            general_oracles: GeneralOracleConfig::default(),
-            baseline: None,
             coverage: CoverageConfig::default(),
-        }
-    }
-}
-
-impl ExploreConfig {
-    /// How this arm reaches a verdict, so shrinking and any saved reproducer
-    /// re-judge a finding exactly the way the step that found it did.
-    pub fn judging(&self) -> Judging {
-        Judging {
-            finish_break: self.finish_break.clone(),
-            settle: self.judge_settle,
-            patience: self.judge_patience,
-            oracles: self.general_oracles.clone(),
-            baseline: self.baseline.clone(),
-            // Filled in from the run's own `ready`, which only the run knows.
-            ready: None,
-            ready_timeout: self.ready_timeout,
         }
     }
 }
@@ -179,6 +152,31 @@ impl ExploreReport {
     }
 }
 
+impl From<ExploreReport> for Outcome {
+    fn from(report: ExploreReport) -> Self {
+        Self {
+            attempts: report.steps_run,
+            decided: report.decided_branches,
+            failed_attempts: report.failed_steps,
+            unique_features: report.unique_features,
+            coverage: report.coverage,
+            failures: report.failures,
+            shrunk: report.shrunk,
+            first_hit: report.first_hit,
+        }
+    }
+}
+
+impl SearchReport for ExploreReport {
+    fn failures(&self) -> &[Failure] {
+        &self.failures
+    }
+
+    fn shrunk(&self) -> &[ShrinkReport] {
+        &self.shrunk
+    }
+}
+
 fn is_store_full<E: std::fmt::Display>(err: &BranchError<E>) -> bool {
     let text = err.to_string().to_ascii_lowercase();
     text.contains("quota") || text.contains("store is full") || text.contains("snapshot store")
@@ -228,7 +226,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
 ) -> Result<ExploreReport, BranchError<M::Error>> {
     let (mut search, booted) = Search::boot(
         &mut run,
-        config.judging(),
+        config.judging.clone(),
         &config.coverage,
         config.stop_on_first_failure,
         Shrink::every(config.auto_shrink),
@@ -268,7 +266,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
     if guidance.uses_pc() || config.coverage.bandit {
         let steps = u32::try_from(config.max_depth.max(1)).unwrap_or(1);
         let mut horizon = config.step_window.saturating_mul(steps);
-        if config.finish_break.is_none() {
+        if config.judging.finish_break.is_none() {
             horizon = horizon.saturating_add(config.no_break_window);
         }
         let trace_start = run.trace().len();
@@ -434,7 +432,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
             if let Some(branch) = saved {
                 branches_saved += 1;
                 let periodic_judge = config.judge_every > 0 && (step + 1) % config.judge_every == 0;
-                if (config.finish_break.is_some() || !config.no_break_window.is_zero())
+                if (config.judging.finish_break.is_some() || !config.no_break_window.is_zero())
                     && periodic_judge
                 {
                     // Clone-free: keep the child in frontier and judge `candidate` directly!
@@ -455,7 +453,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
                 || next_depth >= config.max_depth
                 || (config.judge_every > 0 && (step + 1) % config.judge_every == 0);
             if should_judge {
-                if config.finish_break.is_some() {
+                if config.judging.finish_break.is_some() {
                     // The judge is a verdict, not more horizon: the finding is
                     // observed where the step stopped, with the judge invoked
                     // there.
