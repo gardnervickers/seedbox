@@ -289,7 +289,7 @@ fn tcp_frame(from_port: u16, to_port: u16, flags: u8) -> Vec<u8> {
     let mut bytes = vec![0; 54];
     bytes[12..14].copy_from_slice(&[0x08, 0x00]);
     bytes[14] = 0x45;
-    bytes[23] = 6;
+    bytes[23] = WireCoverage::TCP;
     bytes[34..36].copy_from_slice(&from_port.to_be_bytes());
     bytes[36..38].copy_from_slice(&to_port.to_be_bytes());
     bytes[46] = 0x50;
@@ -297,52 +297,103 @@ fn tcp_frame(from_port: u16, to_port: u16, flags: u8) -> Vec<u8> {
     bytes
 }
 
-const SYN: u8 = 0x02;
-const ACK: u8 = 0x10;
+const SYN: u8 = WireCoverage::SYN;
+const ACK: u8 = WireCoverage::ACK;
+const FIN: u8 = WireCoverage::FIN;
+const RST: u8 = WireCoverage::RST;
 
-fn handshake(coverage: &mut WireCoverage, client: MachineId, server: MachineId, port: u16) {
-    coverage.observe(client, server, &tcp_frame(port, 9000, SYN));
-    coverage.observe(server, client, &tcp_frame(9000, port, SYN | ACK));
-    coverage.observe(client, server, &tcp_frame(port, 9000, ACK));
+/// A client's connection to a service: two machines and their ports.
+#[derive(Clone, Copy)]
+struct Connection {
+    client: (usize, u16),
+    server: (usize, u16),
+}
+
+impl Connection {
+    /// Observe each `(from the client, flags)` frame in turn.
+    fn send(self, coverage: &mut WireCoverage, frames: &[(bool, u8)]) {
+        for &(from_client, flags) in frames {
+            let (from, to) = if from_client {
+                (self.client, self.server)
+            } else {
+                (self.server, self.client)
+            };
+            coverage.observe(
+                MachineId(from.0),
+                MachineId(to.0),
+                &tcp_frame(from.1, to.1, flags),
+            );
+        }
+    }
+}
+
+const HANDSHAKE: [(bool, u8); 3] = [(true, SYN), (false, SYN | ACK), (true, ACK)];
+const CLOSE: [(bool, u8); 3] = [(true, FIN | ACK), (false, FIN | ACK), (true, ACK)];
+
+/// The ports of a connection from machine 1 to machine 2.
+fn connection(client_port: u16, service_port: u16) -> Connection {
+    Connection {
+        client: (1, client_port),
+        server: (2, service_port),
+    }
 }
 
 #[test]
 fn a_connection_from_another_client_port_covers_no_new_wire_edge() {
-    let (client, server) = (MachineId(1), MachineId(2));
-    let mut coverage = WireCoverage::default();
-    // The second connection also covers the step from one to the next.
-    handshake(&mut coverage, client, server, 40_001);
-    handshake(&mut coverage, client, server, 40_002);
-    let edges = coverage.edges.len();
-    handshake(&mut coverage, client, server, 51_234);
-    assert_eq!(coverage.edges.len(), edges);
+    // Services listen below, among and above the client ports.
+    for service in [9000, 45_000, 61_000] {
+        let mut coverage = WireCoverage::default();
+        connection(40_001, service).send(&mut coverage, &HANDSHAKE);
+        let edges = coverage.edges.clone();
+        for client in [40_002, 51_234] {
+            connection(client, service).send(&mut coverage, &HANDSHAKE);
+        }
+        assert!(edges.keys().eq(coverage.edges.keys()), "service {service}");
+    }
 }
 
 #[test]
-fn interleaving_unrelated_conversations_covers_no_new_wire_edge() {
-    let mut apart = WireCoverage::default();
-    handshake(&mut apart, MachineId(1), MachineId(2), 40_001);
-    handshake(&mut apart, MachineId(3), MachineId(4), 40_001);
-    let mut mixed = WireCoverage::default();
-    for (from_client, flags) in [(true, SYN), (false, SYN | ACK), (true, ACK)] {
-        for (client, server) in [(1, 2), (3, 4)] {
-            let (client, server) = (MachineId(client), MachineId(server));
-            if from_client {
-                mixed.observe(client, server, &tcp_frame(40_001, 9000, flags));
-            } else {
-                mixed.observe(server, client, &tcp_frame(9000, 40_001, flags));
-            }
+fn interleaving_connections_covers_no_new_wire_edge() {
+    let first = connection(40_001, 9000);
+    // Between the same machines and service, and between two others.
+    let other = Connection {
+        client: (3, 40_001),
+        server: (4, 9000),
+    };
+    for second in [connection(40_002, 9000), other] {
+        let mut apart = WireCoverage::default();
+        first.send(&mut apart, &HANDSHAKE);
+        second.send(&mut apart, &HANDSHAKE);
+        let mut mixed = WireCoverage::default();
+        for frame in HANDSHAKE {
+            first.send(&mut mixed, &[frame]);
+            second.send(&mut mixed, &[frame]);
         }
+        assert_eq!(apart.edges, mixed.edges);
     }
-    assert_eq!(apart.edges, mixed.edges);
 }
 
 #[test]
 fn an_unusual_reply_covers_a_new_wire_edge() {
-    let (client, server) = (MachineId(1), MachineId(2));
     let mut coverage = WireCoverage::default();
-    handshake(&mut coverage, client, server, 40_001);
+    connection(40_001, 9000).send(&mut coverage, &HANDSHAKE);
     let edges = coverage.edges.len();
-    coverage.observe(server, client, &tcp_frame(9000, 40_001, 0x04));
+    connection(40_001, 9000).send(&mut coverage, &[(false, RST)]);
     assert_eq!(coverage.edges.len(), edges + 1);
+}
+
+#[test]
+fn a_closed_connection_is_forgotten() {
+    let mut coverage = WireCoverage::default();
+    let (closed, reset) = (connection(40_001, 9000), connection(40_002, 9000));
+    for connection in [closed, reset] {
+        connection.send(&mut coverage, &HANDSHAKE);
+    }
+    assert_eq!(coverage.flows.len(), 2);
+    closed.send(&mut coverage, &CLOSE);
+    reset.send(&mut coverage, &[(false, RST)]);
+    assert!(coverage.flows.is_empty());
+    // A frame that arrives afterwards brings neither back.
+    closed.send(&mut coverage, &[(false, ACK)]);
+    assert!(coverage.flows.is_empty());
 }

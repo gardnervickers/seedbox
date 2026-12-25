@@ -206,17 +206,38 @@ pub(crate) struct Network {
 #[derive(Clone, Default)]
 struct WireCoverage {
     edges: BTreeMap<u16, u8>,
-    /// The last frame's token in each conversation: two machines and a service
-    /// port. Unrelated conversations interleave differently in every run, so a
-    /// frame follows only the one before it in its own.
-    last_token: BTreeMap<(MachineId, MachineId, u16), u16>,
+    /// The open TCP connections and the UDP flows. Unrelated ones interleave
+    /// differently in every run, so a frame follows only the one before it in
+    /// its own.
+    flows: BTreeMap<FlowKey, Flow>,
+}
+
+/// The protocol, then each end's machine and port, the lower end first.
+type FlowKey = (u8, (MachineId, u16), (MachineId, u16));
+
+#[derive(Clone, Copy, Default)]
+struct Flow {
+    /// The port of the end that did not open the flow, which every connection
+    /// to the service shares; the other is new for each. Neither is
+    /// recognisable by its number.
+    service_port: u16,
+    last_token: u16,
+    /// Which ends sent a FIN: the lower one is bit 0, the higher bit 1.
+    finished: u8,
 }
 
 impl WireCoverage {
+    const TCP: u8 = 6;
+    const UDP: u8 = 17;
+    const FIN: u8 = 0x01;
+    const SYN: u8 = 0x02;
+    const RST: u8 = 0x04;
+    const ACK: u8 = 0x10;
+
     fn observe(&mut self, from: MachineId, to: MachineId, frame: &[u8]) {
         // Parse Ethernet + IPv4 + TCP/UDP header safely without allocation.
         let mut proto = 0u8;
-        let mut service_port = 0u16;
+        let (mut from_port, mut to_port) = (0u16, 0u16);
         let mut tcp_flags = 0u8;
         let mut payload_len = frame.len();
         if frame.len() >= 14 {
@@ -225,12 +246,10 @@ impl WireCoverage {
                 let ihl = ((frame[14] & 0x0f) as usize) * 4;
                 proto = frame[23];
                 let l4 = 14 + ihl;
-                if ihl >= 20 && frame.len() >= l4 + 4 {
-                    // The client's port is an ephemeral one, new for every
-                    // connection, and those are above the ports services use.
+                if matches!(proto, Self::TCP | Self::UDP) && ihl >= 20 && frame.len() >= l4 + 4 {
                     let port = |at: usize| u16::from_be_bytes([frame[at], frame[at + 1]]);
-                    service_port = port(l4).min(port(l4 + 2));
-                    if proto == 6 && frame.len() >= l4 + 14 {
+                    (from_port, to_port) = (port(l4), port(l4 + 2));
+                    if proto == Self::TCP && frame.len() >= l4 + 14 {
                         // FIN/SYN/RST/PSH/ACK/URG
                         tcp_flags = frame[l4 + 13] & 0x3f;
                         let data_off = ((frame[l4 + 12] >> 4) as usize) * 4;
@@ -246,6 +265,19 @@ impl WireCoverage {
         } else {
             (usize::BITS - payload_len.leading_zeros()).min(15) as u8
         };
+        let (source, target) = ((from, from_port), (to, to_port));
+        let key = (proto, source.min(target), source.max(target));
+        let mut flow = self.flows.get(&key).copied().unwrap_or_default();
+        let opens = match proto {
+            Self::TCP => tcp_flags & Self::SYN != 0,
+            _ => !self.flows.contains_key(&key),
+        };
+        if opens {
+            // Only the reply to an opening SYN also carries an ACK.
+            let reply = proto == Self::TCP && tcp_flags & Self::ACK != 0;
+            flow.service_port = if reply { from_port } else { to_port };
+            flow.finished = 0;
+        }
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |h: &mut u64, v: u64| {
             *h ^= v;
@@ -254,16 +286,24 @@ impl WireCoverage {
         mix(&mut h, from.0 as u64);
         mix(&mut h, to.0 as u64);
         mix(&mut h, proto as u64);
-        mix(&mut h, service_port as u64);
+        mix(&mut h, flow.service_port as u64);
         mix(&mut h, tcp_flags as u64);
         mix(&mut h, size_bucket as u64);
         let cur = ((h ^ (h >> 16) ^ (h >> 32)) & 0xffff) as u16;
-        let last = self
-            .last_token
-            .entry((from.min(to), from.max(to), service_port))
-            .or_default();
-        let edge = (*last >> 1) ^ cur;
-        *last = cur;
+        let edge = (flow.last_token >> 1) ^ cur;
+        flow.last_token = cur;
+        if tcp_flags & Self::FIN != 0 {
+            flow.finished |= if source < target { 1 } else { 2 };
+        }
+        // A closed connection is forgotten, or every one a run ever made would
+        // be copied into each checkpoint. A frame after that, or of one whose
+        // opening was never seen, stands alone with no service port.
+        let closed = tcp_flags & Self::RST != 0 || flow.finished == 3 && tcp_flags & Self::FIN == 0;
+        if closed {
+            self.flows.remove(&key);
+        } else if opens || self.flows.contains_key(&key) {
+            self.flows.insert(key, flow);
+        }
         let slot = self.edges.entry(edge).or_insert(0);
         *slot = slot.saturating_add(1);
     }
