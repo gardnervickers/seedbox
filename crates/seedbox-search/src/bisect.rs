@@ -15,7 +15,8 @@
 //! Narrowing `[lo, hi]` to `resolution` (e.g. 25 ms) isolates the exact
 //! causal moment and prints every fault input and trace record inside `[lo, hi]`.
 use crate::{
-    add_duration, matches_saved_failure, repro::Judging, Failure, FailureKind, Observation,
+    add_duration, matches_saved_failure, repro::Judging, search::checkpoint_before, Failure,
+    FailureKind, Observation,
 };
 use seedbox_branch::{Branch, Entry, Error as BranchError, History, Restore, Run, Stop};
 use seedbox_driver::driver::MachineId;
@@ -365,10 +366,7 @@ where
 {
     let t0 = Instant::now();
     let cut = Timestamp::from_nanos(cut_ns);
-    let anchor = checkpoints
-        .iter()
-        .rfind(|b| b.at() <= cut)
-        .unwrap_or(&checkpoints[0]);
+    let anchor = checkpoint_before(checkpoints, cut);
     let mut branch = anchor.rewind(history, cut, world)?;
     // Heal all active faults at `cut` and drop all later faults.
     let _ = branch.recover(&format!("bs{step_idx}"), config.recover_settle, 3)?;

@@ -725,10 +725,7 @@ impl Judging {
         }
         let (failure, coverage) = self.detect_with_ready(run, observation, self.ready.as_ref())?;
         Ok(Evaluation {
-            completed: matches!(
-                run.finished(),
-                Some(seedbox_machine::machine::ExitReason::ProgramExit { code: 0 })
-            ),
+            completed: crate::search::finished_cleanly(run),
             failure,
             coverage,
             ran_to: run.now(),
@@ -792,10 +789,7 @@ impl Judging {
         // A failure first seen here is recorded where it was observed, so a
         // reproducer built from it cannot carry a horizon before its failure.
         evaluation.failure = failure;
-        evaluation.completed = matches!(
-            run.finished(),
-            Some(seedbox_machine::machine::ExitReason::ProgramExit { code: 0 })
-        );
+        evaluation.completed = crate::search::finished_cleanly(run);
         evaluation.allowance_used = Duration::from_nanos(
             run.now()
                 .as_nanos()

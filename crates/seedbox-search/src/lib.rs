@@ -46,6 +46,7 @@ pub mod hunt;
 pub mod repro;
 pub mod runner;
 pub mod scout;
+pub mod search;
 pub mod shrink;
 pub mod signals;
 
@@ -115,6 +116,13 @@ impl Rng {
 
     pub fn chance(&mut self, num: u64, den: u64) -> bool {
         den > 0 && (self.next_u64() % den) < num
+    }
+
+    /// Fisher-Yates.
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.range_usize(i + 1));
+        }
     }
 }
 

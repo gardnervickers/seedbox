@@ -10,11 +10,12 @@ use crate::{
     faults::{build_crash_disk_span, build_crash_recovery_disk_span, running_targets},
     general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
+    search::{self, checkpoint_before, finished_cleanly, World},
     sub_duration, triage_failure, Failure, FailureClass, FailureTriage, Observation,
 };
 use seedbox_branch::{Branch, Error as BranchError, Program, Restore, Run, Stop};
 use seedbox_driver::{driver::MachineId, pv::CrashDiskMode};
-use seedbox_machine::machine::{Machine, Timestamp};
+use seedbox_machine::machine::Timestamp;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -176,26 +177,15 @@ pub fn sample_crash_points(
 }
 
 /// Run a systematic structured crash-disk sweep across `(timestamp, target, mode)`.
-pub fn crash_sweep<M>(
+pub fn crash_sweep<M: World>(
     mut scout: Run<M>,
     world: &mut impl Restore<M>,
     config: &CrashSweepConfig,
-) -> Result<CrashSweepReport, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+) -> Result<CrashSweepReport, BranchError<M::Error>> {
     let total_started = Instant::now();
     let scout_started = Instant::now();
-    // Every forked world rewinds into this boot, so its own `ready` mark is the
-    // measurement boundary for all of them.
-    let mut judging = config.judging();
-    let (readiness, ready) = judging.acquire_ready(&mut scout)?;
-    judging.ready = ready;
-    // A boot that cannot be measured is refused, but only once nothing
-    // independent has already decided it.
-    if let Some(why) = crate::scout::unmeasurable_boot(&judging, readiness) {
+    let (judging, unmeasurable) = search::boot(&mut scout, config.judging())?;
+    if let Some(why) = unmeasurable {
         if judging.detect(&mut scout)?.0.is_none() {
             return Err(BranchError::Held(why));
         }
@@ -244,10 +234,7 @@ where
 
     for (pt_idx, &crash_at) in points.iter().enumerate() {
         let rewind_to = sub_duration(crash_at, Duration::from_millis(5)).max(ready_at);
-        let anchor = checkpoints
-            .iter()
-            .rfind(|cp| cp.at() <= rewind_to)
-            .unwrap_or(&checkpoints[0]);
+        let anchor = checkpoint_before(&checkpoints, rewind_to);
 
         // Inspect live targets once at this timestamp (from the anchor).
         let targets: Vec<MachineId> = {
@@ -319,12 +306,7 @@ where
                     judged: judging.judge_unfinished(&mut branch)?,
                 };
                 let maybe_fail = judging.detect_at(&mut branch, observation)?.0;
-                let is_decided = maybe_fail.is_some()
-                    || matches!(
-                        branch.finished(),
-                        Some(seedbox_machine::machine::ExitReason::ProgramExit { code: 0 })
-                    );
-                if is_decided {
+                if maybe_fail.is_some() || finished_cleanly(&branch) {
                     decided += 1;
                 }
                 if let Some(failure) = maybe_fail {

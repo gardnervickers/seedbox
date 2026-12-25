@@ -10,17 +10,18 @@ use crate::{
     add_duration,
     bandit::FaultBandit,
     coverage::{CoverageConfig, CoverageStep, CoverageTracker},
-    faults::{all_service_targets, build_fault_with_connections, running_targets, FaultKind},
-    first_hit::{FirstHit, FirstHitClock},
+    faults::{FaultKind, FaultSpan},
+    first_hit::FirstHit,
     general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
-    shrink::{shrink, ShrinkConfig, ShrinkReport},
-    signals::{extract_features, extract_metrics, Novelty, NoveltyScore},
+    search::{finished_cleanly, Scene, Search, Shrink, World},
+    shrink::ShrinkReport,
+    signals::{extract_features, extract_metrics, NoveltyScore},
     Failure, Observation, Rng,
 };
 use seedbox_branch::{Branch, Error as BranchError, Restore, Run};
-use seedbox_machine::machine::{Machine, Timestamp};
-use std::time::{Duration, Instant};
+use seedbox_machine::machine::Timestamp;
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct ExploreConfig {
@@ -157,6 +158,27 @@ pub struct ExploreReport {
     pub first_hit: Option<FirstHit>,
 }
 
+impl ExploreReport {
+    fn new(search: Search, boot_wall: Duration) -> Self {
+        Self {
+            ready_at: search.ready_at,
+            steps_run: 0,
+            decided_branches: search.decided,
+            failed_steps: 0,
+            branches_saved: 0,
+            branches_evicted: 0,
+            unique_features: search.novelty.unique_features(),
+            max_depth_reached: 0,
+            first_hit: search.first_hit(),
+            boot_wall,
+            search_wall: search.started.elapsed().saturating_sub(boot_wall),
+            coverage: search.coverage,
+            failures: search.failures,
+            shrunk: search.shrunk,
+        }
+    }
+}
+
 fn is_store_full<E: std::fmt::Display>(err: &BranchError<E>) -> bool {
     let text = err.to_string().to_ascii_lowercase();
     text.contains("quota") || text.contains("store is full") || text.contains("snapshot store")
@@ -199,85 +221,50 @@ fn evict_coldest<S>(frontier: &mut Vec<Node<S>>) -> bool {
 }
 
 /// Run novelty-guided multiverse tree search starting from a freshly booted `run`.
-pub fn explore<M>(
+pub fn explore<M: World<Error: std::fmt::Display>>(
     mut run: Run<M>,
     world: &mut impl Restore<M>,
     config: &ExploreConfig,
-) -> Result<ExploreReport, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-    M::Error: std::fmt::Display,
-{
-    let boot_start = Instant::now();
-    // Every branch restores from this boot, so its own `ready` mark is theirs.
-    let mut judging = config.judging();
-    let (readiness, ready) = judging.acquire_ready(&mut run)?;
-    judging.ready = ready;
-    // A boot that cannot be measured is refused, but only once nothing
-    // independent has already decided it: a failed oracle, a broken property or
-    // an unhealthy service is a finding whether or not the cluster came up.
-    let unmeasurable = crate::scout::unmeasurable_boot(&judging, readiness);
-    let ready_at = run.now();
-
-    let mut novelty = Novelty::new();
-    let mut coverage = CoverageTracker::new(&config.coverage);
+) -> Result<ExploreReport, BranchError<M::Error>> {
+    let (mut search, booted) = Search::boot(
+        &mut run,
+        config.judging(),
+        &config.coverage,
+        config.stop_on_first_failure,
+        Shrink::every(config.auto_shrink),
+    )?;
     let guidance = config.coverage.guidance;
     let root_view = run.barrier(|b| b.view())?;
-    let root_pc = coverage.observe(run.take_coverage()?);
-    coverage.mark_boot_complete();
     let root_features = extract_features(run.trace(), 0, Some(&root_view));
-    let mut root_score = novelty
+    let mut root_score = search
+        .novelty
         .observe_guided(
             guidance,
             &root_features,
             &Default::default(),
             None,
-            &root_pc.pcs,
+            &booted.pcs,
         )
         .score
         .score;
-
-    let mut failures = Vec::new();
-    let mut shrunk = Vec::new();
-    let mut hits = FirstHitClock::new(boot_start);
-    let boot_failure = judging.detect(&mut run)?.0;
-    if let Some(why) = unmeasurable.filter(|_| boot_failure.is_none()) {
-        return Err(BranchError::Held(why));
-    }
-    if let Some(failure) = boot_failure {
-        hits.record(0, &failure);
-        failures.push(failure);
+    if search.boot_failed(&mut run)? {
+        // The boot was evaluated, and it failed: a campaign that reported
+        // this as a finding with no attempt behind it had more hits than
+        // attempts.
+        let boot_wall = search.started.elapsed();
         return Ok(ExploreReport {
-            ready_at,
-            // The boot was evaluated, and it failed: a campaign that reported
-            // this as a finding with no attempt behind it had more hits than
-            // attempts.
             steps_run: 1,
-            decided_branches: 1,
             failed_steps: 1,
-            branches_saved: 0,
-            branches_evicted: 0,
-            unique_features: novelty.unique_features(),
-            coverage,
-            max_depth_reached: 0,
-            failures,
-            shrunk,
-            boot_wall: boot_start.elapsed(),
-            search_wall: Duration::ZERO,
-            first_hit: hits.first(),
+            ..ExploreReport::new(search, boot_wall)
         });
     }
 
     let root_branch = run.save()?;
     let mut steps_run = 0usize;
-    let mut decided_branches = 0usize;
     let mut failed_steps = 0usize;
     // Before new code counts for anything, run on without a fault and mark what
     // that covers as seen. Otherwise the first steps are credited with the
     // workload's ordinary code, and so are the faults they happened to inject.
-    let mut stop = false;
     if guidance.uses_pc() || config.coverage.bandit {
         let steps = u32::try_from(config.max_depth.max(1)).unwrap_or(1);
         let mut horizon = config.step_window.saturating_mul(steps);
@@ -285,33 +272,31 @@ where
             horizon = horizon.saturating_add(config.no_break_window);
         }
         let trace_start = run.trace().len();
-        let _ = run.advance(add_duration(ready_at, horizon))?;
+        let _ = run.advance(add_duration(search.ready_at, horizon))?;
         let (view, footprint) = run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
-        let _ = novelty.observe_guided(
+        let ran = search.coverage.observe(run.take_coverage()?);
+        let _ = search.novelty.observe_guided(
             guidance,
             &extract_features(run.trace(), trace_start, Some(&view)),
             &extract_metrics(run.trace(), trace_start),
             Some(&footprint),
-            &coverage.observe(run.take_coverage()?).pcs,
+            &ran.pcs,
         );
         // This is not a step of the budget unless it fails: then it is a
         // finding that needed no fault, and has to have an attempt behind it.
-        if let Some(failure) = judging.detect(&mut run)?.0 {
-            hits.record(0, &failure);
-            failures.push(failure);
+        if let Some(failure) = search.judging.detect(&mut run)?.0 {
+            search.baseline_failure(failure);
+            search.decided += 1;
             steps_run += 1;
-            decided_branches += 1;
             failed_steps += 1;
-            stop = config.stop_on_first_failure;
         }
         // Everything the root can still show is known, so extend its children.
         root_score = 1.0;
     }
-    let boot_wall = boot_start.elapsed();
+    let boot_wall = search.started.elapsed();
     // Release the initial run so workers park and rewind in place on step 0.
     drop(run);
 
-    let search_start = Instant::now();
     let mut frontier: Vec<Node<M::Snapshot>> = vec![Node {
         branch: root_branch,
         rank: Rank::new(0, root_score),
@@ -329,8 +314,10 @@ where
         .unwrap_or(dur_min_ns)
         .max(dur_min_ns);
 
-    let budget = if stop { 0 } else { config.budget };
-    for step in 0..budget {
+    for step in 0..config.budget {
+        if search.done() {
+            break;
+        }
         let parent_idx = pick_node(frontier.iter().map(|n| n.rank), config.max_depth, &mut rng);
         frontier[parent_idx].rank.visits += 1;
         let parent_depth = frontier[parent_idx].rank.depth;
@@ -339,9 +326,8 @@ where
         let mut candidate = frontier[parent_idx].branch.restore(world)?;
         steps_run += 1;
         let now = candidate.now();
-        let (view, conns) = candidate.barrier(|b| Ok((b.view()?, b.all_connections()?)))?;
-        let mut running = running_targets(&view);
-        let peers = all_service_targets(&view);
+        let scene = Scene::of(&mut candidate)?;
+        let mut running = scene.running.clone();
 
         // Inject 1..=max_faults_per_step faults on distinct running targets.
         let count = if config.faults.is_empty() || running.is_empty() {
@@ -368,30 +354,24 @@ where
             fault_seq += 1;
             // Take the next fault when one cannot be made here, so the step is
             // not spent on a world with fewer faults than it chose, or none.
-            let mut inject = |target, kind, rng: &mut Rng| {
-                let span =
-                    build_fault_with_connections(kind, target, &peers, &conns, at, dur, &id, rng);
-                let made = span.is_some();
-                if let Some(span) = span {
-                    faults.push((target, kind));
-                    injected.extend(span.into_inputs());
-                }
-                made
+            let mut inject = |target, kind, span: FaultSpan| {
+                faults.push((target, kind));
+                injected.extend(span.into_inputs());
             };
             if let Some(target) = random {
-                let mut menu = config.faults.clone();
-                while !menu.is_empty() {
-                    let kind = menu.swap_remove(rng.range_usize(menu.len()));
-                    if inject(target, kind, &mut rng) {
-                        break;
-                    }
+                if let Some((kind, span)) =
+                    scene.any_fault(&config.faults, target, at, dur, &id, &mut rng)
+                {
+                    inject(target, kind, span);
                 }
             } else {
-                let mut ranked = ranked.into_iter();
-                if let Some((hit, _)) =
-                    ranked.find(|&(target, kind)| inject(target, kind, &mut rng))
-                {
-                    running.retain(|&machine| machine != hit);
+                let made = ranked.into_iter().find_map(|(target, kind)| {
+                    let span = scene.fault(kind, target, at, dur, &id, &mut rng)?;
+                    Some((target, kind, span))
+                });
+                if let Some((target, kind, span)) = made {
+                    running.retain(|&machine| machine != target);
+                    inject(target, kind, span);
                 }
             }
         }
@@ -402,10 +382,10 @@ where
         let until = add_duration(now, config.step_window);
         let _ = candidate.advance(until)?;
         let (end_view, footprint) = candidate.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
-        let pc_delta = coverage.observe(candidate.take_coverage()?);
+        let pc_delta = search.coverage.observe(candidate.take_coverage()?);
         let features = extract_features(candidate.trace(), trace_start, Some(&end_view));
         let metrics = extract_metrics(candidate.trace(), trace_start);
-        let guided = novelty.observe_guided(
+        let guided = search.novelty.observe_guided(
             guidance,
             &features,
             &metrics,
@@ -418,7 +398,7 @@ where
         max_depth_reached = max_depth_reached.max(next_depth);
 
         let mut observation = Observation::at(candidate.now());
-        let mut failure = judging.detect_at(&mut candidate, observation)?.0;
+        let mut failure = search.judging.detect_at(&mut candidate, observation)?.0;
 
         // Save child branch if live, under max_depth, and novel (or periodic exploration).
         let keep_child = failure.is_none()
@@ -481,17 +461,17 @@ where
                     // there.
                     observation = Observation {
                         until: candidate.now(),
-                        judged: judging.judge_unfinished(&mut candidate)?,
+                        judged: search.judging.judge_unfinished(&mut candidate)?,
                     };
-                    failure = judging.detect_at(&mut candidate, observation)?.0;
+                    failure = search.judging.detect_at(&mut candidate, observation)?.0;
                 } else if !config.no_break_window.is_zero() {
                     // With no breakpoint there is only more world to run, so
                     // the horizon itself moves.
                     let _ = candidate.advance(add_duration(until, config.no_break_window))?;
                     observation = Observation::at(candidate.now());
-                    failure = judging.detect_at(&mut candidate, observation)?.0;
+                    failure = search.judging.detect_at(&mut candidate, observation)?.0;
                 }
-                judge_pc_new = coverage.observe_judged(candidate.take_coverage()?);
+                judge_pc_new = search.coverage.observe_judged(candidate.take_coverage()?);
             }
         }
 
@@ -499,7 +479,7 @@ where
             bandit.credit(&faults, pc_delta.new + judge_pc_new, failure.as_ref());
         }
 
-        coverage.steps.push(CoverageStep {
+        search.coverage.steps.push(CoverageStep {
             step,
             parent_idx,
             depth: next_depth,
@@ -515,14 +495,8 @@ where
             failed: failure.is_some(),
         });
 
-        if failure.is_some()
-            || matches!(
-                candidate.finished(),
-                Some(seedbox_machine::machine::ExitReason::ProgramExit { code: 0 })
-            )
-        {
-            decided_branches += 1;
-        }
+        let decided = failure.is_some() || finished_cleanly(&candidate);
+        search.decided += usize::from(decided);
 
         // A child that failed when judged is not extended: it fails again with
         // no further fault, so every step from it would find the same thing.
@@ -539,46 +513,24 @@ where
 
         if let Some(found) = failure {
             failed_steps += 1;
-            hits.record(step + 1, &found);
-            if config.auto_shrink {
-                let shrink_cfg = ShrinkConfig {
-                    observation: found.observed,
-                    judging: judging.clone(),
-                    ..ShrinkConfig::default()
-                };
-                if let Ok(mut report) = shrink(&frontier[0].branch, &found, world, &shrink_cfg) {
-                    report.source_index = Some(failures.len());
-                    shrunk.push(report);
-                }
-            }
-            failures.push(found);
-            if config.stop_on_first_failure && hits.first().is_some() {
-                break;
-            }
+            search.found(step + 1, found, &frontier[0].branch, world);
         }
     }
 
     Ok(ExploreReport {
-        ready_at,
         steps_run,
-        decided_branches,
         failed_steps,
         branches_saved,
         branches_evicted,
-        unique_features: novelty.unique_features(),
-        coverage,
         max_depth_reached,
-        failures,
-        shrunk,
-        boot_wall,
-        search_wall: search_start.elapsed(),
-        first_hit: hits.first(),
+        ..ExploreReport::new(search, boot_wall)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signals::Novelty;
 
     fn found(new: f64) -> NoveltyScore {
         NoveltyScore {
