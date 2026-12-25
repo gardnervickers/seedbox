@@ -87,6 +87,27 @@ threads, then deduplication. Its default arms are `reallocate`, `chain`,
   seed and failure time), so lane completion order never changes the output.
   The representative is verified from a cold boot.
 
+### Guiding a search by application code
+
+On an ARM64 host the guest can report each block of application code the first
+time it compiles it, named by file and offset so that it is the same on every
+machine and in every run. Recording changes no result, but it costs a guest
+exit for every block, so machines record only when one of these flags needs it.
+On other hosts the flags are refused.
+
+| Flag | Effect |
+| --- | --- |
+| `--guidance` | What counts as new behaviour: `log+wire` (the default: log lines, metrics and network frames), `pc` (application code), `log+pc` or `all`. |
+| `--pc-triggers N` | Adds a moment wherever one service first ran `N` new blocks within a checkpoint interval, and in `chain`'s recoveries a quarter of that. This finds something to aim at in a service that logs nothing. |
+| `--pc-bandit` | `explore` chooses the machine and the kind of fault with UCB1, rewarding new code and failures. |
+| `--cov-machines` | The services whose code counts for the three above. |
+| `--coverage-out FILE`, `hunt --coverage-dumps` | Writes every block that ran, on every machine, as JSON; `hunt` writes one file per task. |
+
+Only the file a service's process was started from counts, not its libraries.
+With `--pc-bandit`, or when code guides it, `explore` first runs the world
+without a fault for the simulated time a whole branch covers, so that ordinary
+code earns nothing. A failure in that run is a finding like any other.
+
 ## How a failure is decided
 
 The first of these that applies:

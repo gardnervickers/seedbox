@@ -2,6 +2,7 @@
 //!
 //! Signals read only committed [`Trace`] records and [`WorldView`] snapshots at
 //! Driver barriers; they never alter guest execution, clocks, or scheduling.
+use crate::coverage::{Guidance, Pc};
 use seedbox_branch::{Entry, Record, Trace};
 use seedbox_driver::driver::{EventKind, MachineId, WorldView};
 use seedbox_machine::machine::Timestamp;
@@ -219,16 +220,15 @@ pub struct Novelty {
     watermarks: BTreeMap<String, i64>,
     wire_edges: BTreeSet<(u16, u8)>,
     seen_edge_ids: BTreeSet<u16>,
-    pc_counts: BTreeMap<(u64, u64), u32>,
+    pcs: BTreeSet<Pc>,
 }
 
-/// Detailed breakdown from [`Novelty::observe_guided`].
+/// A score, and what each signal found new whether or not it counted.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GuidedScore {
     pub score: NoveltyScore,
     pub log_new: usize,
     pub wire_new: usize,
-    pub pc_new: usize,
 }
 
 /// Result of scoring a branch's extracted features against [`Novelty`].
@@ -250,14 +250,14 @@ impl Novelty {
     }
 
     /// Number of unique observational features seen across the entire search
-    /// (including distinct wire-protocol edges and PV PC blocks).
+    /// (including distinct wire-protocol edges, not application code).
     pub fn unique_features(&self) -> usize {
-        self.counts.len() + self.seen_edge_ids.len() + self.pc_counts.len()
+        self.counts.len() + self.seen_edge_ids.len()
     }
 
-    /// Number of distinct PV translator basic-block PCs observed.
-    pub fn unique_pcs(&self) -> usize {
-        self.pc_counts.len()
+    /// Count this application code as seen, scoring nothing for it.
+    pub fn prime_pcs(&mut self, pcs: impl IntoIterator<Item = Pc>) {
+        self.pcs.extend(pcs);
     }
 
     /// Number of distinct AFL-style wire-protocol edges observed.
@@ -308,190 +308,117 @@ impl Novelty {
         metrics: &BTreeMap<String, i64>,
         footprint: Option<&seedbox_driver::driver::WorldFootprint>,
     ) -> NoveltyScore {
-        let mut res = self.observe(features);
-        let mut record_watermark = |res: &mut NoveltyScore, name: &str, val: i64, bonus: f64| {
-            let is_new_high = match self.watermarks.get(name) {
-                None => true,
-                Some(&prev) => val > prev,
-            };
-            if is_new_high {
-                self.watermarks.insert(name.to_owned(), val);
-                res.brand_new += 1;
-                res.score += bonus;
-            }
-        };
-
-        for (name, &val) in metrics {
-            record_watermark(&mut res, name, val, 6.0);
-        }
-
-        if let Some(fp) = footprint {
-            res.total_features += fp.wire_edges.len();
-            for &(edge_id, bucket) in &fp.wire_edges {
-                if self.seen_edge_ids.insert(edge_id) {
-                    self.wire_edges.insert((edge_id, bucket));
-                    res.brand_new += 1;
-                    res.score += 2.0;
-                } else if self.wire_edges.insert((edge_id, bucket)) {
-                    res.brand_new += 1;
-                    res.score += 0.5;
-                }
-            }
-            // Post-heal residual footprint IJON watermarks.
-            if fp.open_connections > 0 {
-                record_watermark(&mut res, "fp:open_conns", fp.open_connections as i64, 3.0);
-            }
-            if fp.in_flight_frames > 0 {
-                record_watermark(&mut res, "fp:in_flight", fp.in_flight_frames as i64, 3.0);
-            }
-            if fp.total_dropped > 0 {
-                record_watermark(
-                    &mut res,
-                    "fp:dropped",
-                    fp.total_dropped.min(i64::MAX as u64) as i64,
-                    2.0,
-                );
-            }
-            if fp.per_machine_sent.len() > 2 {
-                // Skip index 0 (oracle) and compute service TX imbalance.
-                let svc = &fp.per_machine_sent[1..];
-                let min_tx = svc.iter().copied().min().unwrap_or(0);
-                let max_tx = svc.iter().copied().max().unwrap_or(0);
-                let imbalance = max_tx.saturating_sub(min_tx);
-                if imbalance > 0 {
-                    // Quantize to powers of 2 so tiny jitter doesn't spam watermarks.
-                    let bucket = (u64::BITS - imbalance.leading_zeros()) as i64;
-                    record_watermark(&mut res, "fp:tx_imbalance_log2", bucket, 3.0);
-                }
-            }
-        }
-        res
+        self.observe_guided(Guidance::LogAndWire, features, metrics, footprint, &[])
+            .score
     }
 
-    /// Score a branch under the chosen [`crate::coverage::Guidance`] mode while
-    /// always tracking log, wire, and PV PC counts independently for telemetry.
+    /// Record every signal and score the ones `guide` uses.
     pub fn observe_guided(
         &mut self,
-        guide: crate::coverage::Guidance,
+        guide: Guidance,
         features: &BTreeSet<u64>,
         metrics: &BTreeMap<String, i64>,
         footprint: Option<&seedbox_driver::driver::WorldFootprint>,
-        service_exec_pcs: &[(u64, u64)],
+        pcs: &[Pc],
     ) -> GuidedScore {
-        // Always update all three corpora so per-step diagnostics are comparable,
-        // then combine only the signals active under `guide`.
-        let log_res = self.observe(features);
-        let mut metric_new = 0usize;
-        let mut metric_score = 0.0f64;
-        for (name, &val) in metrics {
-            let is_new_high = match self.watermarks.get(name) {
-                None => true,
-                Some(&prev) => val > prev,
-            };
+        let logs = self.observe(features);
+        let mut log_new = logs.brand_new;
+        let mut wire_new = 0;
+        let mut res = if guide.uses_logs() {
+            logs
+        } else {
+            NoveltyScore::default()
+        };
+        let mut watermark = |name: &str, val: i64| {
+            let is_new_high = self.watermarks.get(name).is_none_or(|&prev| val > prev);
             if is_new_high {
                 self.watermarks.insert(name.to_owned(), val);
-                metric_new += 1;
-                metric_score += 6.0;
+            }
+            is_new_high
+        };
+        for (name, &val) in metrics {
+            if watermark(name, val) {
+                log_new += 1;
+                if guide.uses_logs() {
+                    res.add(6.0);
+                }
             }
         }
 
-        let mut wire_new = 0usize;
-        let mut wire_score = 0.0f64;
-        let mut wire_total = 0usize;
         if let Some(fp) = footprint {
-            wire_total = fp.wire_edges.len();
+            let mut found = |bonus: f64| {
+                wire_new += 1;
+                if guide.uses_wire() {
+                    res.add(bonus);
+                }
+            };
             for &(edge_id, bucket) in &fp.wire_edges {
                 if self.seen_edge_ids.insert(edge_id) {
                     self.wire_edges.insert((edge_id, bucket));
-                    wire_new += 1;
-                    wire_score += 2.0;
+                    found(2.0);
                 } else if self.wire_edges.insert((edge_id, bucket)) {
-                    wire_new += 1;
-                    wire_score += 0.5;
+                    found(0.5);
                 }
             }
-            let mut record_fp_wm = |name: &str, val: i64, bonus: f64| {
-                let is_new_high = match self.watermarks.get(name) {
-                    None => true,
-                    Some(&prev) => val > prev,
-                };
-                if is_new_high {
-                    self.watermarks.insert(name.to_owned(), val);
-                    wire_new += 1;
-                    wire_score += bonus;
+            // Post-heal residual footprint IJON watermarks. A count of zero is
+            // no state worth reaching.
+            let dropped = fp.total_dropped.min(i64::MAX as u64) as i64;
+            for (name, val, bonus) in [
+                ("fp:open_conns", fp.open_connections as i64, 3.0),
+                ("fp:in_flight", fp.in_flight_frames as i64, 3.0),
+                ("fp:dropped", dropped, 2.0),
+                ("fp:tx_imbalance_log2", tx_imbalance_log2(fp), 3.0),
+            ] {
+                if val > 0 && watermark(name, val) {
+                    found(bonus);
                 }
-            };
-            if fp.open_connections > 0 {
-                record_fp_wm("fp:open_conns", fp.open_connections as i64, 3.0);
             }
-            if fp.in_flight_frames > 0 {
-                record_fp_wm("fp:in_flight", fp.in_flight_frames as i64, 3.0);
-            }
-            if fp.total_dropped > 0 {
-                record_fp_wm(
-                    "fp:dropped",
-                    fp.total_dropped.min(i64::MAX as u64) as i64,
-                    2.0,
-                );
-            }
-            if fp.per_machine_sent.len() > 2 {
-                let svc = &fp.per_machine_sent[1..];
-                let min_tx = svc.iter().copied().min().unwrap_or(0);
-                let max_tx = svc.iter().copied().max().unwrap_or(0);
-                let imbalance = max_tx.saturating_sub(min_tx);
-                if imbalance > 0 {
-                    let bucket = (u64::BITS - imbalance.leading_zeros()) as i64;
-                    record_fp_wm("fp:tx_imbalance_log2", bucket, 3.0);
-                }
+            if guide.uses_wire() {
+                res.total_features += fp.wire_edges.len();
             }
         }
 
-        let mut pc_new = 0usize;
-        let mut per_module_new: BTreeMap<u64, usize> = BTreeMap::new();
-        for &(module_hash, file_offset) in service_exec_pcs {
-            let entry = self
-                .pc_counts
-                .entry((module_hash, file_offset))
-                .or_insert(0);
-            if *entry == 0 {
-                pc_new += 1;
-                *per_module_new.entry(module_hash).or_insert(0) += 1;
+        // The logarithm, taken per module, keeps a small service's few new
+        // blocks comparable with a large one's many. Blocks seen before score
+        // nothing, or a machine that reboots would earn its whole start-up.
+        let mut new_by_module: BTreeMap<u64, usize> = BTreeMap::new();
+        for &pc in pcs {
+            if self.pcs.insert(pc) {
+                *new_by_module.entry(pc.0).or_default() += 1;
             }
-            *entry = entry.saturating_add(1);
-        }
-        // Per-module logarithmic novelty on brand-new blocks only:
-        // - Zero repeat-block inflation when a crashed binary reboots and recompiles boot code.
-        // - Keeps smaller SUT binaries (e.g. jepsen-node) balanced against larger dependencies
-        //   (e.g. rustfs) and on the same scale as log/metric novelty.
-        let pc_score: f64 = per_module_new
-            .values()
-            .map(|&n| 10.0 * (1.0 + n as f64).ln())
-            .sum();
-
-        let mut combined = NoveltyScore::default();
-        if guide.uses_logs() {
-            combined.brand_new += log_res.brand_new + metric_new;
-            combined.score += log_res.score + metric_score;
-            combined.repeated += log_res.repeated;
-            combined.total_features += log_res.total_features;
-        }
-        if guide.uses_wire() {
-            combined.brand_new += wire_new;
-            combined.score += wire_score;
-            combined.total_features += wire_total;
         }
         if guide.uses_pc() {
-            combined.brand_new += pc_new;
-            combined.score += pc_score;
-            combined.total_features += service_exec_pcs.len();
+            res.total_features += pcs.len();
+            for new in new_by_module.into_values() {
+                res.brand_new += new;
+                res.score += 10.0 * (1.0 + new as f64).ln();
+            }
         }
         GuidedScore {
-            score: combined,
-            log_new: log_res.brand_new + metric_new,
+            score: res,
+            log_new,
             wire_new,
-            pc_new,
         }
     }
+}
+
+impl NoveltyScore {
+    /// Count one brand-new thing worth `bonus`.
+    fn add(&mut self, bonus: f64) {
+        self.brand_new += 1;
+        self.score += bonus;
+    }
+}
+
+/// How far apart the busiest and quietest services' sent packets are, as a
+/// power of two so that tiny jitter does not spam watermarks.
+fn tx_imbalance_log2(fp: &seedbox_driver::driver::WorldFootprint) -> i64 {
+    // The oracle is first.
+    let services = fp.per_machine_sent.get(1..).unwrap_or_default();
+    let (Some(min), Some(max)) = (services.iter().min(), services.iter().max()) else {
+        return 0;
+    };
+    i64::from(u64::BITS - (max - min).leading_zeros())
 }
 
 /// An interesting moment observed on a scout run that warrants rewinding to

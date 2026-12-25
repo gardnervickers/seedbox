@@ -5,6 +5,7 @@ use crate::{
     add_duration,
     bisect::{bisect_point_of_no_return, BisectConfig, BisectReport},
     chain::{run_chain, ChainConfig, ChainReport},
+    coverage::{CoverageConfig, CoverageTracker},
     crash_sweep::{crash_sweep, CrashSweepConfig, CrashSweepReport},
     explore::{explore, ExploreConfig, ExploreReport},
     general_oracles::{
@@ -779,9 +780,11 @@ pub struct OracleCheckReport {
     pub baseline: CleanBaseline,
     pub quiet_window: Option<QuietWindowReport>,
     pub failure: Option<Failure>,
+    /// Why this check reached no conclusion, where it did not: the workload
+    /// never concluded, or a requested measurement never happened. Measuring
+    /// nothing is not a pass. Positive failure evidence still wins.
     pub indeterminate: Option<String>,
-    pub boot_pc_blocks: usize,
-    pub total_pc_blocks: usize,
+    pub coverage: CoverageTracker,
 }
 
 /// Run a clean workload pass plus an optional forked quiet-window quiescence
@@ -793,33 +796,24 @@ pub fn check_project_oracles(
     ready_timeout: Duration,
     quiet_at_ms: Option<u64>,
     max_run: Duration,
-) -> Result<OracleCheckReport, String> {
-    check_project_oracles_with_coverage(inputs, oracles, ready_timeout, quiet_at_ms, max_run, None)
-}
-
-pub fn check_project_oracles_with_coverage(
-    inputs: &ProjectInputs,
-    oracles: &GeneralOracleConfig,
-    ready_timeout: Duration,
-    quiet_at_ms: Option<u64>,
-    max_run: Duration,
-    coverage_out: Option<&Path>,
+    coverage: &CoverageConfig,
 ) -> Result<OracleCheckReport, String> {
     let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    coverage.enable(&mut session)?;
+    let mut coverage = CoverageTracker::new(coverage);
     let started = Instant::now();
     let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
     let mut run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
     let _ = wait_ready(&mut run, ready_timeout).map_err(|e| format!("wait_ready: {e}"))?;
     let ready_at = run.now();
-    let mut cov_tracker = crate::coverage::CoverageTracker::new();
     let ready_fp = run
         .barrier(|b| b.world_footprint())
         .map_err(|e| format!("ready footprint: {e}"))?;
     let ready_cov = run
         .take_coverage()
         .map_err(|e| format!("ready coverage: {e}"))?;
-    let _ = cov_tracker.observe(ready_cov);
-    cov_tracker.mark_boot_complete();
+    let _ = coverage.observe(ready_cov);
+    coverage.mark_boot_complete();
 
     let max_until = add_duration(ready_at, max_run);
     let quiet_branch = if oracles.needs_quiet_probe() {
@@ -842,10 +836,7 @@ pub fn check_project_oracles_with_coverage(
     let end_cov = run
         .take_coverage()
         .map_err(|e| format!("end coverage: {e}"))?;
-    let _ = cov_tracker.observe(end_cov);
-    if let Some(path) = coverage_out {
-        cov_tracker.write_json(path, crate::coverage::Guidance::LogAndWire)?;
-    }
+    let _ = coverage.observe(end_cov);
     let baseline = CleanBaseline::measure(&ready_fp, ready_at, &fp, finished_at);
 
     // This run is the clean control, so the checks that compare against one
@@ -891,8 +882,7 @@ pub fn check_project_oracles_with_coverage(
         quiet_window,
         failure,
         indeterminate,
-        boot_pc_blocks: cov_tracker.boot_service_exec_blocks,
-        total_pc_blocks: cov_tracker.unique_service_exec(),
+        coverage,
     })
 }
 
@@ -1000,6 +990,7 @@ pub fn run_project_plain(
     save_reproducer: Option<&Path>,
 ) -> Result<(ScoutReport, Option<ColdReplayResult>, Duration), String> {
     let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    config.coverage.enable(&mut session)?;
     let services = session.service_names();
     let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
     let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
@@ -1031,6 +1022,7 @@ pub fn run_project_scout(
     save_reproducer: Option<&Path>,
 ) -> Result<(ScoutReport, Option<ColdReplayResult>, Duration), String> {
     let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    config.coverage.enable(&mut session)?;
     let services = session.service_names();
     let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
     let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
@@ -1061,6 +1053,7 @@ pub fn run_project_chain(
     save_reproducer: Option<&Path>,
 ) -> Result<(ChainReport, Option<ColdReplayResult>, Duration), String> {
     let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    config.coverage.enable(&mut session)?;
     let services = session.service_names();
     let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
     let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
@@ -1091,6 +1084,7 @@ pub fn run_project_explore(
     save_reproducer: Option<&Path>,
 ) -> Result<(ExploreReport, Option<ColdReplayResult>, Duration), String> {
     let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    config.coverage.enable(&mut session)?;
     let services = session.service_names();
     let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
     let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;

@@ -14,7 +14,7 @@
 use crate::{
     add_duration,
     chain::{run_chain, ChainConfig},
-    coverage::Guidance,
+    coverage::{CoverageConfig, CoverageTracker},
     explore::{explore, ExploreConfig},
     faults::FaultKind,
     general_oracles::{
@@ -117,10 +117,8 @@ pub struct HuntConfig {
     pub verify_cold: bool,
     pub out_dir: Option<PathBuf>,
     pub general_oracles: GeneralOracleConfig,
-    pub guidance: Guidance,
-    pub cov_machines: Vec<String>,
-    pub pc_burst_threshold: usize,
-    pub pc_bandit: bool,
+    /// With `dump`, each task writes its coverage to `out_dir`.
+    pub coverage: CoverageConfig,
 }
 
 impl HuntConfig {
@@ -496,6 +494,10 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
     let total_start = Instant::now();
     let prepared = PreparedProject::prepare(base_inputs)?;
     let prepare_wall_ms = prepared.prepare_wall.as_secs_f64() * 1e3;
+    // Every task would fail the same way, so refuse the campaign instead.
+    let (mut session, _dir) = prepared.open_session(base_inputs.seed)?;
+    config.coverage.enable(&mut session)?;
+    drop(session);
 
     let preflight = if config.skip_preflight {
         None
@@ -683,13 +685,6 @@ struct LaneSizing {
 /// sizing, and its `judging()` is the campaign's judging: a lane that judged
 /// differently from the file it writes is a lane whose findings cannot be
 /// replayed.
-fn task_coverage_out(config: &HuntConfig, arm: HuntArm, seed: u64) -> Option<PathBuf> {
-    config
-        .out_dir
-        .as_ref()
-        .map(|dir| dir.join(format!("cov-{}-s{seed}.json", arm.as_str())))
-}
-
 fn scout_arm_config(
     config: &HuntConfig,
     arm: HuntArm,
@@ -716,10 +711,7 @@ fn scout_arm_config(
         judge_patience: config.judge_patience,
         general_oracles: config.general_oracles.clone(),
         baseline: baseline.cloned(),
-        pc_burst_threshold: config.pc_burst_threshold,
-        guidance: config.guidance,
-        cov_machines: config.cov_machines.clone(),
-        coverage_out: task_coverage_out(config, arm, lane.seed),
+        coverage: config.coverage.clone(),
     }
 }
 
@@ -752,10 +744,7 @@ fn chain_arm_config(
         judge_patience: config.judge_patience,
         general_oracles: config.general_oracles.clone(),
         baseline: baseline.cloned(),
-        pc_burst_threshold: config.pc_burst_threshold,
-        guidance: config.guidance,
-        cov_machines: config.cov_machines.clone(),
-        coverage_out: task_coverage_out(config, HuntArm::Chain, lane.seed),
+        coverage: config.coverage.clone(),
     }
 }
 
@@ -791,10 +780,7 @@ fn explore_arm_config(
         no_break_window: lane.probe_window,
         general_oracles: config.general_oracles.clone(),
         baseline: baseline.cloned(),
-        guidance: config.guidance,
-        cov_machines: config.cov_machines.clone(),
-        pc_bandit: config.pc_bandit,
-        coverage_out: task_coverage_out(config, HuntArm::Explore, lane.seed),
+        coverage: config.coverage.clone(),
     }
 }
 
@@ -832,6 +818,20 @@ fn found_items(
         .collect()
 }
 
+fn write_task_coverage(
+    config: &HuntConfig,
+    arm: HuntArm,
+    seed: u64,
+    coverage: &CoverageTracker,
+) -> Result<(), String> {
+    match &config.out_dir {
+        Some(dir) if config.coverage.dump => {
+            coverage.write_json(&dir.join(format!("cov-{}-s{seed}.json", arm.as_str())))
+        }
+        _ => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_task(
     prepared: &PreparedProject,
@@ -845,6 +845,7 @@ fn run_single_task(
 ) -> Result<(TaskSummary, Vec<FoundItem>), String> {
     let started = Instant::now();
     let (mut session, _lane_dir) = prepared.open_session(seed)?;
+    config.coverage.enable(&mut session)?;
     let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
     let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
     let mut restorer = SessionRestore(&mut session);
@@ -854,7 +855,7 @@ fn run_single_task(
         probe_window,
     };
 
-    let (attempts, decided, failed_attempts, found, unique_features) = match arm {
+    let (attempts, decided, failed_attempts, found, unique_features, coverage) = match arm {
         HuntArm::Plain | HuntArm::Scout | HuntArm::Reallocate => {
             let cfg = scout_arm_config(config, arm, lane, detector, baseline);
             let report = if arm == HuntArm::Plain {
@@ -868,6 +869,7 @@ fn run_single_task(
                 report.probes.iter().filter(|p| p.failed).count(),
                 found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
                 report.unique_features,
+                report.coverage,
             )
         }
         HuntArm::Chain => {
@@ -879,6 +881,7 @@ fn run_single_task(
                 report.probes.iter().filter(|p| p.failed).count(),
                 found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
                 report.unique_features,
+                report.coverage,
             )
         }
         HuntArm::Explore => {
@@ -890,10 +893,13 @@ fn run_single_task(
                 report.failed_steps,
                 found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
                 report.unique_features,
+                report.coverage,
             )
         }
     };
 
+    // The findings stand even if this cannot be written.
+    let error = write_task_coverage(config, arm, seed, &coverage).err();
     Ok((
         TaskSummary {
             arm,
@@ -904,7 +910,7 @@ fn run_single_task(
             findings: found.len(),
             unique_features,
             wall_ms: started.elapsed().as_secs_f64() * 1e3,
-            error: None,
+            error,
         },
         found,
     ))
@@ -1146,10 +1152,7 @@ mod tests {
             verify_cold: true,
             out_dir: None,
             general_oracles: GeneralOracleConfig::default(),
-            guidance: Guidance::LogAndWire,
-            cov_machines: Vec::new(),
-            pc_burst_threshold: 0,
-            pc_bandit: false,
+            coverage: CoverageConfig::default(),
         }
     }
 

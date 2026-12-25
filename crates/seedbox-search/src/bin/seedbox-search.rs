@@ -3,7 +3,7 @@ use seedbox_oracle::{elle, linearizability};
 use seedbox_search::{
     bisect::Window,
     chain::ChainConfig,
-    coverage::Guidance,
+    coverage::{CoverageConfig, CoverageTracker, Guidance},
     crash_sweep::{mode_label, CrashSweepConfig},
     explore::ExploreConfig,
     faults::FaultKind,
@@ -14,9 +14,9 @@ use seedbox_search::{
     hunt::{format_hunt_summary, parse_seeds, run_hunt, HuntArm, HuntConfig},
     repro::SweepParam,
     runner::{
-        bench_rewind, bisect_project_reproducer, check_project_oracles_with_coverage,
-        crash_sweep_project, replay_project_reproducer, run_project_chain, run_project_explore,
-        run_project_plain, run_project_scout, shrink_project_reproducer, sweep_project_reproducer,
+        bench_rewind, bisect_project_reproducer, check_project_oracles, crash_sweep_project,
+        replay_project_reproducer, run_project_chain, run_project_explore, run_project_plain,
+        run_project_scout, shrink_project_reproducer, sweep_project_reproducer,
         verify_fix_reproducer, ColdReplayResult, FixVerdict, ProjectInputs, SweepPoint,
     },
     scout::{ScoutConfig, ScoutReport},
@@ -24,7 +24,12 @@ use seedbox_search::{
     signals::Detector,
     triage_failure, Failure,
 };
-use std::{io::Write, path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 /// Write one result line to stdout, reporting a write error rather than
 /// panicking on it.
@@ -372,18 +377,46 @@ struct ProbeArgs {
     judge_patience_ms: u64,
     #[arg(long)]
     reproducer: Option<PathBuf>,
-    /// Minimum newly-compiled service exec blocks in a checkpoint window to emit a PC-burst trigger (0 = off).
+    /// Also aim at moments when one service runs this many new blocks of code
+    /// within a checkpoint interval (0 = never).
     #[arg(long, default_value_t = 0)]
     pc_triggers: usize,
-    /// Guidance signal mode for bandit/root scoring: log+wire (default), pc, log+pc, all.
-    #[arg(long, default_value = "log+wire")]
-    guidance: String,
-    /// Optional comma-separated machine names to scope PC guidance & triggers (e.g. n1,n2,n3,seq).
-    #[arg(long)]
-    cov_machines: Option<String>,
-    /// Optional path to write observational PV PC coverage JSON dump.
+    #[command(flatten)]
+    coverage: CoverageArgs,
+    /// Write the application code the search ran as JSON.
     #[arg(long)]
     coverage_out: Option<PathBuf>,
+}
+
+/// How application code guides a search. Only ARM64 hosts can record it.
+#[derive(Args, Debug, Clone)]
+struct CoverageArgs {
+    /// What counts as new behaviour: log+wire (log lines, metrics and network
+    /// frames), pc (application code), log+pc or all.
+    #[arg(long, default_value = "log+wire", value_parser = Guidance::parse)]
+    guidance: Guidance,
+    /// Comma-separated services whose code counts (default: all of them).
+    #[arg(long, value_delimiter = ',')]
+    cov_machines: Vec<String>,
+}
+
+impl CoverageArgs {
+    fn config(
+        self,
+        burst_threshold: usize,
+        bandit: bool,
+        dump: bool,
+    ) -> Result<CoverageConfig, String> {
+        let config = CoverageConfig {
+            guidance: self.guidance,
+            machines: self.cov_machines,
+            burst_threshold,
+            bandit,
+            dump,
+        };
+        config.check()?;
+        Ok(config)
+    }
 }
 
 impl ProbeArgs {
@@ -398,17 +431,11 @@ impl ProbeArgs {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
-        let guide = Guidance::parse(&self.guidance)?;
-        let cov_machines: Vec<String> = self
-            .cov_machines
-            .as_deref()
-            .map(|s| {
-                s.split(',')
-                    .map(|p| p.trim().to_owned())
-                    .filter(|p| !p.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        if arm == "plain" && self.pc_triggers > 0 {
+            return Err("`plain` aims at no moments, so --pc-triggers does nothing there".into());
+        }
+        let coverage =
+            (self.coverage.clone()).config(self.pc_triggers, false, self.coverage_out.is_some())?;
         Ok(ScoutConfig {
             seed: self.common.seed,
             ready_timeout: Duration::from_secs(self.ready_timeout_s),
@@ -427,10 +454,7 @@ impl ProbeArgs {
             judge_settle: Duration::from_millis(self.judge_settle_ms),
             judge_patience: Duration::from_millis(self.judge_patience_ms),
             general_oracles,
-            pc_burst_threshold: self.pc_triggers,
-            guidance: guide,
-            cov_machines,
-            coverage_out: self.coverage_out.clone(),
+            coverage,
             ..ScoutConfig::default()
         })
     }
@@ -514,16 +538,12 @@ enum Command {
         finish_break: Option<String>,
         #[arg(long)]
         reproducer: Option<PathBuf>,
-        /// Guidance signal mode: log+wire (default), pc, log+pc, all.
-        #[arg(long, default_value = "log+wire")]
-        guidance: String,
-        /// Optional comma-separated machine names to scope PC guidance (e.g. n1,n2,n3,seq).
-        #[arg(long)]
-        cov_machines: Option<String>,
-        /// Enable UCB1 `(target, fault_kind)` bandit rewarded by new SUT PC blocks.
+        #[command(flatten)]
+        coverage: CoverageArgs,
+        /// Choose faults with a bandit that rewards new code and failures.
         #[arg(long)]
         pc_bandit: bool,
-        /// Optional path to write observational PV PC coverage JSON dump.
+        /// Write the application code the search ran as JSON.
         #[arg(long)]
         coverage_out: Option<PathBuf>,
     },
@@ -580,18 +600,20 @@ enum Command {
         /// Directory to write report.json and bucket-*.json reproducers.
         #[arg(long)]
         out_dir: Option<PathBuf>,
-        /// Guidance signal mode for all lanes: log+wire (default), pc, log+pc, all.
-        #[arg(long, default_value = "log+wire")]
-        guidance: String,
-        /// Optional comma-separated machine names to scope PC guidance & triggers.
-        #[arg(long)]
-        cov_machines: Option<String>,
-        /// Minimum newly-compiled service exec blocks in a checkpoint window to emit a PC-burst trigger (0 = off).
+        #[command(flatten)]
+        coverage: CoverageArgs,
+        /// Also aim at moments when one service runs this many new blocks of
+        /// code within a checkpoint interval (0 = never).
         #[arg(long, default_value_t = 0)]
         pc_triggers: usize,
-        /// Enable factored UCB1 `(target, fault_kind)` bandit in explore lanes.
+        /// In `explore`, choose faults with a bandit that rewards new code and
+        /// failures.
         #[arg(long)]
         pc_bandit: bool,
+        /// Write the application code each task ran to cov-ARM-sSEED.json in
+        /// --out-dir. Several MB a task on a large application.
+        #[arg(long, requires = "out_dir")]
+        coverage_dumps: bool,
         #[command(flatten)]
         oracles: OracleArgs,
     },
@@ -741,7 +763,7 @@ enum Command {
         quiet_at_ms: Option<u64>,
         #[arg(long, default_value_t = 45)]
         max_run_s: u64,
-        /// Optional path to write observational PV PC coverage JSON dump.
+        /// Write the application code the run covered as JSON.
         #[arg(long)]
         coverage_out: Option<PathBuf>,
     },
@@ -853,14 +875,33 @@ fn print_cold(cold: Option<&ColdReplayResult>) -> Result<(), String> {
     Ok(())
 }
 
+/// What a report line adds when a run recorded coverage.
+fn coverage_fields(config: &CoverageConfig, coverage: &CoverageTracker) -> String {
+    if !config.records() {
+        return String::new();
+    }
+    format!(
+        " guidance={} pc_boot={} pc_total={}",
+        config.guidance.as_str(),
+        coverage.boot_blocks,
+        coverage.blocks()
+    )
+}
+
+/// Write `--coverage-out`, after the results it must not cost anyone.
+fn write_coverage(out: Option<&Path>, coverage: &CoverageTracker) -> Result<(), String> {
+    out.map_or(Ok(()), |path| coverage.write_json(path))
+}
+
 fn print_scout_report(
     arm: &str,
+    config: &ScoutConfig,
     r: &ScoutReport,
     cold: Option<&ColdReplayResult>,
     prep: Duration,
 ) -> Result<(), String> {
     out!(
-        "arm={arm} prepare={:.1}ms scout={:.1}ms probes_wall={:.1}ms checkpoints={} events={} probes={} decided={} features={} failures={} shrunk={}",
+        "arm={arm} prepare={:.1}ms scout={:.1}ms probes_wall={:.1}ms checkpoints={} events={} probes={} decided={} features={} failures={} shrunk={}{}",
         prep.as_secs_f64() * 1e3,
         r.scout_wall.as_secs_f64() * 1e3,
         r.probes_wall.as_secs_f64() * 1e3,
@@ -871,6 +912,7 @@ fn print_scout_report(
         r.unique_features,
         r.failures.len(),
         r.shrunk.len(),
+        coverage_fields(&config.coverage, &r.coverage),
     );
     for (i, p) in r.probes.iter().enumerate() {
         out!(
@@ -926,10 +968,7 @@ fn chain_config(
         judge_patience: scout.judge_patience,
         general_oracles: scout.general_oracles,
         baseline: scout.baseline,
-        pc_burst_threshold: scout.pc_burst_threshold,
-        guidance: scout.guidance,
-        cov_machines: scout.cov_machines,
-        coverage_out: scout.coverage_out,
+        coverage: scout.coverage,
     }
 }
 
@@ -1082,7 +1121,10 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 args.verify_cold,
                 args.reproducer.as_deref(),
             )
-            .and_then(|(r, cold, prep)| print_scout_report("plain", &r, cold.as_ref(), prep))
+            .and_then(|(r, cold, prep)| {
+                print_scout_report("plain", &cfg, &r, cold.as_ref(), prep)?;
+                write_coverage(args.coverage_out.as_deref(), &r.coverage)
+            })
         }),
         Command::Scout(args) => args.to_config("scout", false).and_then(|cfg| {
             run_project_scout(
@@ -1091,7 +1133,10 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 args.verify_cold,
                 args.reproducer.as_deref(),
             )
-            .and_then(|(r, cold, prep)| print_scout_report("scout", &r, cold.as_ref(), prep))
+            .and_then(|(r, cold, prep)| {
+                print_scout_report("scout", &cfg, &r, cold.as_ref(), prep)?;
+                write_coverage(args.coverage_out.as_deref(), &r.coverage)
+            })
         }),
         Command::Reallocate(args) => args.to_config("reallocate", true).and_then(|cfg| {
             run_project_scout(
@@ -1100,7 +1145,10 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 args.verify_cold,
                 args.reproducer.as_deref(),
             )
-            .and_then(|(r, cold, prep)| print_scout_report("reallocate", &r, cold.as_ref(), prep))
+            .and_then(|(r, cold, prep)| {
+                print_scout_report("reallocate", &cfg, &r, cold.as_ref(), prep)?;
+                write_coverage(args.coverage_out.as_deref(), &r.coverage)
+            })
         }),
         Command::Chain {
             args,
@@ -1122,7 +1170,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             )
             .and_then(|(r, cold, prep)| {
                 out!(
-                    "arm=chain prepare={:.1}ms wall={:.1}ms stage0_events={} stage1_screened={} stage1_promoted={} stage2_probes={} decided={} features={} failures={} shrunk={}",
+                    "arm=chain prepare={:.1}ms wall={:.1}ms stage0_events={} stage1_screened={} stage1_promoted={} stage2_probes={} decided={} features={} failures={} shrunk={}{}",
                     prep.as_secs_f64() * 1e3,
                     r.total_wall.as_secs_f64() * 1e3,
                     r.stage0_events,
@@ -1133,6 +1181,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     r.unique_features,
                     r.failures.len(),
                     r.shrunk.len(),
+                    coverage_fields(&cfg.coverage, &r.coverage),
                 );
                 for (i, p) in r.probes.iter().enumerate() {
                     out!(
@@ -1154,7 +1203,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     print_shrunk(s)?;
                 }
                 print_cold(cold.as_ref())?;
-                Ok(())
+                write_coverage(args.coverage_out.as_deref(), &r.coverage)
             })
         }),
         Command::Explore {
@@ -1177,21 +1226,11 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             judge_settle_ms,
             finish_break,
             reproducer,
-            guidance,
-            cov_machines,
+            coverage,
             pc_bandit,
             coverage_out,
         } => FaultKind::parse_list(&faults).and_then(|fault_kinds| {
-            let guide = Guidance::parse(&guidance)?;
-            let cov_machines: Vec<String> = cov_machines
-                .as_deref()
-                .map(|s| {
-                    s.split(',')
-                        .map(|p| p.trim().to_owned())
-                        .filter(|p| !p.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let coverage = coverage.config(0, pc_bandit, coverage_out.is_some())?;
             let general_oracles = oracles.config_without_baseline("explore")?;
             let cfg = ExploreConfig {
                 seed: common.seed,
@@ -1212,17 +1251,13 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 judge_patience: Duration::from_millis(judge_patience_ms),
                 no_break_window: Duration::from_millis(judge_patience_ms),
                 general_oracles,
-                guidance: guide,
-                cov_machines,
-                pc_bandit,
-                coverage_out,
+                coverage,
                 ..ExploreConfig::default()
             };
             run_project_explore(&common.inputs()?, &cfg, verify_cold, reproducer.as_deref())
                 .and_then(|(r, cold, prep)| {
                     out!(
-                        "arm=explore guide={} prepare={:.1}ms boot={:.1}ms search={:.1}ms steps={} decided={} saved={} evicted={} features={} pc_boot={} pc_total={} max_depth={} failures={} shrunk={}",
-                        guide.as_str(),
+                        "arm=explore prepare={:.1}ms boot={:.1}ms search={:.1}ms steps={} decided={} saved={} evicted={} features={} max_depth={} failures={} shrunk={}{}",
                         prep.as_secs_f64() * 1e3,
                         r.boot_wall.as_secs_f64() * 1e3,
                         r.search_wall.as_secs_f64() * 1e3,
@@ -1231,11 +1266,10 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                         r.branches_saved,
                         r.branches_evicted,
                         r.unique_features,
-                        r.boot_pc_blocks,
-                        r.unique_pc_blocks,
                         r.max_depth_reached,
                         r.failures.len(),
                         r.shrunk.len(),
+                        coverage_fields(&cfg.coverage, &r.coverage),
                     );
                     for f in r.failures.iter().take(3) {
                         print_failure("FAILURE", f)?;
@@ -1243,7 +1277,8 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     for s in &r.shrunk {
                         print_shrunk(s)?;
                     }
-                    print_cold(cold.as_ref())
+                    print_cold(cold.as_ref())?;
+                    write_coverage(coverage_out.as_deref(), &r.coverage)
                 })
         }),
         Command::Hunt {
@@ -1267,25 +1302,16 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             damaged_project,
             no_verify_cold,
             out_dir,
-            guidance,
-            cov_machines,
+            coverage,
             pc_triggers,
             pc_bandit,
+            coverage_dumps,
             oracles,
         } => HuntArm::parse_list(&arms)
             .and_then(|arm_list| {
                 let seed_list = parse_seeds(&seeds)?;
                 let fault_list = FaultKind::parse_list(&faults)?;
-                let guide = Guidance::parse(&guidance)?;
-                let cov_machines: Vec<String> = cov_machines
-                    .as_deref()
-                    .map(|s| {
-                        s.split(',')
-                            .map(|p| p.trim().to_owned())
-                            .filter(|p| !p.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let coverage = coverage.config(pc_triggers, pc_bandit, coverage_dumps)?;
                 let kw = keywords.map(|k| {
                     k.split(',')
                         .map(|s| s.trim().to_ascii_lowercase())
@@ -1334,10 +1360,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     verify_cold: !no_verify_cold,
                     out_dir,
                     general_oracles,
-                    guidance: guide,
-                    cov_machines,
-                    pc_burst_threshold: pc_triggers,
-                    pc_bandit,
+                    coverage,
                 };
                 run_hunt(&common.inputs()?, &cfg)
             })
@@ -1691,26 +1714,30 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                             --quiet-at-ms"
                     .to_owned());
             }
-            check_project_oracles_with_coverage(
+            let coverage = CoverageConfig {
+                dump: coverage_out.is_some(),
+                ..Default::default()
+            };
+            coverage.check()?;
+            check_project_oracles(
                 &common.inputs()?,
                 &ocfg,
                 Duration::from_secs(ready_timeout_s),
                 quiet_at_ms,
                 Duration::from_secs(max_run_s),
-                coverage_out.as_deref(),
+                &coverage,
             )
             .and_then(|r| {
                 let dur_s = r.baseline.duration_ns as f64 / 1e9;
                 out!(
-                    "check-oracles prepare={:.1}ms wall={:.1}ms ready={:.3}s finish={:.3}s active={:.3}s total_svc_pkts={} pc_boot={} pc_total={}",
+                    "check-oracles prepare={:.1}ms wall={:.1}ms ready={:.3}s finish={:.3}s active={:.3}s total_svc_pkts={}{}",
                     r.prepare_wall.as_secs_f64() * 1e3,
                     r.run_wall.as_secs_f64() * 1e3,
                     r.ready_at.as_nanos() as f64 / 1e9,
                     r.finished_at.as_nanos() as f64 / 1e9,
                     dur_s,
                     r.baseline.total_service_sent,
-                    r.boot_pc_blocks,
-                    r.total_pc_blocks,
+                    coverage_fields(&coverage, &r.coverage),
                 );
                 out!("  active workload baseline (since ready):");
                 for (i, name) in r.baseline.per_machine_names.iter().enumerate() {
@@ -1759,7 +1786,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 } else {
                     out!("  verdict=PASS");
                 }
-                Ok(())
+                write_coverage(coverage_out.as_deref(), &r.coverage)
             })
         }
         Command::CheckHistory {

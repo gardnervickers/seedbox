@@ -15,7 +15,7 @@
 use crate::{
     add_duration,
     bandit::{focused_lead_ns, pick_ucb1, record_outcome, warmup_lead_ns, Arm},
-    coverage::{CoverageTracker, Guidance},
+    coverage::{CoverageConfig, CoverageTracker},
     faults::{
         all_service_targets, build_fault_with_connections, draw_fault, running_targets, FaultKind,
     },
@@ -29,7 +29,6 @@ use seedbox_branch::{Branch, Error as BranchError, Restore, Run, Stop};
 use seedbox_driver::driver::MachineId;
 use seedbox_machine::machine::{ExitReason, Machine, Timestamp};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -57,12 +56,7 @@ pub struct ScoutConfig {
     pub judge_patience: Duration,
     pub general_oracles: GeneralOracleConfig,
     pub baseline: Option<CleanBaseline>,
-    /// When nonzero, emit a scout `InterestingEvent` at any checkpoint interval
-    /// where a guided service machine compiles at least this many new `exec_file` blocks.
-    pub pc_burst_threshold: usize,
-    pub guidance: Guidance,
-    pub cov_machines: Vec<String>,
-    pub coverage_out: Option<PathBuf>,
+    pub coverage: CoverageConfig,
 }
 
 impl Default for ScoutConfig {
@@ -86,10 +80,7 @@ impl Default for ScoutConfig {
             judge_patience: Duration::from_secs(5),
             general_oracles: GeneralOracleConfig::default(),
             baseline: None,
-            pc_burst_threshold: 0,
-            guidance: Guidance::LogAndWire,
-            cov_machines: Vec::new(),
-            coverage_out: None,
+            coverage: CoverageConfig::default(),
         }
     }
 }
@@ -130,6 +121,7 @@ pub struct ScoutReport {
     pub events_detected: usize,
     pub decided_probes: usize,
     pub unique_features: usize,
+    pub coverage: CoverageTracker,
     pub probes: Vec<ProbeRecord>,
     pub failures: Vec<Failure>,
     pub shrunk: Vec<ShrinkReport>,
@@ -246,21 +238,11 @@ where
     let ready_at = run.now();
 
     let mut novelty = Novelty::new();
-    let track_pc = config.guidance.uses_pc() || config.coverage_out.is_some();
-    let mut cov_tracker = CoverageTracker::with_targets(&config.cov_machines);
+    let mut coverage = CoverageTracker::new(&config.coverage);
     let root_view = run.barrier(|b| b.view())?;
     let _ = novelty.observe(&extract_features(run.trace(), 0, Some(&root_view)));
-    if track_pc {
-        let boot_pc = cov_tracker.observe(run.take_coverage()?);
-        cov_tracker.mark_boot_complete();
-        let _ = novelty.observe_guided(
-            config.guidance,
-            &BTreeSet::new(),
-            &Default::default(),
-            None,
-            &boot_pc.service_exec_pcs,
-        );
-    }
+    novelty.prime_pcs(coverage.observe(run.take_coverage()?).pcs);
+    coverage.mark_boot_complete();
 
     let mut failures = Vec::new();
     let boot_failure = judging.detect(&mut run)?.0;
@@ -276,6 +258,7 @@ where
             events_detected: 0,
             decided_probes: 1,
             unique_features: novelty.unique_features(),
+            coverage,
             probes: vec![baseline_probe(ready_at, true, true, scout_start.elapsed())],
             failures,
             shrunk: Vec::new(),
@@ -372,26 +355,13 @@ where
         };
         let (end_view, footprint) =
             branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
-        let pc_delta = if track_pc {
-            cov_tracker.observe(branch_run.take_coverage()?)
-        } else {
-            Default::default()
-        };
+        let pcs = coverage.observe(branch_run.take_coverage()?).pcs;
         let metrics = extract_metrics(branch_run.trace(), trace_base);
         let features = extract_features(branch_run.trace(), trace_base, Some(&end_view));
-        let score = if config.guidance == Guidance::LogAndWire {
-            novelty.observe_with_footprint(&features, &metrics, Some(&footprint))
-        } else {
-            novelty
-                .observe_guided(
-                    config.guidance,
-                    &features,
-                    &metrics,
-                    Some(&footprint),
-                    &pc_delta.service_exec_pcs,
-                )
-                .score
-        };
+        let guidance = config.coverage.guidance;
+        let score = novelty
+            .observe_guided(guidance, &features, &metrics, Some(&footprint), &pcs)
+            .score;
         let failure = judging.detect_at(&mut branch_run, observation)?.0;
         let decided = is_decided(&branch_run, &failure);
         if decided {
@@ -434,9 +404,6 @@ where
         }
     }
 
-    if let Some(path) = config.coverage_out.as_deref() {
-        let _ = cov_tracker.write_json(path, config.guidance);
-    }
     Ok(ScoutReport {
         ready_at,
         scout_end: add_duration(ready_at, config.horizon),
@@ -444,6 +411,7 @@ where
         events_detected: 0,
         decided_probes,
         unique_features: novelty.unique_features(),
+        coverage,
         probes,
         failures,
         shrunk,
@@ -475,6 +443,7 @@ where
     let mut failures = Vec::new();
     let mut shrunk = Vec::new();
     let mut novelty = Novelty::new();
+    let mut coverage = CoverageTracker::new(&config.coverage);
     let horizon_at = add_duration(ready_at, config.horizon);
 
     let boot_failure = judging.detect(&mut run)?.0;
@@ -490,6 +459,7 @@ where
             events_detected: 0,
             decided_probes: 1,
             unique_features: 0,
+            coverage,
             probes: vec![baseline_probe(ready_at, true, true, scout_start.elapsed())],
             failures,
             shrunk,
@@ -501,21 +471,9 @@ where
     // Save post-boot checkpoint so every event after ready has a fast rewind anchor.
     checkpoints.push(run.save()?);
 
-    let track_pc =
-        config.pc_burst_threshold > 0 || config.guidance.uses_pc() || config.coverage_out.is_some();
-    let mut cov_tracker = CoverageTracker::with_targets(&config.cov_machines);
-    let mut pc_events: Vec<InterestingEvent> = Vec::new();
-    if track_pc {
-        let boot_pc = cov_tracker.observe(run.take_coverage()?);
-        cov_tracker.mark_boot_complete();
-        let _ = novelty.observe_guided(
-            config.guidance,
-            &BTreeSet::new(),
-            &Default::default(),
-            None,
-            &boot_pc.service_exec_pcs,
-        );
-    }
+    let _ = coverage.observe(run.take_coverage()?);
+    coverage.mark_boot_complete();
+    let mut bursts: Vec<InterestingEvent> = Vec::new();
 
     // One persistent failure is still one finding, however many checkpoints
     // the walk re-detects it at.
@@ -523,18 +481,7 @@ where
     while run.finished().is_none() && run.now() < horizon_at {
         let next = add_duration(run.now(), config.checkpoint_interval).min(horizon_at);
         let stop = run.advance(next)?;
-        if track_pc {
-            let at = run.now();
-            let bursts =
-                cov_tracker.observe_bursts(run.take_coverage()?, config.pc_burst_threshold);
-            for (id, new_blocks) in bursts {
-                pc_events.push(InterestingEvent {
-                    at,
-                    machine: Some(id),
-                    reason: format!("pc-burst:{new_blocks}"),
-                });
-            }
-        }
+        bursts.extend(coverage.observe_bursts(run.take_coverage()?));
         if let Some(failure) = judging.detect(&mut run)?.0 {
             if baseline_sigs.insert(triage_failure(&failure).signature) {
                 failures.push(failure);
@@ -555,23 +502,11 @@ where
     let scout_finished_cleanly =
         matches!(run.finished(), Some(ExitReason::ProgramExit { code: 0 }));
     let _ = novelty.observe(&extract_features(run.trace(), 0, None));
-    if track_pc {
-        let stage0_pcs: Vec<(u64, u64)> = cov_tracker
-            .seen_service_exec_snapshot()
-            .into_iter()
-            .collect();
-        let _ = novelty.observe_guided(
-            config.guidance,
-            &BTreeSet::new(),
-            &Default::default(),
-            None,
-            &stage0_pcs,
-        );
-    }
+    novelty.prime_pcs(coverage.seen().iter().copied());
     let mut detector = config.detector.clone();
     detector.after_ns = detector.after_ns.max(ready_at.as_nanos());
     let mut events = detector.detect(run.trace(), 0);
-    events.extend(pc_events);
+    events.extend(bursts);
     events.sort_by_key(|e| e.at);
     // Drop the scout Driver before rewinding so parked workers rewind in place.
     let (scout_program, scout_trace) = run.into_parts();
@@ -602,6 +537,7 @@ where
             events_detected: events.len(),
             decided_probes,
             unique_features: novelty.unique_features(),
+            coverage,
             probes,
             failures,
             shrunk,
@@ -705,26 +641,13 @@ where
 
         let (end_view, footprint) =
             branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
-        let pc_delta = if track_pc {
-            cov_tracker.observe(branch_run.take_coverage()?)
-        } else {
-            Default::default()
-        };
+        let pcs = coverage.observe(branch_run.take_coverage()?).pcs;
         let metrics = extract_metrics(branch_run.trace(), trace_base);
         let features = extract_features(branch_run.trace(), trace_base, Some(&end_view));
-        let score = if config.guidance == Guidance::LogAndWire {
-            novelty.observe_with_footprint(&features, &metrics, Some(&footprint))
-        } else {
-            novelty
-                .observe_guided(
-                    config.guidance,
-                    &features,
-                    &metrics,
-                    Some(&footprint),
-                    &pc_delta.service_exec_pcs,
-                )
-                .score
-        };
+        let guidance = config.coverage.guidance;
+        let score = novelty
+            .observe_guided(guidance, &features, &metrics, Some(&footprint), &pcs)
+            .score;
         let failure = judging.detect_at(&mut branch_run, observation)?.0;
         let decided = is_decided(&branch_run, &failure);
         if decided {
@@ -774,10 +697,6 @@ where
         }
     }
 
-    if let Some(path) = config.coverage_out.as_deref() {
-        let _ = cov_tracker.write_json(path, config.guidance);
-    }
-
     Ok(ScoutReport {
         ready_at,
         scout_end,
@@ -785,6 +704,7 @@ where
         events_detected: events.len(),
         decided_probes,
         unique_features: novelty.unique_features(),
+        coverage,
         probes,
         failures,
         shrunk,

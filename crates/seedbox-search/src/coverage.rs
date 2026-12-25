@@ -1,29 +1,34 @@
-//! Observational PV translator PC coverage tracking and guidance modes.
-use seedbox_driver::driver::MachineId;
-use seedbox_machine::machine::{BlockCoverage, CoverageModule};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+//! Which application code a world ran, and what a search makes of it: a
+//! novelty signal, moments to aim at, and a report for a person to read.
+use crate::signals::InterestingEvent;
+use seedbox_driver::driver::{MachineCoverage, MachineId};
+use seedbox_driver_execution::driver_world::branch::Session;
+use seedbox_machine::machine::{CoverageModule, Timestamp};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    path::Path,
+};
 
-/// Which novelty signals guide frontier selection / bandits in `seedbox-search`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Which signals make a branch count as new.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Guidance {
-    /// Existing baseline: normalized log templates + metrics + wire edges + footprint watermarks.
+    /// Log lines, metrics, wire edges and the world's footprint.
     #[default]
     LogAndWire,
-    /// Pure PV translator basic-block PCs from target service `exec_file` binaries.
+    /// Application code alone.
     PcOnly,
-    /// Log templates + metrics + PV service `exec_file` PCs (no noisy wire edges).
+    /// Log lines, metrics and application code.
     LogAndPc,
-    /// All signals combined: logs + metrics + wire edges + PV service `exec_file` PCs.
     All,
 }
 
 impl Guidance {
     pub fn parse(s: &str) -> Result<Self, String> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "log+wire" | "baseline" | "default" => Ok(Self::LogAndWire),
-            "pc" | "pc-only" => Ok(Self::PcOnly),
+        match s {
+            "log+wire" => Ok(Self::LogAndWire),
+            "pc" => Ok(Self::PcOnly),
             "log+pc" => Ok(Self::LogAndPc),
             "all" => Ok(Self::All),
             other => Err(format!(
@@ -42,7 +47,7 @@ impl Guidance {
     }
 
     pub fn uses_logs(self) -> bool {
-        matches!(self, Self::LogAndWire | Self::LogAndPc | Self::All)
+        self != Self::PcOnly
     }
 
     pub fn uses_wire(self) -> bool {
@@ -50,29 +55,93 @@ impl Guidance {
     }
 
     pub fn uses_pc(self) -> bool {
-        matches!(self, Self::PcOnly | Self::LogAndPc | Self::All)
+        self != Self::LogAndWire
     }
 }
 
-/// Summary of one drained coverage batch.
+/// What a search does with the application code its machines run. By default
+/// nothing, and then nothing is recorded either.
 #[derive(Clone, Debug, Default)]
-pub struct PcDelta {
-    /// Distinct `(module_hash, file_offset)` pairs seen for the first time across
-    /// guided target service `exec_file` binaries in this batch.
-    pub service_exec_new: usize,
-    /// Distinct `(module_hash, file_offset)` pairs seen for the first time across
-    /// all machines and modules in this batch.
-    pub all_new: usize,
-    /// Total distinct guided service `exec_file` blocks in this batch (new or repeat).
-    pub service_exec_batch: usize,
-    /// Total distinct blocks across all machines/modules in this batch.
-    pub all_batch: usize,
-    /// Guided service `exec_file` blocks observed in this batch, for novelty scoring.
-    pub service_exec_pcs: Vec<(u64, u64)>,
+pub struct CoverageConfig {
+    pub guidance: Guidance,
+    /// The services whose code guides the search; empty for all of them. A
+    /// dump covers every machine regardless.
+    pub machines: Vec<String>,
+    /// How many new blocks one machine compiles in one checkpoint interval for
+    /// that to be a moment worth aiming at; zero for never.
+    pub burst_threshold: usize,
+    /// Whether `explore` chooses faults by the new code they led to.
+    pub bandit: bool,
+    /// Whether to keep what [`CoverageTracker::write_json`] writes.
+    pub dump: bool,
 }
 
-/// Per-step telemetry comparing log, wire, and PV PC novelty side by side.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+impl CoverageConfig {
+    /// Whether anything here needs the machines to record coverage.
+    pub fn records(&self) -> bool {
+        self.guidance.uses_pc() || self.burst_threshold > 0 || self.bandit || self.dump
+    }
+
+    /// Refuse, before anything is prepared, a request that would silently do
+    /// nothing.
+    pub fn check(&self) -> Result<(), String> {
+        if !self.machines.is_empty() && !self.records() {
+            return Err(
+                "--cov-machines chooses whose code coverage counts, and nothing here \
+                        uses coverage"
+                    .to_owned(),
+            );
+        }
+        if self.records() && !cfg!(target_arch = "aarch64") {
+            return Err(
+                "code coverage needs an ARM64 host: the AMD64 translator does not \
+                        report it"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Have `session`'s machines record what this needs.
+    pub(crate) fn enable(&self, session: &mut Session) -> Result<(), String> {
+        self.check_machines(&session.service_names())?;
+        if self.records() {
+            session
+                .record_coverage()
+                .map_err(|e| format!("record coverage: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn check_machines(&self, services: &[String]) -> Result<(), String> {
+        match self.machines.iter().find(|name| !services.contains(name)) {
+            Some(name) => Err(format!(
+                "--cov-machines names `{name}`, which is not a service of this project; its \
+                 services are {}",
+                services.join(", ")
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A block of application code: its module's hash and its offset in the file.
+pub type Pc = (u64, u64);
+
+/// What one batch added.
+#[derive(Clone, Debug, Default)]
+pub struct PcDelta {
+    /// Guided blocks no earlier batch had.
+    pub new: usize,
+    /// Blocks of any machine and module no earlier batch had.
+    pub all_new: usize,
+    /// Every guided block in this batch.
+    pub pcs: Vec<Pc>,
+}
+
+/// One step of `explore`, with what each signal found new in it whether or not
+/// it was the one guiding the search.
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct CoverageStep {
     pub step: usize,
     pub parent_idx: usize,
@@ -89,428 +158,381 @@ pub struct CoverageStep {
     pub failed: bool,
 }
 
-/// Serializable JSON report written when `--coverage-out` is set.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CoverageDump {
-    pub guidance: String,
-    pub cov_machines: Vec<String>,
-    pub boot_service_exec_blocks: usize,
-    pub boot_all_blocks: usize,
-    pub total_service_exec_blocks: usize,
-    pub total_all_blocks: usize,
-    pub modules: Vec<CoverageModule>,
-    /// Per-machine -> module_hash (hex string) -> sorted list of `[file_offset, instr_count]`.
-    pub machines: BTreeMap<String, BTreeMap<String, Vec<[u64; 2]>>>,
-    /// Union across all service machines (`exec_file` and libs) -> module_hash -> `[[offset, count]]`.
-    pub service_union: BTreeMap<String, Vec<[u64; 2]>>,
+/// Blocks by module hash, as hex, each `[file_offset, instructions]`.
+type Blocks = BTreeMap<String, Vec<[u64; 2]>>;
+
+#[derive(Serialize)]
+struct CoverageDump<'a> {
+    guidance: &'static str,
+    cov_machines: &'a [String],
+    boot_service_exec_blocks: usize,
+    boot_all_blocks: usize,
+    total_service_exec_blocks: usize,
+    total_all_blocks: usize,
+    modules: Vec<&'a CoverageModule>,
+    machines: BTreeMap<&'a str, Blocks>,
+    /// Every service's blocks together.
+    service_union: Blocks,
+    steps: &'a [CoverageStep],
+}
+
+type Counts = BTreeMap<Pc, u16>;
+
+/// The application code a search has seen.
+#[derive(Clone, Debug, Default)]
+pub struct CoverageTracker {
+    config: CoverageConfig,
+    /// Guided blocks: those of the file a service's process was started from,
+    /// on a machine the search is told to follow.
+    seen: BTreeSet<Pc>,
+    seen_all: BTreeSet<Pc>,
+    /// What only a dump reads.
+    modules: BTreeMap<u64, CoverageModule>,
+    machines: BTreeMap<String, Counts>,
+    services: Counts,
+    pub boot_blocks: usize,
+    boot_all_blocks: usize,
     pub steps: Vec<CoverageStep>,
 }
 
-/// Accumulates observational PC coverage across a run or search campaign.
-#[derive(Clone, Debug, Default)]
-pub struct CoverageTracker {
-    /// When non-empty, only these named machines contribute to guidance (`service_exec_pcs`)
-    /// and PC-burst triggers. All machines are still recorded in `per_machine` / `service_union`
-    /// so full codecov dumps remain complete.
-    target_machines: BTreeSet<String>,
-    modules: BTreeMap<u64, CoverageModule>,
-    seen_service_exec: BTreeSet<(u64, u64)>,
-    seen_all: BTreeSet<(u64, u64)>,
-    per_machine: BTreeMap<String, BTreeMap<u64, BTreeMap<u64, u16>>>,
-    service_union: BTreeMap<u64, BTreeMap<u64, u16>>,
-    pub boot_service_exec_blocks: usize,
-    pub boot_all_blocks: usize,
-    pub steps: Vec<CoverageStep>,
+/// The guided blocks one machine compiled in one batch, and when.
+struct Ran {
+    machine: MachineId,
+    blocks: Vec<(Pc, u64)>,
 }
 
 impl CoverageTracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_targets(targets: &[String]) -> Self {
-        let mut tracker = Self::default();
-        for name in targets {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                tracker.target_machines.insert(trimmed.to_owned());
-            }
+    pub fn new(config: &CoverageConfig) -> Self {
+        Self {
+            config: config.clone(),
+            ..Self::default()
         }
-        tracker
     }
 
-    fn is_guided_machine(&self, label: &str) -> bool {
-        if label == "oracle" {
-            return false;
-        }
-        self.target_machines.is_empty() || self.target_machines.contains(label)
+    /// How many guided blocks have been seen.
+    pub fn blocks(&self) -> usize {
+        self.seen.len()
     }
 
-    pub fn unique_service_exec(&self) -> usize {
-        self.seen_service_exec.len()
-    }
-
-    pub fn unique_all(&self) -> usize {
-        self.seen_all.len()
-    }
-
-    pub fn seen_service_exec_snapshot(&self) -> BTreeSet<(u64, u64)> {
-        self.seen_service_exec.clone()
+    /// Every guided block seen.
+    pub fn seen(&self) -> &BTreeSet<Pc> {
+        &self.seen
     }
 
     pub fn mark_boot_complete(&mut self) {
-        self.boot_service_exec_blocks = self.seen_service_exec.len();
+        self.boot_blocks = self.seen.len();
         self.boot_all_blocks = self.seen_all.len();
     }
 
-    /// Record drained coverage into codecov maps AND update guided novelty tracking.
-    pub fn observe(&mut self, drained: Vec<(MachineId, Option<String>, BlockCoverage)>) -> PcDelta {
-        let mut batch_service_exec = BTreeSet::new();
-        let mut batch_all = BTreeSet::new();
-        let mut service_exec_new = 0usize;
-        let mut all_new = 0usize;
-
-        for (id, name, cov) in drained {
-            let label = name.unwrap_or_else(|| format!("machine-{}", id.index()));
-            let is_service = label != "oracle";
-            let is_guided = self.is_guided_machine(&label);
-            for m in cov.modules {
-                self.modules.entry(m.hash).or_insert(m);
+    /// Add a batch to the dump. Returns what each machine ran that may guide
+    /// the search, and how many blocks of any kind were new.
+    fn record(&mut self, batch: Vec<MachineCoverage>) -> (Vec<Ran>, usize) {
+        let before = self.seen_all.len();
+        let mut ran = Vec::new();
+        for (machine, name, coverage) in batch {
+            let service = machine != MachineId::ORACLE;
+            let name = name.unwrap_or_else(|| format!("machine-{}", machine.index()));
+            let guided = service
+                && (self.config.machines.is_empty() || self.config.machines.contains(&name));
+            self.seen_all.extend(
+                coverage
+                    .blocks
+                    .iter()
+                    .map(|b| (b.module_hash, b.file_offset)),
+            );
+            if self.config.dump {
+                for module in coverage.modules {
+                    self.modules.entry(module.hash).or_insert(module);
+                }
+                let counts = self.machines.entry(name).or_default();
+                for block in &coverage.blocks {
+                    let pc = (block.module_hash, block.file_offset);
+                    counts.entry(pc).or_insert(block.count);
+                    if service {
+                        self.services.entry(pc).or_insert(block.count);
+                    }
+                }
             }
-            let machine_map = self.per_machine.entry(label).or_default();
-            for b in cov.blocks {
-                let key = (b.module_hash, b.file_offset);
-                machine_map
-                    .entry(b.module_hash)
-                    .or_default()
-                    .entry(b.file_offset)
-                    .or_insert(b.count);
-                if batch_all.insert(key) && self.seen_all.insert(key) {
-                    all_new += 1;
-                }
-                if is_service {
-                    self.service_union
-                        .entry(b.module_hash)
-                        .or_default()
-                        .entry(b.file_offset)
-                        .or_insert(b.count);
-                }
-                if is_guided
-                    && (b.flags & 1) != 0
-                    && batch_service_exec.insert(key)
-                    && self.seen_service_exec.insert(key)
-                {
-                    service_exec_new += 1;
-                }
+            if guided {
+                let blocks = coverage.blocks.iter().filter(|b| b.in_exec_file());
+                ran.push(Ran {
+                    machine,
+                    blocks: blocks
+                        .map(|b| ((b.module_hash, b.file_offset), b.at_ns))
+                        .collect(),
+                });
             }
         }
+        (ran, self.seen_all.len() - before)
+    }
 
+    pub fn observe(&mut self, batch: Vec<MachineCoverage>) -> PcDelta {
+        let before = self.seen.len();
+        let (ran, all_new) = self.record(batch);
+        let pcs: BTreeSet<Pc> = ran
+            .iter()
+            .flat_map(|ran| ran.blocks.iter().map(|&(pc, _)| pc))
+            .collect();
+        self.seen.extend(&pcs);
         PcDelta {
-            service_exec_new,
+            new: self.seen.len() - before,
             all_new,
-            service_exec_batch: batch_service_exec.len(),
-            all_batch: batch_all.len(),
-            service_exec_pcs: batch_service_exec.into_iter().collect(),
+            pcs: pcs.into_iter().collect(),
         }
     }
 
-    /// Record drained coverage from a throwaway judge/screen window into the
-    /// codecov dump maps WITHOUT mutating `seen_service_exec` ahead of `Novelty`.
-    /// Returns how many distinct guided `service_exec` blocks in this batch are
-    /// not yet present in `seen_service_exec` (useful for bandit rewards).
-    pub fn observe_passive(
-        &mut self,
-        drained: Vec<(MachineId, Option<String>, BlockCoverage)>,
-    ) -> usize {
-        let mut passive_new = BTreeSet::new();
-        for (id, name, cov) in drained {
-            let label = name.unwrap_or_else(|| format!("machine-{}", id.index()));
-            let is_service = label != "oracle";
-            let is_guided = self.is_guided_machine(&label);
-            for m in cov.modules {
-                self.modules.entry(m.hash).or_insert(m);
-            }
-            let machine_map = self.per_machine.entry(label).or_default();
-            for b in cov.blocks {
-                let key = (b.module_hash, b.file_offset);
-                self.seen_all.insert(key);
-                machine_map
-                    .entry(b.module_hash)
-                    .or_default()
-                    .entry(b.file_offset)
-                    .or_insert(b.count);
-                if is_service {
-                    self.service_union
-                        .entry(b.module_hash)
-                        .or_default()
-                        .entry(b.file_offset)
-                        .or_insert(b.count);
-                }
-                if is_guided && (b.flags & 1) != 0 && !self.seen_service_exec.contains(&key) {
-                    passive_new.insert(key);
-                }
-            }
-        }
-        passive_new.len()
+    /// Record a judge's window, which no branch continues from, and return how
+    /// many of its guided blocks are new. They stay new, so a step that later
+    /// runs them is still scored for it.
+    pub fn observe_judged(&mut self, batch: Vec<MachineCoverage>) -> usize {
+        let (ran, _) = self.record(batch);
+        ran.iter()
+            .flat_map(|ran| ran.blocks.iter().map(|(pc, _)| pc))
+            .filter(|pc| !self.seen.contains(pc))
+            .collect::<BTreeSet<_>>()
+            .len()
     }
 
-    /// Record drained coverage and return `(MachineId, new_exec_blocks)` for each
-    /// guided service machine that crossed `threshold` newly compiled blocks.
-    pub fn observe_bursts(
-        &mut self,
-        drained: Vec<(MachineId, Option<String>, BlockCoverage)>,
-        threshold: usize,
-    ) -> Vec<(MachineId, usize)> {
-        let mut bursts = Vec::new();
-        for (id, name, cov) in drained {
-            let label = name.unwrap_or_else(|| format!("machine-{}", id.index()));
-            let is_service = label != "oracle";
-            let is_guided = self.is_guided_machine(&label);
-            for m in cov.modules {
-                self.modules.entry(m.hash).or_insert(m);
-            }
-            let machine_map = self.per_machine.entry(label).or_default();
-            let mut new_for_machine = 0usize;
-            for b in cov.blocks {
-                let key = (b.module_hash, b.file_offset);
-                self.seen_all.insert(key);
-                machine_map
-                    .entry(b.module_hash)
-                    .or_default()
-                    .entry(b.file_offset)
-                    .or_insert(b.count);
-                if is_service {
-                    self.service_union
-                        .entry(b.module_hash)
-                        .or_default()
-                        .entry(b.file_offset)
-                        .or_insert(b.count);
-                }
-                if is_guided && (b.flags & 1) != 0 && self.seen_service_exec.insert(key) {
-                    new_for_machine += 1;
-                }
-            }
-            if threshold > 0 && new_for_machine >= threshold {
-                bursts.push((id, new_for_machine));
-            }
-        }
-        bursts
-    }
-
-    /// Count per-machine `exec_file` blocks NOT in `baseline` (used in `chain` Stage 1
-    /// to detect post-Fault-1 recovery bursts without mutating global Stage-0 state).
-    pub fn recovery_bursts(
-        &mut self,
-        drained: Vec<(MachineId, Option<String>, BlockCoverage)>,
-        baseline: &BTreeSet<(u64, u64)>,
-        seen_in_root: &mut BTreeSet<(u64, u64)>,
-        threshold: usize,
-    ) -> Vec<(MachineId, usize)> {
-        let mut bursts = Vec::new();
-        for (id, name, cov) in drained {
-            let label = name.unwrap_or_else(|| format!("machine-{}", id.index()));
-            let is_service = label != "oracle";
-            let is_guided = self.is_guided_machine(&label);
-            for m in cov.modules {
-                self.modules.entry(m.hash).or_insert(m);
-            }
-            let machine_map = self.per_machine.entry(label).or_default();
-            let mut new_recovery = 0usize;
-            for b in cov.blocks {
-                let key = (b.module_hash, b.file_offset);
-                self.seen_all.insert(key);
-                machine_map
-                    .entry(b.module_hash)
-                    .or_default()
-                    .entry(b.file_offset)
-                    .or_insert(b.count);
-                if is_service {
-                    self.service_union
-                        .entry(b.module_hash)
-                        .or_default()
-                        .entry(b.file_offset)
-                        .or_insert(b.count);
-                }
-                if is_guided
-                    && (b.flags & 1) != 0
-                    && !baseline.contains(&key)
-                    && seen_in_root.insert(key)
-                {
-                    new_recovery += 1;
-                }
-            }
-            if threshold > 0 && new_recovery >= threshold {
-                bursts.push((id, new_recovery));
-            }
-        }
-        bursts
-    }
-
-    pub fn dump(&self, guidance: Guidance) -> CoverageDump {
-        let modules = self.modules.values().cloned().collect();
-        let machines = self
-            .per_machine
-            .iter()
-            .map(|(mname, mods)| {
-                let mod_map = mods
-                    .iter()
-                    .map(|(&hash, offs)| {
-                        let pairs = offs
-                            .iter()
-                            .map(|(&off, &cnt)| [off, u64::from(cnt)])
-                            .collect();
-                        (format!("{hash:016x}"), pairs)
-                    })
-                    .collect();
-                (mname.clone(), mod_map)
+    /// Record one checkpoint interval of a clean run and return its bursts of
+    /// new code.
+    pub fn observe_bursts(&mut self, batch: Vec<MachineCoverage>) -> Vec<InterestingEvent> {
+        let (ran, _) = self.record(batch);
+        let threshold = self.config.burst_threshold;
+        ran.into_iter()
+            .filter_map(|mut ran| {
+                ran.blocks.retain(|&(pc, _)| self.seen.insert(pc));
+                ran.burst(threshold, "pc-burst")
             })
-            .collect();
-        let service_union = self
-            .service_union
-            .iter()
-            .map(|(&hash, offs)| {
-                let pairs = offs
-                    .iter()
-                    .map(|(&off, &cnt)| [off, u64::from(cnt)])
-                    .collect();
-                (format!("{hash:016x}"), pairs)
+            .collect()
+    }
+
+    /// Record one checkpoint interval of a recovery and return its bursts of
+    /// code that neither `clean`, the unfaulted run, nor `recovery`, this one
+    /// so far, had run. Recovering takes less code than starting, so a quarter
+    /// of the threshold is a burst.
+    pub fn observe_recovery(
+        &mut self,
+        batch: Vec<MachineCoverage>,
+        clean: &BTreeSet<Pc>,
+        recovery: &mut BTreeSet<Pc>,
+    ) -> Vec<InterestingEvent> {
+        let (ran, _) = self.record(batch);
+        let threshold = match self.config.burst_threshold {
+            0 => 0,
+            clean => (clean / 4).max(5),
+        };
+        ran.into_iter()
+            .filter_map(|mut ran| {
+                ran.blocks
+                    .retain(|&(pc, _)| !clean.contains(&pc) && recovery.insert(pc));
+                self.seen.extend(ran.blocks.iter().map(|&(pc, _)| pc));
+                ran.burst(threshold, "pc-recovery")
             })
-            .collect();
-        CoverageDump {
-            guidance: guidance.as_str().to_owned(),
-            cov_machines: self.target_machines.iter().cloned().collect(),
-            boot_service_exec_blocks: self.boot_service_exec_blocks,
+            .collect()
+    }
+
+    /// Write everything recorded, for a tool that has the binaries' symbols.
+    pub fn write_json(&self, path: &Path) -> Result<(), String> {
+        let dump = CoverageDump {
+            guidance: self.config.guidance.as_str(),
+            cov_machines: &self.config.machines,
+            boot_service_exec_blocks: self.boot_blocks,
             boot_all_blocks: self.boot_all_blocks,
-            total_service_exec_blocks: self.seen_service_exec.len(),
+            total_service_exec_blocks: self.seen.len(),
             total_all_blocks: self.seen_all.len(),
-            modules,
-            machines,
-            service_union,
-            steps: self.steps.clone(),
-        }
-    }
-
-    pub fn write_json(&self, path: &Path, guidance: Guidance) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create coverage output dir {}: {e}", parent.display()))?;
+            modules: self.modules.values().collect(),
+            machines: self
+                .machines
+                .iter()
+                .map(|(name, counts)| (name.as_str(), by_module(counts)))
+                .collect(),
+            service_union: by_module(&self.services),
+            steps: &self.steps,
+        };
+        let write = || -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
             }
-        }
-        let json = serde_json::to_vec_pretty(&self.dump(guidance))
-            .map_err(|e| format!("serialize coverage dump: {e}"))?;
-        std::fs::write(path, json)
-            .map_err(|e| format!("write coverage dump {}: {e}", path.display()))
+            // Not indented: a real cluster runs hundreds of thousands of blocks.
+            let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+            serde_json::to_writer(&mut file, &dump)?;
+            file.flush()
+        };
+        write().map_err(|e| format!("write coverage {}: {e}", path.display()))
     }
+}
+
+impl Ran {
+    /// The moment these blocks, all new, reached `threshold`. That, not the end
+    /// of the interval, is when the code ran that a fault should land in.
+    fn burst(&self, threshold: usize, reason: &str) -> Option<InterestingEvent> {
+        if threshold == 0 {
+            return None;
+        }
+        let mut times: Vec<u64> = self.blocks.iter().map(|&(_, at)| at).collect();
+        times.sort_unstable();
+        times.get(threshold - 1).map(|&at| InterestingEvent {
+            at: Timestamp::from_nanos(at),
+            machine: Some(self.machine),
+            reason: format!("{reason}:{}", times.len()),
+        })
+    }
+}
+
+fn by_module(counts: &Counts) -> Blocks {
+    let mut blocks = Blocks::new();
+    for (&(module, offset), &count) in counts {
+        blocks
+            .entry(format!("{module:016x}"))
+            .or_default()
+            .push([offset, u64::from(count)]);
+    }
+    blocks
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seedbox_machine::machine::CoverageBlock;
+    use seedbox_machine::machine::{BlockCoverage, CoverageBlock};
 
-    fn blk(module_hash: u64, file_offset: u64, exec: bool) -> CoverageBlock {
-        CoverageBlock {
-            module_hash,
-            file_offset,
-            flags: u32::from(exec),
-            count: 4,
+    const APP: u64 = 0x11;
+    const LIB: u64 = 0x22;
+
+    /// Machine `index` ran these `(module, offset, at)` blocks.
+    fn ran(index: usize, name: &str, blocks: &[(u64, u64, u64)]) -> MachineCoverage {
+        let module = |hash| CoverageModule {
+            hash,
+            name: format!("{hash:x}"),
+            exec_file: hash == APP,
+            ..Default::default()
+        };
+        let coverage = BlockCoverage {
+            modules: vec![module(APP), module(LIB)],
+            blocks: blocks
+                .iter()
+                .map(|&(module_hash, file_offset, at_ns)| CoverageBlock {
+                    module_hash,
+                    file_offset,
+                    flags: u32::from(module_hash == APP),
+                    count: 4,
+                    at_ns,
+                })
+                .collect(),
+        };
+        (MachineId::at(index), Some(name.into()), coverage)
+    }
+
+    fn config(machines: &[&str], burst_threshold: usize) -> CoverageConfig {
+        CoverageConfig {
+            machines: machines.iter().map(|&name| name.into()).collect(),
+            burst_threshold,
+            dump: true,
+            ..Default::default()
         }
     }
 
     #[test]
-    fn target_machines_filters_guidance_while_retaining_full_dump() {
-        let mut tracker = CoverageTracker::with_targets(&["n1".into(), "n2".into()]);
-        let delta = tracker.observe(vec![
-            (
-                MachineId::ORACLE,
-                Some("n1".into()),
-                BlockCoverage {
-                    modules: vec![CoverageModule {
-                        hash: 0x11,
-                        name: "jepsen-node".into(),
-                        exec_file: true,
-                        ..Default::default()
-                    }],
-                    blocks: vec![blk(0x11, 0x100, true), blk(0x11, 0x120, false)],
-                },
-            ),
-            (
-                MachineId::ORACLE,
-                Some("s3-a".into()),
-                BlockCoverage {
-                    modules: vec![CoverageModule {
-                        hash: 0x22,
-                        name: "rustfs".into(),
-                        exec_file: true,
-                        ..Default::default()
-                    }],
-                    blocks: vec![blk(0x22, 0x200, true), blk(0x22, 0x240, true)],
-                },
-            ),
-        ]);
-        // Only n1's exec block enters guidance, ignoring s3-a (rustfs) and non-exec libs.
-        assert_eq!(delta.service_exec_new, 1);
-        assert_eq!(delta.service_exec_pcs, vec![(0x11, 0x100)]);
-        // Full dump still retains s3-a for codecov reporting.
-        let dump = tracker.dump(Guidance::PcOnly);
-        assert!(dump.machines.contains_key("s3-a"));
-        assert!(dump.service_union.contains_key("0000000000000022"));
-    }
+    fn only_the_chosen_services_own_code_guides_and_a_dump_has_all_of_it() {
+        let batch = || {
+            vec![
+                ran(0, "checker", &[(APP, 0x900, 1)]),
+                ran(1, "n1", &[(APP, 0x100, 1), (LIB, 0x120, 1)]),
+                ran(2, "s3", &[(APP, 0x200, 1), (APP, 0x240, 1)]),
+            ]
+        };
+        // The oracle never guides a search, whatever it is called.
+        let mut tracker = CoverageTracker::new(&config(&[], 0));
+        assert_eq!(tracker.observe(batch()).new, 3);
 
-    #[test]
-    fn passive_observation_does_not_steal_novelty_from_guided_steps() {
-        let mut tracker = CoverageTracker::new();
-        tracker.observe_passive(vec![(
-            MachineId::ORACLE,
-            Some("n1".into()),
-            BlockCoverage {
-                modules: vec![],
-                blocks: vec![blk(0x11, 0x500, true)],
-            },
-        )]);
-        assert_eq!(tracker.unique_service_exec(), 0);
-        let delta = tracker.observe(vec![(
-            MachineId::ORACLE,
-            Some("n1".into()),
-            BlockCoverage {
-                modules: vec![],
-                blocks: vec![blk(0x11, 0x500, true)],
-            },
-        )]);
-        assert_eq!(delta.service_exec_new, 1);
-    }
+        let mut tracker = CoverageTracker::new(&config(&["n1"], 0));
+        let delta = tracker.observe(batch());
+        assert_eq!((delta.new, delta.all_new), (1, 5));
+        assert_eq!(delta.pcs, [(APP, 0x100)]);
 
-    #[test]
-    fn recovery_bursts_only_count_blocks_outside_stage0_baseline() {
-        let mut tracker = CoverageTracker::with_targets(&["n1".into()]);
-        let _ = tracker.observe(vec![(
-            MachineId::ORACLE,
-            Some("n1".into()),
-            BlockCoverage {
-                modules: vec![],
-                blocks: vec![blk(0x11, 0x100, true)],
-            },
-        )]);
-        let baseline = tracker.seen_service_exec_snapshot();
-        let mut root_seen = BTreeSet::new();
-        let bursts = tracker.recovery_bursts(
-            vec![(
-                MachineId::ORACLE,
-                Some("n1".into()),
-                BlockCoverage {
-                    modules: vec![],
-                    blocks: vec![
-                        blk(0x11, 0x100, true), // boot block: ignored
-                        blk(0x11, 0x200, true), // recovery block 1
-                        blk(0x11, 0x204, true), // recovery block 2
-                    ],
-                },
-            )],
-            &baseline,
-            &mut root_seen,
-            2,
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("new/coverage.json");
+        tracker.write_json(&path).unwrap();
+        let dump: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            dump["machines"]["s3"]["0000000000000011"],
+            serde_json::json!([[0x200, 4], [0x240, 4]])
         );
-        assert_eq!(bursts, vec![(MachineId::ORACLE, 2)]);
+        assert_eq!(
+            dump["service_union"]["0000000000000011"],
+            serde_json::json!([[0x100, 4], [0x200, 4], [0x240, 4]])
+        );
+        // Writing over a directory cannot work, and says so.
+        let error = tracker.write_json(directory.path()).unwrap_err();
+        assert!(error.contains("write coverage"), "{error}");
+    }
+
+    #[test]
+    fn a_judges_window_leaves_its_code_new() {
+        let mut tracker = CoverageTracker::new(&config(&[], 0));
+        let batch = || vec![ran(1, "n1", &[(APP, 0x500, 1)])];
+        assert_eq!(tracker.observe_judged(batch()), 1);
+        assert_eq!(tracker.blocks(), 0);
+        assert_eq!(tracker.observe(batch()).new, 1);
+        assert_eq!(tracker.observe_judged(batch()), 0);
+    }
+
+    #[test]
+    fn a_burst_is_when_the_code_ran_not_when_the_interval_ended() {
+        let mut tracker = CoverageTracker::new(&config(&[], 3));
+        let bursts = tracker.observe_bursts(vec![
+            ran(
+                1,
+                "n1",
+                &[(APP, 1, 90), (APP, 2, 30), (APP, 3, 40), (APP, 4, 20)],
+            ),
+            ran(2, "n2", &[(APP, 5, 50), (APP, 6, 60)]),
+        ]);
+        let [burst] = &bursts[..] else {
+            panic!("{bursts:?}")
+        };
+        assert_eq!(burst.at, Timestamp::from_nanos(40));
+        assert_eq!(burst.machine.unwrap().index(), 1);
+        assert_eq!(burst.reason, "pc-burst:4");
+        // The same code again is not new.
+        let again = vec![ran(1, "n1", &[(APP, 1, 95), (APP, 2, 96), (APP, 3, 97)])];
+        assert!(tracker.observe_bursts(again).is_empty());
+    }
+
+    #[test]
+    fn a_recovery_burst_leaves_out_what_the_clean_run_did() {
+        let mut tracker = CoverageTracker::new(&config(&[], 20));
+        tracker.observe(vec![ran(1, "n1", &[(APP, 0, 1)])]);
+        let clean = tracker.seen().clone();
+        let mut recovery = BTreeSet::new();
+        let blocks: Vec<_> = (0..5).map(|n| (APP, n, 10 + n)).collect();
+        let four = vec![ran(1, "n1", &blocks)];
+        assert!(tracker
+            .observe_recovery(four, &clean, &mut recovery)
+            .is_empty());
+        let blocks: Vec<_> = (0..10).map(|n| (APP, n, 20 + n)).collect();
+        let five = vec![ran(1, "n1", &blocks)];
+        let bursts = tracker.observe_recovery(five, &clean, &mut recovery);
+        assert_eq!(bursts[0].at, Timestamp::from_nanos(29));
+        assert_eq!(bursts[0].reason, "pc-recovery:5");
+        assert_eq!(recovery.len(), 9);
+    }
+
+    #[test]
+    fn a_request_that_would_do_nothing_is_refused() {
+        let machines = CoverageConfig {
+            machines: vec!["n1".into()],
+            ..Default::default()
+        };
+        assert!(machines.check().unwrap_err().contains("--cov-machines"));
+        assert!(CoverageConfig::default().check().is_ok());
+        let guided = CoverageConfig {
+            guidance: Guidance::PcOnly,
+            ..machines
+        };
+        assert_eq!(guided.check().is_ok(), cfg!(target_arch = "aarch64"));
+        assert!(guided.check_machines(&["n1".into(), "n2".into()]).is_ok());
+        let error = guided.check_machines(&["n2".into(), "n3".into()]);
+        assert!(error.unwrap_err().ends_with("services are n2, n3"));
     }
 }

@@ -6,8 +6,11 @@ use seedbox_driver::{
     pv::{Output, Request, Response, Stream},
     test_support::definition,
 };
-use seedbox_machine::machine::{ExitReason, Machine, RunContext, StopReason, Timestamp};
+use seedbox_machine::machine::{
+    BlockCoverage, CoverageBlock, ExitReason, Machine, RunContext, StopReason, Timestamp,
+};
 use seedbox_search::{
+    coverage::{CoverageConfig, Guidance},
     explore::{explore, ExploreConfig},
     faults::FaultKind,
     repro::Judging,
@@ -186,6 +189,24 @@ impl Machine for BuggyNode {
     type Context = ();
     type Error = String;
     type Snapshot = BuggySnapshot;
+
+    /// Each service runs one block of its own in each of its boots.
+    fn take_coverage(&mut self) -> Result<Option<BlockCoverage>, String> {
+        let blocks = match self.role {
+            Role::Oracle => vec![],
+            Role::Service(index) => vec![CoverageBlock {
+                module_hash: 16 + index as u64,
+                file_offset: self.boot,
+                flags: 1,
+                count: 1,
+                at_ns: 10,
+            }],
+        };
+        Ok(Some(BlockCoverage {
+            modules: vec![],
+            blocks,
+        }))
+    }
 
     fn run(
         &mut self,
@@ -1719,6 +1740,75 @@ fn every_explore_step_injects_a_fault() {
         for failure in &report.failures {
             assert!(!failure.program.delivered().is_empty(), "seed {seed}");
         }
+    }
+}
+
+/// `explore` over the scripted world whose oracle fails even without a fault.
+fn explore_failing_world(
+    coverage: CoverageConfig,
+    stop_on_first_failure: bool,
+) -> seedbox_search::explore::ExploreReport {
+    let mode = BugMode::NoisyLogThenOracleFailure;
+    let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
+    let cfg = ExploreConfig {
+        ready_timeout: Duration::from_nanos(50),
+        budget: 6,
+        max_depth: 2,
+        step_window: Duration::from_nanos(600),
+        fault_duration_min: Duration::from_nanos(20),
+        fault_duration_max: Duration::from_nanos(60),
+        faults: vec![FaultKind::Pause, FaultKind::Partition],
+        stop_on_first_failure,
+        auto_shrink: false,
+        coverage,
+        ..ExploreConfig::default()
+    };
+    explore(run, &mut restore_driver, &cfg).unwrap()
+}
+
+/// Recording coverage without asking it to guide anything is only a report:
+/// the same steps, scores and features as without it.
+#[test]
+fn a_coverage_dump_does_not_change_the_search() {
+    let plain = explore_failing_world(CoverageConfig::default(), false);
+    let dump = CoverageConfig {
+        dump: true,
+        ..Default::default()
+    };
+    let dumped = explore_failing_world(dump, false);
+    assert!(dumped.coverage.blocks() > 0);
+    let shape = |report: &seedbox_search::explore::ExploreReport| {
+        let programs: Vec<_> = report.failures.iter().map(|f| f.program.clone()).collect();
+        let scores: Vec<_> = report.coverage.steps.iter().map(|s| s.score).collect();
+        (programs, scores, report.unique_features)
+    };
+    assert_eq!(shape(&plain), shape(&dumped));
+}
+
+/// Learning what the unfaulted run covers can itself find a failure. That is
+/// one attempt and one finding, and the budget is still spent unless the
+/// search was told to stop there.
+#[test]
+fn a_failure_without_a_fault_does_not_end_a_guided_search() {
+    let guided = [
+        CoverageConfig {
+            guidance: Guidance::LogAndPc,
+            ..Default::default()
+        },
+        CoverageConfig {
+            bandit: true,
+            ..Default::default()
+        },
+    ];
+    for coverage in guided {
+        let report = explore_failing_world(coverage.clone(), false);
+        assert_eq!(report.steps_run, 7);
+        assert!(report.failures[0].program.delivered().is_empty());
+        assert!(report.failures.len() > 1);
+        assert_eq!(report.failed_steps, report.failures.len());
+
+        let report = explore_failing_world(coverage, true);
+        assert_eq!((report.steps_run, report.failures.len()), (1, 1));
     }
 }
 
