@@ -15,7 +15,7 @@
 use crate::{
     add_duration,
     bandit::{focused_lead_ns, pick_ucb1, record_outcome, warmup_lead_ns, Arm},
-    coverage::{CoverageConfig, CoverageTracker},
+    coverage::{add_bursts, CoverageConfig, CoverageTracker},
     faults::{
         all_service_targets, build_fault_with_connections, draw_fault, running_targets, FaultKind,
     },
@@ -307,6 +307,7 @@ where
             }
             probes[0].decided |= decided;
             probes[0].failed |= failure.is_some();
+            novelty.prime_pcs(coverage.observe(branch_run.take_coverage()?).pcs);
             let ran_for = branch_run.now().as_nanos() - ready_at.as_nanos();
             drop(branch_run);
             let failed = failure.is_some();
@@ -444,6 +445,8 @@ where
     let mut shrunk = Vec::new();
     let mut novelty = Novelty::new();
     let mut coverage = CoverageTracker::new(&config.coverage);
+    let _ = coverage.observe(run.take_coverage()?);
+    coverage.mark_boot_complete();
     let horizon_at = add_duration(ready_at, config.horizon);
 
     let boot_failure = judging.detect(&mut run)?.0;
@@ -471,8 +474,6 @@ where
     // Save post-boot checkpoint so every event after ready has a fast rewind anchor.
     checkpoints.push(run.save()?);
 
-    let _ = coverage.observe(run.take_coverage()?);
-    coverage.mark_boot_complete();
     let mut bursts: Vec<InterestingEvent> = Vec::new();
 
     // One persistent failure is still one finding, however many checkpoints
@@ -506,8 +507,7 @@ where
     let mut detector = config.detector.clone();
     detector.after_ns = detector.after_ns.max(ready_at.as_nanos());
     let mut events = detector.detect(run.trace(), 0);
-    events.extend(bursts);
-    events.sort_by_key(|e| e.at);
+    add_bursts(&mut events, bursts);
     // Drop the scout Driver before rewinding so parked workers rewind in place.
     let (scout_program, scout_trace) = run.into_parts();
     let scout_history = seedbox_branch::History {

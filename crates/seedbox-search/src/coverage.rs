@@ -185,6 +185,8 @@ pub struct CoverageTracker {
     /// Guided blocks: those of the file a service's process was started from,
     /// on a machine the search is told to follow.
     seen: BTreeSet<Pc>,
+    /// Guided blocks that only judges' windows have run.
+    judged: BTreeSet<Pc>,
     seen_all: BTreeSet<Pc>,
     /// What only a dump reads.
     modules: BTreeMap<u64, CoverageModule>,
@@ -282,37 +284,32 @@ impl CoverageTracker {
     }
 
     /// Record a judge's window, which no branch continues from, and return how
-    /// many of its guided blocks are new. They stay new, so a step that later
-    /// runs them is still scored for it.
+    /// many of its guided blocks nothing had run. They stay new to steps, so
+    /// one that later runs them is still scored for it, but not to judges.
     pub fn observe_judged(&mut self, batch: Vec<MachineCoverage>) -> usize {
         let (ran, _) = self.record(batch);
         ran.iter()
-            .flat_map(|ran| ran.blocks.iter().map(|(pc, _)| pc))
-            .filter(|pc| !self.seen.contains(pc))
-            .collect::<BTreeSet<_>>()
-            .len()
+            .flat_map(|ran| ran.blocks.iter().map(|&(pc, _)| pc))
+            .filter(|pc| !self.seen.contains(pc) && self.judged.insert(*pc))
+            .count()
     }
 
     /// Record one checkpoint interval of a clean run and return its bursts of
     /// new code.
     pub fn observe_bursts(&mut self, batch: Vec<MachineCoverage>) -> Vec<InterestingEvent> {
         let (ran, _) = self.record(batch);
-        let threshold = self.config.burst_threshold;
-        ran.into_iter()
-            .filter_map(|mut ran| {
-                ran.blocks.retain(|&(pc, _)| self.seen.insert(pc));
-                ran.burst(threshold, "pc-burst")
-            })
-            .collect()
+        let first = first_runs(ran, |pc| self.seen.insert(pc));
+        bursts(first, self.config.burst_threshold, "pc-burst")
     }
 
-    /// Record one checkpoint interval of a recovery and return its bursts of
-    /// code that neither `clean`, the unfaulted run, nor `recovery`, this one
-    /// so far, had run. Recovering takes less code than starting, so a quarter
-    /// of the threshold is a burst.
+    /// Record one checkpoint interval of a run whose fault healed at `healed`
+    /// and return its bursts, after that, of code that neither `clean`, the
+    /// unfaulted run, nor `recovery`, this one so far, had run. Recovering takes
+    /// less code than starting, so a quarter of the threshold is a burst.
     pub fn observe_recovery(
         &mut self,
         batch: Vec<MachineCoverage>,
+        healed: Timestamp,
         clean: &BTreeSet<Pc>,
         recovery: &mut BTreeSet<Pc>,
     ) -> Vec<InterestingEvent> {
@@ -321,14 +318,12 @@ impl CoverageTracker {
             0 => 0,
             clean => (clean / 4).max(5),
         };
-        ran.into_iter()
-            .filter_map(|mut ran| {
-                ran.blocks
-                    .retain(|&(pc, _)| !clean.contains(&pc) && recovery.insert(pc));
-                self.seen.extend(ran.blocks.iter().map(|&(pc, _)| pc));
-                ran.burst(threshold, "pc-recovery")
-            })
-            .collect()
+        let mut first = first_runs(ran, |pc| !clean.contains(&pc) && recovery.insert(pc));
+        for ran in &mut first {
+            self.seen.extend(ran.blocks.iter().map(|&(pc, _)| pc));
+            ran.blocks.retain(|&(_, at)| at > healed.as_nanos());
+        }
+        bursts(first, threshold, "pc-recovery")
     }
 
     /// Write everything recorded, for a tool that has the binaries' symbols.
@@ -362,20 +357,47 @@ impl CoverageTracker {
     }
 }
 
-impl Ran {
-    /// The moment these blocks, all new, reached `threshold`. That, not the end
-    /// of the interval, is when the code ran that a fault should land in.
-    fn burst(&self, threshold: usize, reason: &str) -> Option<InterestingEvent> {
-        if threshold == 0 {
-            return None;
+/// Leave each block that `is_new` accepts with the machine that ran it first.
+/// Replicas run the same program, so the order they are listed in must not
+/// decide which of them has a burst.
+fn first_runs(mut ran: Vec<Ran>, mut is_new: impl FnMut(Pc) -> bool) -> Vec<Ran> {
+    let mut runs: Vec<(u64, usize, Pc)> = Vec::new();
+    for (index, ran) in ran.iter_mut().enumerate() {
+        runs.extend(ran.blocks.drain(..).map(|(pc, at)| (at, index, pc)));
+    }
+    runs.sort_unstable();
+    for (at, index, pc) in runs {
+        if is_new(pc) {
+            ran[index].blocks.push((pc, at));
         }
-        let mut times: Vec<u64> = self.blocks.iter().map(|&(_, at)| at).collect();
-        times.sort_unstable();
-        times.get(threshold - 1).map(|&at| InterestingEvent {
+    }
+    ran
+}
+
+/// Each machine whose new blocks, in order of time, reach `threshold`, at the
+/// moment they did. That, not the end of the interval, is when the code ran
+/// that a fault should land in.
+fn bursts(ran: Vec<Ran>, threshold: usize, reason: &str) -> Vec<InterestingEvent> {
+    if threshold == 0 {
+        return Vec::new();
+    }
+    let burst = |ran: Ran| {
+        let &(_, at) = ran.blocks.get(threshold - 1)?;
+        Some(InterestingEvent {
             at: Timestamp::from_nanos(at),
-            machine: Some(self.machine),
-            reason: format!("{reason}:{}", times.len()),
+            machine: Some(ran.machine),
+            reason: format!("{reason}:{}", ran.blocks.len()),
         })
+    };
+    ran.into_iter().filter_map(burst).collect()
+}
+
+/// Add bursts to the moments a detector found, by time. The detector's own
+/// order is not quite that, and stays as it is when there are none.
+pub(crate) fn add_bursts(events: &mut Vec<InterestingEvent>, bursts: Vec<InterestingEvent>) {
+    if !bursts.is_empty() {
+        events.extend(bursts);
+        events.sort_by_key(|event| event.at);
     }
 }
 
@@ -472,9 +494,10 @@ mod tests {
         let mut tracker = CoverageTracker::new(&config(&[], 0));
         let batch = || vec![ran(1, "n1", &[(APP, 0x500, 1)])];
         assert_eq!(tracker.observe_judged(batch()), 1);
+        // Another judge that runs it found nothing, but a step did.
+        assert_eq!(tracker.observe_judged(batch()), 0);
         assert_eq!(tracker.blocks(), 0);
         assert_eq!(tracker.observe(batch()).new, 1);
-        assert_eq!(tracker.observe_judged(batch()), 0);
     }
 
     #[test]
@@ -500,19 +523,49 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_belongs_to_the_replica_that_ran_the_code_first() {
+        let mut tracker = CoverageTracker::new(&config(&[], 3));
+        let bursts = tracker.observe_bursts(vec![
+            ran(1, "n1", &[(APP, 1, 80)]),
+            ran(2, "n2", &[(APP, 1, 10), (APP, 2, 20), (APP, 3, 30)]),
+        ]);
+        assert_eq!(bursts.len(), 1);
+        assert_eq!(bursts[0].machine.unwrap().index(), 2);
+        assert_eq!(bursts[0].at, Timestamp::from_nanos(30));
+    }
+
+    #[test]
+    fn without_bursts_a_detectors_order_is_left_alone() {
+        let event = |at| InterestingEvent {
+            at: Timestamp::from_nanos(at),
+            machine: None,
+            reason: at.to_string(),
+        };
+        let times = |events: &[InterestingEvent]| -> Vec<u64> {
+            events.iter().map(|e| e.at.as_nanos()).collect()
+        };
+        let mut events = vec![event(20), event(10)];
+        add_bursts(&mut events, vec![]);
+        assert_eq!(times(&events), [20, 10]);
+        add_bursts(&mut events, vec![event(15)]);
+        assert_eq!(times(&events), [10, 15, 20]);
+    }
+
+    #[test]
     fn a_recovery_burst_leaves_out_what_the_clean_run_did() {
         let mut tracker = CoverageTracker::new(&config(&[], 20));
         tracker.observe(vec![ran(1, "n1", &[(APP, 0, 1)])]);
         let clean = tracker.seen().clone();
         let mut recovery = BTreeSet::new();
+        let healed = Timestamp::from_nanos(12);
+        // One clean block, two before the heal and two after it.
         let blocks: Vec<_> = (0..5).map(|n| (APP, n, 10 + n)).collect();
-        let four = vec![ran(1, "n1", &blocks)];
-        assert!(tracker
-            .observe_recovery(four, &clean, &mut recovery)
-            .is_empty());
+        let few = vec![ran(1, "n1", &blocks)];
+        let bursts = tracker.observe_recovery(few, healed, &clean, &mut recovery);
+        assert!(bursts.is_empty());
         let blocks: Vec<_> = (0..10).map(|n| (APP, n, 20 + n)).collect();
         let five = vec![ran(1, "n1", &blocks)];
-        let bursts = tracker.observe_recovery(five, &clean, &mut recovery);
+        let bursts = tracker.observe_recovery(five, healed, &clean, &mut recovery);
         assert_eq!(bursts[0].at, Timestamp::from_nanos(29));
         assert_eq!(bursts[0].reason, "pc-recovery:5");
         assert_eq!(recovery.len(), 9);

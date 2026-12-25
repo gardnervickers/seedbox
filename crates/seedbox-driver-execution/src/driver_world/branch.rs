@@ -203,7 +203,8 @@ impl Session {
 
     /// Have every machine this session boots or restores from now on record
     /// which application code it runs, for `take_coverage`. Costs host time in
-    /// each block a guest compiles, and changes no result.
+    /// each block a guest compiles. It moves no guest and no witness, but the
+    /// guest keeps a note of it in RAM, so a digest of all of RAM differs.
     ///
     /// Only the ARM64 PV translator reports coverage; any other machine is an
     /// error here, not a run that records none.

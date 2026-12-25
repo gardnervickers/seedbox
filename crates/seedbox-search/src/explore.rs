@@ -277,7 +277,7 @@ where
         let steps = u32::try_from(config.max_depth.max(1)).unwrap_or(1);
         let mut horizon = config.step_window.saturating_mul(steps);
         if config.finish_break.is_none() {
-            horizon = horizon.saturating_add(config.no_break_window.min(Duration::from_secs(10)));
+            horizon = horizon.saturating_add(config.no_break_window);
         }
         let trace_start = run.trace().len();
         let _ = run.advance(add_duration(ready_at, horizon))?;

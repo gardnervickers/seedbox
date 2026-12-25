@@ -132,3 +132,16 @@ fn full_range_and_checked_errors_leave_state_unchanged() {
     assert_eq!(projection.deadline(10, 0), Err(Error::PastAnchor));
     assert_eq!(projection, before);
 }
+
+#[test]
+fn a_past_machine_time_maps_back_to_when_it_was_reached() {
+    let mut time = Projection::new(0);
+    assert_eq!(time.reached(700), Ok(700));
+    // A tenth fast for 1000 ns leaves the machine 100 ns ahead.
+    time.set_drift(1000, 100_000_000).unwrap();
+    assert_eq!(time.reached(1550), Ok(1500));
+    time.set_drift(2000, 0).unwrap();
+    assert_eq!(time.reached(2300), Ok(2200));
+    // Before the last change only the change is known.
+    assert_eq!(time.reached(1550), Ok(2000));
+}

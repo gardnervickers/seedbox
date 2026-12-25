@@ -1311,6 +1311,17 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             .and_then(|arm_list| {
                 let seed_list = parse_seeds(&seeds)?;
                 let fault_list = FaultKind::parse_list(&faults)?;
+                let uses = |arms: &[HuntArm]| arm_list.iter().any(|arm| arms.contains(arm));
+                if pc_bandit && !uses(&[HuntArm::Explore]) {
+                    return Err("--pc-bandit does nothing without the `explore` arm".into());
+                }
+                if pc_triggers > 0 && !uses(&[HuntArm::Scout, HuntArm::Reallocate, HuntArm::Chain])
+                {
+                    return Err(
+                        "--pc-triggers does nothing without `scout`, `reallocate` or `chain`"
+                            .into(),
+                    );
+                }
                 let coverage = coverage.config(pc_triggers, pc_bandit, coverage_dumps)?;
                 let kw = keywords.map(|k| {
                     k.split(',')

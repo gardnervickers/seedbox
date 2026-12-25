@@ -15,7 +15,7 @@
 use crate::{
     add_duration,
     bandit::{focused_lead_ns, pick_ucb1, record_outcome, warmup_lead_ns, Arm},
-    coverage::{CoverageConfig, CoverageTracker},
+    coverage::{add_bursts, CoverageConfig, CoverageTracker},
     faults::{all_service_targets, build_fault_with_connections, running_targets, FaultKind},
     general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
@@ -274,6 +274,8 @@ where
     let started_walk = Instant::now();
     let mut coverage = CoverageTracker::new(&config.coverage);
     let guidance = config.coverage.guidance;
+    let _ = coverage.observe(run.take_coverage()?);
+    coverage.mark_boot_complete();
     let boot_failure = judging.detect(&mut run)?.0;
     if let Some(why) = unmeasurable.filter(|_| boot_failure.is_none()) {
         return Err(BranchError::Held(why));
@@ -300,8 +302,6 @@ where
     // Stage 0: clean scout with sparse checkpoints. One persistent failure is
     // still one finding, however many checkpoints re-detect it.
     checkpoints.push(run.save()?);
-    let _ = coverage.observe(run.take_coverage()?);
-    coverage.mark_boot_complete();
     let mut stage0_bursts: Vec<InterestingEvent> = Vec::new();
     let mut baseline_sigs: BTreeSet<String> = BTreeSet::new();
     while run.finished().is_none() && run.now() < horizon_at {
@@ -342,8 +342,7 @@ where
     let mut detector = config.detector.clone();
     detector.after_ns = detector.after_ns.max(ready_at.as_nanos());
     let mut stage0_events = detector.detect(run.trace(), 0);
-    stage0_events.extend(stage0_bursts);
-    stage0_events.sort_by_key(|e| e.at);
+    add_bursts(&mut stage0_events, stage0_bursts);
     let (scout_program, scout_trace) = run.into_parts();
     let scout_history = History {
         program: &scout_program,
@@ -452,10 +451,16 @@ where
         let mut recovery_pcs = BTreeSet::new();
         let mut bursts: Vec<InterestingEvent> = Vec::new();
         while branch_run.finished().is_none() && branch_run.now() < rec_end {
-            let next = add_duration(branch_run.now(), config.checkpoint_interval).min(rec_end);
+            let mut next = add_duration(branch_run.now(), config.checkpoint_interval).min(rec_end);
+            // A burst can follow the heal at once, and is only worth finding
+            // with a checkpoint before it.
+            if config.coverage.burst_threshold > 0 && branch_run.now() < fault_healed_at {
+                next = next.min(fault_healed_at);
+            }
             let stop = branch_run.advance(next)?;
             bursts.extend(coverage.observe_recovery(
                 branch_run.take_coverage()?,
+                fault_healed_at,
                 &stage0_pcs,
                 &mut recovery_pcs,
             ));
@@ -475,11 +480,8 @@ where
         // point fault #1 heals rather than from a fixed offset that can land
         // after the whole recovery window on a short workload.
         let rec_det = recovery_detector(&config.detector, fault_healed_at.as_nanos());
-        // No checkpoint is early enough to aim at a burst before this.
-        bursts.retain(|burst| burst.at >= save_from);
         let mut rec_events = rec_det.detect(branch_run.trace(), trace_base);
-        rec_events.extend(bursts);
-        rec_events.sort_by_key(|e| e.at);
+        add_bursts(&mut rec_events, bursts);
 
         // Empty-suffix health screen: run to probe_window with NO further faults!
         let screen_until = add_duration(rewind_to, config.probe_window);

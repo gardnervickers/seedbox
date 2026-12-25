@@ -1,7 +1,7 @@
 //! Which application code a guest ran, as the ARM64 translator reports it: one
 //! hypercall for each block it publishes. The worker answers these before any
 //! device, clock or witness sees the exit, and keeps what they say out of its
-//! state, so recording changes nothing a run can observe.
+//! state, so recording moves nothing in a run. Only guest RAM shows it.
 use seedbox_machine::machine::{BlockCoverage, CoverageBlock, CoverageModule};
 use std::{
     collections::{BTreeMap, BTreeSet},

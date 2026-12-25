@@ -91,8 +91,8 @@ threads, then deduplication. Its default arms are `reallocate`, `chain`,
 
 On an ARM64 host the guest can report each block of application code the first
 time it compiles it, named by file and offset so that it is the same on every
-machine and in every run. Recording changes no result, but it costs a guest
-exit for every block, so machines record only when one of these flags needs it.
+machine and in every run. Recording moves nothing in the run, but it costs a
+guest exit for every block, so machines record only when one of these flags needs it.
 On other hosts the flags are refused.
 
 | Flag | Effect |

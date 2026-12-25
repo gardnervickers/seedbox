@@ -73,7 +73,9 @@ where
     }
 
     /// The application code each machine that records it ran since this was last
-    /// called ([`Machine::take_coverage`]), in insertion order.
+    /// called ([`Machine::take_coverage`]), in insertion order. The blocks'
+    /// times are simulation times here, not the machine's: a block from before
+    /// the last change to the machine's clock rate has the time of that change.
     pub fn take_coverage(&mut self) -> Result<Vec<MachineCoverage>, Error<M::Error>> {
         self.driver.check_valid()?;
         let execution = &mut self.driver.execution;
@@ -87,10 +89,17 @@ where
             let Some(machine) = entry.machine.as_mut() else {
                 continue;
             };
-            let coverage = machine
+            let Some(mut coverage) = machine
                 .take_coverage()
-                .map_err(|source| Error::Machine { id, source })?;
-            out.extend(coverage.map(|coverage| (id, view.name, coverage)));
+                .map_err(|source| Error::Machine { id, source })?
+            else {
+                continue;
+            };
+            for block in &mut coverage.blocks {
+                block.at_ns =
+                    (entry.time.reached(block.at_ns)).map_err(|_| Error::ClockOverflow { id })?;
+            }
+            out.push((id, view.name, coverage));
         }
         Ok(out)
     }
