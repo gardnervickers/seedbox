@@ -148,6 +148,9 @@ impl FaultKind {
     /// Parse a comma-separated list of fault names for CLI configuration.
     pub fn parse_list(spec: &str) -> Result<Vec<Self>, String> {
         let trimmed = spec.trim();
+        if trimmed.eq_ignore_ascii_case("none") {
+            return Ok(Vec::new());
+        }
         if trimmed.eq_ignore_ascii_case("standard") {
             return Ok(Self::standard());
         }

@@ -65,6 +65,8 @@ pub use network::{
     NetworkFaultCounts, NetworkFaults, NetworkPair, NetworkPairCounts, NetworkPolicy,
     NetworkSettlement, NetworkSetup, QueueCounts, SelectionCounts, WorldFootprint,
 };
+/// Committed per-directed-pair network counters indexed by `(sender, receiver)`.
+pub type NetworkPairCountMap = BTreeMap<(MachineId, MachineId), NetworkPairCounts>;
 use playback::Playback;
 pub use playback::{PlaybackRate, PlaybackStatus};
 mod view;
@@ -2661,6 +2663,21 @@ where
             .map(|e| matches!(e.stopped, StopReason::Exited { .. }))
             .collect();
         Ok(fp)
+    }
+
+    /// Observe committed per-pair network delivery and drop counters.
+    /// Strictly observational: reads checkpointed state without running
+    /// machines or drawing RNG.
+    pub fn network_pair_counts(&self) -> Result<NetworkPairCountMap, Error<M::Error>> {
+        Ok(self.driver.execution.network.pair_counts())
+    }
+
+    /// Observe directed machine pairs currently cut by one or more active
+    /// partitions. Strictly observational: reads checkpointed state only.
+    pub fn active_partition_cuts(
+        &self,
+    ) -> Result<BTreeSet<(MachineId, MachineId)>, Error<M::Error>> {
+        Ok(self.driver.execution.network.active_cuts())
     }
 
     /// How far committed output reaches at this barrier, exclusively: every

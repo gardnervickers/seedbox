@@ -40,6 +40,7 @@ pub mod coverage;
 pub mod crash_sweep;
 pub mod explore;
 pub mod faults;
+pub mod first_hit;
 pub mod general_oracles;
 pub mod hunt;
 pub mod repro;

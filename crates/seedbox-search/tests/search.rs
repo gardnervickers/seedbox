@@ -76,6 +76,7 @@ struct BuggyNode {
     crashed_in_window: bool,
     paused_seen: bool,
     shutdown_seen: bool,
+    disk_fault_seen: bool,
     shared_bug: Arc<std::sync::Mutex<SharedBugState>>,
     quota: Option<Arc<LiveQuota>>,
 }
@@ -149,6 +150,9 @@ enum BugMode {
     /// oracle, which compares against a clean control from each run's own
     /// `ready` mark, can see that.
     BusyAfterCrash,
+    /// `m1` panics on an I/O error once a disk fault is installed, which is
+    /// the right thing for it to do.
+    StopsOnDiskError,
 }
 
 impl BuggyNode {
@@ -163,6 +167,7 @@ impl BuggyNode {
             crashed_in_window: false,
             paused_seen: false,
             shutdown_seen: false,
+            disk_fault_seen: false,
             shared_bug: Arc::new(std::sync::Mutex::new(SharedBugState { mode })),
             quota: None,
         }
@@ -179,6 +184,7 @@ impl BuggyNode {
             crashed_in_window: false,
             paused_seen: false,
             shutdown_seen: false,
+            disk_fault_seen: false,
             shared_bug: Arc::new(std::sync::Mutex::new(SharedBugState { mode })),
             quota,
         }
@@ -232,6 +238,7 @@ impl Machine for BuggyNode {
                     self.emitted_ready = false;
                 }
                 Request::Shutdown => self.shutdown_seen = true,
+                Request::InstallFault { .. } => self.disk_fault_seen = true,
                 _ => {}
             }
         }
@@ -330,6 +337,23 @@ impl Machine for BuggyNode {
                     );
                 }
             }
+            (Role::Service(1), BugMode::StopsOnDiskError) => {
+                let stdout = |line: &[u8]| Response::ApplicationOutput {
+                    stream: Stream::Stdout,
+                    bytes: line.to_vec(),
+                };
+                if !self.emitted_milestone && upto.as_nanos() >= 200 {
+                    self.emitted_milestone = true;
+                    emit(200u64.max(now), stdout(b"electing leader term=1\n"));
+                }
+                if self.disk_fault_seen && !self.emitted_rare {
+                    self.emitted_rare = true;
+                    emit(
+                        now,
+                        stdout(b"thread 'wal' panicked at src/wal.rs:7:5: Input/output error\n"),
+                    );
+                }
+            }
             (Role::Service(1), BugMode::MultiFault) => {
                 // Clean-run milestone so Stage 0 has a look-back event at all.
                 if !self.emitted_milestone && upto.as_nanos() >= 100 {
@@ -390,6 +414,7 @@ impl Machine for BuggyNode {
                 Role::Oracle,
                 BugMode::CrashDuringElection
                 | BugMode::SilentServiceCrash
+                | BugMode::StopsOnDiskError
                 // The multi-fault workload's own clean completion, so a screen
                 // given long enough to see it really does reach a verdict.
                 | BugMode::MultiFault,
@@ -944,6 +969,10 @@ fn reallocation_and_plain_arms_find_election_bug_and_shrink() {
         !report.failures.is_empty(),
         "reallocation must hit the election crash window"
     );
+    assert_eq!(
+        report.first_hit.map(|hit| hit.step),
+        report.probes.iter().position(|probe| probe.failed)
+    );
     assert_eq!(report.shrunk.len(), 1);
     assert!(report.shrunk[0].minimized_inputs <= 2);
 
@@ -967,6 +996,10 @@ fn reallocation_and_plain_arms_find_election_bug_and_shrink() {
     assert!(
         !plain_report.failures.is_empty(),
         "informed plain baseline must hit the election window within 24 probes"
+    );
+    assert_eq!(
+        plain_report.first_hit.map(|hit| hit.step),
+        plain_report.probes.iter().position(|probe| probe.failed)
     );
 }
 
@@ -1026,6 +1059,10 @@ fn depth2_chain_screens_healthy_roots_and_finds_multi_fault_recovery_bug() {
     assert!(
         !report.failures.is_empty(),
         "Stage 2 must find the second-crash bug behind the healthy root"
+    );
+    assert_eq!(
+        report.first_hit.map(|hit| hit.step),
+        report.probes.iter().position(|probe| probe.failed)
     );
     assert_eq!(
         report.failures[0].kind,
@@ -3477,11 +3514,13 @@ fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
     let plain = run_plain(fresh(), &mut restore_driver, &scout_config(&baseline))
         .expect("the oracle's exit decides this attempt");
     assert_eq!(plain.failures.len(), 1, "{:?}", plain.failures);
+    assert_eq!(plain.first_hit.map(|hit| hit.step), Some(0));
     assert_eq!(plain.decided_probes, 1);
 
     let scouted = run_scout(fresh(), &mut restore_driver, &scout_config(&baseline))
         .expect("the oracle's exit decides this attempt");
     assert_eq!(scouted.failures.len(), 1, "{:?}", scouted.failures);
+    assert_eq!(scouted.first_hit.map(|hit| hit.step), Some(0));
 
     let chained = run_chain(
         fresh(),
@@ -3499,6 +3538,7 @@ fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
     )
     .expect("the oracle's exit decides this attempt");
     assert_eq!(chained.failures.len(), 1, "{:?}", chained.failures);
+    assert_eq!(chained.first_hit.map(|hit| hit.step), Some(0));
 
     let explored = explore(
         fresh(),
@@ -3516,4 +3556,166 @@ fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
     )
     .expect("the oracle's exit decides this attempt");
     assert_eq!(explored.failures.len(), 1, "{:?}", explored.failures);
+    let hit = explored.first_hit.expect("a failed boot is a hit");
+    assert_eq!(hit.step, 0);
+    assert!(hit.wall <= explored.boot_wall);
+}
+
+#[test]
+fn explore_stamps_first_hit_step_and_wall_on_genuine_failures() {
+    // 1. Clean fault-free run leaves first_hit_* unset.
+    let clean_cfg = ExploreConfig {
+        seed: 7,
+        ready_timeout: Duration::from_millis(100),
+        budget: 6,
+        max_depth: 3,
+        step_window: Duration::from_millis(50),
+        faults: FaultKind::parse_list("none").unwrap(),
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        judge_every: 0,
+        no_break_window: Duration::ZERO,
+        ..ExploreConfig::default()
+    };
+    let clean_run = Run::new(
+        make_driver_with_slice(BugMode::ParkedAfterCrash, None, Duration::from_millis(10)),
+        Program::default(),
+    )
+    .unwrap();
+    let clean_report = explore(clean_run, &mut restore_driver, &clean_cfg).unwrap();
+    assert!(clean_report.failures.is_empty());
+    assert_eq!(clean_report.first_hit, None);
+
+    // 2. Genuine search-step failure stamps 1-based first_hit_step and
+    // pre-shrink first_hit_wall, and does not overwrite them on later failures.
+    let hit_cfg = ExploreConfig {
+        seed: 13,
+        ready_timeout: Duration::from_nanos(50),
+        budget: 40,
+        max_depth: 4,
+        max_frontier: 4,
+        step_window: Duration::from_nanos(100),
+        fault_duration_min: Duration::from_nanos(20),
+        fault_duration_max: Duration::from_nanos(40),
+        max_faults_per_step: 1,
+        faults: vec![FaultKind::Crash],
+        stop_on_first_failure: false,
+        auto_shrink: true,
+        finish_break: None,
+        ..ExploreConfig::default()
+    };
+    let hit_run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
+    let hit_report = explore(hit_run, &mut restore_driver, &hit_cfg).unwrap();
+    assert!(!hit_report.failures.is_empty());
+    assert!(!hit_report.shrunk.is_empty());
+    let first_failed_step = hit_report
+        .coverage
+        .steps
+        .iter()
+        .position(|step| step.failed)
+        .expect("at least one step recorded a failure")
+        + 1;
+    let hit = hit_report.first_hit.expect("a failed step is a hit");
+    assert_eq!(hit.step, first_failed_step);
+    let hit_wall = hit.wall;
+    assert!(
+        hit_wall <= hit_report.boot_wall + hit_report.search_wall,
+        "first_hit_wall ({hit_wall:?}) cannot exceed total run wall ({:?})",
+        hit_report.boot_wall + hit_report.search_wall
+    );
+}
+
+/// Stopping on an injected I/O error is what a service should do. It is still
+/// reported, but it is not what a search that stops on the first failure is
+/// looking for, and it must not look like a quick hit.
+#[test]
+fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
+    use seedbox_search::{
+        chain::{run_chain, ChainConfig},
+        general_oracles::GeneralOracleConfig,
+        scout::run_plain,
+    };
+
+    let fresh = || {
+        Run::new(
+            make_driver(BugMode::StopsOnDiskError, None),
+            Program::default(),
+        )
+        .unwrap()
+    };
+    let oracles = GeneralOracleConfig {
+        check_service_health: true,
+        ..GeneralOracleConfig::default()
+    };
+    let faults = vec![FaultKind::DiskEio];
+    let detector = Detector {
+        keywords: vec!["elect".into()],
+        cooldown_ns: 50,
+        after_ns: 0,
+    };
+    let scout = ScoutConfig {
+        ready_timeout: Duration::from_nanos(50),
+        horizon: Duration::from_nanos(400),
+        checkpoint_interval: Duration::from_nanos(100),
+        lead_time: Duration::from_nanos(20),
+        fault_duration: Duration::from_nanos(40),
+        probe_window: Duration::from_nanos(120),
+        max_probes: 6,
+        faults: faults.clone(),
+        detector: detector.clone(),
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        reallocate: true,
+        finish_break: None,
+        general_oracles: oracles.clone(),
+        ..ScoutConfig::default()
+    };
+    let plain = run_plain(fresh(), &mut restore_driver, &scout).unwrap();
+    let scouted = run_scout(fresh(), &mut restore_driver, &scout).unwrap();
+    for report in [plain, scouted] {
+        assert!(!report.failures.is_empty());
+        assert_eq!(report.first_hit, None);
+        assert_eq!(report.probes.len(), 1 + scout.max_probes);
+    }
+
+    let chained = run_chain(
+        fresh(),
+        &mut restore_driver,
+        &ChainConfig {
+            ready_timeout: Duration::from_nanos(50),
+            horizon: Duration::from_nanos(400),
+            checkpoint_interval: Duration::from_nanos(100),
+            lead_time: Duration::from_nanos(20),
+            fault_duration: Duration::from_nanos(40),
+            probe_window: Duration::from_nanos(120),
+            faults: faults.clone(),
+            detector,
+            stop_on_first_failure: true,
+            auto_shrink: false,
+            finish_break: None,
+            general_oracles: oracles.clone(),
+            ..ChainConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(!chained.failures.is_empty());
+    assert_eq!(chained.first_hit, None);
+
+    let explore_config = ExploreConfig {
+        ready_timeout: Duration::from_nanos(50),
+        budget: 12,
+        step_window: Duration::from_nanos(100),
+        fault_duration_min: Duration::from_nanos(20),
+        fault_duration_max: Duration::from_nanos(40),
+        faults,
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        finish_break: None,
+        general_oracles: oracles,
+        ..ExploreConfig::default()
+    };
+    let explored = explore(fresh(), &mut restore_driver, &explore_config).unwrap();
+    assert!(!explored.failures.is_empty());
+    assert_eq!(explored.first_hit, None);
+    assert_eq!(explored.steps_run, explore_config.budget);
 }

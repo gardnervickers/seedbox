@@ -11,6 +11,7 @@ use crate::{
     bandit::FaultBandit,
     coverage::{CoverageConfig, CoverageStep, CoverageTracker},
     faults::{all_service_targets, build_fault_with_connections, running_targets, FaultKind},
+    first_hit::{FirstHit, FirstHitClock},
     general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
@@ -153,6 +154,7 @@ pub struct ExploreReport {
     pub shrunk: Vec<ShrinkReport>,
     pub boot_wall: Duration,
     pub search_wall: Duration,
+    pub first_hit: Option<FirstHit>,
 }
 
 fn is_store_full<E: std::fmt::Display>(err: &BranchError<E>) -> bool {
@@ -239,11 +241,13 @@ where
 
     let mut failures = Vec::new();
     let mut shrunk = Vec::new();
+    let mut hits = FirstHitClock::new(boot_start);
     let boot_failure = judging.detect(&mut run)?.0;
     if let Some(why) = unmeasurable.filter(|_| boot_failure.is_none()) {
         return Err(BranchError::Held(why));
     }
     if let Some(failure) = boot_failure {
+        hits.record(0, &failure);
         failures.push(failure);
         return Ok(ExploreReport {
             ready_at,
@@ -262,6 +266,7 @@ where
             shrunk,
             boot_wall: boot_start.elapsed(),
             search_wall: Duration::ZERO,
+            first_hit: hits.first(),
         });
     }
 
@@ -292,6 +297,7 @@ where
         // This is not a step of the budget unless it fails: then it is a
         // finding that needed no fault, and has to have an attempt behind it.
         if let Some(failure) = judging.detect(&mut run)?.0 {
+            hits.record(0, &failure);
             failures.push(failure);
             steps_run += 1;
             decided_branches += 1;
@@ -533,6 +539,7 @@ where
 
         if let Some(found) = failure {
             failed_steps += 1;
+            hits.record(step + 1, &found);
             if config.auto_shrink {
                 let shrink_cfg = ShrinkConfig {
                     observation: found.observed,
@@ -545,7 +552,7 @@ where
                 }
             }
             failures.push(found);
-            if config.stop_on_first_failure {
+            if config.stop_on_first_failure && hits.first().is_some() {
                 break;
             }
         }
@@ -565,6 +572,7 @@ where
         shrunk,
         boot_wall,
         search_wall: search_start.elapsed(),
+        first_hit: hits.first(),
     })
 }
 
