@@ -2,18 +2,20 @@
 
 use crate::{clock::Clock, execution::ExecutionConfig, rng::RngStream};
 
-/// Strictly observational ELF/mapping descriptor reported by a PV translator.
+/// A file, or a kind of mapping without one, that a guest ran code from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CoverageModule {
+    /// Derived from the file's name and size and `exec_file`, so it is the
+    /// same on every machine and in every run.
     pub hash: u64,
     pub name: String,
+    /// The file the process was started from, not a library.
     pub exec_file: bool,
     pub vdso: bool,
     pub boot_file: bool,
 }
 
-/// Strictly observational basic-block entry reported by a PV translator.
-/// `file_offset` is `(pc - vm_start) + (vm_pgoff << 12)`, invariant to ASLR
+/// A block of application code the first time a boot ran it. `file_offset` is `(pc - vm_start) + (vm_pgoff << 12)`, invariant to ASLR
 /// and machine reboots for file-backed mappings.
 #[derive(
     Clone,
@@ -31,11 +33,21 @@ pub struct CoverageModule {
 pub struct CoverageBlock {
     pub module_hash: u64,
     pub file_offset: u64,
+    /// The module's kind: 1 for `exec_file`, 2 for `vdso`, 4 for `boot_file`.
     pub flags: u32,
+    /// Its instructions.
     pub count: u16,
+    /// The machine's simulated time when it was compiled.
+    pub at_ns: u64,
 }
 
-/// Observational guest basic-block PC coverage drained from a stopped machine.
+impl CoverageBlock {
+    pub fn in_exec_file(&self) -> bool {
+        self.flags & 1 != 0
+    }
+}
+
+/// The application code a machine ran, from [`Machine::take_coverage`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BlockCoverage {
     pub modules: Vec<CoverageModule>,
@@ -43,38 +55,26 @@ pub struct BlockCoverage {
 }
 
 impl BlockCoverage {
-    pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty() && self.modules.is_empty()
-    }
-
-    /// Merge another observational batch into `self`, deduplicating modules and blocks.
+    /// Add a later batch, keeping the first report of each module and block.
     pub fn merge(&mut self, other: Self) {
-        if !other.modules.is_empty() {
-            let mut seen: std::collections::BTreeMap<u64, usize> = self
+        let known: std::collections::BTreeSet<_> = self.modules.iter().map(|m| m.hash).collect();
+        let seen: std::collections::BTreeSet<_> = self
+            .blocks
+            .iter()
+            .map(|b| (b.module_hash, b.file_offset))
+            .collect();
+        self.modules.extend(
+            other
                 .modules
-                .iter()
-                .enumerate()
-                .map(|(i, m)| (m.hash, i))
-                .collect();
-            for m in other.modules {
-                if let std::collections::btree_map::Entry::Vacant(entry) = seen.entry(m.hash) {
-                    entry.insert(self.modules.len());
-                    self.modules.push(m);
-                }
-            }
-        }
-        if !other.blocks.is_empty() {
-            let mut seen: std::collections::BTreeSet<(u64, u64)> = self
+                .into_iter()
+                .filter(|m| !known.contains(&m.hash)),
+        );
+        self.blocks.extend(
+            other
                 .blocks
-                .iter()
-                .map(|b| (b.module_hash, b.file_offset))
-                .collect();
-            for b in other.blocks {
-                if seen.insert((b.module_hash, b.file_offset)) {
-                    self.blocks.push(b);
-                }
-            }
-        }
+                .into_iter()
+                .filter(|b| !seen.contains(&(b.module_hash, b.file_offset))),
+        );
     }
 }
 
@@ -421,9 +421,9 @@ pub trait Machine {
         Ok(None)
     }
 
-    /// Drain strictly observational guest basic-block PC coverage recorded
-    /// since the previous drain (or rewind/boot). Must not execute code,
-    /// advance time, draw RNG, or affect evidence/witnesses.
+    /// The application code run since this was last called, across boots;
+    /// `None` if this machine does not record it. Runs no guest code and
+    /// changes nothing a run or its evidence can show.
     fn take_coverage(&mut self) -> Result<Option<BlockCoverage>, Self::Error> {
         Ok(None)
     }

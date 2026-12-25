@@ -135,6 +135,15 @@ instructions and an [import allowlist](../crates/seedbox-machine/guest/kernel/bo
 both checked at build time, so the kernel side can run without saving the
 application's vector registers.
 
+## Coverage
+
+A search can ask which application code ran
+([docs](../docs/search.md#guiding-a-search-by-application-code)). The kernel
+then makes a hypercall for each block it publishes, naming the file, the offset
+in it and the length. The worker answers before any clock, device or witness
+sees the exit, so a recorded run is the unrecorded one. It asks the worker once
+per boot whether to report at all.
+
 ## Sleeping and sibling threads
 
 The guest has one CPU and no kernel preemption, so two threads of an address

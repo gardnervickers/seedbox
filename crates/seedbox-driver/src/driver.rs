@@ -94,6 +94,11 @@ impl MachineId {
     pub const fn index(self) -> usize {
         self.0
     }
+    /// The machine constructed at `index`, for a test without a driver.
+    #[cfg(feature = "test-support")]
+    pub const fn at(index: usize) -> Self {
+        Self(index)
+    }
 }
 
 /// A spawned machine's definition, which the host prepared from the spec its

@@ -132,8 +132,11 @@ pub(super) enum Request {
         id: u64,
         path: PathBuf,
     },
-    /// Drain strictly observational PV translator PC coverage recorded since
-    /// the previous drain (or rewind/boot), writing compact binary records to `out`.
+    /// Have the guest report the application code it runs ([`super::coverage`]);
+    /// it asks before its first block. Answered with [`Response::Coverage`].
+    RecordCoverage,
+    /// Write what the guest reported since the last of these requests, its
+    /// boot or a rewind to `out`; answered with [`Response::Coverage`].
     TakeCoverage {
         out: PathBuf,
     },

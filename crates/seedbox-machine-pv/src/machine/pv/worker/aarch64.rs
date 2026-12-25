@@ -8,13 +8,14 @@
 mod backend;
 use super::boot::tree;
 use super::{
-    boot,
+    boot, coverage,
     memory::{self, Memory},
     protocol::Stop,
     virtio::USED_RING_INTERRUPT,
-    Effect, Machine, Result,
+    Effect, Machine, Result, LAST,
 };
 pub(super) use backend::{Architecture, Backend, Exit, Native};
+use seedbox_machine::machine::CoverageBlock;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, rc::Rc};
 /// Guest-advanced exclusive-reservation epoch in the shared PV page.
@@ -496,36 +497,9 @@ impl<B: Backend> Machine<B> {
         {
             return Err("PV guest enabled host counter/timer".into());
         }
-        if matches!(_exit, Exit::Call) {
-            let function = self.native.core(0)?;
-            // Strictly observational PV translator PC coverage hypercalls.
-            // Handled before boundary/witness/clock adoption so guest state is untouched.
-            if function == 0x8600_5b01 {
-                let module_hash = self.native.core(1)?;
-                let file_offset = self.native.core(2)?;
-                let meta = self.native.core(3)?;
-                let flags = meta as u32;
-                let count = (meta >> 32).min(u16::MAX as u64) as u16;
-                self.coverage
-                    .record_block(module_hash, file_offset, flags, count);
-                self.native.complete(None)?;
-                return Ok(true);
-            }
-            if function == 0x8600_5b02 {
-                let module_hash = self.native.core(1)?;
-                let meta = self.native.core(2)?;
-                let flags = (meta & 0xff) as u32;
-                let len = ((meta >> 8) & 0xff).min(40) as usize;
-                let mut raw = [0u8; 40];
-                for i in 0..5 {
-                    raw[i * 8..(i + 1) * 8]
-                        .copy_from_slice(&self.native.core(3 + i as u32)?.to_le_bytes());
-                }
-                let name = String::from_utf8_lossy(&raw[..len]).into_owned();
-                self.coverage.record_module(module_hash, flags, name);
-                self.native.complete(None)?;
-                return Ok(true);
-            }
+        if matches!(_exit, Exit::Call) && self.coverage_call()? {
+            self.native.complete(None)?;
+            return Ok(true);
         }
         #[cfg(target_os = "macos")]
         if matches!(
@@ -540,6 +514,39 @@ impl<B: Backend> Machine<B> {
             return Ok(true);
         }
         Ok(false)
+    }
+    /// Take a translator coverage hypercall ([`coverage`]), if this is one. A
+    /// report answers nothing, and the guest is stopped where its clock is.
+    fn coverage_call(&mut self) -> Result<bool> {
+        match self.native.core(0)? {
+            coverage::QUERY => {
+                let recording = u64::from(self.coverage.recording);
+                self.native.set_core(0, recording)?;
+            }
+            coverage::BLOCK => {
+                let meta = self.native.core(3)?;
+                self.coverage.block(CoverageBlock {
+                    module_hash: self.native.core(1)?,
+                    file_offset: self.native.core(2)?,
+                    flags: meta as u32,
+                    count: (meta >> 32) as u16,
+                    at_ns: self.page.word(LAST),
+                });
+            }
+            coverage::MODULE => {
+                let hash = self.native.core(1)?;
+                let meta = self.native.core(2)?;
+                let mut name = Vec::with_capacity(40);
+                for register in 3..8 {
+                    name.extend_from_slice(&self.native.core(register)?.to_le_bytes());
+                }
+                name.truncate((meta >> 8) as usize);
+                let name = String::from_utf8_lossy(&name).into_owned();
+                self.coverage.module(hash, meta as u8 as u32, name);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
     /// Event registers beyond the shared ABI are not defined on ARM.
     pub(super) fn event_register(&mut self, _offset: u64, _value: u64) -> Result<bool> {

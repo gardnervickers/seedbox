@@ -119,8 +119,8 @@ where
         Ok(self.driver.with_barrier(|barrier| read(barrier))?)
     }
 
-    /// Drain strictly observational guest basic-block PC coverage from every
-    /// stopped machine. Advances no time, executes no code, and draws no RNG.
+    /// The application code each machine that records it ran since this was last
+    /// called. Advances no time and runs no code.
     pub fn take_coverage(
         &mut self,
     ) -> Result<Vec<seedbox_driver::driver::MachineCoverage>, Error<M::Error>> {

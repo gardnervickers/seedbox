@@ -231,6 +231,15 @@ impl Native {
             Self::Tcg { .. } => None,
         }
     }
+    /// Have an ARM64 PV machine record the application code it runs
+    /// ([`super::branch::Session::record_coverage`]).
+    pub(super) fn record_coverage(&mut self) -> Result<(), String> {
+        match self {
+            #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
+            Self::Pv { machine, .. } => machine.record_coverage(),
+            _ => Err("only an ARM64 PV machine records coverage".into()),
+        }
+    }
     /// The descriptor-backed branch decodes exactly one body, restores the live
     /// target, then drops the decoded Snapshot before the next Driver callback.
     pub(super) fn restore(

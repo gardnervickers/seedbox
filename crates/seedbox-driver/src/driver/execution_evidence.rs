@@ -1,7 +1,7 @@
 //! Specific guarded native witness read, not arbitrary mutable inspection.
 use super::{Barrier, Error, Machine, MachineId};
 use seedbox_machine::machine::{BlockCoverage, ExecutionEvidence};
-/// Strictly observational basic-block PC coverage drained from one machine.
+/// The application code one machine ran, with the machine's name if it has one.
 pub type MachineCoverage = (MachineId, Option<String>, BlockCoverage);
 
 impl<M> Barrier<'_, M>
@@ -72,33 +72,25 @@ where
             .collect())
     }
 
-    /// Drain strictly observational guest basic-block PC coverage from every
-    /// stopped machine in insertion order. Runs no machine, advances no time,
-    /// draws no RNG, and does not perturb evidence or witnesses.
+    /// The application code each machine that records it ran since this was last
+    /// called ([`Machine::take_coverage`]), in insertion order.
     pub fn take_coverage(&mut self) -> Result<Vec<MachineCoverage>, Error<M::Error>> {
         self.driver.check_valid()?;
-        let names: Vec<Option<String>> = self
-            .driver
-            .execution
+        let execution = &mut self.driver.execution;
+        let view = execution
             .control
-            .world_view(&self.driver.execution.machines)
-            .map_err(Error::Control)?
-            .machines
-            .into_iter()
-            .map(|m| m.name)
-            .collect();
-        let mut out = Vec::with_capacity(self.driver.execution.machines.len());
-        for (index, entry) in self.driver.execution.machines.iter_mut().enumerate() {
+            .world_view(&execution.machines)
+            .map_err(Error::Control)?;
+        let mut out = Vec::new();
+        for (index, (entry, view)) in execution.machines.iter_mut().zip(view.machines).enumerate() {
             let id = MachineId(index);
-            let name = names.get(index).cloned().flatten();
-            let cov = match entry.machine.as_mut() {
-                Some(machine) => machine
-                    .take_coverage()
-                    .map_err(|source| Error::Machine { id, source })?
-                    .unwrap_or_default(),
-                None => BlockCoverage::default(),
+            let Some(machine) = entry.machine.as_mut() else {
+                continue;
             };
-            out.push((id, name, cov));
+            let coverage = machine
+                .take_coverage()
+                .map_err(|source| Error::Machine { id, source })?;
+            out.extend(coverage.map(|coverage| (id, view.name, coverage)));
         }
         Ok(out)
     }

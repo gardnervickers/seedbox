@@ -2,7 +2,7 @@
 use super::*;
 use seedbox_machine::{
     clock::SimulationClock,
-    machine::{ExecutionEvidence, StateEvidence},
+    machine::{BlockCoverage, ExecutionEvidence, StateEvidence},
     rng::SeededRng,
     test_support::{stop_scenario, test_environment::Environment},
 };
@@ -54,6 +54,8 @@ struct Outcome {
     execution: ExecutionEvidence,
     state: StateEvidence,
     output: String,
+    /// What the guest reported running, if the machine recorded it.
+    coverage: Option<BlockCoverage>,
 }
 
 /// One capture as the shared stop scenario's difference report reads it, so a
@@ -68,7 +70,17 @@ fn look(outcome: &Outcome) -> stop_scenario::Look {
     }
 }
 
-type Checkpoint = (Snapshot, u64, SeededRng);
+/// A snapshot, when it was taken, the RNG there and the coverage before it.
+type Checkpoint = (Snapshot, u64, SeededRng, Option<BlockCoverage>);
+
+/// The blocks and modules of both parts of a run, in one order.
+fn joined(first: Option<BlockCoverage>, rest: Option<BlockCoverage>) -> Option<BlockCoverage> {
+    let mut all = first?;
+    all.merge(rest?);
+    all.modules.sort_by_key(|module| module.hash);
+    all.blocks.sort();
+    Some(all)
+}
 
 fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Option<Checkpoint>) {
     let clock = Arc::new(SimulationClock::new(now));
@@ -110,7 +122,8 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
         {
             assert!(!console.contains("BOUNDARY CHARGED"));
             assert!(!console.contains("DYNAMIC HOT"));
-            snapshot = Some((env.snapshot().unwrap(), now, env.rng.clone()));
+            let before = PVMachine::take_coverage(&mut env).unwrap();
+            snapshot = Some((env.snapshot().unwrap(), now, env.rng.clone(), before));
         }
     };
     let console = String::from_utf8_lossy(&env.console);
@@ -125,12 +138,18 @@ fn run(vm: PVMachine, mut now: u64, rng: SeededRng, save: bool) -> (Outcome, Opt
         .join("\n");
     let execution = PVMachine::execution_evidence(&mut env).unwrap().unwrap();
     let state = PVMachine::state_evidence(&mut env).unwrap().unwrap();
+    let rest = PVMachine::take_coverage(&mut env).unwrap();
+    let before = match &snapshot {
+        Some((.., before)) => before.clone(),
+        None => rest.as_ref().map(|_| BlockCoverage::default()),
+    };
     (
         Outcome {
             reached,
             execution,
             state,
             output,
+            coverage: joined(before, rest),
         },
         snapshot,
     )
@@ -380,6 +399,45 @@ fn dynamic_exec_starts_a_new_cache() {
     assert_eq!(replay(dynamic("exec", 1, 0), 18_000).output, expected);
 }
 
+/// Coverage is the same from a restore and from another fresh boot, down to
+/// when each block was compiled, and recording it moves nothing in the run.
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "requires a translator kernel, exec fixtures and native PV worker"]
+fn arm64_coverage_is_replayed_and_changes_nothing() {
+    let initrd = dynamic("exec", 1, 0);
+    let recorded = replay_as(
+        18_000,
+        || {
+            let mut vm = boot(initrd.clone());
+            vm.record_coverage().unwrap();
+            vm
+        },
+        |vm| vm.record_coverage().unwrap(),
+    );
+    let coverage = recorded.coverage.as_ref().unwrap();
+    let app = coverage
+        .modules
+        .iter()
+        .find(|module| module.name == "app" && module.exec_file)
+        .expect("the fixture's own file");
+    let (first, last) = coverage
+        .blocks
+        .iter()
+        .filter(|block| block.module_hash == app.hash && block.in_exec_file())
+        .fold((u64::MAX, 0), |(first, last), block| {
+            (first.min(block.at_ns), last.max(block.at_ns))
+        });
+    assert!(first < last && last <= recorded.reached.as_nanos());
+
+    let (plain, _) = run(boot(initrd), 0, SeededRng::new(17), false);
+    assert!(plain.coverage.is_none());
+    assert_eq!(
+        (plain.reached, &plain.execution, &plain.output),
+        (recorded.reached, &recorded.execution, &recorded.output)
+    );
+}
+
 /// Checks the publication fixture makes: nine on code that one writer and one
 /// executor take turns on, and two on code that other threads are running.
 const PUBLISH_CHECKS: u32 = 11;
@@ -553,7 +611,17 @@ fn a_guest_that_stops_its_clock_fails_the_run() {
 }
 
 fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
-    let mut initial = boot(initrd.clone());
+    replay_as(charges, || boot(initrd.clone()), |_| ())
+}
+
+/// [`replay`] of machines from `boot`, with `resume` called on each restored
+/// one before it runs.
+fn replay_as(
+    charges: u64,
+    boot: impl Fn() -> PVMachine,
+    resume: impl Fn(&mut PVMachine),
+) -> Outcome {
+    let mut initial = boot();
     if RETAINS {
         initial.retain_snapshots(Retention {
             limit_bytes: u64::MAX,
@@ -561,7 +629,7 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
         });
     }
     let (reference, saved) = run(initial, 0, SeededRng::new(17), true);
-    let (snapshot, now, rng) = saved.expect("capture in the metered loop");
+    let (snapshot, now, rng, before) = saved.expect("capture in the metered loop");
     // At most one stop interval of the metered work can have completed.
     assert!(reference.reached.as_nanos() - now >= charges * priced_syscall_ns(1000) - 500_000);
     // Which legs differ in full state is itself evidence, so every leg runs
@@ -576,6 +644,7 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
             (other.reached, &other.execution, &other.output),
             "{leg}"
         );
+        assert!(reference.coverage == other.coverage, "{leg}: coverage");
         // KASAN/lockdep debug kernels can record different kernel-internal
         // timestamps in RAM across different BoundaryReached intervals, so
         // only the comparison above applies to them.
@@ -588,7 +657,18 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
             ));
         }
     };
-    let branch = PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
+    let restore = || {
+        let mut vm =
+            PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
+        resume(&mut vm);
+        vm
+    };
+    let restored = |vm, rng| {
+        let (mut outcome, _) = run(vm, now, rng, false);
+        outcome.coverage = joined(before.clone(), outcome.coverage);
+        outcome
+    };
+    let branch = restore();
     if RETAINS {
         assert!(
             matches!(branch.restored(), Some(Restored::Rewound { pages }) if pages > 0),
@@ -596,21 +676,14 @@ fn replay(initrd: Vec<u8>, charges: u64) -> Outcome {
             branch.restored()
         );
     }
-    check(
-        "the restored branch",
-        run(branch, now, rng.clone(), false).0,
-    );
+    check("the restored branch", restored(branch, rng.clone()));
     if RETAINS {
         // Rewind a second time in the same parked worker to verify repeated reuse.
-        let second =
-            PVMachine::from_snapshot(&guest::input("SEEDBOX_PV_WORKER"), &snapshot).unwrap();
+        let second = restore();
         assert!(matches!(second.restored(), Some(Restored::Rewound { .. })));
-        check("the second rewind", run(second, now, rng, false).0);
+        check("the second rewind", restored(second, rng));
     }
-    check(
-        "a fresh boot",
-        run(boot(initrd), 0, SeededRng::new(17), false).0,
-    );
+    check("a fresh boot", run(boot(), 0, SeededRng::new(17), false).0);
     assert!(
         differences.is_empty(),
         "full state differs:\n{}",
