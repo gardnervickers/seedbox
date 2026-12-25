@@ -49,6 +49,7 @@ pub enum HuntArm {
     Reallocate,
     Chain,
     Explore,
+    ExplorePcBandit,
 }
 
 impl HuntArm {
@@ -70,7 +71,8 @@ impl HuntArm {
                 "scout" => Self::Scout,
                 "reallocate" | "realloc" => Self::Reallocate,
                 "chain" | "depth2" | "lookback-tree" => Self::Chain,
-                "explore" | "tree" => Self::Explore,
+                "explore" | "explore-random" | "tree" => Self::Explore,
+                "explore-pc-bandit" | "pc-bandit" => Self::ExplorePcBandit,
                 other => return Err(format!("unknown hunt arm `{other}`")),
             };
             out.push(arm);
@@ -88,6 +90,7 @@ impl HuntArm {
             Self::Reallocate => "reallocate",
             Self::Chain => "chain",
             Self::Explore => "explore",
+            Self::ExplorePcBandit => "explore-pc-bandit",
         }
     }
 }
@@ -119,6 +122,12 @@ pub struct HuntConfig {
     pub general_oracles: GeneralOracleConfig,
     /// With `dump`, each task writes its coverage to `out_dir`.
     pub coverage: CoverageConfig,
+    /// Maximum faults injected per step in `explore`-family arms.
+    pub max_faults_per_step: usize,
+    /// Stop each task on its first discovered failure (useful for time-to-first-hit benchmarks).
+    pub stop_on_first_failure: bool,
+    /// Automatically minimize discovered failures within each task.
+    pub auto_shrink: bool,
 }
 
 impl HuntConfig {
@@ -168,6 +177,10 @@ pub struct TaskSummary {
     pub findings: usize,
     pub unique_features: usize,
     pub wall_ms: f64,
+    /// Elapsed wall ms from boot start to the first genuine failure (before shrinking).
+    pub first_hit_wall_ms: Option<f64>,
+    /// Step index when the first genuine failure was detected.
+    pub first_hit_step: Option<usize>,
     pub error: Option<String>,
 }
 
@@ -488,15 +501,33 @@ fn run_preflight(
     })
 }
 
+/// Validate coverage settings against the selected arms before preparation.
+pub fn validate_hunt_coverage(arms: &[HuntArm], coverage: &CoverageConfig) -> Result<(), String> {
+    if !coverage.machines.is_empty()
+        && !arms
+            .iter()
+            .any(|&arm| task_coverage(coverage, arm).records())
+    {
+        coverage.check()?;
+    }
+    for &arm in arms {
+        task_coverage(coverage, arm).check()?;
+    }
+    Ok(())
+}
+
 /// Run an automated multi-lane campaign with preflight, deduplication,
 /// auto-triage, cold-boot verification, and structured report output.
 pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<HuntReport, String> {
     let total_start = Instant::now();
+    validate_hunt_coverage(&config.arms, &config.coverage)?;
     let prepared = PreparedProject::prepare(base_inputs)?;
     let prepare_wall_ms = prepared.prepare_wall.as_secs_f64() * 1e3;
     // Every task would fail the same way, so refuse the campaign instead.
     let (mut session, _dir) = prepared.open_session(base_inputs.seed)?;
-    config.coverage.enable(&mut session)?;
+    for &arm in &config.arms {
+        task_coverage(&config.coverage, arm).enable(&mut session)?;
+    }
     drop(session);
 
     let preflight = if config.skip_preflight {
@@ -570,6 +601,8 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
                             findings: 0,
                             unique_features: 0,
                             wall_ms: task_start.elapsed().as_secs_f64() * 1e3,
+                            first_hit_wall_ms: None,
+                            first_hit_step: None,
                             error: Some(err),
                         });
                     }
@@ -703,15 +736,15 @@ fn scout_arm_config(
         max_probes: config.probes_per_task,
         faults: config.faults.clone(),
         detector: detector.clone(),
-        stop_on_first_failure: false,
-        auto_shrink: true,
+        stop_on_first_failure: config.stop_on_first_failure,
+        auto_shrink: config.auto_shrink,
         reallocate: arm == HuntArm::Reallocate,
         finish_break: config.finish_break.clone(),
         judge_settle: config.judge_settle,
         judge_patience: config.judge_patience,
         general_oracles: config.general_oracles.clone(),
         baseline: baseline.cloned(),
-        coverage: config.coverage.clone(),
+        coverage: task_coverage(&config.coverage, arm),
     }
 }
 
@@ -737,15 +770,28 @@ fn chain_arm_config(
         stage2_probes: config.probes_per_task.saturating_sub(stage1).max(4),
         faults: config.faults.clone(),
         detector: detector.clone(),
-        stop_on_first_failure: false,
-        auto_shrink: true,
+        stop_on_first_failure: config.stop_on_first_failure,
+        auto_shrink: config.auto_shrink,
         finish_break: config.finish_break.clone(),
         judge_settle: config.judge_settle,
         judge_patience: config.judge_patience,
         general_oracles: config.general_oracles.clone(),
         baseline: baseline.cloned(),
-        coverage: config.coverage.clone(),
+        coverage: task_coverage(&config.coverage, HuntArm::Chain),
     }
+}
+
+/// Scope coverage recording per arm so non-PC arms do not pay ARM64
+/// PC-coverage SMCCC overhead when run alongside `explore-pc-bandit`.
+fn task_coverage(coverage: &CoverageConfig, arm: HuntArm) -> CoverageConfig {
+    let mut cov = coverage.clone();
+    if arm == HuntArm::ExplorePcBandit {
+        cov.bandit = true;
+    }
+    if !cov.records() {
+        cov.machines.clear();
+    }
+    cov
 }
 
 /// Build the multiverse-explore configuration for one lane.
@@ -756,6 +802,7 @@ fn chain_arm_config(
 /// with.
 fn explore_arm_config(
     config: &HuntConfig,
+    arm: HuntArm,
     lane: LaneSizing,
     baseline: Option<&CleanBaseline>,
 ) -> ExploreConfig {
@@ -769,10 +816,10 @@ fn explore_arm_config(
         step_window: Duration::from_millis(step_ms),
         fault_duration_min: config.fault_duration / 3,
         fault_duration_max: config.fault_duration.saturating_mul(2),
-        max_faults_per_step: 2,
+        max_faults_per_step: config.max_faults_per_step.max(1),
         faults: config.faults.clone(),
-        stop_on_first_failure: false,
-        auto_shrink: true,
+        stop_on_first_failure: config.stop_on_first_failure,
+        auto_shrink: config.auto_shrink,
         finish_break: config.finish_break.clone(),
         judge_every: 2,
         judge_settle: config.judge_settle,
@@ -780,7 +827,7 @@ fn explore_arm_config(
         no_break_window: lane.probe_window,
         general_oracles: config.general_oracles.clone(),
         baseline: baseline.cloned(),
-        coverage: config.coverage.clone(),
+        coverage: task_coverage(&config.coverage, arm),
     }
 }
 
@@ -845,7 +892,7 @@ fn run_single_task(
 ) -> Result<(TaskSummary, Vec<FoundItem>), String> {
     let started = Instant::now();
     let (mut session, _lane_dir) = prepared.open_session(seed)?;
-    config.coverage.enable(&mut session)?;
+    task_coverage(&config.coverage, arm).enable(&mut session)?;
     let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
     let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
     let mut restorer = SessionRestore(&mut session);
@@ -855,7 +902,16 @@ fn run_single_task(
         probe_window,
     };
 
-    let (attempts, decided, failed_attempts, found, unique_features, coverage) = match arm {
+    let (
+        attempts,
+        decided,
+        failed_attempts,
+        found,
+        unique_features,
+        coverage,
+        first_hit_wall_ms,
+        first_hit_step,
+    ) = match arm {
         HuntArm::Plain | HuntArm::Scout | HuntArm::Reallocate => {
             let cfg = scout_arm_config(config, arm, lane, detector, baseline);
             let report = if arm == HuntArm::Plain {
@@ -870,6 +926,8 @@ fn run_single_task(
                 found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
                 report.unique_features,
                 report.coverage,
+                None,
+                None,
             )
         }
         HuntArm::Chain => {
@@ -882,10 +940,12 @@ fn run_single_task(
                 found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
                 report.unique_features,
                 report.coverage,
+                None,
+                None,
             )
         }
-        HuntArm::Explore => {
-            let cfg = explore_arm_config(config, lane, baseline);
+        HuntArm::Explore | HuntArm::ExplorePcBandit => {
+            let cfg = explore_arm_config(config, arm, lane, baseline);
             let report = explore(run, &mut restorer, &cfg).map_err(|e| format!("explore: {e}"))?;
             (
                 report.steps_run,
@@ -894,6 +954,8 @@ fn run_single_task(
                 found_items(arm, seed, &cfg.judging(), report.failures, &report.shrunk),
                 report.unique_features,
                 report.coverage,
+                report.first_hit_wall.map(|d| d.as_secs_f64() * 1e3),
+                report.first_hit_step,
             )
         }
     };
@@ -910,6 +972,8 @@ fn run_single_task(
             findings: found.len(),
             unique_features,
             wall_ms: started.elapsed().as_secs_f64() * 1e3,
+            first_hit_wall_ms,
+            first_hit_step,
             error,
         },
         found,
@@ -1153,12 +1217,18 @@ mod tests {
             out_dir: None,
             general_oracles: GeneralOracleConfig::default(),
             coverage: CoverageConfig::default(),
+            max_faults_per_step: 2,
+            stop_on_first_failure: false,
+            auto_shrink: true,
         }
     }
 
     #[test]
     fn every_arm_judges_a_lane_the_way_its_reproducer_will_be_judged() {
-        let config = campaign();
+        let mut config = campaign();
+        config.max_faults_per_step = 1;
+        config.stop_on_first_failure = true;
+        config.auto_shrink = false;
         let lane = LaneSizing {
             seed: 3,
             horizon: Duration::from_secs(8),
@@ -1167,21 +1237,56 @@ mod tests {
         let detector = Detector::default();
         let expected = config.judging(None);
 
-        assert_eq!(
-            scout_arm_config(&config, HuntArm::Scout, lane, &detector, None).judging(),
-            expected
-        );
-        assert_eq!(
-            chain_arm_config(&config, lane, &detector, None).judging(),
-            expected
-        );
+        let scout = scout_arm_config(&config, HuntArm::Scout, lane, &detector, None);
+        assert_eq!(scout.judging(), expected);
+        assert!(scout.stop_on_first_failure);
+        assert!(!scout.auto_shrink);
+
+        let chain = chain_arm_config(&config, lane, &detector, None);
+        assert_eq!(chain.judging(), expected);
+        assert!(chain.stop_on_first_failure);
+        assert!(!chain.auto_shrink);
+
         // Explore's long advancement window is not the judge's patience: a
         // reproducer saved with a five-second patience has to have been found
         // with one.
-        let explore = explore_arm_config(&config, lane, None);
+        let explore = explore_arm_config(&config, HuntArm::Explore, lane, None);
         assert_eq!(explore.judging(), expected);
         assert_eq!(explore.judge_patience, config.judge_patience);
         assert_eq!(explore.no_break_window, lane.probe_window);
+        assert_eq!(explore.max_faults_per_step, 1);
+        assert!(explore.stop_on_first_failure);
+        assert!(!explore.auto_shrink);
+        assert!(!explore.coverage.records());
+
+        let pc_bandit = explore_arm_config(&config, HuntArm::ExplorePcBandit, lane, None);
+        assert_eq!(pc_bandit.judging(), expected);
+        assert!(pc_bandit.coverage.bandit);
+        assert!(pc_bandit.coverage.records());
+    }
+
+    #[test]
+    fn task_coverage_scopes_pc_overhead_to_pc_arms_only() {
+        let base = CoverageConfig {
+            machines: vec!["n1".into()],
+            ..CoverageConfig::default()
+        };
+        let explore_cov = task_coverage(&base, HuntArm::Explore);
+        assert!(!explore_cov.bandit);
+        assert!(!explore_cov.records());
+        assert!(explore_cov.machines.is_empty());
+
+        let bandit_cov = task_coverage(&base, HuntArm::ExplorePcBandit);
+        assert!(bandit_cov.bandit);
+        assert!(bandit_cov.records());
+        assert_eq!(bandit_cov.machines, vec!["n1"]);
+
+        // `--cov-machines` without any coverage-recording arm is rejected.
+        assert!(validate_hunt_coverage(&[HuntArm::Explore], &base).is_err());
+        // With `ExplorePcBandit` included, validation passes on ARM64 and
+        // fails with the ARM64 requirement elsewhere.
+        let mixed = validate_hunt_coverage(&[HuntArm::Explore, HuntArm::ExplorePcBandit], &base);
+        assert_eq!(mixed.is_ok(), cfg!(target_arch = "aarch64"));
     }
 
     #[test]
@@ -1214,14 +1319,21 @@ mod tests {
             HuntArm::parse_list("portfolio").unwrap()
         );
         assert_eq!(
-            HuntArm::parse_list("realloc,depth2,tree,scout").unwrap(),
+            HuntArm::parse_list(
+                "realloc,depth2,tree,scout,explore-random,explore-pc-bandit,pc-bandit"
+            )
+            .unwrap(),
             vec![
                 HuntArm::Reallocate,
                 HuntArm::Chain,
                 HuntArm::Explore,
-                HuntArm::Scout
+                HuntArm::Scout,
+                HuntArm::Explore,
+                HuntArm::ExplorePcBandit,
+                HuntArm::ExplorePcBandit,
             ]
         );
+        assert_eq!(HuntArm::ExplorePcBandit.as_str(), "explore-pc-bandit");
         assert!(HuntArm::parse_list("").is_err());
         let err = HuntArm::parse_list("plain,wander").unwrap_err();
         assert!(err.contains("wander"), "{err}");

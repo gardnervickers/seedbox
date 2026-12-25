@@ -11,7 +11,9 @@ use seedbox_search::{
         GeneralOracleConfig, DEFAULT_IDLE_THRESHOLD, DEFAULT_QUIET_DRAIN_GRACE_MS,
         DEFAULT_QUIET_MAX_PACKETS_PER_SEC, DEFAULT_QUIET_WINDOW_MS, DEFAULT_STORM_MULTIPLIER,
     },
-    hunt::{format_hunt_summary, parse_seeds, run_hunt, HuntArm, HuntConfig},
+    hunt::{
+        format_hunt_summary, parse_seeds, run_hunt, validate_hunt_coverage, HuntArm, HuntConfig,
+    },
     repro::SweepParam,
     runner::{
         bench_rewind, bisect_project_reproducer, check_project_oracles, crash_sweep_project,
@@ -551,7 +553,7 @@ enum Command {
     Hunt {
         #[command(flatten)]
         common: CommonArgs,
-        /// Comma-separated arms (plain,scout,reallocate,chain,explore) or "portfolio".
+        /// Comma-separated arms (plain,scout,reallocate,chain,explore,explore-pc-bandit) or "portfolio".
         #[arg(long, default_value = "portfolio")]
         arms: String,
         /// Comma-separated seeds or range (e.g. "1,2,3" or "1..=3").
@@ -560,7 +562,7 @@ enum Command {
         /// Number of parallel worker lanes (threads).
         #[arg(long, default_value_t = 2)]
         lanes: usize,
-        /// Comma-separated fault kinds (or "standard" / "clean" / "all").
+        /// Comma-separated fault kinds (or "standard" / "clean" / "all" / "none").
         #[arg(long, default_value = "clean")]
         faults: String,
         #[arg(long)]
@@ -614,6 +616,15 @@ enum Command {
         /// --out-dir. Several MB a task on a large application.
         #[arg(long, requires = "out_dir")]
         coverage_dumps: bool,
+        /// Maximum faults injected per step in `explore`-family arms.
+        #[arg(long, default_value_t = 2)]
+        max_faults_per_step: usize,
+        /// Stop each task on its first discovered failure.
+        #[arg(long)]
+        stop_on_first_failure: bool,
+        /// Disable automatic delta-debugging shrinkage inside each task.
+        #[arg(long)]
+        no_auto_shrink: bool,
         #[command(flatten)]
         oracles: OracleArgs,
     },
@@ -1306,6 +1317,9 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             pc_triggers,
             pc_bandit,
             coverage_dumps,
+            max_faults_per_step,
+            stop_on_first_failure,
+            no_auto_shrink,
             oracles,
         } => HuntArm::parse_list(&arms)
             .and_then(|arm_list| {
@@ -1322,7 +1336,14 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                             .into(),
                     );
                 }
-                let coverage = coverage.config(pc_triggers, pc_bandit, coverage_dumps)?;
+                let coverage = CoverageConfig {
+                    guidance: coverage.guidance,
+                    machines: coverage.cov_machines,
+                    burst_threshold: pc_triggers,
+                    bandit: pc_bandit,
+                    dump: coverage_dumps,
+                };
+                validate_hunt_coverage(&arm_list, &coverage)?;
                 let kw = keywords.map(|k| {
                     k.split(',')
                         .map(|s| s.trim().to_ascii_lowercase())
@@ -1372,6 +1393,9 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     out_dir,
                     general_oracles,
                     coverage,
+                    max_faults_per_step,
+                    stop_on_first_failure,
+                    auto_shrink: !no_auto_shrink,
                 };
                 run_hunt(&common.inputs()?, &cfg)
             })
@@ -2198,5 +2222,73 @@ mod tests {
             cache_directory(Some(PathBuf::from("cache")), None, None).unwrap(),
             PathBuf::from("cache")
         );
+    }
+
+    #[test]
+    fn hunt_ablation_cli_flags_parse_with_expected_defaults_and_overrides() {
+        let default_hunt = Cli::try_parse_from([
+            "seedbox-search",
+            "hunt",
+            "proj",
+            "--engine",
+            "bin",
+            "--runtime",
+            "rt.tar.gz",
+        ])
+        .unwrap();
+        match default_hunt.command {
+            Command::Hunt {
+                max_faults_per_step,
+                stop_on_first_failure,
+                no_auto_shrink,
+                ..
+            } => {
+                assert_eq!(max_faults_per_step, 2);
+                assert!(!stop_on_first_failure);
+                assert!(!no_auto_shrink);
+            }
+            _ => panic!("expected Command::Hunt"),
+        }
+
+        let ablation_hunt = Cli::try_parse_from([
+            "seedbox-search",
+            "hunt",
+            "proj",
+            "--engine",
+            "bin",
+            "--runtime",
+            "rt.tar.gz",
+            "--arms",
+            "explore,explore-pc-bandit",
+            "--faults",
+            "none",
+            "--seeds",
+            "1..4",
+            "--max-faults-per-step",
+            "1",
+            "--stop-on-first-failure",
+            "--no-auto-shrink",
+        ])
+        .unwrap();
+        match ablation_hunt.command {
+            Command::Hunt {
+                arms,
+                faults,
+                max_faults_per_step,
+                stop_on_first_failure,
+                no_auto_shrink,
+                ..
+            } => {
+                assert_eq!(
+                    HuntArm::parse_list(&arms).unwrap(),
+                    vec![HuntArm::Explore, HuntArm::ExplorePcBandit]
+                );
+                assert_eq!(FaultKind::parse_list(&faults).unwrap(), Vec::new());
+                assert_eq!(max_faults_per_step, 1);
+                assert!(stop_on_first_failure);
+                assert!(no_auto_shrink);
+            }
+            _ => panic!("expected Command::Hunt"),
+        }
     }
 }

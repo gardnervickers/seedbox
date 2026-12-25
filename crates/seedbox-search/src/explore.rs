@@ -15,7 +15,7 @@ use crate::{
     repro::Judging,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
     signals::{extract_features, extract_metrics, Novelty, NoveltyScore},
-    Failure, Observation, Rng,
+    triage_failure, Failure, FailureClass, Observation, Rng,
 };
 use seedbox_branch::{Branch, Error as BranchError, Restore, Run};
 use seedbox_machine::machine::{Machine, Timestamp};
@@ -153,6 +153,27 @@ pub struct ExploreReport {
     pub shrunk: Vec<ShrinkReport>,
     pub boot_wall: Duration,
     pub search_wall: Duration,
+    /// Step index (0 = boot/warmup, 1..=budget = search step) when the first
+    /// genuine (non-expected-EIO) failure was detected.
+    pub first_hit_step: Option<usize>,
+    /// Elapsed wall time from start of boot to detection of the first genuine
+    /// failure, stamped *before* post-hit shrinking runs.
+    pub first_hit_wall: Option<Duration>,
+}
+
+fn record_first_hit(
+    first_hit_step: &mut Option<usize>,
+    first_hit_wall: &mut Option<Duration>,
+    step: usize,
+    elapsed: Duration,
+    failure: &Failure,
+) {
+    if first_hit_wall.is_none()
+        && triage_failure(failure).class != FailureClass::ExpectedFailStopOnEio
+    {
+        *first_hit_step = Some(step);
+        *first_hit_wall = Some(elapsed);
+    }
 }
 
 fn is_store_full<E: std::fmt::Display>(err: &BranchError<E>) -> bool {
@@ -239,11 +260,21 @@ where
 
     let mut failures = Vec::new();
     let mut shrunk = Vec::new();
+    let mut first_hit_step: Option<usize> = None;
+    let mut first_hit_wall: Option<Duration> = None;
     let boot_failure = judging.detect(&mut run)?.0;
     if let Some(why) = unmeasurable.filter(|_| boot_failure.is_none()) {
         return Err(BranchError::Held(why));
     }
     if let Some(failure) = boot_failure {
+        let elapsed = boot_start.elapsed();
+        record_first_hit(
+            &mut first_hit_step,
+            &mut first_hit_wall,
+            0,
+            elapsed,
+            &failure,
+        );
         failures.push(failure);
         return Ok(ExploreReport {
             ready_at,
@@ -260,8 +291,10 @@ where
             max_depth_reached: 0,
             failures,
             shrunk,
-            boot_wall: boot_start.elapsed(),
+            boot_wall: elapsed,
             search_wall: Duration::ZERO,
+            first_hit_step,
+            first_hit_wall,
         });
     }
 
@@ -292,6 +325,13 @@ where
         // This is not a step of the budget unless it fails: then it is a
         // finding that needed no fault, and has to have an attempt behind it.
         if let Some(failure) = judging.detect(&mut run)?.0 {
+            record_first_hit(
+                &mut first_hit_step,
+                &mut first_hit_wall,
+                0,
+                boot_start.elapsed(),
+                &failure,
+            );
             failures.push(failure);
             steps_run += 1;
             decided_branches += 1;
@@ -533,6 +573,13 @@ where
 
         if let Some(found) = failure {
             failed_steps += 1;
+            record_first_hit(
+                &mut first_hit_step,
+                &mut first_hit_wall,
+                step + 1,
+                boot_start.elapsed(),
+                &found,
+            );
             if config.auto_shrink {
                 let shrink_cfg = ShrinkConfig {
                     observation: found.observed,
@@ -565,6 +612,8 @@ where
         shrunk,
         boot_wall,
         search_wall: search_start.elapsed(),
+        first_hit_step,
+        first_hit_wall,
     })
 }
 
@@ -626,5 +675,82 @@ mod tests {
     fn a_state_at_full_depth_is_never_chosen() {
         let frontier = [Rank::new(0, 1.0), Rank::new(5, 900.0)];
         assert_eq!(pick_node(frontier, 5, &mut Rng::new(1)), 0);
+    }
+
+    #[test]
+    fn first_hit_ignores_expected_eio_and_keeps_first_genuine_hit() {
+        use crate::FailureKind;
+        use seedbox_branch::{Input, Program};
+        use seedbox_driver::{
+            driver::{Action, InputKey, Target},
+            pv::DeviceFault,
+        };
+        use seedbox_engine_protocol::control::{DiskEffect, DiskOp, DiskScope};
+
+        let eio_program = Program::new(vec![Input::action(
+            Timestamp::from_nanos(10),
+            InputKey::new("eio").unwrap(),
+            Action::DeviceFault {
+                target: Target::Name("n1".into()),
+                fault: DeviceFault::DiskError {
+                    op: DiskOp::Write,
+                    ppm: 1_000_000,
+                    effect: DiskEffect::Eio,
+                    scope: DiskScope::Data,
+                },
+            },
+        )])
+        .unwrap();
+        let eio_failure = Failure {
+            at: Timestamp::from_nanos(20),
+            kind: FailureKind::ServiceUnhealthy {
+                machine: "n1".into(),
+                reason: "exited(1)".into(),
+            },
+            detail: "n1 exited".into(),
+            program: eio_program,
+            observed: Observation::at(Timestamp::from_nanos(20)),
+            oracle_tail: Vec::new(),
+            service_alerts: vec!["[0.020s n1] fatal: input/output error".into()],
+            oracle_class: None,
+        };
+        assert_eq!(
+            triage_failure(&eio_failure).class,
+            FailureClass::ExpectedFailStopOnEio
+        );
+
+        let genuine = Failure {
+            at: Timestamp::from_nanos(30),
+            kind: FailureKind::PropertyViolated {
+                property: "split_brain".into(),
+            },
+            detail: "two leaders".into(),
+            program: Program::default(),
+            observed: Observation::at(Timestamp::from_nanos(30)),
+            oracle_tail: Vec::new(),
+            service_alerts: Vec::new(),
+            oracle_class: None,
+        };
+
+        let mut step = None;
+        let mut wall = None;
+        record_first_hit(
+            &mut step,
+            &mut wall,
+            1,
+            Duration::from_millis(10),
+            &eio_failure,
+        );
+        assert_eq!(step, None);
+        assert_eq!(wall, None);
+
+        record_first_hit(&mut step, &mut wall, 2, Duration::from_millis(25), &genuine);
+        assert_eq!(step, Some(2));
+        assert_eq!(wall, Some(Duration::from_millis(25)));
+
+        // Subsequent genuine hits must not overwrite the first hit.
+        record_first_hit(&mut step, &mut wall, 5, Duration::from_millis(90), &genuine);
+        assert_eq!(step, Some(2));
+        assert_eq!(wall, Some(Duration::from_millis(25)));
     }
 }

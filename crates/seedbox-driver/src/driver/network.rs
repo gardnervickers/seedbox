@@ -17,7 +17,11 @@ use crate::{
 pub use parity::*;
 use parity::{Flight, Layer};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    time::Duration,
+};
 
 /// Largest combined latency and jitter: one hour.
 const MAX_DELAY_NS: u64 = 3_600_000_000_000;
@@ -413,6 +417,19 @@ impl Network {
             per_machine_exited: Vec::new(),
             wire_edges: self.wire_coverage.bucketed_edges(),
         }
+    }
+
+    /// Committed per-pair network delivery and drop counters.
+    pub(crate) fn pair_counts(&self) -> BTreeMap<(MachineId, MachineId), NetworkPairCounts> {
+        self.counts.clone()
+    }
+
+    /// Directed pairs currently cut by one or more active partitions.
+    pub(crate) fn active_cuts(&self) -> BTreeSet<(MachineId, MachineId)> {
+        self.cuts
+            .iter()
+            .filter_map(|(&pair, &count)| (count > 0).then_some(pair))
+            .collect()
     }
 
     /// Record machine `id`, admitted in identity order. `None` is unattached.

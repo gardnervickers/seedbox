@@ -3516,4 +3516,72 @@ fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
     )
     .expect("the oracle's exit decides this attempt");
     assert_eq!(explored.failures.len(), 1, "{:?}", explored.failures);
+    assert_eq!(explored.first_hit_step, Some(0));
+    assert_eq!(explored.first_hit_wall, Some(explored.boot_wall));
+}
+
+#[test]
+fn explore_stamps_first_hit_step_and_wall_on_genuine_failures() {
+    // 1. Clean fault-free run leaves first_hit_* unset.
+    let clean_cfg = ExploreConfig {
+        seed: 7,
+        ready_timeout: Duration::from_millis(100),
+        budget: 6,
+        max_depth: 3,
+        step_window: Duration::from_millis(50),
+        faults: FaultKind::parse_list("none").unwrap(),
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        judge_every: 0,
+        no_break_window: Duration::ZERO,
+        ..ExploreConfig::default()
+    };
+    let clean_run = Run::new(
+        make_driver_with_slice(BugMode::ParkedAfterCrash, None, Duration::from_millis(10)),
+        Program::default(),
+    )
+    .unwrap();
+    let clean_report = explore(clean_run, &mut restore_driver, &clean_cfg).unwrap();
+    assert!(clean_report.failures.is_empty());
+    assert_eq!(clean_report.first_hit_step, None);
+    assert_eq!(clean_report.first_hit_wall, None);
+
+    // 2. Genuine search-step failure stamps 1-based first_hit_step and
+    // pre-shrink first_hit_wall, and does not overwrite them on later failures.
+    let hit_cfg = ExploreConfig {
+        seed: 13,
+        ready_timeout: Duration::from_nanos(50),
+        budget: 40,
+        max_depth: 4,
+        max_frontier: 4,
+        step_window: Duration::from_nanos(100),
+        fault_duration_min: Duration::from_nanos(20),
+        fault_duration_max: Duration::from_nanos(40),
+        max_faults_per_step: 1,
+        faults: vec![FaultKind::Crash],
+        stop_on_first_failure: false,
+        auto_shrink: true,
+        finish_break: None,
+        ..ExploreConfig::default()
+    };
+    let hit_run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
+    let hit_report = explore(hit_run, &mut restore_driver, &hit_cfg).unwrap();
+    assert!(!hit_report.failures.is_empty());
+    assert!(!hit_report.shrunk.is_empty());
+    let first_failed_step = hit_report
+        .coverage
+        .steps
+        .iter()
+        .position(|step| step.failed)
+        .expect("at least one step recorded a failure")
+        + 1;
+    assert_eq!(hit_report.first_hit_step, Some(first_failed_step));
+    let hit_wall = hit_report
+        .first_hit_wall
+        .expect("genuine step failure stamps first_hit_wall");
+    assert!(
+        hit_wall <= hit_report.boot_wall + hit_report.search_wall,
+        "first_hit_wall ({hit_wall:?}) cannot exceed total run wall ({:?})",
+        hit_report.boot_wall + hit_report.search_wall
+    );
 }

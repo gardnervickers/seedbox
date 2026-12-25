@@ -204,3 +204,11 @@ fn all_names_every_kind_once() {
         .chain([&DropConn])
         .all(|kind| all.contains(kind)));
 }
+
+#[test]
+fn none_parses_to_empty_fault_list_while_blank_is_rejected() {
+    assert_eq!(FaultKind::parse_list("none").unwrap(), Vec::new());
+    assert_eq!(FaultKind::parse_list("  NONE  ").unwrap(), Vec::new());
+    assert!(FaultKind::parse_list("").is_err());
+    assert!(FaultKind::parse_list(" , ").is_err());
+}
