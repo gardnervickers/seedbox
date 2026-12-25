@@ -222,6 +222,7 @@ struct Flow {
     /// recognisable by its number.
     service_port: u16,
     last_token: u16,
+    last_flags: u8,
     /// Which ends sent a FIN: the lower one is bit 0, the higher bit 1.
     finished: u8,
 }
@@ -246,7 +247,10 @@ impl WireCoverage {
                 let ihl = ((frame[14] & 0x0f) as usize) * 4;
                 proto = frame[23];
                 let l4 = 14 + ihl;
-                if matches!(proto, Self::TCP | Self::UDP) && ihl >= 20 && frame.len() >= l4 + 4 {
+                // Only a datagram's first fragment has its ports.
+                let first = u16::from_be_bytes([frame[20], frame[21]]) & 0x1fff == 0;
+                let ports = first && matches!(proto, Self::TCP | Self::UDP);
+                if ports && ihl >= 20 && frame.len() >= l4 + 4 {
                     let port = |at: usize| u16::from_be_bytes([frame[at], frame[at + 1]]);
                     (from_port, to_port) = (port(l4), port(l4 + 2));
                     if proto == Self::TCP && frame.len() >= l4 + 14 {
@@ -275,8 +279,12 @@ impl WireCoverage {
         if opens {
             // Only the reply to an opening SYN also carries an ACK.
             let reply = proto == Self::TCP && tcp_flags & Self::ACK != 0;
+            // A SYN after anything but another is a new connection on the ports
+            // of one whose close was lost, not a retransmission.
+            if flow.last_flags & Self::SYN == 0 {
+                flow = Flow::default();
+            }
             flow.service_port = if reply { from_port } else { to_port };
-            flow.finished = 0;
         }
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |h: &mut u64, v: u64| {
@@ -292,6 +300,7 @@ impl WireCoverage {
         let cur = ((h ^ (h >> 16) ^ (h >> 32)) & 0xffff) as u16;
         let edge = (flow.last_token >> 1) ^ cur;
         flow.last_token = cur;
+        flow.last_flags = tcp_flags;
         if tcp_flags & Self::FIN != 0 {
             flow.finished |= if source < target { 1 } else { 2 };
         }

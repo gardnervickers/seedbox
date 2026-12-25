@@ -397,3 +397,32 @@ fn a_closed_connection_is_forgotten() {
     closed.send(&mut coverage, &[(false, ACK)]);
     assert!(coverage.flows.is_empty());
 }
+
+#[test]
+fn reusing_the_ports_of_a_connection_whose_close_was_lost_covers_no_new_wire_edge() {
+    let mut coverage = WireCoverage::default();
+    connection(40_001, 9000).send(&mut coverage, &HANDSHAKE);
+    let edges = coverage.edges.len();
+    connection(40_001, 9000).send(&mut coverage, &HANDSHAKE);
+    assert_eq!(coverage.edges.len(), edges);
+    // A SYN sent twice is something else.
+    connection(40_002, 9000).send(&mut coverage, &[(true, SYN), (true, SYN)]);
+    assert_eq!(coverage.edges.len(), edges + 1);
+}
+
+#[test]
+fn a_datagrams_later_fragments_are_not_read_for_ports() {
+    // Their first bytes are the datagram's data, which can be anything.
+    let fragment = |data: u16| {
+        let mut frame = tcp_frame(data, data, 0);
+        frame[20..22].copy_from_slice(&185u16.to_be_bytes());
+        frame[23] = WireCoverage::UDP;
+        frame
+    };
+    let mut coverage = WireCoverage::default();
+    for data in [1, 2, 3] {
+        coverage.observe(MachineId(1), MachineId(2), &fragment(data));
+    }
+    // The first, and one after another.
+    assert_eq!((coverage.flows.len(), coverage.edges.len()), (1, 2));
+}
