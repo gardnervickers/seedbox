@@ -24,7 +24,7 @@ native machine/public-service checks without KVM or an image engine.
 
 The PV guest instruments application code with the Seedbox translator. Its
 kernel-boundary checks are the [AMD64 KVM checks](harness/amd64-boundary.md)
-and the [ARM64 HVF checks](harness/arm64-boundary.md).
+and the [ARM64 HVF and KVM checks](harness/arm64-boundary.md).
 
 ## Run the etcd example
 

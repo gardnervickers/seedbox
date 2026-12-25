@@ -240,7 +240,7 @@ static uint64_t counter(unsigned index)
 static void undefined_words(uint32_t *page)
 {
     static const uint32_t words[] = {
-        0x00200000, /* reserved group outside UDF */
+        0x00100000, /* reserved group outside UDF; an M1 runs 0x00200000 */
         0x02000000, /* unallocated top-level group */
         0xffffffff, /* unallocated Advanced SIMD row */
         0x3e000000, /* floating-point row with S set */
