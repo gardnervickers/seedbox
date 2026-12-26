@@ -44,6 +44,7 @@ pub mod faults;
 pub mod first_hit;
 pub mod general_oracles;
 pub mod hunt;
+pub mod links;
 pub mod outcome;
 pub mod repro;
 pub mod runner;

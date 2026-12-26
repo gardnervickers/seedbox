@@ -386,7 +386,7 @@ impl Novelty {
 
 impl NoveltyScore {
     /// Count one brand-new thing worth `bonus`.
-    fn add(&mut self, bonus: f64) {
+    pub(crate) fn add(&mut self, bonus: f64) {
         self.brand_new += 1;
         self.score += bonus;
     }
@@ -410,6 +410,8 @@ pub struct InterestingEvent {
     pub at: Timestamp,
     pub machine: Option<MachineId>,
     pub reason: String,
+    /// Whether a fault belongs at this very moment, not some time before it.
+    pub exact: bool,
 }
 
 /// Configurable detector for interesting events in a [`Trace`].
@@ -475,6 +477,7 @@ impl Detector {
                 at: happening.at,
                 machine: happening.machine,
                 reason,
+                exact: false,
             });
         }
         events

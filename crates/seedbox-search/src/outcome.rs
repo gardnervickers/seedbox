@@ -1,12 +1,23 @@
 //! What a search did and found, in the same terms for every arm.
 use crate::{
-    coverage::CoverageTracker, faults::FaultKind, first_hit::FirstHit, shrink::ShrinkReport,
-    signals::InterestingEvent, Failure,
+    coverage::CoverageTracker,
+    faults::FaultKind,
+    first_hit::FirstHit,
+    links::{LinkBook, Linked},
+    shrink::ShrinkReport,
+    signals::InterestingEvent,
+    Failure,
 };
 use seedbox_driver::driver::MachineId;
 use seedbox_machine::machine::Timestamp;
 use serde::Serialize;
-use std::{collections::BTreeMap, fs::File, io::Write, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Write,
+    path::Path,
+    time::Duration,
+};
 
 /// One attempt: where it started, what it injected and how it came out.
 #[derive(Clone, Debug)]
@@ -40,6 +51,7 @@ pub struct Verdict {
     /// The same by signal, whether or not it guides the search.
     pub log_new: usize,
     pub wire_new: usize,
+    pub linked: Linked,
     pub code_new: usize,
     /// Whether later attempts may start from its state.
     pub kept: bool,
@@ -68,6 +80,8 @@ pub struct Outcome {
     /// of them, except in `explore`, which counts it only if it failed.
     pub probes: Vec<ProbeRecord>,
     pub unique_features: usize,
+    /// Every distinct link between services.
+    pub links: LinkBook,
     pub coverage: CoverageTracker,
     pub failures: Vec<Failure>,
     pub shrunk: Vec<ShrinkReport>,
@@ -145,6 +159,9 @@ impl Outcome {
                 brand_new: verdict.brand_new,
                 log_new: verdict.log_new,
                 wire_new: verdict.wire_new,
+                link_new: verdict.linked.new,
+                link_new_members: verdict.linked.new_members,
+                links: &verdict.linked.all,
                 code_new: verdict.code_new,
                 kept: verdict.kept,
                 wall_ms: verdict.elapsed.as_secs_f64() * 1e3,
@@ -152,10 +169,34 @@ impl Outcome {
             serde_json::to_writer(&mut lines, &line).map_err(|e| format!("probe log: {e}"))?;
             lines.push(b'\n');
         }
-        File::create(path)
-            .and_then(|mut file| file.write_all(&lines))
-            .map_err(|e| format!("write {}: {e}", path.display()))
+        write(path, &lines)
     }
+
+    /// Write one JSON line per distinct link, for the numbers the attempts name.
+    pub fn write_links(&self, path: &Path) -> Result<(), String> {
+        let mut lines = Vec::new();
+        for (id, (link, first)) in self.links.listed().into_iter().enumerate() {
+            serde_json::to_writer(&mut lines, &LinkLine { id, link, first })
+                .map_err(|e| format!("link log: {e}"))?;
+            lines.push(b'\n');
+        }
+        write(path, &lines)
+    }
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    File::create(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+#[derive(Serialize)]
+struct LinkLine<'a> {
+    id: usize,
+    /// Between kinds of service.
+    link: &'a str,
+    /// Between the machines it was first seen between.
+    first: &'a str,
 }
 
 #[derive(Serialize)]
@@ -181,6 +222,9 @@ struct ProbeLine<'a> {
     brand_new: usize,
     log_new: usize,
     wire_new: usize,
+    link_new: usize,
+    link_new_members: usize,
+    links: &'a BTreeSet<usize>,
     code_new: usize,
     kept: bool,
     wall_ms: f64,

@@ -6,11 +6,12 @@
 //! those decisions.
 use crate::{
     add_duration,
-    coverage::{add_bursts, CoverageConfig, CoverageTracker, Pc, PcDelta},
+    coverage::{add_events, CoverageConfig, CoverageTracker, Pc, PcDelta},
     faults::{
         all_service_targets, build_fault_with_connections, running_targets, FaultKind, FaultSpan,
     },
     first_hit::FirstHitClock,
+    links::{extract_links, Link, LinkBook, Linked},
     outcome::{Outcome, ProbeRecord, Verdict},
     repro::Judging,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
@@ -26,6 +27,9 @@ use std::{
     collections::BTreeSet,
     time::{Duration, Instant},
 };
+
+/// What a new link scores: as much as a new log line.
+const LINK_BONUS: f64 = 2.0;
 
 /// Whether the workload ran to its end and its oracle was satisfied.
 pub(crate) fn finished_cleanly<M: World>(run: &Run<M>) -> bool {
@@ -207,16 +211,16 @@ impl<M: World> Rewound<M> {
 }
 
 impl<S> Walk<S> {
-    /// Go back to `lead_ns` before `event`, or to the first checkpoint if that
-    /// is later.
+    /// Go back to `lead_ns` before `event`, or to `event` itself if that is
+    /// where the fault belongs, but not to before the first checkpoint.
     pub fn rewind<M: World<Snapshot = S>>(
         &self,
         event: &InterestingEvent,
         lead_ns: u64,
         world: &mut impl Restore<M>,
     ) -> Result<Rewound<M>, BranchError<M::Error>> {
-        let at =
-            sub_duration(event.at, Duration::from_nanos(lead_ns)).max(self.checkpoints[0].at());
+        let lead = Duration::from_nanos(if event.exact { 0 } else { lead_ns });
+        let at = sub_duration(event.at, lead).max(self.checkpoints[0].at());
         let started = Instant::now();
         let history = History {
             program: &self.program,
@@ -256,9 +260,10 @@ pub(crate) struct Judged {
 }
 
 /// What a branch showed that nothing before it had.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Scored {
     pub guided: GuidedScore,
+    pub linked: Linked,
     pub code_new: usize,
 }
 
@@ -273,6 +278,9 @@ pub(crate) struct Search {
     known_code: usize,
     pub novelty: Novelty,
     pub coverage: CoverageTracker,
+    links: LinkBook,
+    /// Every machine's name in order, the oracle's first.
+    names: Vec<String>,
     pub probes: Vec<ProbeRecord>,
     pub failures: Vec<Failure>,
     pub shrunk: Vec<ShrinkReport>,
@@ -294,6 +302,7 @@ impl Search {
         shrink: Shrink,
     ) -> Result<(Self, PcDelta), BranchError<M::Error>> {
         let started = Instant::now();
+        run.record_frames();
         let (judging, unmeasurable) = judging_at_ready(run, judging)?;
         let mut coverage = CoverageTracker::new(coverage_config);
         let booted = coverage.observe(run.take_coverage()?);
@@ -306,6 +315,8 @@ impl Search {
             known_code: coverage.blocks(),
             novelty: Novelty::new(),
             coverage,
+            links: LinkBook::default(),
+            names: run.barrier(|b| Ok(b.world_footprint()?.per_machine_names))?,
             probes: Vec::new(),
             failures: Vec::new(),
             shrunk: Vec::new(),
@@ -355,6 +366,7 @@ impl Search {
                 at: self.ready_at,
                 machine: None,
                 reason: "baseline".into(),
+                exact: false,
             },
             rewind_to: self.ready_at,
             faults: Vec::new(),
@@ -367,11 +379,47 @@ impl Search {
                 brand_new: 0,
                 log_new: 0,
                 wire_new: 0,
+                linked: Linked::default(),
                 code_new: 0,
                 kept: true,
                 elapsed: self.started.elapsed(),
             },
         });
+    }
+
+    /// Count how this run without a fault has linked its services as seen.
+    pub fn clean_links<M: World>(&mut self, run: &mut Run<M>) -> Vec<Link> {
+        let frames = run.take_frames();
+        let links = extract_links(run.trace(), 0, &frames);
+        self.links.observe(&links, &self.names);
+        links
+    }
+
+    /// Two moments for the first message to make each link since the world came
+    /// up: its receiver can go before it arrives, and its sender once the
+    /// receiver has acted on it.
+    fn message_events(&self, links: &[Link]) -> Vec<InterestingEvent> {
+        let mut seen = BTreeSet::new();
+        let mut events = Vec::new();
+        for link in links.iter().filter(|link| link.sent >= self.ready_at) {
+            let reason = link.by_kind(&self.names);
+            if !seen.insert(reason.clone()) {
+                continue;
+            }
+            let mut add = |what: &str, at, machine| {
+                events.push(InterestingEvent {
+                    at,
+                    machine: Some(machine),
+                    reason: format!("{what}:{reason}"),
+                    exact: true,
+                });
+            };
+            add("sent", link.sent, link.to);
+            if let Some((_, at)) = link.then {
+                add("acted", at, link.from);
+            }
+        }
+        events
     }
 
     /// Count the code this run without a fault has run as seen.
@@ -424,12 +472,16 @@ impl Search {
         let _ = self
             .novelty
             .observe(&extract_features(run.trace(), 0, None));
+        let messages = self.clean_links(&mut run);
         self.novelty.prime_pcs(self.coverage.seen().iter().copied());
         self.known_code = self.coverage.blocks();
         let mut detector = detector.clone();
         detector.after_ns = detector.after_ns.max(self.ready_at.as_nanos());
         let mut events = detector.detect(run.trace(), 0);
-        add_bursts(&mut events, bursts);
+        add_events(&mut events, bursts);
+        if self.coverage_config.links {
+            add_events(&mut events, self.message_events(&messages));
+        }
         let end = run.now();
         // This ends the Driver, so parked workers rewind in place.
         let (program, trace) = run.into_parts();
@@ -453,16 +505,25 @@ impl Search {
         let (view, footprint) = run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
         recovered.extend(self.coverage.observe(run.take_coverage()?).pcs);
         let pcs: Vec<Pc> = recovered.into_iter().collect();
-        let guided = self.novelty.observe_guided(
+        let mut guided = self.novelty.observe_guided(
             self.coverage_config.guidance,
             &extract_features(run.trace(), trace_base, Some(&view)),
             &extract_metrics(run.trace(), trace_base),
             Some(&footprint),
             &pcs,
         );
+        let frames = run.take_frames();
+        let links = extract_links(run.trace(), trace_base, &frames);
+        let linked = self.links.observe(&links, &self.names);
+        if self.coverage_config.links {
+            for _ in 0..linked.new {
+                guided.score.add(LINK_BONUS);
+            }
+        }
         let known = std::mem::replace(&mut self.known_code, self.coverage.blocks());
         Ok(Scored {
             guided,
+            linked,
             code_new: self.known_code - known,
         })
     }
@@ -521,6 +582,7 @@ impl Search {
                 brand_new: score.score.brand_new,
                 log_new: score.log_new,
                 wire_new: score.wire_new,
+                linked: judged.scored.linked,
                 code_new: judged.scored.code_new,
                 kept: judged.kept,
                 elapsed: aim.started.elapsed(),
@@ -568,6 +630,7 @@ impl Search {
             ready_at: self.ready_at,
             probes: self.probes,
             unique_features: self.novelty.unique_features(),
+            links: self.links,
             first_hit: self.hits.first(),
             coverage: self.coverage,
             failures: self.failures,
