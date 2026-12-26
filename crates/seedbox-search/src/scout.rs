@@ -328,8 +328,13 @@ where
         }
         let id = format!("p{probe_id}");
         probe_id += 1;
-        let (view, conns) =
-            branch_run.barrier(|barrier| Ok((barrier.view()?, barrier.all_connections()?)))?;
+        let (view, conns, min_latency_ns) = branch_run.barrier(|barrier| {
+            Ok((
+                barrier.view()?,
+                barrier.all_connections()?,
+                barrier.network_latency_ns()?,
+            ))
+        })?;
         let running = running_targets(&view);
         let peers = all_service_targets(&view);
         let Some(target) = pick_target(None, &running, &mut rng) else {
@@ -341,6 +346,7 @@ where
             target,
             &peers,
             &conns,
+            min_latency_ns,
             fault_at,
             config.fault_duration,
             &id,
@@ -618,8 +624,13 @@ where
         let probe_timer = Instant::now();
         let mut branch_run = anchor.rewind(scout_history, rewind_to, world)?;
         let trace_base = branch_run.trace().len();
-        let (view, conns) =
-            branch_run.barrier(|barrier| Ok((barrier.view()?, barrier.all_connections()?)))?;
+        let (view, conns, min_latency_ns) = branch_run.barrier(|barrier| {
+            Ok((
+                barrier.view()?,
+                barrier.all_connections()?,
+                barrier.network_latency_ns()?,
+            ))
+        })?;
         let running = running_targets(&view);
         let peers = all_service_targets(&view);
         let Some(target) = pick_target(event.machine, &running, &mut rng) else {
@@ -633,6 +644,7 @@ where
             target,
             &peers,
             &conns,
+            min_latency_ns,
             rewind_to,
             config.fault_duration,
             &id,

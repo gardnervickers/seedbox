@@ -1480,6 +1480,7 @@ fn a_client_minority_reproducer_resolves_the_oracle_and_replays() {
         peers[0],
         &peers,
         &[],
+        2_000_000,
         at(100),
         Duration::from_nanos(60),
         "cm1",
@@ -3718,4 +3719,152 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
     assert!(!explored.failures.is_empty());
     assert_eq!(explored.first_hit, None);
     assert_eq!(explored.steps_run, explore_config.budget);
+}
+
+#[test]
+fn sweep_catches_a_shifted_fault_refused_inside_the_window() {
+    use seedbox_search::{
+        repro::{SavedInput, SavedWhat, SweepParam},
+        runner::completion_allowance,
+        test_support::sweep_in_world,
+    };
+
+    // Original reproducer crashes at 1.0s and failed at 1.1s. Append a second
+    // fault (dropping a nonexistent connection) at 1.2s — past `reached` (1.1s)
+    // in the original reproducer.
+    let (mut repro, services, _) =
+        late_panic_reproducer(BugMode::FailsOnCrashAndPanicsLate, ms(1_100));
+    let drop_idx = repro.inputs.len();
+    repro.inputs.push(SavedInput {
+        at_ns: ms(1_200).as_nanos(),
+        key: "late-drop-start".into(),
+        what: SavedWhat::DropConnection {
+            connection: seedbox_driver::driver::Connection {
+                from: "m1".into(),
+                src_addr: [10, 0, 0, 2].into(),
+                src_port: 40_000,
+                to: "m2".into(),
+                dst_addr: [10, 0, 0, 3].into(),
+                dst_port: 80,
+                incarnation: 1,
+            },
+            handle: Some("h-late-drop".into()),
+        },
+    });
+
+    // Shifting that second fault by -200ms moves it to 1.0s (<= reached), where
+    // the Driver refuses it (`InputRejected`). `sweep_in_world` must mark that
+    // point undecided instead of silently passing it.
+    let mut world = ScriptedWorld::new(BugMode::ParkedAfterCrash);
+    let report = sweep_in_world(
+        &mut world,
+        &repro,
+        &services,
+        SweepParam::OffsetMs,
+        drop_idx,
+        &[0, -200],
+        completion_allowance(&repro),
+    )
+    .unwrap();
+    assert_eq!(report.points.len(), 2);
+    assert!(report.points[0].decided, "{:?}", report.points[0]);
+    assert!(
+        !report.points[1].decided,
+        "a shifted fault refused inside the window must not be decided: {:?}",
+        report.points[1]
+    );
+    let why = report.points[1].undecided_because.as_deref().unwrap();
+    assert!(
+        why.contains("late-drop-start") && why.contains("refused"),
+        "{why}"
+    );
+}
+
+#[test]
+fn search_arms_respect_high_global_network_latency() {
+    use seedbox_search::{
+        chain::{run_chain, ChainConfig},
+        explore::{explore, ExploreConfig},
+        faults::FaultKind,
+        scout::{run_plain, run_scout, ScoutConfig},
+    };
+
+    let slice = Duration::from_millis(5);
+    let fresh = || {
+        Run::new(
+            make_driver_with_slice(BugMode::RecoversWhilePeerIsFragile, None, slice),
+            Program::default(),
+        )
+        .unwrap()
+    };
+    let faults = vec![
+        FaultKind::AsymPartition,
+        FaultKind::TcpReset,
+        FaultKind::NetShape,
+        FaultKind::PeerDelay,
+    ];
+
+    let scout_cfg = ScoutConfig {
+        seed: 7,
+        ready_timeout: Duration::from_millis(100),
+        horizon: Duration::from_millis(300),
+        checkpoint_interval: Duration::from_millis(100),
+        lead_time: Duration::from_millis(20),
+        fault_duration: Duration::from_millis(100),
+        probe_window: Duration::from_millis(200),
+        max_probes: 8,
+        faults: faults.clone(),
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        ..ScoutConfig::default()
+    };
+    let scout = run_scout(fresh(), &mut restore_driver, &scout_cfg)
+        .expect("run_scout must succeed on a 5ms-latency cluster");
+    assert!(scout.probes.len() > 1, "expected probes to run");
+
+    let plain = run_plain(fresh(), &mut restore_driver, &scout_cfg)
+        .expect("run_plain must succeed on a 5ms-latency cluster");
+    assert!(plain.probes.len() > 1, "expected plain probes to run");
+
+    let chain_cfg = ChainConfig {
+        seed: 7,
+        ready_timeout: Duration::from_millis(100),
+        horizon: Duration::from_millis(300),
+        checkpoint_interval: Duration::from_millis(100),
+        lead_time: Duration::from_millis(20),
+        fault_duration: Duration::from_millis(100),
+        recovery_window: Duration::from_millis(150),
+        probe_window: Duration::from_millis(200),
+        stage1_candidates: 4,
+        max_stage1_roots: 2,
+        stage2_probes: 4,
+        faults: faults.clone(),
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        ..ChainConfig::default()
+    };
+    let chain = run_chain(fresh(), &mut restore_driver, &chain_cfg)
+        .expect("run_chain must succeed on a 5ms-latency cluster");
+    assert!(chain.stage1_screened > 0, "expected stage1 screening");
+
+    let explore_cfg = ExploreConfig {
+        seed: 7,
+        ready_timeout: Duration::from_millis(100),
+        budget: 8,
+        max_depth: 3,
+        max_frontier: 4,
+        step_window: Duration::from_millis(100),
+        fault_duration_min: Duration::from_millis(50),
+        fault_duration_max: Duration::from_millis(150),
+        max_faults_per_step: 2,
+        faults,
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        judge_every: 0,
+        no_break_window: Duration::ZERO,
+        ..ExploreConfig::default()
+    };
+    let explored = explore(fresh(), &mut restore_driver, &explore_cfg)
+        .expect("explore must succeed on a 5ms-latency cluster");
+    assert_eq!(explored.steps_run, explore_cfg.budget);
 }

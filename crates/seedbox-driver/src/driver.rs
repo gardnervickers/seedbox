@@ -2680,6 +2680,14 @@ where
         Ok(self.driver.execution.network.active_cuts())
     }
 
+    /// Observe the global network latency floor in nanoseconds. Strictly
+    /// observational: reads configured state without running machines or
+    /// drawing RNG.
+    pub fn network_latency_ns(&self) -> Result<u64, Error<M::Error>> {
+        self.driver.check_valid()?;
+        Ok(self.driver.execution.network.latency_ns())
+    }
+
     /// How far committed output reaches at this barrier, exclusively: every
     /// output and exit stamped before the returned time has been committed
     /// and published ([`Driver::drain_observations`] returns it), and no

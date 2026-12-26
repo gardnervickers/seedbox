@@ -339,7 +339,8 @@ where
         let mut candidate = frontier[parent_idx].branch.restore(world)?;
         steps_run += 1;
         let now = candidate.now();
-        let (view, conns) = candidate.barrier(|b| Ok((b.view()?, b.all_connections()?)))?;
+        let (view, conns, min_latency_ns) = candidate
+            .barrier(|b| Ok((b.view()?, b.all_connections()?, b.network_latency_ns()?)))?;
         let mut running = running_targets(&view);
         let peers = all_service_targets(&view);
 
@@ -369,8 +370,17 @@ where
             // Take the next fault when one cannot be made here, so the step is
             // not spent on a world with fewer faults than it chose, or none.
             let mut inject = |target, kind, rng: &mut Rng| {
-                let span =
-                    build_fault_with_connections(kind, target, &peers, &conns, at, dur, &id, rng);
+                let span = build_fault_with_connections(
+                    kind,
+                    target,
+                    &peers,
+                    &conns,
+                    min_latency_ns,
+                    at,
+                    dur,
+                    &id,
+                    rng,
+                );
                 let made = span.is_some();
                 if let Some(span) = span {
                     faults.push((target, kind));

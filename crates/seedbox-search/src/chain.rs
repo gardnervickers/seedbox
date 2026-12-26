@@ -191,7 +191,7 @@ fn recovery_detector(base: &Detector, after_ns: u64) -> Detector {
         "stream",
         "publishing",
     ] {
-        if !keywords.iter().any(|k| k == extra) {
+        if !keywords.iter().any(|k| k.eq_ignore_ascii_case(extra)) {
             keywords.push(extra.to_owned());
         }
     }
@@ -409,7 +409,8 @@ where
         let probe_timer = Instant::now();
         let mut branch_run = anchor.rewind(scout_history, rewind_to, world)?;
         let trace_base = branch_run.trace().len();
-        let (view, conns) = branch_run.barrier(|b| Ok((b.view()?, b.all_connections()?)))?;
+        let (view, conns, min_latency_ns) = branch_run
+            .barrier(|b| Ok((b.view()?, b.all_connections()?, b.network_latency_ns()?)))?;
         let running = running_targets(&view);
         let peers = all_service_targets(&view);
         let target = match event.machine {
@@ -428,6 +429,7 @@ where
             target,
             &peers,
             &conns,
+            min_latency_ns,
             rewind_to,
             config.fault_duration,
             &id,
@@ -645,7 +647,8 @@ where
             let probe_timer = Instant::now();
             let mut branch_run = anchor.rewind(root_hist, rewind_to, world)?;
             let trace_base = branch_run.trace().len();
-            let (view, conns) = branch_run.barrier(|b| Ok((b.view()?, b.all_connections()?)))?;
+            let (view, conns, min_latency_ns) = branch_run
+                .barrier(|b| Ok((b.view()?, b.all_connections()?, b.network_latency_ns()?)))?;
             let running = running_targets(&view);
             let peers = all_service_targets(&view);
             let Some(target) =
@@ -661,6 +664,7 @@ where
                 target,
                 &peers,
                 &conns,
+                min_latency_ns,
                 rewind_to,
                 config.fault_duration,
                 &id,
