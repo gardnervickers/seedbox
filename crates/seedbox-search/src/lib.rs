@@ -38,6 +38,7 @@ pub mod bisect;
 pub mod chain;
 pub mod coverage;
 pub mod crash_sweep;
+pub(crate) mod events;
 pub mod explore;
 pub mod faults;
 pub mod first_hit;

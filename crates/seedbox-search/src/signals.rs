@@ -2,9 +2,12 @@
 //!
 //! Signals read only committed [`Trace`] records and [`WorldView`] snapshots at
 //! Driver barriers; they never alter guest execution, clocks, or scheduling.
-use crate::coverage::{Guidance, Pc};
-use seedbox_branch::{Entry, Record, Trace};
-use seedbox_driver::driver::{EventKind, MachineId, WorldView};
+use crate::{
+    coverage::{Guidance, Pc},
+    events::{happenings, What},
+};
+use seedbox_branch::Trace;
+use seedbox_driver::driver::{MachineId, WorldView};
 use seedbox_machine::machine::Timestamp;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -132,17 +135,19 @@ pub fn extract_features(trace: &Trace, from: usize, view: Option<&WorldView>) ->
     let mut counts: BTreeMap<u64, u32> = BTreeMap::new();
     let mut prev_per_machine: BTreeMap<Option<MachineId>, u64> = BTreeMap::new();
 
-    for record in trace.since(from) {
-        if let Some(hash) = record_feature(record) {
-            features.insert(hash);
-            let c = counts.entry(hash).or_insert(0);
-            *c = c.saturating_add(1);
-            // 2-gram transition sequence per machine captures ordering differences
-            // (e.g. restore -> local snapshot vs local snapshot -> restore).
-            if let Some(prev) = prev_per_machine.insert(record.machine, hash) {
-                if prev != hash {
-                    features.insert(hash_pair(prev, hash));
-                }
+    for happening in happenings(trace, from) {
+        let Some((tag, text)) = happening.what.identity() else {
+            continue;
+        };
+        let hash = hash_feature(tag, happening.on(), &text);
+        features.insert(hash);
+        let c = counts.entry(hash).or_insert(0);
+        *c = c.saturating_add(1);
+        // 2-gram transition sequence per machine captures ordering differences
+        // (e.g. restore -> local snapshot vs local snapshot -> restore).
+        if let Some(prev) = prev_per_machine.insert(happening.machine, hash) {
+            if prev != hash {
+                features.insert(hash_pair(prev, hash));
             }
         }
     }
@@ -163,35 +168,12 @@ pub fn extract_features(trace: &Trace, from: usize, view: Option<&WorldView>) ->
     features
 }
 
-fn record_feature(record: &Record) -> Option<u64> {
-    match &record.entry {
-        Entry::Line { text, .. } => {
-            let template = normalize_line(text);
-            if template.is_empty() {
-                return None;
-            }
-            Some(hash_feature(1, record.machine, &template))
-        }
-        Entry::Ready => Some(hash_feature(2, record.machine, "ready")),
-        Entry::Exit { code } => Some(hash_feature(2, record.machine, &format!("exit:{code}"))),
-        Entry::Transition { change, .. } => {
-            Some(hash_feature(3, record.machine, &format!("{change:?}")))
-        }
-        Entry::Event(kind) => match kind.as_ref() {
-            EventKind::BreakHit { name, machine, .. } => {
-                Some(hash_feature(5, Some(*machine), name))
-            }
-            _ => None,
-        },
-    }
-}
-
 /// Extract structured `METRIC key=value` numeric gauges from `trace` (IJON-style
 /// domain signals emitted by an oracle or instrumented service).
 pub fn extract_metrics(trace: &Trace, from: usize) -> BTreeMap<String, i64> {
     let mut peaks: BTreeMap<String, i64> = BTreeMap::new();
-    for record in trace.since(from) {
-        let Entry::Line { text, .. } = &record.entry else {
+    for happening in happenings(trace, from) {
+        let What::Said(text) = happening.what else {
             continue;
         };
         let Some((_, rest)) = text.split_once("METRIC ") else {
@@ -465,36 +447,33 @@ impl Detector {
     pub fn detect(&self, trace: &Trace, from: usize) -> Vec<InterestingEvent> {
         let mut events = Vec::new();
         let mut last_at: BTreeMap<Option<MachineId>, u64> = BTreeMap::new();
-        for record in trace.since(from) {
-            let at_ns = record.at.as_nanos();
+        for happening in happenings(trace, from) {
+            let at_ns = happening.at.as_nanos();
             if at_ns < self.after_ns {
                 continue;
             }
-            let reason = match &record.entry {
-                Entry::Event(kind) => match kind.as_ref() {
-                    EventKind::BreakHit { name, .. } => Some(format!("break:{name}")),
-                    _ => None,
-                },
-                Entry::Transition { change, .. } => Some(format!("transition:{change:?}")),
-                Entry::Line { text, .. } => {
+            let reason = match happening.what {
+                What::Reached { name, .. } => Some(format!("break:{name}")),
+                What::Changed(change) => Some(format!("transition:{change:?}")),
+                What::Said(text) => {
                     let lower = text.to_ascii_lowercase();
                     self.keywords
                         .iter()
                         .find(|kw| lower.contains(kw.as_str()))
                         .map(|kw| format!("log:{kw}"))
                 }
-                Entry::Exit { code } => Some(format!("exit:{code}")),
-                Entry::Ready => None,
+                What::Exited(code) => Some(format!("exit:{code}")),
+                What::Ready => None,
             };
             let Some(reason) = reason else { continue };
-            let prev = last_at.get(&record.machine).copied();
+            let prev = last_at.get(&happening.machine).copied();
             if prev.is_some_and(|p| at_ns.saturating_sub(p) < self.cooldown_ns) {
                 continue;
             }
-            last_at.insert(record.machine, at_ns);
+            last_at.insert(happening.machine, at_ns);
             events.push(InterestingEvent {
-                at: record.at,
-                machine: record.machine,
+                at: happening.at,
+                machine: happening.machine,
                 reason,
             });
         }
