@@ -12,6 +12,7 @@ use crate::{
         advance_capturing_quiet_branch, probe_quiet_window, quiet_measurement_gap, CleanBaseline,
         GeneralOracleConfig, QuietWindowReport,
     },
+    links::messages,
     outcome::Outcome,
     repro::{mutate_for_sweep, Judging, Reproducer, SweepParam},
     scout::{run_plain, run_scout, ScoutConfig, ScoutReport},
@@ -25,7 +26,7 @@ use seedbox_application::{
     store::ContentStore,
 };
 use seedbox_branch::{Branch, Entry, Program, Restore, Run};
-use seedbox_driver::driver::{Checkpoint, Driver, EventKind, MachineId};
+use seedbox_driver::driver::{Checkpoint, Driver, EventKind, FrameFact, MachineId};
 use seedbox_driver_execution::{
     driver_world::{
         branch::{Machine as BranchMachine, RestoreStats, Retention, Session, Snapshot},
@@ -328,7 +329,13 @@ pub fn verify_cold_replay(
     services: &[String],
 ) -> Result<ColdReplayResult, String> {
     let started = Instant::now();
-    let report = replay_in_world(&mut SessionRef(session), repro, services, None, None)?;
+    let report = replay_in_world(
+        &mut SessionRef(session),
+        repro,
+        services,
+        None,
+        Show::default(),
+    )?;
     Ok(ColdReplayResult {
         reproduced: report.reproduced,
         matched_kind: report.matched_kind,
@@ -551,7 +558,7 @@ pub(crate) mod world {
         repro: &Reproducer,
         services: &[String],
         until_override_ms: Option<u64>,
-        dump_logs: Option<&str>,
+        show: Show<'_>,
     ) -> Result<ReplayReport, String>
     where
         W: BranchWorld,
@@ -565,6 +572,9 @@ pub(crate) mod world {
         let program = repro.to_program(services)?;
         let mut judging = repro.judging();
         let mut run = world.boot()?;
+        if show.messages {
+            run.record_frames();
+        }
         run.replace_pending(program.pending().to_vec())
             .map_err(|e| format!("set pending: {e}"))?;
         // This world's own measurement boundary, from its own boot with the saved
@@ -582,10 +592,12 @@ pub(crate) mod world {
         let evaluation = judging
             .observe(&mut run, observation)
             .map_err(|e| format!("cold replay: {e}"))?;
-        let dumped_logs = match dump_logs {
+        let dumped_logs = match show.logs {
             Some(filter) => collect_dumped_logs(run.trace(), services, filter),
             None => Vec::new(),
         };
+        let frames = run.take_frames();
+        let messages = describe_messages(&frames, services);
         let reproduced = evaluation.failure.is_some();
         let matched_kind = evaluation
             .failure
@@ -600,6 +612,7 @@ pub(crate) mod world {
             unmeasured: evaluation.coverage.gap(),
             failure: evaluation.failure,
             dumped_logs,
+            messages,
         })
     }
 
@@ -748,7 +761,13 @@ pub(crate) mod world {
             None
         } else {
             let names = baseline_world.service_names();
-            Some(replay_in_world(baseline_world, repro, &names, None, None)?)
+            Some(replay_in_world(
+                baseline_world,
+                repro,
+                &names,
+                None,
+                Show::default(),
+            )?)
         };
         let offset_sweep_applies = !repro.inputs.is_empty();
         let values = offset_grid(offset_range_ms, step_ms, offset_sweep_applies);
@@ -1094,17 +1113,28 @@ pub struct ReplayReport {
     pub unmeasured: Option<String>,
     pub failure: Option<Failure>,
     pub dumped_logs: Vec<String>,
+    /// Every readable message in order, if asked for.
+    pub messages: Vec<String>,
+}
+
+/// What a replay reports beside its verdict.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Show<'a> {
+    /// The machine whose log lines to report, or `all`.
+    pub logs: Option<&'a str>,
+    /// Every message that can be read.
+    pub messages: bool,
 }
 
 /// Deterministically cold-boot and replay a saved [`Reproducer`] JSON file.
 pub fn replay_project_reproducer(
     base_inputs: &ProjectInputs,
     repro_path: &Path,
-    dump_logs: Option<&str>,
+    show: Show<'_>,
     until_override_ms: Option<u64>,
 ) -> Result<ReplayReport, String> {
     let repro = Reproducer::read_json(repro_path)?;
-    replay_decoded_project(base_inputs, &repro, dump_logs, until_override_ms)
+    replay_decoded_project(base_inputs, &repro, show, until_override_ms)
 }
 
 /// Replay a reproducer that has already been decoded.
@@ -1116,7 +1146,7 @@ pub fn replay_project_reproducer(
 fn replay_decoded_project(
     base_inputs: &ProjectInputs,
     repro: &Reproducer,
-    dump_logs: Option<&str>,
+    show: Show<'_>,
     until_override_ms: Option<u64>,
 ) -> Result<ReplayReport, String> {
     let mut inputs = base_inputs.clone();
@@ -1129,9 +1159,26 @@ fn replay_decoded_project(
         _work: work,
     };
     let services = world.service_names();
-    let mut report = replay_in_world(&mut world, repro, &services, until_override_ms, dump_logs)?;
+    let mut report = replay_in_world(&mut world, repro, &services, until_override_ms, show)?;
     report.prepare_wall = prepare_wall;
     Ok(report)
+}
+
+fn describe_messages(frames: &[FrameFact], services: &[String]) -> Vec<String> {
+    let name = |machine: MachineId| match machine.index().checked_sub(1) {
+        None => "oracle",
+        Some(index) => services.get(index).map_or("?", String::as_str),
+    };
+    let seconds = |at: Timestamp| format!("{:.4}s", at.as_nanos() as f64 / 1e9);
+    messages(frames)
+        .iter()
+        .map(|message| {
+            let arrives = message.arrives.map_or_else(|| "lost".to_owned(), seconds);
+            let (from, to) = (name(message.from), name(message.to));
+            let sent = seconds(message.sent);
+            format!("[{sent} {from} -> {to} {arrives}] {}", message.text)
+        })
+        .collect()
 }
 
 fn collect_dumped_logs(
@@ -1503,7 +1550,12 @@ pub fn verify_fix_reproducer(
         // The baseline has to reproduce *the saved finding*. Another failure on
         // the unchanged project is not what the candidate is being asked about,
         // and accepting it reports a fix nobody confirmed.
-        Some(replay_decoded_project(baseline_inputs, &repro, None, None)?)
+        Some(replay_decoded_project(
+            baseline_inputs,
+            &repro,
+            Show::default(),
+            None,
+        )?)
     };
 
     let mut cand_inputs = baseline_inputs.clone();

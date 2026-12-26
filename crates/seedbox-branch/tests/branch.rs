@@ -11,6 +11,7 @@ use seedbox_driver::{
 };
 use seedbox_machine::{
     clock::ClockRate,
+    definition::{MacAddress, NetworkInterface},
     machine::{ExitReason, Machine, RunContext, StopReason, Timestamp},
 };
 use std::{num::NonZeroU32, time::Duration};
@@ -119,9 +120,22 @@ fn engine() -> Engine {
         architecture: seedbox_spec::definition::Architecture::Aarch64,
     }
 }
+fn mac(index: usize) -> MacAddress {
+    MacAddress::new([2, 0, 0, 0, 0, index as u8]).unwrap()
+}
+fn sends(to: usize) -> Response {
+    let mut bytes = mac(to).octets().to_vec();
+    bytes.extend_from_slice(&[2, 0, 0, 0, 0, 9, 0x88, 0xb5, 1]);
+    Response::TransmitFrame { bytes }
+}
 fn driver(scripts: Scripts) -> Driver<Speaker> {
     let mut scripts = scripts.into_iter();
-    let names = |index: usize| definition(format!("m{index}"));
+    let names = |index: usize| {
+        let address = std::net::Ipv4Addr::new(10, 0, 0, index as u8 + 1);
+        let mut machine = definition(format!("m{index}"));
+        machine.network = Some(NetworkInterface::new(mac(index), address, 24).unwrap());
+        machine
+    };
     let mut driver = Driver::new_seeded(
         at(0),
         Duration::from_nanos(10),
@@ -966,4 +980,43 @@ fn a_watch_is_asked_every_stride_and_where_it_stops_changes_nothing() {
     assert!(watched.program().delivered().is_empty());
     watched.advance(at(100)).unwrap();
     assert_eq!(occurrences(&watched), occurrences(&every));
+}
+
+#[test]
+fn a_run_hands_over_each_frame_once_and_so_do_runs_continuing_it() {
+    let scripts = || {
+        vec![
+            vec![],
+            vec![(25, sends(2)), (65, sends(2))],
+            vec![(80, says("done\n"))],
+        ]
+    };
+    let mut parent = run(scripts(), vec![]);
+    parent.record_frames();
+    parent.advance(at(40)).unwrap();
+    let sent = |run: &mut Run<Speaker>| -> Vec<(usize, usize, u64)> {
+        (run.take_frames().iter())
+            .map(|frame| (frame.from.index(), frame.to.index(), frame.sent.as_nanos()))
+            .collect()
+    };
+    let saved = parent.save().unwrap();
+    assert_eq!(sent(&mut parent), [(1, 2, 25)]);
+    parent.advance(at(100)).unwrap();
+    assert_eq!(sent(&mut parent), [(1, 2, 65)]);
+    assert_eq!(sent(&mut parent), []);
+
+    let mut child = restored(&saved);
+    child.advance(at(100)).unwrap();
+    assert_eq!(sent(&mut child), [(1, 2, 65)]);
+    // What was sent on the way back to a point was sent before it.
+    let mut back = saved
+        .rewind(parent.history(), at(75), &mut restore)
+        .unwrap();
+    assert_eq!(sent(&mut back), []);
+
+    // A run nobody asked keeps none, and is the same run.
+    let mut plain = run(scripts(), vec![]);
+    plain.advance(at(100)).unwrap();
+    assert_eq!(sent(&mut plain), []);
+    assert_eq!(occurrences(&plain), occurrences(&parent));
 }

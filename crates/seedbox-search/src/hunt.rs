@@ -164,6 +164,8 @@ pub struct TaskSummary {
     /// baseline walk re-detects.
     pub findings: usize,
     pub unique_features: usize,
+    /// Distinct pairs of doings in two services that a message connected.
+    pub unique_links: usize,
     pub wall_ms: f64,
     /// Host time from the start of the arm to its first hit, before shrinking.
     /// `None` when nothing it found counts as a [hit](crate::first_hit).
@@ -185,6 +187,7 @@ impl TaskSummary {
             faults: BTreeMap::new(),
             findings: 0,
             unique_features: 0,
+            unique_links: 0,
             wall_ms: 0.0,
             first_hit_wall_ms: None,
             first_hit_step: None,
@@ -865,6 +868,7 @@ fn write_task_files(
     };
     let name = |kind, extension| dir.join(format!("{kind}-{}-s{seed}.{extension}", arm.as_str()));
     outcome.write_probes(&name("probes", "jsonl"), services)?;
+    outcome.write_links(&name("links", "jsonl"))?;
     if config.coverage.dump {
         outcome.coverage.write_json(&name("cov", "json"))?;
     }
@@ -923,6 +927,7 @@ fn run_single_task(
         found_new: outcome.found_new(),
         faults: outcome.faults(),
         unique_features: outcome.unique_features,
+        unique_links: outcome.links.listed().len(),
         wall_ms: started.elapsed().as_secs_f64() * 1e3,
         first_hit_wall_ms: outcome.first_hit.map(|hit| hit.wall.as_secs_f64() * 1e3),
         first_hit_step: outcome.first_hit.map(|hit| hit.step),

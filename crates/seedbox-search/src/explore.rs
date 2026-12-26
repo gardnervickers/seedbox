@@ -260,6 +260,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         )
         .score
         .score;
+    search.clean_links(&mut run);
     if search.boot_failed(&mut run)? {
         let boot_wall = search.started.elapsed();
         return Ok(ExploreReport::new(search, boot_wall));
@@ -450,6 +451,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
                 at: now,
                 machine: None,
                 reason: "state".into(),
+                exact: false,
             },
             rewind_to: now,
             faults,

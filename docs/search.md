@@ -90,7 +90,8 @@ threads, then deduplication. Its default arms are `reallocate`, `chain`,
   `probes-ARM-sSEED.jsonl`, one line per attempt: the faults it added and to
   which services, the attempt whose state it started from (`parent`; 0 is the
   run without a fault), where it was judged, the signature of any failure, and
-  how much was new by signal. `report.json` sums these up for each task:
+  how much was new by signal (`log_new`, `wire_new`, `link_new`, `code_new`),
+  whether or not it guided the search. `report.json` sums these up for each task:
   `found_new` counts the attempts that showed something new, and `faults` how
   often each kind of fault was tried and how often that failed.
 - **Comparing arms.** Each task in `report.json` has `first_hit_step` and
@@ -99,6 +100,28 @@ threads, then deduplication. Its default arms are `reallocate`, `chain`,
   not a hit. `--stop-on-first-failure` ends a task at its first hit,
   `--no-auto-shrink` skips shrinking, `--max-faults-per-step` limits how many
   faults `explore` makes at once, and `--faults none` runs without any.
+
+### Guiding a search by what services tell each other
+
+A service *says* each line it logs and, where it speaks plain HTTP/1, each
+request and response it sends. A service that logs nothing is still heard.
+
+A *link* is a pair of these that a message connects: the last thing one service
+said when it sent data to another, and the next thing the receiver said within
+100 ms of simulated time. A message that was lost is a link too. Links between
+the same kinds of service count as one: `n1` and `n2` are one kind, as are
+`s3-a` and `s3-b`. A link shows that one thing came before the other, not that
+it caused it. What the oracle sends is not followed.
+
+Every search counts new links in its attempt log, by kind of service
+(`link_new`) and by member (`link_new_members`). `links` lists each one's number
+in `links-ARM-sSEED.jsonl`, which has their text. With `--links` they also guide:
+a new link counts as new behaviour, and `scout` and `reallocate` also aim at the
+messages of the run without a fault, at the receiver as each is sent and at the
+sender once the receiver has acted on it.
+
+To see one run's messages, use `replay --messages`. It prints every HTTP/1
+request and response with when it was sent and when it arrived.
 
 ### Guiding a search by application code
 

@@ -2786,7 +2786,7 @@ fn a_busy_spin_finding_survives_cold_replay_and_both_anchors() {
         &repro,
         &services,
         None,
-        None,
+        Default::default(),
     )
     .unwrap();
     assert!(

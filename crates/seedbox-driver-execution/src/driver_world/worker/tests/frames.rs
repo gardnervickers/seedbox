@@ -48,6 +48,7 @@ fn routed_frame_fates_and_overflow_map_to_observations_not_witness() {
                         due: matches!(fate, FrameFate::Scheduled | FrameFate::ReceiverDropped)
                             .then_some(Timestamp::from_nanos(30)),
                         bytes: 64,
+                        head: Vec::new(),
                         fate,
                     })
                     .collect(),

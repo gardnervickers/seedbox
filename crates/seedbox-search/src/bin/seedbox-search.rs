@@ -19,7 +19,7 @@ use seedbox_search::{
         bench_rewind, bisect_project_reproducer, check_project_oracles, crash_sweep_project,
         replay_project_reproducer, run_project_chain, run_project_explore, run_project_plain,
         run_project_scout, shrink_project_reproducer, sweep_project_reproducer,
-        verify_fix_reproducer, ColdReplayResult, FixVerdict, ProjectInputs, SweepPoint,
+        verify_fix_reproducer, ColdReplayResult, FixVerdict, ProjectInputs, Show, SweepPoint,
     },
     scout::{ScoutConfig, ScoutReport},
     shrink::ShrinkReport,
@@ -397,6 +397,11 @@ struct CoverageArgs {
     /// frames), pc (application code), log+pc or all.
     #[arg(long, default_value = "log+wire", value_parser = Guidance::parse)]
     guidance: Guidance,
+    /// Also guide by messages: what one service said, then what the service it
+    /// told said next, counts as new behaviour, and scout and reallocate aim at
+    /// messages too.
+    #[arg(long)]
+    links: bool,
     /// Comma-separated services whose code counts (default: all of them).
     #[arg(long, value_delimiter = ',')]
     cov_machines: Vec<String>,
@@ -411,6 +416,7 @@ impl CoverageArgs {
     ) -> Result<CoverageConfig, String> {
         let config = CoverageConfig {
             guidance: self.guidance,
+            links: self.links,
             machines: self.cov_machines,
             burst_threshold,
             bandit,
@@ -642,6 +648,10 @@ enum Command {
         /// Optional machine name (e.g. "n2", "m2", "oracle", or "all") whose logs to dump.
         #[arg(long)]
         dump_logs: Option<String>,
+        /// Also print each HTTP/1 request and response the machines sent, with
+        /// when it was sent and when it arrived.
+        #[arg(long)]
+        messages: bool,
         /// Override replay horizon in simulated milliseconds.
         #[arg(long)]
         until_ms: Option<u64>,
@@ -1340,6 +1350,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 }
                 let coverage = CoverageConfig {
                     guidance: coverage.guidance,
+                    links: coverage.links,
                     machines: coverage.cov_machines,
                     burst_threshold: pc_triggers,
                     bandit: pc_bandit,
@@ -1412,8 +1423,17 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             common,
             repro,
             dump_logs,
+            messages,
             until_ms,
-        } => replay_project_reproducer(&common.inputs()?, &repro, dump_logs.as_deref(), until_ms)
+        } => replay_project_reproducer(
+            &common.inputs()?,
+            &repro,
+            Show {
+                logs: dump_logs.as_deref(),
+                messages,
+            },
+            until_ms,
+        )
             .and_then(|r| {
                 out!(
                     "replay prepare={:.1}ms replay={:.1}ms reproduced={} matched_kind={}",
@@ -1427,6 +1447,12 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 }
                 if let Some(f) = &r.failure {
                     print_failure("REPLAYED", f)?;
+                }
+                if messages {
+                    out!("  messages ({}):", r.messages.len());
+                    for line in &r.messages {
+                        out!("    {line}");
+                    }
                 }
                 if !r.dumped_logs.is_empty() {
                     out!("  dumped_logs ({}):", r.dumped_logs.len());
