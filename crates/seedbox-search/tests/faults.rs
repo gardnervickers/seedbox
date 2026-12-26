@@ -203,6 +203,12 @@ fn all_names_every_kind_once() {
         .iter()
         .chain([&DropConn])
         .all(|kind| all.contains(kind)));
+    // A report's name for a kind is one `--faults` takes.
+    for kind in all {
+        let name = serde_json::to_value(kind).unwrap();
+        let parsed = FaultKind::parse_list(name.as_str().unwrap()).unwrap();
+        assert_eq!(parsed, vec![kind]);
+    }
 }
 
 #[test]

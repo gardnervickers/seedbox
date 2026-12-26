@@ -10,11 +10,12 @@ use crate::{
     faults::{
         all_service_targets, build_fault_with_connections, running_targets, FaultKind, FaultSpan,
     },
-    first_hit::{FirstHit, FirstHitClock},
+    first_hit::FirstHitClock,
+    outcome::{Outcome, ProbeRecord, Verdict},
     repro::Judging,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
     signals::{
-        extract_features, extract_metrics, Detector, InterestingEvent, Novelty, NoveltyScore,
+        extract_features, extract_metrics, Detector, GuidedScore, InterestingEvent, Novelty,
     },
     sub_duration, triage_failure, Failure, Observation, Rng, World,
 };
@@ -54,46 +55,6 @@ impl Shrink {
         } else {
             Self::Never
         }
-    }
-}
-
-/// One attempt: where it went back to, what it injected and how it came out.
-#[derive(Clone, Debug)]
-pub struct ProbeRecord {
-    /// How many faults it stacks: zero for the run without one.
-    pub depth: u8,
-    pub event: InterestingEvent,
-    pub rewind_to: Timestamp,
-    pub fault_label: String,
-    pub decided: bool,
-    pub failed: bool,
-    pub brand_new_features: usize,
-    /// Host time to its verdict, without any shrinking after it.
-    pub elapsed: Duration,
-}
-
-/// What any arm's report comes down to.
-#[derive(Debug)]
-pub struct Outcome {
-    pub attempts: usize,
-    /// Attempts that reached a verdict.
-    pub decided: usize,
-    pub failed_attempts: usize,
-    pub unique_features: usize,
-    pub coverage: CoverageTracker,
-    pub failures: Vec<Failure>,
-    pub shrunk: Vec<ShrinkReport>,
-    pub first_hit: Option<FirstHit>,
-}
-
-/// An arm's own report, which says more about how it searched.
-pub trait SearchReport: Into<Outcome> {
-    fn failures(&self) -> &[Failure];
-    fn shrunk(&self) -> &[ShrinkReport];
-
-    /// The failure to save: the first one, minimized if any was.
-    fn best_failure(&self) -> Option<&Failure> {
-        (self.shrunk().first().map(|report| &report.failure)).or(self.failures().first())
     }
 }
 
@@ -223,6 +184,28 @@ pub(crate) struct Rewound<M: World> {
     pub started: Instant,
 }
 
+impl<M: World> Rewound<M> {
+    /// The attempt that adds `fault` here.
+    pub fn aim(
+        &self,
+        parent: usize,
+        depth: usize,
+        event: &InterestingEvent,
+        fault: (MachineId, FaultKind),
+        fault_label: String,
+    ) -> Aim {
+        Aim {
+            parent,
+            depth,
+            event: event.clone(),
+            rewind_to: self.at,
+            faults: vec![fault],
+            fault_label,
+            started: self.started,
+        }
+    }
+}
+
 impl<S> Walk<S> {
     /// Go back to `lead_ns` before `event`, or to the first checkpoint if that
     /// is later.
@@ -252,11 +235,31 @@ impl<S> Walk<S> {
     }
 }
 
+/// An attempt before anything is known of how it came out.
+pub(crate) struct Aim {
+    pub parent: usize,
+    pub depth: usize,
+    pub event: InterestingEvent,
+    pub rewind_to: Timestamp,
+    pub faults: Vec<(MachineId, FaultKind)>,
+    pub fault_label: String,
+    pub started: Instant,
+}
+
 /// How one branch came out.
 pub(crate) struct Judged {
-    pub score: NoveltyScore,
+    pub scored: Scored,
+    pub until: Timestamp,
     pub failure: Option<Failure>,
     pub decided: bool,
+    pub kept: bool,
+}
+
+/// What a branch showed that nothing before it had.
+#[derive(Clone, Copy)]
+pub(crate) struct Scored {
+    pub guided: GuidedScore,
+    pub code_new: usize,
 }
 
 /// One arm's search of one world: how it judges, what it has seen, and what it
@@ -265,11 +268,12 @@ pub(crate) struct Search {
     pub judging: Judging,
     pub ready_at: Timestamp,
     pub started: Instant,
+    steps: usize,
+    /// How much code had run when it was last asked what was new.
+    known_code: usize,
     pub novelty: Novelty,
     pub coverage: CoverageTracker,
     pub probes: Vec<ProbeRecord>,
-    /// How many attempts reached a verdict.
-    pub decided: usize,
     pub failures: Vec<Failure>,
     pub shrunk: Vec<ShrinkReport>,
     pub seen_signatures: BTreeSet<String>,
@@ -298,10 +302,11 @@ impl Search {
             judging,
             ready_at: run.now(),
             started,
+            steps: 0,
+            known_code: coverage.blocks(),
             novelty: Novelty::new(),
             coverage,
             probes: Vec::new(),
-            decided: 0,
             failures: Vec::new(),
             shrunk: Vec::new(),
             seen_signatures: BTreeSet::new(),
@@ -327,7 +332,7 @@ impl Search {
         let failed = failure.is_some();
         if let Some(failure) = failure {
             self.baseline_failure(failure);
-            self.baseline(true, true);
+            self.baseline(run.now(), true);
         }
         Ok(failed)
     }
@@ -341,9 +346,10 @@ impl Search {
     /// Record the run without a fault as the attempt it is. Its findings are
     /// reported like any other, so leaving it out made a campaign report more
     /// hits than attempts.
-    pub fn baseline(&mut self, failed: bool, decided: bool) {
-        self.decided += usize::from(decided);
+    pub fn baseline(&mut self, until: Timestamp, decided: bool) {
         self.probes.push(ProbeRecord {
+            step: 0,
+            parent: 0,
             depth: 0,
             event: InterestingEvent {
                 at: self.ready_at,
@@ -351,12 +357,29 @@ impl Search {
                 reason: "baseline".into(),
             },
             rewind_to: self.ready_at,
+            faults: Vec::new(),
             fault_label: "none".into(),
-            decided,
-            failed,
-            brand_new_features: 0,
-            elapsed: self.started.elapsed(),
+            verdict: Verdict {
+                until,
+                decided,
+                failure: self.failures.first().map(|f| triage_failure(f).signature),
+                score: 0.0,
+                brand_new: 0,
+                log_new: 0,
+                wire_new: 0,
+                code_new: 0,
+                kept: true,
+                elapsed: self.started.elapsed(),
+            },
         });
+    }
+
+    /// Count the code this run without a fault has run as seen.
+    pub fn clean_code<M: World>(&mut self, run: &mut Run<M>) -> Result<(), BranchError<M::Error>> {
+        let ran = self.coverage.observe(run.take_coverage()?);
+        self.novelty.prime_pcs(ran.pcs);
+        self.known_code = self.coverage.blocks();
+        Ok(())
     }
 
     /// Run the world on for `horizon` without a fault, with a checkpoint every
@@ -395,13 +418,14 @@ impl Search {
                 checkpoints.push(run.save()?);
             }
         }
-        let failed = !self.failures.is_empty();
-        self.baseline(failed, failed || finished_cleanly(&run));
+        let decided = !self.failures.is_empty() || finished_cleanly(&run);
+        self.baseline(run.now(), decided);
 
         let _ = self
             .novelty
             .observe(&extract_features(run.trace(), 0, None));
         self.novelty.prime_pcs(self.coverage.seen().iter().copied());
+        self.known_code = self.coverage.blocks();
         let mut detector = detector.clone();
         detector.after_ns = detector.after_ns.max(self.ready_at.as_nanos());
         let mut events = detector.detect(run.trace(), 0);
@@ -418,68 +442,103 @@ impl Search {
         })
     }
 
-    /// Take a branch from where it stands to a verdict, and score what it did
-    /// since `trace_base`. `recovered` is code it ran that was already taken.
-    pub fn judge<M: World>(
+    /// Score what a branch did since `trace_base`, and count it as seen.
+    /// `recovered` is code it ran that was already taken from it.
+    pub fn score<M: World>(
         &mut self,
         run: &mut Run<M>,
         trace_base: usize,
         mut recovered: BTreeSet<Pc>,
+    ) -> Result<Scored, BranchError<M::Error>> {
+        let (view, footprint) = run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+        recovered.extend(self.coverage.observe(run.take_coverage()?).pcs);
+        let pcs: Vec<Pc> = recovered.into_iter().collect();
+        let guided = self.novelty.observe_guided(
+            self.coverage_config.guidance,
+            &extract_features(run.trace(), trace_base, Some(&view)),
+            &extract_metrics(run.trace(), trace_base),
+            Some(&footprint),
+            &pcs,
+        );
+        let known = std::mem::replace(&mut self.known_code, self.coverage.blocks());
+        Ok(Scored {
+            guided,
+            code_new: self.known_code - known,
+        })
+    }
+
+    /// Take a branch from where it stands to a verdict, and score it.
+    pub fn judge<M: World>(
+        &mut self,
+        run: &mut Run<M>,
+        trace_base: usize,
+        recovered: BTreeSet<Pc>,
     ) -> Result<Judged, BranchError<M::Error>> {
         // Where the run actually got to, which is not always where it was asked
         // to go: a run that finished early stopped sooner, and one that
         // overshot a window stopped later. A finding is observed here.
         let until = run.now();
         let judged = self.judging.judge_unfinished(run)?;
-        let observation = Observation { until, judged };
-        let (view, footprint) = run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
-        recovered.extend(self.coverage.observe(run.take_coverage()?).pcs);
-        let pcs: Vec<Pc> = recovered.into_iter().collect();
-        let score = self
-            .novelty
-            .observe_guided(
-                self.coverage_config.guidance,
-                &extract_features(run.trace(), trace_base, Some(&view)),
-                &extract_metrics(run.trace(), trace_base),
-                Some(&footprint),
-                &pcs,
-            )
-            .score;
-        let failure = self.judging.detect_at(run, observation)?.0;
-        let decided = failure.is_some() || finished_cleanly(run);
-        self.decided += usize::from(decided);
+        let scored = self.score(run, trace_base, recovered)?;
+        let failure = self
+            .judging
+            .detect_at(run, Observation { until, judged })?
+            .0;
         Ok(Judged {
-            score,
+            scored,
+            until,
+            decided: failure.is_some() || finished_cleanly(run),
             failure,
-            decided,
+            kept: false,
         })
     }
 
-    /// Record a probe and keep what it found. The branch it ran has to be gone
-    /// by now, or shrinking cannot rewind the workers in place.
+    /// Record an attempt and keep what it found, minimized from `root` if
+    /// asked. Returns its number. The branch it ran has to be gone by now, or
+    /// shrinking cannot rewind the workers in place.
     pub fn record<M: World>(
         &mut self,
-        probe: ProbeRecord,
-        failure: Option<Failure>,
+        aim: Aim,
+        judged: Judged,
         root: &Branch<M::Snapshot>,
         world: &mut impl Restore<M>,
-    ) {
-        let step = self.probes.len();
-        self.probes.push(probe);
-        if let Some(failure) = failure {
-            self.found(step, failure, root, world);
+    ) -> usize {
+        self.steps += 1;
+        let score = judged.scored.guided;
+        self.probes.push(ProbeRecord {
+            step: self.steps,
+            parent: aim.parent,
+            depth: aim.depth,
+            event: aim.event,
+            rewind_to: aim.rewind_to,
+            faults: aim.faults,
+            fault_label: aim.fault_label,
+            verdict: Verdict {
+                until: judged.until,
+                decided: judged.decided,
+                failure: (judged.failure.as_ref()).map(|f| triage_failure(f).signature),
+                score: score.score.score,
+                brand_new: score.score.brand_new,
+                log_new: score.log_new,
+                wire_new: score.wire_new,
+                code_new: judged.scored.code_new,
+                kept: judged.kept,
+                elapsed: aim.started.elapsed(),
+            },
+        });
+        if let Some(failure) = judged.failure {
+            self.found(failure, root, world);
         }
+        self.steps
     }
 
-    /// Keep a failure attempt `step` found, minimized from `root` if asked.
-    pub fn found<M: World>(
+    fn found<M: World>(
         &mut self,
-        step: usize,
         failure: Failure,
         root: &Branch<M::Snapshot>,
         world: &mut impl Restore<M>,
     ) {
-        self.hits.record(step, &failure);
+        self.hits.record(self.steps, &failure);
         let minimize = match self.shrink {
             Shrink::Never => false,
             Shrink::First => self.shrunk.is_empty(),
@@ -504,7 +563,15 @@ impl Search {
         self.stop_on_first_failure && self.hits.first().is_some()
     }
 
-    pub fn first_hit(&self) -> Option<FirstHit> {
-        self.hits.first()
+    pub fn finish(self) -> Outcome {
+        Outcome {
+            ready_at: self.ready_at,
+            probes: self.probes,
+            unique_features: self.novelty.unique_features(),
+            first_hit: self.hits.first(),
+            coverage: self.coverage,
+            failures: self.failures,
+            shrunk: self.shrunk,
+        }
     }
 }

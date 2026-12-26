@@ -15,14 +15,13 @@
 use crate::{
     add_duration,
     bandit::Cells,
-    coverage::{CoverageConfig, CoverageTracker},
+    coverage::CoverageConfig,
     faults::FaultKind,
-    first_hit::FirstHit,
+    outcome::Outcome,
     repro::Judging,
-    search::{finished_cleanly, Outcome, ProbeRecord, Scene, Search, SearchReport, Shrink},
-    shrink::ShrinkReport,
+    search::{finished_cleanly, Aim, Scene, Search, Shrink},
     signals::{extract_features, Detector, InterestingEvent},
-    Failure, Rng, World,
+    triage_failure, Rng, World,
 };
 use seedbox_branch::{Error as BranchError, Restore, Run};
 use seedbox_machine::machine::Timestamp;
@@ -81,63 +80,24 @@ impl Default for ScoutConfig {
 
 #[derive(Debug)]
 pub struct ScoutReport {
-    pub ready_at: Timestamp,
+    pub outcome: Outcome,
     pub scout_end: Timestamp,
     pub checkpoints_taken: usize,
     pub events_detected: usize,
-    pub decided_probes: usize,
-    pub unique_features: usize,
-    pub coverage: CoverageTracker,
-    pub probes: Vec<ProbeRecord>,
-    pub failures: Vec<Failure>,
-    pub shrunk: Vec<ShrinkReport>,
     pub scout_wall: Duration,
     pub probes_wall: Duration,
-    pub first_hit: Option<FirstHit>,
 }
 
 impl ScoutReport {
     fn new(search: Search, scout_end: Timestamp, scout_wall: Duration) -> Self {
         Self {
-            ready_at: search.ready_at,
             scout_end,
             checkpoints_taken: 0,
             events_detected: 0,
-            decided_probes: search.decided,
-            unique_features: search.novelty.unique_features(),
-            first_hit: search.first_hit(),
-            coverage: search.coverage,
-            probes: search.probes,
-            failures: search.failures,
-            shrunk: search.shrunk,
             scout_wall,
             probes_wall: search.started.elapsed().saturating_sub(scout_wall),
+            outcome: search.finish(),
         }
-    }
-}
-
-impl From<ScoutReport> for Outcome {
-    fn from(report: ScoutReport) -> Self {
-        Self {
-            attempts: report.probes.len(),
-            decided: report.decided_probes,
-            failed_attempts: report.probes.iter().filter(|probe| probe.failed).count(),
-            unique_features: report.unique_features,
-            coverage: report.coverage,
-            failures: report.failures,
-            shrunk: report.shrunk,
-            first_hit: report.first_hit,
-        }
-    }
-}
-
-impl SearchReport for ScoutReport {
-    fn failures(&self) -> &[Failure] {
-        &self.failures
-    }
-
-    fn shrunk(&self) -> &[ShrinkReport] {
-        &self.shrunk
     }
 }
 
@@ -169,7 +129,7 @@ pub fn run_plain<M: World>(
 
     let root = run.save()?;
     let trace_base = root.trace().len();
-    search.baseline(false, finished_cleanly(&run));
+    search.baseline(run.now(), finished_cleanly(&run));
     drop(run);
     let scout_wall = search.started.elapsed();
 
@@ -191,13 +151,13 @@ pub fn run_plain<M: World>(
             // the rest of the clean walk: record how that came out, and place
             // every later fault before this end.
             let failure = search.judging.detect(&mut branch_run)?.0;
-            let decided = failure.is_some() || finished_cleanly(&branch_run);
-            let baseline = &mut search.probes[0];
-            search.decided += usize::from(decided && !baseline.decided);
-            baseline.decided |= decided;
-            baseline.failed |= failure.is_some();
-            let ran = search.coverage.observe(branch_run.take_coverage()?);
-            search.novelty.prime_pcs(ran.pcs);
+            let baseline = &mut search.probes[0].verdict;
+            baseline.until = branch_run.now();
+            baseline.decided |= failure.is_some() || finished_cleanly(&branch_run);
+            baseline.failure = (failure.as_ref())
+                .map(|f| triage_failure(f).signature)
+                .or(baseline.failure.take());
+            search.clean_code(&mut branch_run)?;
             let ran_for = branch_run.now().as_nanos() - ready_at.as_nanos();
             drop(branch_run);
             if let Some(failure) = failure {
@@ -214,11 +174,11 @@ pub fn run_plain<M: World>(
         let scene = Scene::of(&mut branch_run)?;
         let fault = scene.any(&mut rng).and_then(|target| {
             let duration = config.fault_duration;
-            let (_, span) =
+            let (kind, span) =
                 scene.any_fault(&config.faults, target, fault_at, duration, &id, &mut rng)?;
-            Some((target, span))
+            Some((target, kind, span))
         });
-        let Some((target, span)) = fault else {
+        let Some((target, kind, span)) = fault else {
             continue;
         };
         let fault_label = span.label.clone();
@@ -227,7 +187,8 @@ pub fn run_plain<M: World>(
         let judged = search.judge(&mut branch_run, trace_base, BTreeSet::new())?;
         drop(branch_run);
 
-        let probe = ProbeRecord {
+        let aim = Aim {
+            parent: 0,
             depth: 1,
             event: InterestingEvent {
                 at: fault_at,
@@ -235,13 +196,11 @@ pub fn run_plain<M: World>(
                 reason: "plain".into(),
             },
             rewind_to: fault_at,
+            faults: vec![(target, kind)],
             fault_label,
-            decided: judged.decided,
-            failed: judged.failure.is_some(),
-            brand_new_features: judged.score.brand_new,
-            elapsed: started.elapsed(),
+            started,
         };
-        search.record(probe, judged.failure, &root, world);
+        search.record(aim, judged, &root, world);
         if search.done() {
             break;
         }
@@ -304,16 +263,18 @@ pub fn run_scout<M: World>(
         };
         let event = &walk.events[event];
         let mut back = walk.rewind(event, lead_ns, world)?;
-        let span = back
+        let made = back
             .scene
             .target(event.machine, &mut rng)
             .and_then(|target| {
                 let (id, duration) = (format!("s{probe_id}"), config.fault_duration);
-                back.scene
-                    .fault(kind, target, back.at, duration, &id, &mut rng)
+                let span = back
+                    .scene
+                    .fault(kind, target, back.at, duration, &id, &mut rng)?;
+                Some((target, span))
             });
         // A pair whose fault cannot be made here does not count as a probe.
-        let Some(span) = span else {
+        let Some((target, span)) = made else {
             cells.remove(cell);
             continue;
         };
@@ -324,27 +285,18 @@ pub fn run_scout<M: World>(
             .run
             .advance(add_duration(back.at, config.probe_window))?;
         let judged = search.judge(&mut back.run, back.trace_base, BTreeSet::new())?;
+        let aim = back.aim(0, 1, event, (target, kind), fault_label);
         // The branch has to go before shrinking or the next rewind, so workers park.
-        drop(back.run);
+        drop(back);
 
         cells.credit(
             cell,
-            &judged.score,
+            &judged.scored.guided.score,
             judged.failure.as_ref(),
             &mut search.seen_signatures,
             lead_ns,
         );
-        let probe = ProbeRecord {
-            depth: 1,
-            event: event.clone(),
-            rewind_to: back.at,
-            fault_label,
-            decided: judged.decided,
-            failed: judged.failure.is_some(),
-            brand_new_features: judged.score.brand_new,
-            elapsed: back.started.elapsed(),
-        };
-        search.record(probe, judged.failure, &walk.checkpoints[0], world);
+        search.record(aim, judged, &walk.checkpoints[0], world);
     }
 
     Ok(ScoutReport {

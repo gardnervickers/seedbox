@@ -747,9 +747,9 @@ fn scout_and_rewind_finds_election_window_bug_and_reproduces_from_boot() {
 
     let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
     assert_eq!(report.events_detected, 1);
-    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.outcome.failures.len(), 1);
     assert_eq!(
-        report.failures[0].kind,
+        report.outcome.failures[0].kind,
         FailureKind::PropertyViolated {
             property: "split_brain".into()
         }
@@ -758,12 +758,12 @@ fn scout_and_rewind_finds_election_window_bug_and_reproduces_from_boot() {
     // The discovered Program alone reproduces the exact failure from boot!
     let mut cold = Run::new(
         make_driver(BugMode::CrashDuringElection, None),
-        Program::new(report.failures[0].program.delivered().to_vec()).unwrap(),
+        Program::new(report.outcome.failures[0].program.delivered().to_vec()).unwrap(),
     )
     .unwrap();
     cold.advance(at(500)).unwrap();
     let cold_fail = seedbox_search::detect_failure(&cold).expect("cold replay must fail");
-    assert_eq!(cold_fail.kind, report.failures[0].kind);
+    assert_eq!(cold_fail.kind, report.outcome.failures[0].kind);
 }
 
 #[test]
@@ -917,15 +917,15 @@ fn guided_multiverse_explore_finds_multi_fault_bug_and_handles_store_eviction() 
 
     let report = explore(run, &mut restore_driver, &cfg).unwrap();
     assert!(
-        !report.failures.is_empty(),
+        !report.outcome.failures.is_empty(),
         "multiverse search must discover the 2-step multi-fault bug (steps={})",
-        report.steps_run
+        report.outcome.probes.len()
     );
     assert!(report.max_depth_reached >= 2);
-    assert!(report.unique_features >= 3);
+    assert!(report.outcome.unique_features >= 3);
     // Because auto_shrink is enabled, we also get a minimized reproducer!
-    assert_eq!(report.shrunk.len(), 1);
-    assert!(report.shrunk[0].minimized_inputs <= report.shrunk[0].original_inputs);
+    assert_eq!(report.outcome.shrunk.len(), 1);
+    assert!(report.outcome.shrunk[0].minimized_inputs <= report.outcome.shrunk[0].original_inputs);
 }
 
 #[test]
@@ -971,15 +971,19 @@ fn reallocation_and_plain_arms_find_election_bug_and_shrink() {
 
     let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
     assert!(
-        !report.failures.is_empty(),
+        !report.outcome.failures.is_empty(),
         "reallocation must hit the election crash window"
     );
     assert_eq!(
-        report.first_hit.map(|hit| hit.step),
-        report.probes.iter().position(|probe| probe.failed)
+        report.outcome.first_hit.map(|hit| hit.step),
+        report
+            .outcome
+            .probes
+            .iter()
+            .position(|probe| probe.failed())
     );
-    assert_eq!(report.shrunk.len(), 1);
-    assert!(report.shrunk[0].minimized_inputs <= 2);
+    assert_eq!(report.outcome.shrunk.len(), 1);
+    assert!(report.outcome.shrunk[0].minimized_inputs <= 2);
 
     // Also verify run_plain finds it when sampling across the horizon.
     let plain_run = Run::new(
@@ -999,12 +1003,16 @@ fn reallocation_and_plain_arms_find_election_bug_and_shrink() {
     let plain_report =
         seedbox_search::scout::run_plain(plain_run, &mut restore_driver, &plain_cfg).unwrap();
     assert!(
-        !plain_report.failures.is_empty(),
+        !plain_report.outcome.failures.is_empty(),
         "informed plain baseline must hit the election window within 24 probes"
     );
     assert_eq!(
-        plain_report.first_hit.map(|hit| hit.step),
-        plain_report.probes.iter().position(|probe| probe.failed)
+        plain_report.outcome.first_hit.map(|hit| hit.step),
+        plain_report
+            .outcome
+            .probes
+            .iter()
+            .position(|probe| probe.failed())
     );
 }
 
@@ -1050,26 +1058,32 @@ fn depth2_chain_screens_healthy_roots_and_finds_multi_fault_recovery_bug() {
     );
     assert!(
         report
+            .outcome
             .probes
             .iter()
-            .any(|p| p.depth == 1 && p.decided && !p.failed),
+            .any(|p| p.depth == 1 && p.verdict.decided && !p.failed()),
         "the screen that promoted a root reached a clean exit: {:?}",
         report
+            .outcome
             .probes
             .iter()
-            .map(|p| (p.depth, p.decided, p.failed))
+            .map(|p| (p.depth, p.verdict.decided, p.failed()))
             .collect::<Vec<_>>()
     );
     assert!(
-        !report.failures.is_empty(),
+        !report.outcome.failures.is_empty(),
         "Stage 2 must find the second-crash bug behind the healthy root"
     );
     assert_eq!(
-        report.first_hit.map(|hit| hit.step),
-        report.probes.iter().position(|probe| probe.failed)
+        report.outcome.first_hit.map(|hit| hit.step),
+        report
+            .outcome
+            .probes
+            .iter()
+            .position(|probe| probe.failed())
     );
     assert_eq!(
-        report.failures[0].kind,
+        report.outcome.failures[0].kind,
         FailureKind::PropertyViolated {
             property: "double_reboot_bug".into()
         }
@@ -1079,6 +1093,7 @@ fn depth2_chain_screens_healthy_roots_and_finds_multi_fault_recovery_bug() {
     // but never before the post-fault checkpoints it rewinds into, which start
     // one settle after the depth-1 fault was injected.
     let screened: Vec<Timestamp> = report
+        .outcome
         .probes
         .iter()
         .filter(|p| p.depth == 1)
@@ -1089,7 +1104,7 @@ fn depth2_chain_screens_healthy_roots_and_finds_multi_fault_recovery_bug() {
         .copied()
         .min()
         .expect("a depth-1 root was screened");
-    for probe in report.probes.iter().filter(|p| p.depth == 2) {
+    for probe in report.outcome.probes.iter().filter(|p| p.depth == 2) {
         assert!(
             probe.rewind_to > earliest_root,
             "a depth-2 probe rewinds into a post-fault checkpoint of its root, which is after \
@@ -1556,7 +1571,7 @@ fn an_impossible_fault_does_not_spend_the_probe_budget() {
             let report = run_scout(run, &mut restore_driver, &config).unwrap();
             assert_eq!(report.events_detected, 1);
             // The clean walk is the first record.
-            assert_eq!(report.probes.len() - 1, probes, "seed {seed}");
+            assert_eq!(report.outcome.probes.len() - 1, probes, "seed {seed}");
         }
     }
 }
@@ -1576,7 +1591,7 @@ fn scout_reaches_the_whole_menu_across_seeds() {
         let run = Run::new(driver, Program::default()).unwrap();
         let report = run_scout(run, &mut restore_driver, &config).unwrap();
         // The clean walk is the first record.
-        report.probes[1..]
+        report.outcome.probes[1..]
             .iter()
             .map(|probe| probe.fault_label.clone())
             .collect::<Vec<_>>()
@@ -1608,17 +1623,13 @@ fn plain_places_every_fault_while_the_workload_runs() {
     )
     .unwrap();
     let report = run_plain(run, &mut restore_driver, &config).unwrap();
-    assert_eq!(report.probes.len() - 1, 24);
-    for probe in &report.probes {
+    assert_eq!(report.outcome.probes.len() - 1, 24);
+    for probe in &report.outcome.probes {
         assert!(probe.rewind_to < at(1010), "{probe:?}");
     }
     assert!(
-        report.probes[0].decided,
+        report.outcome.probes[0].verdict.decided,
         "the clean walk was seen to finish"
-    );
-    assert_eq!(
-        report.decided_probes,
-        report.probes.iter().filter(|p| p.decided).count()
     );
 
     // A workload that fails with no fault at all is the clean walk's finding,
@@ -1626,9 +1637,9 @@ fn plain_places_every_fault_while_the_workload_runs() {
     let mode = BugMode::NoisyLogThenOracleFailure;
     let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
     let report = run_plain(run, &mut restore_driver, &config).unwrap();
-    assert!(report.probes[0].failed);
-    let failed = report.probes.iter().filter(|p| p.failed).count();
-    assert_eq!(report.failures.len(), failed);
+    assert!(report.outcome.probes[0].failed());
+    let failed = report.outcome.probes.iter().filter(|p| p.failed()).count();
+    assert_eq!(report.outcome.failures.len(), failed);
 }
 
 fn budget_config(faults: Vec<FaultKind>) -> ScoutConfig {
@@ -1690,7 +1701,11 @@ fn property_violation_reproducer_round_trips_and_replays() {
         ..ScoutConfig::default()
     };
     let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
-    let failure = report.failures.first().expect("scout finds the bug");
+    let failure = report
+        .outcome
+        .failures
+        .first()
+        .expect("scout finds the bug");
 
     let repro = Reproducer::from_failure(cfg.seed, false, &judging, &services, failure).unwrap();
     // The file keeps the horizon the probe observed the failure at. A window
@@ -1699,6 +1714,7 @@ fn property_violation_reproducer_round_trips_and_replays() {
     assert_eq!(repro.until_ns, failure.observed.until.as_nanos());
     assert!(!repro.judge_invoked, "this arm has no finish breakpoint");
     let probe_end = report
+        .outcome
         .probes
         .iter()
         .map(|p| p.rewind_to.as_nanos() + cfg.probe_window.as_nanos() as u64)
@@ -1777,8 +1793,8 @@ fn every_explore_step_injects_a_fault() {
             ..ExploreConfig::default()
         };
         let report = explore(run, &mut restore_driver, &cfg).unwrap();
-        assert_eq!(report.failures.len(), 12);
-        for failure in &report.failures {
+        assert_eq!(report.outcome.failures.len(), 12);
+        for failure in &report.outcome.failures {
             assert!(!failure.program.delivered().is_empty(), "seed {seed}");
         }
     }
@@ -1817,11 +1833,21 @@ fn a_coverage_dump_does_not_change_the_search() {
         ..Default::default()
     };
     let dumped = explore_failing_world(dump, false);
-    assert!(dumped.coverage.blocks() > 0);
+    assert!(dumped.outcome.coverage.blocks() > 0);
     let shape = |report: &seedbox_search::explore::ExploreReport| {
-        let programs: Vec<_> = report.failures.iter().map(|f| f.program.clone()).collect();
-        let scores: Vec<_> = report.coverage.steps.iter().map(|s| s.score).collect();
-        (programs, scores, report.unique_features)
+        let programs: Vec<_> = report
+            .outcome
+            .failures
+            .iter()
+            .map(|f| f.program.clone())
+            .collect();
+        let scores: Vec<_> = report
+            .outcome
+            .probes
+            .iter()
+            .map(|p| p.verdict.score)
+            .collect();
+        (programs, scores, report.outcome.unique_features)
     };
     assert_eq!(shape(&plain), shape(&dumped));
 }
@@ -1843,13 +1869,16 @@ fn a_failure_without_a_fault_does_not_end_a_guided_search() {
     ];
     for coverage in guided {
         let report = explore_failing_world(coverage.clone(), false);
-        assert_eq!(report.steps_run, 7);
-        assert!(report.failures[0].program.delivered().is_empty());
-        assert!(report.failures.len() > 1);
-        assert_eq!(report.failed_steps, report.failures.len());
+        assert_eq!(report.outcome.probes.len(), 7);
+        assert!(report.outcome.failures[0].program.delivered().is_empty());
+        assert!(report.outcome.failures.len() > 1);
+        assert_eq!(report.outcome.failed(), report.outcome.failures.len());
 
         let report = explore_failing_world(coverage, true);
-        assert_eq!((report.steps_run, report.failures.len()), (1, 1));
+        assert_eq!(
+            (report.outcome.probes.len(), report.outcome.failures.len()),
+            (1, 1)
+        );
     }
 }
 
@@ -1873,10 +1902,10 @@ fn explore_does_not_extend_a_child_that_failed_when_judged() {
         ..ExploreConfig::default()
     };
     let report = explore(run, &mut restore_driver, &cfg).unwrap();
-    assert!(report.failures.len() > 1);
+    assert!(report.outcome.failures.len() > 1);
     // An input's key names the step that placed it: `e<step>-...`.
     let mut failed = std::collections::BTreeSet::new();
-    for failure in &report.failures {
+    for failure in &report.outcome.failures {
         let inputs = failure.program.delivered().iter();
         let steps = inputs.map(|input| input.key.as_str().split('-').next().unwrap().to_owned());
         let steps: std::collections::BTreeSet<String> = steps.collect();
@@ -1922,7 +1951,7 @@ fn a_second_fault_inside_the_recovery_does_not_cut_the_first_one_short() {
             ..seedbox_search::chain::ChainConfig::default()
         };
         let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
-        for failure in &report.failures {
+        for failure in &report.outcome.failures {
             let (mut begun, mut ended) = (Vec::new(), Vec::new());
             let inputs = failure.program.delivered().iter();
             let inputs = inputs.chain(failure.program.pending());
@@ -1980,12 +2009,17 @@ fn chain_promotes_a_root_whose_screen_never_reached_a_verdict() {
 
     let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
     assert!(
-        report.probes.iter().any(|p| p.depth == 1 && !p.decided),
-        "the screens here cannot reach a verdict: {:?}",
         report
+            .outcome
             .probes
             .iter()
-            .map(|p| (p.depth, p.decided, p.failed))
+            .any(|p| p.depth == 1 && !p.verdict.decided),
+        "the screens here cannot reach a verdict: {:?}",
+        report
+            .outcome
+            .probes
+            .iter()
+            .map(|p| (p.depth, p.verdict.decided, p.failed()))
             .collect::<Vec<_>>()
     );
     assert!(
@@ -2112,13 +2146,15 @@ fn a_chain_screen_saves_the_horizon_it_actually_reached() {
 
     let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
     let failure = report
+        .outcome
         .failures
         .first()
         .expect("crashing m1 inside the election window fails the screen");
     let screen = report
+        .outcome
         .probes
         .iter()
-        .find(|p| p.depth == 1 && p.failed)
+        .find(|p| p.depth == 1 && p.failed())
         .expect("a failing depth-1 screen");
     let requested = screen.rewind_to.as_nanos() + cfg.probe_window.as_nanos() as u64;
     assert!(
@@ -2247,27 +2283,32 @@ fn the_baseline_walk_is_one_attempt_and_shrinking_keeps_its_own_failure() {
     };
     let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
     assert_eq!(
-        report.failures.len(),
+        report.outcome.failures.len(),
         2,
         "the persistent baseline panic is one finding, plus the probe's own: {:?}",
-        report.failures.iter().map(|f| &f.kind).collect::<Vec<_>>()
+        report
+            .outcome
+            .failures
+            .iter()
+            .map(|f| &f.kind)
+            .collect::<Vec<_>>()
     );
     assert!(matches!(
-        report.failures[0].kind,
+        report.outcome.failures[0].kind,
         FailureKind::ServiceUnhealthy { .. }
     ));
     assert_eq!(
-        report.failures[1].kind,
+        report.outcome.failures[1].kind,
         FailureKind::OracleFailed { code: 1 }
     );
-    assert_eq!(report.probes[0].event.reason, "baseline");
-    assert!(report.probes[0].failed);
+    assert_eq!(report.outcome.probes[0].event.reason, "baseline");
+    assert!(report.outcome.probes[0].failed());
     assert!(
-        report.probes.len() >= report.probes.iter().filter(|p| p.failed).count(),
+        report.outcome.probes.len() >= report.outcome.probes.iter().filter(|p| p.failed()).count(),
         "every failing attempt is an attempt"
     );
     assert_eq!(
-        report.shrunk.first().and_then(|s| s.source_index),
+        report.outcome.shrunk.first().and_then(|s| s.source_index),
         Some(1),
         "the shrink result belongs to the probe's failure, not to the baseline's"
     );
@@ -2574,9 +2615,17 @@ fn a_failure_on_the_boot_itself_is_still_one_attempt() {
         ..ExploreConfig::default()
     };
     let report = explore(run, &mut restore_driver, &cfg).unwrap();
-    assert_eq!(report.failures.len(), 1, "the boot failed on its own");
-    assert_eq!(report.steps_run, 1, "and that boot was an evaluated world");
-    assert_eq!(report.failed_steps, 1);
+    assert_eq!(
+        report.outcome.failures.len(),
+        1,
+        "the boot failed on its own"
+    );
+    assert_eq!(
+        report.outcome.probes.len(),
+        1,
+        "and that boot was an evaluated world"
+    );
+    assert_eq!(report.outcome.failed(), 1);
 }
 
 /// An evaluation that already stands past the horizon it has to be judged at is
@@ -3522,14 +3571,24 @@ fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
 
     let plain = run_plain(fresh(), &mut restore_driver, &scout_config(&baseline))
         .expect("the oracle's exit decides this attempt");
-    assert_eq!(plain.failures.len(), 1, "{:?}", plain.failures);
-    assert_eq!(plain.first_hit.map(|hit| hit.step), Some(0));
-    assert_eq!(plain.decided_probes, 1);
+    assert_eq!(
+        plain.outcome.failures.len(),
+        1,
+        "{:?}",
+        plain.outcome.failures
+    );
+    assert_eq!(plain.outcome.first_hit.map(|hit| hit.step), Some(0));
+    assert_eq!(plain.outcome.decided(), 1);
 
     let scouted = run_scout(fresh(), &mut restore_driver, &scout_config(&baseline))
         .expect("the oracle's exit decides this attempt");
-    assert_eq!(scouted.failures.len(), 1, "{:?}", scouted.failures);
-    assert_eq!(scouted.first_hit.map(|hit| hit.step), Some(0));
+    assert_eq!(
+        scouted.outcome.failures.len(),
+        1,
+        "{:?}",
+        scouted.outcome.failures
+    );
+    assert_eq!(scouted.outcome.first_hit.map(|hit| hit.step), Some(0));
 
     let chained = run_chain(
         fresh(),
@@ -3549,8 +3608,13 @@ fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
         },
     )
     .expect("the oracle's exit decides this attempt");
-    assert_eq!(chained.failures.len(), 1, "{:?}", chained.failures);
-    assert_eq!(chained.first_hit.map(|hit| hit.step), Some(0));
+    assert_eq!(
+        chained.outcome.failures.len(),
+        1,
+        "{:?}",
+        chained.outcome.failures
+    );
+    assert_eq!(chained.outcome.first_hit.map(|hit| hit.step), Some(0));
 
     let explored = explore(
         fresh(),
@@ -3570,8 +3634,13 @@ fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
         },
     )
     .expect("the oracle's exit decides this attempt");
-    assert_eq!(explored.failures.len(), 1, "{:?}", explored.failures);
-    let hit = explored.first_hit.expect("a failed boot is a hit");
+    assert_eq!(
+        explored.outcome.failures.len(),
+        1,
+        "{:?}",
+        explored.outcome.failures
+    );
+    let hit = explored.outcome.first_hit.expect("a failed boot is a hit");
     assert_eq!(hit.step, 0);
     assert!(hit.wall <= explored.boot_wall);
 }
@@ -3598,8 +3667,8 @@ fn explore_stamps_first_hit_step_and_wall_on_genuine_failures() {
     )
     .unwrap();
     let clean_report = explore(clean_run, &mut restore_driver, &clean_cfg).unwrap();
-    assert!(clean_report.failures.is_empty());
-    assert_eq!(clean_report.first_hit, None);
+    assert!(clean_report.outcome.failures.is_empty());
+    assert_eq!(clean_report.outcome.first_hit, None);
 
     // 2. Genuine search-step failure stamps 1-based first_hit_step and
     // pre-shrink first_hit_wall, and does not overwrite them on later failures.
@@ -3620,16 +3689,19 @@ fn explore_stamps_first_hit_step_and_wall_on_genuine_failures() {
     };
     let hit_run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
     let hit_report = explore(hit_run, &mut restore_driver, &hit_cfg).unwrap();
-    assert!(!hit_report.failures.is_empty());
-    assert!(!hit_report.shrunk.is_empty());
+    assert!(!hit_report.outcome.failures.is_empty());
+    assert!(!hit_report.outcome.shrunk.is_empty());
     let first_failed_step = hit_report
-        .coverage
-        .steps
+        .outcome
+        .probes
         .iter()
-        .position(|step| step.failed)
+        .find(|probe| probe.failed())
         .expect("at least one step recorded a failure")
-        + 1;
-    let hit = hit_report.first_hit.expect("a failed step is a hit");
+        .step;
+    let hit = hit_report
+        .outcome
+        .first_hit
+        .expect("a failed step is a hit");
     assert_eq!(hit.step, first_failed_step);
     let hit_wall = hit.wall;
     assert!(
@@ -3689,9 +3761,9 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
     let plain = run_plain(fresh(), &mut restore_driver, &scout).unwrap();
     let scouted = run_scout(fresh(), &mut restore_driver, &scout).unwrap();
     for report in [plain, scouted] {
-        assert!(!report.failures.is_empty());
-        assert_eq!(report.first_hit, None);
-        assert_eq!(report.probes.len(), 1 + scout.max_probes);
+        assert!(!report.outcome.failures.is_empty());
+        assert_eq!(report.outcome.first_hit, None);
+        assert_eq!(report.outcome.probes.len(), 1 + scout.max_probes);
     }
 
     let chained = run_chain(
@@ -3716,8 +3788,8 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
         },
     )
     .unwrap();
-    assert!(!chained.failures.is_empty());
-    assert_eq!(chained.first_hit, None);
+    assert!(!chained.outcome.failures.is_empty());
+    assert_eq!(chained.outcome.first_hit, None);
 
     let explore_config = ExploreConfig {
         budget: 12,
@@ -3735,7 +3807,78 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
         ..ExploreConfig::default()
     };
     let explored = explore(fresh(), &mut restore_driver, &explore_config).unwrap();
-    assert!(!explored.failures.is_empty());
-    assert_eq!(explored.first_hit, None);
-    assert_eq!(explored.steps_run, explore_config.budget);
+    assert!(!explored.outcome.failures.is_empty());
+    assert_eq!(explored.outcome.first_hit, None);
+    assert_eq!(explored.outcome.probes.len(), explore_config.budget);
+}
+
+/// The log says which fault each attempt made, on what, from which state and
+/// how that came out, for every arm in the same terms.
+#[test]
+fn every_attempt_is_logged_with_its_faults_and_its_verdict() {
+    use seedbox_search::{
+        chain::{run_chain, ChainConfig},
+        outcome::{FaultTally, Outcome},
+    };
+    let services = ["m1", "m2"].map(str::to_owned);
+    let logged = |outcome: &Outcome| -> Vec<serde_json::Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probes.jsonl");
+        outcome.write_probes(&path, &services).unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        (text.lines().map(|line| serde_json::from_str(line).unwrap())).collect()
+    };
+
+    let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
+    let config = ChainConfig {
+        seed: 5,
+        horizon: Duration::from_nanos(300),
+        checkpoint_interval: Duration::from_nanos(40),
+        lead_time: Duration::from_nanos(10),
+        fault_duration: Duration::from_nanos(20),
+        recovery_window: Duration::from_nanos(120),
+        probe_window: Duration::from_nanos(1_200),
+        stage1_candidates: 4,
+        stage2_probes: 16,
+        faults: vec![FaultKind::Crash],
+        detector: Detector {
+            keywords: vec!["rare".into(), "recover".into()],
+            cooldown_ns: 20,
+            after_ns: 0,
+        },
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        judging: ready_within(Duration::from_nanos(50)),
+        ..ChainConfig::default()
+    };
+    let chained = run_chain(run, &mut restore_driver, &config)
+        .unwrap()
+        .outcome;
+    let explored = explore_failing_world(CoverageConfig::default(), false).outcome;
+    for outcome in [&chained, &explored] {
+        let lines = logged(outcome);
+        assert_eq!(lines.len(), outcome.probes.len());
+        let failed = lines.iter().filter(|line| !line["failure"].is_null());
+        assert_eq!(failed.count(), outcome.failed());
+        assert!(outcome.failed() > 0);
+        for line in lines.iter().filter(|line| line["step"] != 0) {
+            assert!(line["parent"].as_u64() < line["step"].as_u64(), "{line}");
+            let kind = line["faults"][0]["kind"].as_str().unwrap();
+            let kind = FaultKind::parse_list(kind).unwrap()[0];
+            assert!(outcome.faults()[&kind].tried > 0, "{line}");
+            let service = line["faults"][0]["service"].as_str().unwrap();
+            assert!(services.iter().any(|name| name == service), "{line}");
+        }
+    }
+    let crashes = FaultTally {
+        tried: chained.probes.len() - 1,
+        failed: chained.failed(),
+    };
+    assert_eq!(chained.faults()[&FaultKind::Crash], crashes);
+
+    // A second fault names the attempt that made the first.
+    let second = chained.probes.iter().find(|p| p.depth == 2).unwrap();
+    let first = &chained.probes[second.parent];
+    assert_eq!((first.step, first.depth), (second.parent, 1));
+    assert!(first.verdict.kept && !first.failed());
 }
