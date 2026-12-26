@@ -7,7 +7,7 @@
 //! the search judged it.
 use crate::{
     general_oracles::{CleanBaseline, Coverage, GeneralOracleConfig, ReadyMark},
-    triage_failure, Failure, FailureKind, FailureTriage, Observation, Readiness,
+    triage_failure, Failure, FailureKind, FailureTriage, Observation, Readiness, World,
 };
 use seedbox_branch::{Input, Program, What};
 use seedbox_driver::{
@@ -515,30 +515,20 @@ impl Judging {
 
     /// Detect a failure with the same oracles the search used, recording the
     /// point it was observed at.
-    pub fn detect_at<M>(
+    pub fn detect_at<M: World>(
         &self,
         run: &mut seedbox_branch::Run<M>,
         observation: Observation,
-    ) -> Result<(Option<Failure>, Coverage), seedbox_branch::Error<M::Error>>
-    where
-        M: seedbox_machine::machine::Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    ) -> Result<(Option<Failure>, Coverage), seedbox_branch::Error<M::Error>> {
         self.detect_with_ready(run, observation, self.ready.as_ref())
     }
 
-    fn detect_with_ready<M>(
+    fn detect_with_ready<M: World>(
         &self,
         run: &mut seedbox_branch::Run<M>,
         observation: Observation,
         ready: Option<&ReadyMark>,
-    ) -> Result<(Option<Failure>, Coverage), seedbox_branch::Error<M::Error>>
-    where
-        M: seedbox_machine::machine::Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    ) -> Result<(Option<Failure>, Coverage), seedbox_branch::Error<M::Error>> {
         let (mut found, coverage) = crate::general_oracles::detect_failure_with_oracles(
             run,
             &self.oracles,
@@ -552,30 +542,20 @@ impl Judging {
     }
 
     /// Detect at the run's current position, with no judge recorded.
-    pub fn detect<M>(
+    pub fn detect<M: World>(
         &self,
         run: &mut seedbox_branch::Run<M>,
-    ) -> Result<(Option<Failure>, Coverage), seedbox_branch::Error<M::Error>>
-    where
-        M: seedbox_machine::machine::Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    ) -> Result<(Option<Failure>, Coverage), seedbox_branch::Error<M::Error>> {
         let observation = Observation::at(run.now());
         self.detect_at(run, observation)
     }
 
     /// Judge `run` at the finish break if it has not finished, reporting
     /// whether the judge actually ran.
-    pub fn judge_unfinished<M>(
+    pub fn judge_unfinished<M: World>(
         &self,
         run: &mut seedbox_branch::Run<M>,
-    ) -> Result<bool, seedbox_branch::Error<M::Error>>
-    where
-        M: seedbox_machine::machine::Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    ) -> Result<bool, seedbox_branch::Error<M::Error>> {
         if run.finished().is_some() {
             return Ok(false);
         }
@@ -601,12 +581,7 @@ impl Judging {
     /// finished first has no measurement boundary, and an evaluation that needed
     /// one is undecided rather than clean.
     /// What this run's trace says about readiness right now, without waiting.
-    pub fn readiness_so_far<M>(&self, run: &mut seedbox_branch::Run<M>) -> Readiness
-    where
-        M: seedbox_machine::machine::Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    pub fn readiness_so_far<M: World>(&self, run: &mut seedbox_branch::Run<M>) -> Readiness {
         let expected = match run.barrier(|barrier| Ok(barrier.view()?.machines.len())) {
             Ok(n) => n.saturating_sub(1),
             Err(_) => return Readiness::TimedOut,
@@ -620,28 +595,18 @@ impl Judging {
         }
     }
 
-    pub fn acquire_ready<M>(
+    pub fn acquire_ready<M: World>(
         &self,
         run: &mut seedbox_branch::Run<M>,
-    ) -> Result<(Readiness, Option<ReadyMark>), seedbox_branch::Error<M::Error>>
-    where
-        M: seedbox_machine::machine::Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    ) -> Result<(Readiness, Option<ReadyMark>), seedbox_branch::Error<M::Error>> {
         self.acquire_ready_within(run, self.ready_timeout)
     }
 
-    fn acquire_ready_within<M>(
+    fn acquire_ready_within<M: World>(
         &self,
         run: &mut seedbox_branch::Run<M>,
         timeout: Duration,
-    ) -> Result<(Readiness, Option<ReadyMark>), seedbox_branch::Error<M::Error>>
-    where
-        M: seedbox_machine::machine::Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    ) -> Result<(Readiness, Option<ReadyMark>), seedbox_branch::Error<M::Error>> {
         let readiness = crate::wait_ready(run, timeout)?;
         let mark = if self.needs_ready_mark() && readiness == Readiness::Ready {
             Some(ReadyMark::capture(run)?)
@@ -661,16 +626,11 @@ impl Judging {
     /// always runs with the full timeout and the full polling schedule, because
     /// clipping it to the anchor is another way to land on a different
     /// measurement point.
-    pub fn anchor_ready_mark<M>(
+    pub fn anchor_ready_mark<M: World>(
         &self,
         run: &mut seedbox_branch::Run<M>,
         anchor_at: Timestamp,
-    ) -> Result<(Readiness, Option<ReadyMark>), seedbox_branch::Error<M::Error>>
-    where
-        M: seedbox_machine::machine::Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    ) -> Result<(Readiness, Option<ReadyMark>), seedbox_branch::Error<M::Error>> {
         if !self.needs_ready_mark() {
             // Nothing here is measured against readiness, so nothing waits for
             // it: the run goes straight to the anchor, and the readiness
@@ -696,16 +656,11 @@ impl Judging {
     /// `ready` mark: the measurement boundary belongs to the world this run
     /// came from, and whatever the caller did or did not establish at boot is
     /// what the evaluation is judged with — missing, it is undecided.
-    pub fn observe<M>(
+    pub fn observe<M: World>(
         &self,
         run: &mut seedbox_branch::Run<M>,
         observation: Observation,
-    ) -> Result<Evaluation, seedbox_branch::Error<M::Error>>
-    where
-        M: seedbox_machine::machine::Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    ) -> Result<Evaluation, seedbox_branch::Error<M::Error>> {
         // A run that already stands past the horizon it has to be judged at
         // cannot be judged there. Extending the horizon instead answers a
         // different question: the saved finding was observed at that point, and
@@ -725,10 +680,7 @@ impl Judging {
         }
         let (failure, coverage) = self.detect_with_ready(run, observation, self.ready.as_ref())?;
         Ok(Evaluation {
-            completed: matches!(
-                run.finished(),
-                Some(seedbox_machine::machine::ExitReason::ProgramExit { code: 0 })
-            ),
+            completed: crate::search::finished_cleanly(run),
             failure,
             coverage,
             ran_to: run.now(),
@@ -746,17 +698,12 @@ impl Judging {
     /// longer denominator. The allowance delivers no further inputs either, so
     /// it adds no experiment; it only answers "did this world finish cleanly,
     /// just later than the finding did".
-    pub fn observe_to_completion<M>(
+    pub fn observe_to_completion<M: World>(
         &self,
         run: &mut seedbox_branch::Run<M>,
         observation: Observation,
         allowance: Duration,
-    ) -> Result<Evaluation, seedbox_branch::Error<M::Error>>
-    where
-        M: seedbox_machine::machine::Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    ) -> Result<Evaluation, seedbox_branch::Error<M::Error>> {
         let mut evaluation = self.observe(run, observation)?;
         if allowance.is_zero() || evaluation.failure.is_some() || evaluation.completed {
             return Ok(evaluation);
@@ -792,10 +739,7 @@ impl Judging {
         // A failure first seen here is recorded where it was observed, so a
         // reproducer built from it cannot carry a horizon before its failure.
         evaluation.failure = failure;
-        evaluation.completed = matches!(
-            run.finished(),
-            Some(seedbox_machine::machine::ExitReason::ProgramExit { code: 0 })
-        );
+        evaluation.completed = crate::search::finished_cleanly(run);
         evaluation.allowance_used = Duration::from_nanos(
             run.now()
                 .as_nanos()

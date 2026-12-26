@@ -14,8 +14,9 @@ use crate::{
     },
     repro::{mutate_for_sweep, Judging, Reproducer, SweepParam},
     scout::{run_plain, run_scout, ScoutConfig, ScoutReport},
+    search::SearchReport,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
-    sub_duration, triage_failure, wait_ready, Failure, FailureClass, Observation,
+    sub_duration, triage_failure, wait_ready, Failure, FailureClass, Observation, World,
 };
 use seedbox_application::{
     config,
@@ -50,6 +51,12 @@ impl Restore<BranchMachine> for SessionRestore<'_> {
     ) -> std::result::Result<Driver<BranchMachine>, seedbox_driver::driver::Error<String>> {
         self.0.restore(checkpoint)
     }
+}
+
+/// Boot the session's world, with nothing scheduled in it yet.
+pub(crate) fn boot_run(session: &Session) -> Result<Run<BranchMachine>, String> {
+    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
+    Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))
 }
 
 /// Result of verifying a discovered failure from a cold boot (time 0, no checkpoints).
@@ -269,8 +276,7 @@ pub fn bench_rewind(
     let services = session.service_names();
 
     let boot_start = Instant::now();
-    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
-    let mut run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let mut run = boot_run(&session)?;
     let _ = wait_ready(&mut run, ready_timeout).map_err(|e| format!("wait_ready: {e}"))?;
     let ready_at = run.now();
     let boot_wall = boot_start.elapsed();
@@ -602,12 +608,7 @@ pub(crate) mod world {
     /// before it was due, or the Driver refused it, as it refuses to drop a
     /// connection this project never opened. Faults the saved run had not
     /// reached when it failed are not part of the question.
-    fn untested_fault<M>(repro: &Reproducer, run: &Run<M>) -> Option<String>
-    where
-        M: Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    fn untested_fault<M: World>(repro: &Reproducer, run: &Run<M>) -> Option<String> {
         let reached = repro.failure_at_ns.unwrap_or(u64::MAX).min(repro.until_ns);
         let faults = repro
             .inputs
@@ -802,8 +803,7 @@ pub fn check_project_oracles(
     coverage.enable(&mut session)?;
     let mut coverage = CoverageTracker::new(coverage);
     let started = Instant::now();
-    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
-    let mut run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let mut run = boot_run(&session)?;
     let _ = wait_ready(&mut run, ready_timeout).map_err(|e| format!("wait_ready: {e}"))?;
     let ready_at = run.now();
     let ready_fp = run
@@ -982,6 +982,32 @@ fn conclude_arm(
     Ok(Some(verify_cold_replay(session, &decoded, services)?))
 }
 
+/// Run one arm on a real prepared project and conclude it.
+fn run_project_arm<R: SearchReport>(
+    inputs: &ProjectInputs,
+    coverage: &CoverageConfig,
+    judging: &Judging,
+    verify_cold: bool,
+    save_reproducer: Option<&Path>,
+    arm: impl FnOnce(Run<BranchMachine>, &mut SessionRestore<'_>) -> Result<R, String>,
+) -> Result<(R, Option<ColdReplayResult>, Duration), String> {
+    let (mut session, _work, prepare_wall) = open_project(inputs)?;
+    coverage.enable(&mut session)?;
+    let services = session.service_names();
+    let run = boot_run(&session)?;
+    let report = arm(run, &mut SessionRestore(&mut session))?;
+    let cold = conclude_arm(
+        &mut session,
+        &services,
+        inputs,
+        judging,
+        report.best_failure(),
+        save_reproducer,
+        verify_cold,
+    )?;
+    Ok((report, cold, prepare_wall))
+}
+
 /// Run an informed plain baseline on a real prepared project.
 pub fn run_project_plain(
     inputs: &ProjectInputs,
@@ -989,28 +1015,14 @@ pub fn run_project_plain(
     verify_cold: bool,
     save_reproducer: Option<&Path>,
 ) -> Result<(ScoutReport, Option<ColdReplayResult>, Duration), String> {
-    let (mut session, _work, prepare_wall) = open_project(inputs)?;
-    config.coverage.enable(&mut session)?;
-    let services = session.service_names();
-    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
-    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
-    let mut restorer = SessionRestore(&mut session);
-    let report = run_plain(run, &mut restorer, config).map_err(|e| format!("plain: {e}"))?;
-    let target_failure = report
-        .shrunk
-        .first()
-        .map(|s| &s.failure)
-        .or_else(|| report.failures.first());
-    let cold = conclude_arm(
-        &mut session,
-        &services,
+    run_project_arm(
         inputs,
-        &config.judging(),
-        target_failure,
-        save_reproducer,
+        &config.coverage,
+        &config.judging,
         verify_cold,
-    )?;
-    Ok((report, cold, prepare_wall))
+        save_reproducer,
+        |run, world| run_plain(run, world, config).map_err(|e| format!("plain: {e}")),
+    )
 }
 
 /// Run Scout-and-Rewind (or adaptive Reallocation when `config.reallocate` is
@@ -1021,28 +1033,14 @@ pub fn run_project_scout(
     verify_cold: bool,
     save_reproducer: Option<&Path>,
 ) -> Result<(ScoutReport, Option<ColdReplayResult>, Duration), String> {
-    let (mut session, _work, prepare_wall) = open_project(inputs)?;
-    config.coverage.enable(&mut session)?;
-    let services = session.service_names();
-    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
-    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
-    let mut restorer = SessionRestore(&mut session);
-    let report = run_scout(run, &mut restorer, config).map_err(|e| format!("scout: {e}"))?;
-    let target_failure = report
-        .shrunk
-        .first()
-        .map(|s| &s.failure)
-        .or_else(|| report.failures.first());
-    let cold = conclude_arm(
-        &mut session,
-        &services,
+    run_project_arm(
         inputs,
-        &config.judging(),
-        target_failure,
-        save_reproducer,
+        &config.coverage,
+        &config.judging,
         verify_cold,
-    )?;
-    Ok((report, cold, prepare_wall))
+        save_reproducer,
+        |run, world| run_scout(run, world, config).map_err(|e| format!("scout: {e}")),
+    )
 }
 
 /// Run Depth-2+ Look-Back Tree Search (`chain`) on a real prepared project.
@@ -1052,28 +1050,14 @@ pub fn run_project_chain(
     verify_cold: bool,
     save_reproducer: Option<&Path>,
 ) -> Result<(ChainReport, Option<ColdReplayResult>, Duration), String> {
-    let (mut session, _work, prepare_wall) = open_project(inputs)?;
-    config.coverage.enable(&mut session)?;
-    let services = session.service_names();
-    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
-    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
-    let mut restorer = SessionRestore(&mut session);
-    let report = run_chain(run, &mut restorer, config).map_err(|e| format!("chain: {e}"))?;
-    let target_failure = report
-        .shrunk
-        .first()
-        .map(|s| &s.failure)
-        .or_else(|| report.failures.first());
-    let cold = conclude_arm(
-        &mut session,
-        &services,
+    run_project_arm(
         inputs,
-        &config.judging(),
-        target_failure,
-        save_reproducer,
+        &config.coverage,
+        &config.judging,
         verify_cold,
-    )?;
-    Ok((report, cold, prepare_wall))
+        save_reproducer,
+        |run, world| run_chain(run, world, config).map_err(|e| format!("chain: {e}")),
+    )
 }
 
 /// Run Guided Multiverse Tree Search on a real prepared project.
@@ -1083,28 +1067,14 @@ pub fn run_project_explore(
     verify_cold: bool,
     save_reproducer: Option<&Path>,
 ) -> Result<(ExploreReport, Option<ColdReplayResult>, Duration), String> {
-    let (mut session, _work, prepare_wall) = open_project(inputs)?;
-    config.coverage.enable(&mut session)?;
-    let services = session.service_names();
-    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
-    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
-    let mut restorer = SessionRestore(&mut session);
-    let report = explore(run, &mut restorer, config).map_err(|e| format!("explore: {e}"))?;
-    let target_failure = report
-        .shrunk
-        .first()
-        .map(|s| &s.failure)
-        .or_else(|| report.failures.first());
-    let cold = conclude_arm(
-        &mut session,
-        &services,
+    run_project_arm(
         inputs,
-        &config.judging(),
-        target_failure,
-        save_reproducer,
+        &config.coverage,
+        &config.judging,
         verify_cold,
-    )?;
-    Ok((report, cold, prepare_wall))
+        save_reproducer,
+        |run, world| explore(run, world, config).map_err(|e| format!("explore: {e}")),
+    )
 }
 
 /// Output of `seedbox-search replay <repro.json>`.
@@ -1227,8 +1197,7 @@ pub fn shrink_project_reproducer(
         Duration::from_millis(1),
         observation.until,
     );
-    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
-    let mut run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let mut run = boot_run(&session)?;
     let (readiness, mark) = judging
         .anchor_ready_mark(&mut run, anchor_target)
         .map_err(|e| format!("advance to anchor: {e}"))?;
@@ -1608,8 +1577,7 @@ pub fn crash_sweep_project(
 ) -> Result<(CrashSweepReport, Vec<PathBuf>, Duration), String> {
     let (mut session, _work, prepare_wall) = open_project(inputs)?;
     let services = session.service_names();
-    let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
-    let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
+    let run = boot_run(&session)?;
     let mut restorer = SessionRestore(&mut session);
     let report =
         crash_sweep(run, &mut restorer, config).map_err(|e| format!("crash-sweep: {e}"))?;
@@ -1617,12 +1585,11 @@ pub fn crash_sweep_project(
     let mut saved_paths = Vec::new();
     if let Some(dir) = out_dir {
         fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        let judging = config.judging();
         for (idx, hit) in report.unique_hits.iter().enumerate() {
             let repro = Reproducer::from_failure(
                 inputs.seed,
                 inputs.torn_writes,
-                &judging,
+                &config.judging,
                 &services,
                 &hit.failure,
             )?;

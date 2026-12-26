@@ -15,11 +15,12 @@
 //! Narrowing `[lo, hi]` to `resolution` (e.g. 25 ms) isolates the exact
 //! causal moment and prints every fault input and trace record inside `[lo, hi]`.
 use crate::{
-    add_duration, matches_saved_failure, repro::Judging, Failure, FailureKind, Observation,
+    add_duration, matches_saved_failure, repro::Judging, search::checkpoint_before, Failure,
+    FailureKind, Observation, World,
 };
 use seedbox_branch::{Branch, Entry, Error as BranchError, History, Restore, Run, Stop};
 use seedbox_driver::driver::MachineId;
-use seedbox_machine::machine::{Machine, Timestamp};
+use seedbox_machine::machine::Timestamp;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -116,17 +117,12 @@ pub struct BisectReport {
 }
 
 /// Binary-search backward along `program` to isolate the exact point of no return.
-pub fn bisect_point_of_no_return<M>(
+pub fn bisect_point_of_no_return<M: World>(
     mut run: Run<M>,
     world: &mut impl Restore<M>,
     services: &[String],
     config: &BisectConfig,
-) -> Result<BisectReport, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+) -> Result<BisectReport, BranchError<M::Error>> {
     let started = Instant::now();
     let mut checkpoints: Vec<Branch<M::Snapshot>> = Vec::new();
     let first_input_ns = run
@@ -349,7 +345,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_bisect_cut<M>(
+fn eval_bisect_cut<M: World>(
     cut_ns: u64,
     step_idx: usize,
     checkpoints: &[Branch<M::Snapshot>],
@@ -357,18 +353,10 @@ fn eval_bisect_cut<M>(
     world: &mut impl Restore<M>,
     config: &BisectConfig,
     judging: &Judging,
-) -> Result<BisectStep, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+) -> Result<BisectStep, BranchError<M::Error>> {
     let t0 = Instant::now();
     let cut = Timestamp::from_nanos(cut_ns);
-    let anchor = checkpoints
-        .iter()
-        .rfind(|b| b.at() <= cut)
-        .unwrap_or(&checkpoints[0]);
+    let anchor = checkpoint_before(checkpoints, cut);
     let mut branch = anchor.rewind(history, cut, world)?;
     // Heal all active faults at `cut` and drop all later faults.
     let _ = branch.recover(&format!("bs{step_idx}"), config.recover_settle, 3)?;

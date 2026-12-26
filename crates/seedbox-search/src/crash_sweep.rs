@@ -8,19 +8,18 @@
 use crate::{
     add_duration,
     faults::{build_crash_disk_span, build_crash_recovery_disk_span, running_targets},
-    general_oracles::{CleanBaseline, GeneralOracleConfig},
     repro::Judging,
-    sub_duration, triage_failure, Failure, FailureClass, FailureTriage, Observation,
+    search::{checkpoint_before, finished_cleanly, judging_at_ready},
+    sub_duration, triage_failure, Failure, FailureClass, FailureTriage, Observation, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Program, Restore, Run, Stop};
 use seedbox_driver::{driver::MachineId, pv::CrashDiskMode};
-use seedbox_machine::machine::{Machine, Timestamp};
+use seedbox_machine::machine::Timestamp;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct CrashSweepConfig {
-    pub ready_timeout: Duration,
     /// Simulated time to scout for write activity after `ready`, as in every
     /// other arm: a sweep of a slow-booting cluster must not shrink because
     /// boot ate the window.
@@ -35,17 +34,18 @@ pub struct CrashSweepConfig {
     pub double_crash: bool,
     /// Structured crash modes to sweep at every `(timestamp, target)` point.
     pub modes: Vec<CrashDiskMode>,
-    pub finish_break: Option<String>,
-    pub judge_settle: Duration,
-    pub judge_patience: Duration,
-    pub general_oracles: GeneralOracleConfig,
-    pub baseline: Option<CleanBaseline>,
+    /// How every attempt reaches a verdict. Shrinking and any saved reproducer
+    /// re-judge a finding with the same value.
+    pub judging: Judging,
 }
 
 impl Default for CrashSweepConfig {
     fn default() -> Self {
         Self {
-            ready_timeout: Duration::from_secs(15),
+            judging: Judging {
+                ready_timeout: Duration::from_secs(15),
+                ..Judging::default()
+            },
             horizon: Duration::from_secs(12),
             probe_window: Duration::from_secs(20),
             checkpoint_interval: Duration::from_millis(500),
@@ -53,11 +53,6 @@ impl Default for CrashSweepConfig {
             crash_duration: Duration::from_millis(40),
             double_crash: true,
             modes: default_crash_modes(),
-            finish_break: None,
-            judge_settle: Duration::from_millis(200),
-            judge_patience: Duration::from_secs(5),
-            general_oracles: GeneralOracleConfig::default(),
-            baseline: None,
         }
     }
 }
@@ -93,23 +88,6 @@ pub fn mode_label(mode: CrashDiskMode) -> String {
             } else {
                 "tear4k-lower".to_owned()
             }
-        }
-    }
-}
-
-impl CrashSweepConfig {
-    /// How each forked world reaches a verdict, so a saved reproducer is
-    /// re-judged exactly the way the sweep judged it.
-    pub fn judging(&self) -> Judging {
-        Judging {
-            finish_break: self.finish_break.clone(),
-            settle: self.judge_settle,
-            patience: self.judge_patience,
-            oracles: self.general_oracles.clone(),
-            baseline: self.baseline.clone(),
-            // Filled in from the run's own `ready`, which only the run knows.
-            ready: None,
-            ready_timeout: self.ready_timeout,
         }
     }
 }
@@ -176,26 +154,15 @@ pub fn sample_crash_points(
 }
 
 /// Run a systematic structured crash-disk sweep across `(timestamp, target, mode)`.
-pub fn crash_sweep<M>(
+pub fn crash_sweep<M: World>(
     mut scout: Run<M>,
     world: &mut impl Restore<M>,
     config: &CrashSweepConfig,
-) -> Result<CrashSweepReport, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+) -> Result<CrashSweepReport, BranchError<M::Error>> {
     let total_started = Instant::now();
     let scout_started = Instant::now();
-    // Every forked world rewinds into this boot, so its own `ready` mark is the
-    // measurement boundary for all of them.
-    let mut judging = config.judging();
-    let (readiness, ready) = judging.acquire_ready(&mut scout)?;
-    judging.ready = ready;
-    // A boot that cannot be measured is refused, but only once nothing
-    // independent has already decided it.
-    if let Some(why) = crate::scout::unmeasurable_boot(&judging, readiness) {
+    let (judging, unmeasurable) = judging_at_ready(&mut scout, config.judging.clone())?;
+    if let Some(why) = unmeasurable {
         if judging.detect(&mut scout)?.0.is_none() {
             return Err(BranchError::Held(why));
         }
@@ -244,10 +211,7 @@ where
 
     for (pt_idx, &crash_at) in points.iter().enumerate() {
         let rewind_to = sub_duration(crash_at, Duration::from_millis(5)).max(ready_at);
-        let anchor = checkpoints
-            .iter()
-            .rfind(|cp| cp.at() <= rewind_to)
-            .unwrap_or(&checkpoints[0]);
+        let anchor = checkpoint_before(&checkpoints, rewind_to);
 
         // Inspect live targets once at this timestamp (from the anchor).
         let targets: Vec<MachineId> = {
@@ -319,12 +283,7 @@ where
                     judged: judging.judge_unfinished(&mut branch)?,
                 };
                 let maybe_fail = judging.detect_at(&mut branch, observation)?.0;
-                let is_decided = maybe_fail.is_some()
-                    || matches!(
-                        branch.finished(),
-                        Some(seedbox_machine::machine::ExitReason::ProgramExit { code: 0 })
-                    );
-                if is_decided {
+                if maybe_fail.is_some() || finished_cleanly(&branch) {
                     decided += 1;
                 }
                 if let Some(failure) = maybe_fail {

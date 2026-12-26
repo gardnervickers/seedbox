@@ -145,7 +145,7 @@ impl FaultBandit {
 }
 
 /// Pick the next arm by UCB1, breaking ties with a small seeded jitter.
-pub(crate) fn pick_ucb1(arms: &[&Arm], total_pulls: usize, rng: &mut Rng) -> usize {
+fn pick_ucb1(arms: &[&Arm], total_pulls: usize, rng: &mut Rng) -> usize {
     let ln_n = ((total_pulls.max(1) as f64) + 1.0).ln();
     let mut best_idx = 0usize;
     let mut best_score = f64::NEG_INFINITY;
@@ -161,7 +161,7 @@ pub(crate) fn pick_ucb1(arms: &[&Arm], total_pulls: usize, rng: &mut Rng) -> usi
 }
 
 /// Draw a look-back offset for the warmup phase: a wide band around `base_lead_ns`.
-pub(crate) fn warmup_lead_ns(base_lead_ns: u64, rng: &mut Rng) -> u64 {
+fn warmup_lead_ns(base_lead_ns: u64, rng: &mut Rng) -> u64 {
     let lo = base_lead_ns / 4;
     let hi = base_lead_ns.saturating_add(base_lead_ns / 2).max(lo);
     rng.range_u64(lo, hi)
@@ -169,7 +169,7 @@ pub(crate) fn warmup_lead_ns(base_lead_ns: u64, rng: &mut Rng) -> u64 {
 
 /// Draw a look-back offset around an arm's best known offset, narrowing once
 /// the cell has produced a hit.
-pub(crate) fn focused_lead_ns(arm: &Arm, base_lead_ns: u64, rng: &mut Rng) -> u64 {
+fn focused_lead_ns(arm: &Arm, base_lead_ns: u64, rng: &mut Rng) -> u64 {
     let spread = if arm.hits > 0 {
         (base_lead_ns / 4).max(1)
     } else {
@@ -186,7 +186,7 @@ pub(crate) fn focused_lead_ns(arm: &Arm, base_lead_ns: u64, rng: &mut Rng) -> u6
 /// Novelty is log-scaled so high-volume signals cannot saturate the bandit.
 /// Expected fail-stop on injected EIO earns nothing, so budget stays on new
 /// bugs rather than on a node that correctly dies when its disk does.
-pub(crate) fn record_outcome(
+fn record_outcome(
     arm: &mut Arm,
     score: &NoveltyScore,
     failure: Option<&Failure>,
@@ -197,6 +197,77 @@ pub(crate) fn record_outcome(
     let rewarded = arm.credit(novelty, Finding::of(failure, seen_signatures));
     if rewarded || failure.is_none() && score.brand_new > 0 && arm.hits == 0 {
         arm.best_lead_ns = lead_ns;
+    }
+}
+
+/// What a look-back arm can aim at, each with its own bandit arm: an event and
+/// the fault to inject before it.
+pub(crate) struct Cells<T> {
+    cells: Vec<(T, Arm)>,
+    base_lead_ns: u64,
+    /// How many probes take the cells in turn before the bandit chooses.
+    warmup: usize,
+}
+
+impl<T: Copy> Cells<T> {
+    /// Shuffled, because in table order a budget smaller than the table would
+    /// never reach the last faults or the second event, whatever the seed.
+    pub fn new(mut items: Vec<T>, base_lead_ns: u64, probes: usize, rng: &mut Rng) -> Self {
+        rng.shuffle(&mut items);
+        Self {
+            warmup: (probes / 3).max(1).min(items.len()),
+            cells: items
+                .into_iter()
+                .map(|item| (item, Arm::new(base_lead_ns)))
+                .collect(),
+            base_lead_ns,
+        }
+    }
+
+    pub fn get(&self, index: usize) -> Option<T> {
+        self.cells.get(index).map(|&(item, _)| item)
+    }
+
+    /// The cell for probe number `probe` and how far before its event to go
+    /// back. `None` once no cell is left.
+    pub fn choose(&self, probe: usize, rng: &mut Rng) -> Option<(usize, u64)> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        if probe < self.warmup {
+            return Some((
+                probe % self.cells.len(),
+                warmup_lead_ns(self.base_lead_ns, rng),
+            ));
+        }
+        let arms: Vec<&Arm> = self.cells.iter().map(|(_, arm)| arm).collect();
+        let index = pick_ucb1(&arms, probe, rng);
+        let lead_ns = focused_lead_ns(&self.cells[index].1, self.base_lead_ns, rng);
+        Some((index, lead_ns))
+    }
+
+    /// Drop a cell whose fault cannot be made where it aims. Left in, it would
+    /// stay untried for ever, and the bandit takes untried cells first: it would
+    /// pick nothing else.
+    pub fn remove(&mut self, index: usize) {
+        self.cells.remove(index);
+    }
+
+    pub fn credit(
+        &mut self,
+        index: usize,
+        score: &NoveltyScore,
+        failure: Option<&Failure>,
+        seen_signatures: &mut BTreeSet<String>,
+        lead_ns: u64,
+    ) {
+        record_outcome(
+            &mut self.cells[index].1,
+            score,
+            failure,
+            seen_signatures,
+            lead_ns,
+        );
     }
 }
 

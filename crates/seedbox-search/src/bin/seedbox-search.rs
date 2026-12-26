@@ -14,7 +14,7 @@ use seedbox_search::{
     hunt::{
         format_hunt_summary, parse_seeds, run_hunt, validate_hunt_coverage, HuntArm, HuntConfig,
     },
-    repro::SweepParam,
+    repro::{Judging, SweepParam},
     runner::{
         bench_rewind, bisect_project_reproducer, check_project_oracles, crash_sweep_project,
         replay_project_reproducer, run_project_chain, run_project_explore, run_project_plain,
@@ -440,7 +440,6 @@ impl ProbeArgs {
             (self.coverage.clone()).config(self.pc_triggers, false, self.coverage_out.is_some())?;
         Ok(ScoutConfig {
             seed: self.common.seed,
-            ready_timeout: Duration::from_secs(self.ready_timeout_s),
             horizon: Duration::from_secs(self.horizon_s),
             checkpoint_interval: Duration::from_millis(self.checkpoint_interval_ms),
             lead_time: Duration::from_millis(self.lead_ms),
@@ -452,12 +451,15 @@ impl ProbeArgs {
             stop_on_first_failure: !self.keep_going,
             auto_shrink: !self.no_auto_shrink,
             reallocate,
-            finish_break: self.finish_break.clone(),
-            judge_settle: Duration::from_millis(self.judge_settle_ms),
-            judge_patience: Duration::from_millis(self.judge_patience_ms),
-            general_oracles,
             coverage,
-            ..ScoutConfig::default()
+            judging: Judging {
+                ready_timeout: Duration::from_secs(self.ready_timeout_s),
+                finish_break: self.finish_break.clone(),
+                settle: Duration::from_millis(self.judge_settle_ms),
+                patience: Duration::from_millis(self.judge_patience_ms),
+                oracles: general_oracles,
+                ..Judging::default()
+            },
         })
     }
 }
@@ -949,10 +951,6 @@ fn print_scout_report(
 }
 
 /// Build the depth-2 chain configuration from the shared probe arguments.
-///
-/// Every field a probe argument sets has to be carried across, the runtime
-/// oracles included: assembling the struct field by field is how `chain` came
-/// to accept the --check-* flags and then run no oracle at all.
 fn chain_config(
     scout: ScoutConfig,
     stage1_candidates: usize,
@@ -961,7 +959,6 @@ fn chain_config(
 ) -> ChainConfig {
     ChainConfig {
         seed: scout.seed,
-        ready_timeout: scout.ready_timeout,
         horizon: scout.horizon,
         checkpoint_interval: scout.checkpoint_interval,
         lead_time: scout.lead_time,
@@ -975,12 +972,8 @@ fn chain_config(
         detector: scout.detector,
         stop_on_first_failure: scout.stop_on_first_failure,
         auto_shrink: scout.auto_shrink,
-        finish_break: scout.finish_break,
-        judge_settle: scout.judge_settle,
-        judge_patience: scout.judge_patience,
-        general_oracles: scout.general_oracles,
-        baseline: scout.baseline,
         coverage: scout.coverage,
+        judging: scout.judging,
     }
 }
 
@@ -1246,7 +1239,6 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             let general_oracles = oracles.config_without_baseline("explore")?;
             let cfg = ExploreConfig {
                 seed: common.seed,
-                ready_timeout: Duration::from_secs(ready_timeout_s),
                 budget,
                 max_depth,
                 max_frontier,
@@ -1257,14 +1249,17 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 faults: fault_kinds,
                 stop_on_first_failure: !keep_going,
                 auto_shrink: !no_auto_shrink,
-                finish_break,
                 judge_every,
-                judge_settle: Duration::from_millis(judge_settle_ms),
-                judge_patience: Duration::from_millis(judge_patience_ms),
                 no_break_window: Duration::from_millis(judge_patience_ms),
-                general_oracles,
                 coverage,
-                ..ExploreConfig::default()
+                judging: Judging {
+                    ready_timeout: Duration::from_secs(ready_timeout_s),
+                    finish_break,
+                    settle: Duration::from_millis(judge_settle_ms),
+                    patience: Duration::from_millis(judge_patience_ms),
+                    oracles: general_oracles,
+                    ..Judging::default()
+                },
             };
             run_project_explore(&common.inputs()?, &cfg, verify_cold, reproducer.as_deref())
                 .and_then(|(r, cold, prep)| {
@@ -1383,25 +1378,28 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     lanes,
                     faults: fault_list,
                     keywords: kw,
-                    ready_timeout: Duration::from_secs(ready_timeout_s),
                     horizon: horizon_s.map(Duration::from_secs),
                     probe_window: probe_window_ms.map(Duration::from_millis),
                     checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
                     lead_time: Duration::from_millis(lead_ms),
                     fault_duration: Duration::from_millis(fault_duration_ms),
                     probes_per_task,
-                    finish_break,
-                    judge_settle: Duration::from_millis(judge_settle_ms),
-                    judge_patience: Duration::from_millis(judge_patience_ms),
                     skip_preflight,
                     damaged_project,
                     verify_cold: !no_verify_cold,
                     out_dir,
-                    general_oracles,
                     coverage,
                     max_faults_per_step,
                     stop_on_first_failure,
                     auto_shrink: !no_auto_shrink,
+                    judging: Judging {
+                        ready_timeout: Duration::from_secs(ready_timeout_s),
+                        finish_break,
+                        settle: Duration::from_millis(judge_settle_ms),
+                        patience: Duration::from_millis(judge_patience_ms),
+                        oracles: general_oracles,
+                        ..Judging::default()
+                    },
                 };
                 run_hunt(&common.inputs()?, &cfg)
             })
@@ -1678,17 +1676,20 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             oracles,
         } => oracles.config_without_baseline("crash-sweep").and_then(|general_oracles| {
             let cfg = CrashSweepConfig {
-                ready_timeout: Duration::from_secs(ready_timeout_s),
                 horizon: Duration::from_secs(horizon_s),
                 probe_window: Duration::from_millis(probe_window_ms),
                 checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
                 crash_points,
                 crash_duration: Duration::from_millis(crash_duration_ms),
                 double_crash: !no_double_crash,
-                finish_break,
-                judge_settle: Duration::from_millis(judge_settle_ms),
-                judge_patience: Duration::from_millis(judge_patience_ms),
-                general_oracles,
+                judging: Judging {
+                    ready_timeout: Duration::from_secs(ready_timeout_s),
+                    finish_break,
+                    settle: Duration::from_millis(judge_settle_ms),
+                    patience: Duration::from_millis(judge_patience_ms),
+                    oracles: general_oracles,
+                    ..Judging::default()
+                },
                 ..CrashSweepConfig::default()
             };
             crash_sweep_project(&common.inputs()?, &cfg, out_dir.as_deref())
@@ -1906,8 +1907,8 @@ mod tests {
         let cfg = probe_args(&["--check-service-health"])
             .to_config("plain", false)
             .expect("accepted");
-        assert!(cfg.general_oracles.check_service_health);
-        assert!(!cfg.general_oracles.needs_baseline());
+        assert!(cfg.judging.oracles.check_service_health);
+        assert!(!cfg.judging.oracles.needs_baseline());
     }
 
     fn oracle_args(extra: &[&str]) -> OracleArgs {
@@ -2046,11 +2047,9 @@ mod tests {
             .to_config("chain", false)
             .expect("accepted");
         let cfg = chain_config(scout.clone(), 6, 4, Duration::from_millis(3_000));
-        assert_eq!(cfg.general_oracles, scout.general_oracles);
-        assert!(cfg.general_oracles.check_service_health);
-        assert_eq!(cfg.finish_break.as_deref(), Some("done"));
-        assert_eq!(cfg.judge_settle, scout.judge_settle);
-        assert_eq!(cfg.judge_patience, scout.judge_patience);
+        assert_eq!(cfg.judging, scout.judging);
+        assert!(cfg.judging.oracles.check_service_health);
+        assert_eq!(cfg.judging.finish_break.as_deref(), Some("done"));
         assert_eq!(cfg.stage2_probes, scout.max_probes);
         assert_eq!(cfg.recovery_window, Duration::from_millis(3_000));
     }

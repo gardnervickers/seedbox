@@ -14,30 +14,24 @@
 //!    judge, and auto-shrink any discovered failure from the post-boot anchor.
 use crate::{
     add_duration,
-    bandit::{focused_lead_ns, pick_ucb1, record_outcome, warmup_lead_ns, Arm},
+    bandit::Cells,
     coverage::{add_bursts, CoverageConfig, CoverageTracker},
-    faults::{all_service_targets, build_fault_with_connections, running_targets, FaultKind},
-    first_hit::{FirstHit, FirstHitClock},
-    general_oracles::{CleanBaseline, GeneralOracleConfig},
+    faults::FaultKind,
+    first_hit::FirstHit,
     repro::Judging,
-    shrink::{shrink, ShrinkConfig, ShrinkReport},
-    signals::{extract_features, extract_metrics, Detector, InterestingEvent, Novelty},
-    sub_duration, triage_failure, Failure, Observation, Rng,
+    search::{Outcome, ProbeRecord, Scene, Search, SearchReport, Shrink, Walk},
+    shrink::ShrinkReport,
+    signals::{Detector, InterestingEvent},
+    triage_failure, Failure, Rng, World,
 };
-use seedbox_branch::{
-    Branch, Error as BranchError, History, Input, Program, Restore, Run, Stop, Trace,
-};
+use seedbox_branch::{Branch, Error as BranchError, Input, Restore, Run, Stop};
 use seedbox_driver::driver::MachineId;
-use seedbox_machine::machine::{ExitReason, Machine, Timestamp};
-use std::{
-    collections::BTreeSet,
-    time::{Duration, Instant},
-};
+use seedbox_machine::machine::Timestamp;
+use std::{collections::BTreeSet, time::Duration};
 
 #[derive(Clone, Debug)]
 pub struct ChainConfig {
     pub seed: u64,
-    pub ready_timeout: Duration,
     pub horizon: Duration,
     pub checkpoint_interval: Duration,
     pub lead_time: Duration,
@@ -55,19 +49,20 @@ pub struct ChainConfig {
     pub detector: Detector,
     pub stop_on_first_failure: bool,
     pub auto_shrink: bool,
-    pub finish_break: Option<String>,
-    pub judge_settle: Duration,
-    pub judge_patience: Duration,
-    pub general_oracles: GeneralOracleConfig,
-    pub baseline: Option<CleanBaseline>,
     pub coverage: CoverageConfig,
+    /// How every attempt reaches a verdict. Shrinking and any saved reproducer
+    /// re-judge a finding with the same value.
+    pub judging: Judging,
 }
 
 impl Default for ChainConfig {
     fn default() -> Self {
         Self {
+            judging: Judging {
+                ready_timeout: Duration::from_secs(15),
+                ..Judging::default()
+            },
             seed: 1,
-            ready_timeout: Duration::from_secs(15),
             horizon: Duration::from_secs(6),
             checkpoint_interval: Duration::from_millis(500),
             lead_time: Duration::from_millis(30),
@@ -81,65 +76,9 @@ impl Default for ChainConfig {
             detector: Detector::default(),
             stop_on_first_failure: true,
             auto_shrink: true,
-            finish_break: None,
-            judge_settle: Duration::from_millis(200),
-            judge_patience: Duration::from_secs(5),
-            general_oracles: GeneralOracleConfig::default(),
-            baseline: None,
             coverage: CoverageConfig::default(),
         }
     }
-}
-
-impl ChainConfig {
-    /// How this arm reaches a verdict, so shrinking and any saved reproducer
-    /// re-judge a finding exactly the way the probe that found it did.
-    pub fn judging(&self) -> Judging {
-        Judging {
-            finish_break: self.finish_break.clone(),
-            settle: self.judge_settle,
-            patience: self.judge_patience,
-            oracles: self.general_oracles.clone(),
-            baseline: self.baseline.clone(),
-            // Filled in from the run's own `ready`, which only the run knows.
-            ready: None,
-            ready_timeout: self.ready_timeout,
-        }
-    }
-}
-
-/// The clean Stage-0 walk, recorded as the attempt it is, so a campaign's hits
-/// never outnumber its attempts.
-fn baseline_probe(
-    ready_at: Timestamp,
-    failed: bool,
-    decided: bool,
-    elapsed: Duration,
-) -> ChainProbeRecord {
-    ChainProbeRecord {
-        depth: 0,
-        event: InterestingEvent {
-            at: ready_at,
-            machine: None,
-            reason: "baseline".into(),
-        },
-        rewind_to: ready_at,
-        fault_label: "none".into(),
-        decided,
-        failed,
-        elapsed,
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ChainProbeRecord {
-    pub depth: u8,
-    pub event: InterestingEvent,
-    pub rewind_to: Timestamp,
-    pub fault_label: String,
-    pub decided: bool,
-    pub failed: bool,
-    pub elapsed: Duration,
 }
 
 #[derive(Debug)]
@@ -152,18 +91,16 @@ pub struct ChainReport {
     pub decided_probes: usize,
     pub unique_features: usize,
     pub coverage: CoverageTracker,
-    pub probes: Vec<ChainProbeRecord>,
+    pub probes: Vec<ProbeRecord>,
     pub failures: Vec<Failure>,
     pub shrunk: Vec<ShrinkReport>,
     pub total_wall: Duration,
     pub first_hit: Option<FirstHit>,
 }
 
+/// A healthy branch with one fault in it, for Stage 2 to go back into.
 struct PromotedRoot<S> {
-    checkpoints: Vec<Branch<S>>,
-    program: Program,
-    trace: Trace,
-    events: Vec<InterestingEvent>,
+    recovery: Walk<S>,
     fault1_target: MachineId,
     fault1_label: String,
     /// Everything fault #1 schedules after its start.
@@ -202,35 +139,24 @@ fn recovery_detector(base: &Detector, after_ns: u64) -> Detector {
     }
 }
 
-fn is_decided<M>(run: &Run<M>, failure: &Option<Failure>) -> bool
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
-    failure.is_some() || matches!(run.finished(), Some(ExitReason::ProgramExit { code: 0 }))
-}
-
+/// Half the time the event's own machine if fault #1 hit it too (a same-node
+/// recovery race), and mostly another one otherwise (a cascading fault).
 fn pick_stage2_target(
     preferred: Option<MachineId>,
     fault1_target: MachineId,
-    running: &[MachineId],
+    scene: &Scene,
     rng: &mut Rng,
 ) -> Option<MachineId> {
-    if running.is_empty() {
+    if scene.running.is_empty() {
         return None;
     }
-    // 50% of the time target the event's own machine (same-node recovery race);
-    // 50% prefer a distinct peer (cross-node cascading/rolling fault).
-    if let Some(m) = preferred {
-        if m != MachineId::ORACLE
-            && running.contains(&m)
-            && (m != fault1_target || rng.chance(1, 2))
-        {
+    if let Some(m) = preferred.filter(|m| scene.running.contains(m)) {
+        if m != fault1_target || rng.chance(1, 2) {
             return Some(m);
         }
     }
-    let others: Vec<MachineId> = running
+    let others: Vec<MachineId> = scene
+        .running
         .iter()
         .copied()
         .filter(|&m| m != fault1_target)
@@ -238,247 +164,151 @@ fn pick_stage2_target(
     if !others.is_empty() && rng.chance(2, 3) {
         return Some(others[rng.range_usize(others.len())]);
     }
-    Some(running[rng.range_usize(running.len())])
+    scene.any(rng)
 }
 
-/// Execute Depth-2+ Look-Back Tree Search from a freshly booted `run`.
-pub fn run_chain<M>(
-    mut run: Run<M>,
-    world: &mut impl Restore<M>,
-    config: &ChainConfig,
-) -> Result<ChainReport, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
-    let started = Instant::now();
-    let mut hits = FirstHitClock::new(started);
-    // Every Stage-1 and Stage-2 probe rewinds into this boot, so its own
-    // `ready` mark is the measurement boundary for all of them.
-    let mut judging = config.judging();
-    let (readiness, ready) = judging.acquire_ready(&mut run)?;
-    judging.ready = ready;
-    // A boot that cannot be measured is refused, but only once nothing
-    // independent has already decided it: a failed oracle, a broken property or
-    // an unhealthy service is a finding whether or not the cluster came up.
-    let unmeasurable = crate::scout::unmeasurable_boot(&judging, readiness);
-    let ready_at = run.now();
-
-    let mut checkpoints: Vec<Branch<M::Snapshot>> = Vec::new();
-    let mut failures = Vec::new();
-    let mut shrunk = Vec::new();
-    let mut probes = Vec::new();
-    let mut novelty = Novelty::new();
-    let mut decided_probes = 0usize;
-    let mut seen_sigs: BTreeSet<String> = BTreeSet::new();
-
-    let horizon_at = add_duration(ready_at, config.horizon);
-    let started_walk = Instant::now();
-    let mut coverage = CoverageTracker::new(&config.coverage);
-    let guidance = config.coverage.guidance;
-    let _ = coverage.observe(run.take_coverage()?);
-    coverage.mark_boot_complete();
-    let boot_failure = judging.detect(&mut run)?.0;
-    if let Some(why) = unmeasurable.filter(|_| boot_failure.is_none()) {
-        return Err(BranchError::Held(why));
-    }
-    if let Some(failure) = boot_failure {
-        hits.record(0, &failure);
-        failures.push(failure);
-        probes.push(baseline_probe(ready_at, true, true, started_walk.elapsed()));
-        return Ok(ChainReport {
-            ready_at,
+impl ChainReport {
+    fn new(search: Search) -> Self {
+        Self {
+            ready_at: search.ready_at,
             stage0_events: 0,
             stage1_screened: 0,
             stage1_promoted: 0,
             stage2_probes: 0,
-            decided_probes: 1,
-            unique_features: 0,
-            coverage,
-            probes,
-            failures,
-            shrunk,
-            total_wall: started.elapsed(),
-            first_hit: hits.first(),
-        });
-    }
-
-    // Stage 0: clean scout with sparse checkpoints. One persistent failure is
-    // still one finding, however many checkpoints re-detect it.
-    checkpoints.push(run.save()?);
-    let mut stage0_bursts: Vec<InterestingEvent> = Vec::new();
-    let mut baseline_sigs: BTreeSet<String> = BTreeSet::new();
-    while run.finished().is_none() && run.now() < horizon_at {
-        let next = add_duration(run.now(), config.checkpoint_interval).min(horizon_at);
-        let stop = run.advance(next)?;
-        stage0_bursts.extend(coverage.observe_bursts(run.take_coverage()?));
-        if let Some(failure) = judging.detect(&mut run)?.0 {
-            hits.record(0, &failure);
-            if baseline_sigs.insert(triage_failure(&failure).signature) {
-                failures.push(failure);
-            }
-            if config.stop_on_first_failure {
-                break;
-            }
-        }
-        if matches!(stop, Stop::Finished(_)) {
-            break;
-        }
-        if run.now() < horizon_at {
-            checkpoints.push(run.save()?);
+            decided_probes: search.decided,
+            unique_features: search.novelty.unique_features(),
+            first_hit: search.first_hit(),
+            total_wall: search.started.elapsed(),
+            coverage: search.coverage,
+            probes: search.probes,
+            failures: search.failures,
+            shrunk: search.shrunk,
         }
     }
-    let baseline_failed = !failures.is_empty();
-    let baseline_decided =
-        baseline_failed || matches!(run.finished(), Some(ExitReason::ProgramExit { code: 0 }));
-    probes.push(baseline_probe(
-        ready_at,
-        baseline_failed,
-        baseline_decided,
-        started_walk.elapsed(),
-    ));
-    if baseline_decided {
-        decided_probes += 1;
+}
+
+impl From<ChainReport> for Outcome {
+    fn from(report: ChainReport) -> Self {
+        Self {
+            attempts: report.probes.len(),
+            decided: report.decided_probes,
+            failed_attempts: report.probes.iter().filter(|probe| probe.failed).count(),
+            unique_features: report.unique_features,
+            coverage: report.coverage,
+            failures: report.failures,
+            shrunk: report.shrunk,
+            first_hit: report.first_hit,
+        }
+    }
+}
+
+impl SearchReport for ChainReport {
+    fn failures(&self) -> &[Failure] {
+        &self.failures
     }
 
-    let _ = novelty.observe(&extract_features(run.trace(), 0, None));
-    let stage0_pcs = coverage.seen().clone();
-    novelty.prime_pcs(stage0_pcs.iter().copied());
-    let mut detector = config.detector.clone();
-    detector.after_ns = detector.after_ns.max(ready_at.as_nanos());
-    let mut stage0_events = detector.detect(run.trace(), 0);
-    add_bursts(&mut stage0_events, stage0_bursts);
-    let (scout_program, scout_trace) = run.into_parts();
-    let scout_history = History {
-        program: &scout_program,
-        trace: &scout_trace,
-    };
-
-    if baseline_failed && config.stop_on_first_failure {
-        return Ok(ChainReport {
-            ready_at,
-            stage0_events: stage0_events.len(),
-            stage1_screened: 0,
-            stage1_promoted: 0,
-            stage2_probes: 0,
-            decided_probes,
-            unique_features: novelty.unique_features(),
-            coverage,
-            probes,
-            failures,
-            shrunk,
-            total_wall: started.elapsed(),
-            first_hit: hits.first(),
-        });
+    fn shrunk(&self) -> &[ShrinkReport] {
+        &self.shrunk
     }
+}
+
+/// Execute Depth-2+ Look-Back Tree Search from a freshly booted `run`.
+pub fn run_chain<M: World>(
+    mut run: Run<M>,
+    world: &mut impl Restore<M>,
+    config: &ChainConfig,
+) -> Result<ChainReport, BranchError<M::Error>> {
+    let (mut search, _) = Search::boot(
+        &mut run,
+        config.judging.clone(),
+        &config.coverage,
+        config.stop_on_first_failure,
+        Shrink::first(config.auto_shrink),
+    )?;
+    if search.boot_failed(&mut run)? {
+        return Ok(ChainReport::new(search));
+    }
+    // Stage 0: clean scout with sparse checkpoints.
+    let clean = search.walk(
+        run,
+        config.horizon,
+        config.checkpoint_interval,
+        &config.detector,
+    )?;
+    let clean_pcs = search.coverage.seen().clone();
+    let root = &clean.checkpoints[0];
 
     let mut rng = Rng::new(config.seed);
-
-    // Build shuffled (event, fault_kind) candidates for Stage 1.
-    let mut stage1_cells: Vec<(usize, FaultKind)> = Vec::new();
-    for ev_idx in 0..stage0_events.len() {
-        for &kind in &config.faults {
-            stage1_cells.push((ev_idx, kind));
-        }
-    }
-    if stage1_cells.len() > 1 {
-        for i in (1..stage1_cells.len()).rev() {
-            let j = rng.range_usize(i + 1);
-            stage1_cells.swap(i, j);
-        }
-    }
-
-    let mut promoted: Vec<PromotedRoot<M::Snapshot>> = Vec::new();
-    let mut stage1_screened = 0usize;
-    let base_lead_ns = u64::try_from(config.lead_time.as_nanos()).unwrap_or(30_000_000);
+    let lead_ns = u64::try_from(config.lead_time.as_nanos()).unwrap_or(30_000_000);
 
     // Stage 1: Depth-1 Look-Back + Empty-Suffix Health Screen.
-    for (c_idx, &(ev_idx, kind)) in stage1_cells.iter().enumerate() {
+    let mut pairs = Vec::new();
+    for event in 0..clean.events.len() {
+        pairs.extend(config.faults.iter().map(|&kind| (event, kind)));
+    }
+    rng.shuffle(&mut pairs);
+    let mut promoted: Vec<PromotedRoot<M::Snapshot>> = Vec::new();
+    let mut stage1_screened = 0usize;
+    for (pair, &(event, kind)) in pairs.iter().enumerate() {
         // Count the roots screened, not the pairs looked at: a pair whose fault
         // cannot be made here screens nothing.
-        if stage1_screened >= config.stage1_candidates {
+        if stage1_screened >= config.stage1_candidates || search.done() {
             break;
         }
-        let event = &stage0_events[ev_idx];
-        let rewind_to = sub_duration(event.at, Duration::from_nanos(base_lead_ns)).max(ready_at);
-        let Some(anchor) = checkpoints.iter().rfind(|b| b.at() <= rewind_to) else {
+        let event = &clean.events[event];
+        let mut back = clean.rewind(event, lead_ns, world)?;
+        let Some(target) = back.scene.target(event.machine, &mut rng) else {
             continue;
         };
-
-        let probe_timer = Instant::now();
-        let mut branch_run = anchor.rewind(scout_history, rewind_to, world)?;
-        let trace_base = branch_run.trace().len();
-        let (view, conns) = branch_run.barrier(|b| Ok((b.view()?, b.all_connections()?)))?;
-        let running = running_targets(&view);
-        let peers = all_service_targets(&view);
-        let target = match event.machine {
-            Some(m) if m != MachineId::ORACLE && running.contains(&m) => m,
-            _ => match running.get(rng.range_usize(running.len())).copied() {
-                Some(m) => m,
-                None => {
-                    drop(branch_run);
-                    continue;
-                }
-            },
-        };
-        let id = format!("c1-{c_idx}");
-        let Some(span) = build_fault_with_connections(
-            kind,
-            target,
-            &peers,
-            &conns,
-            rewind_to,
-            config.fault_duration,
-            &id,
-            &mut rng,
-        ) else {
-            drop(branch_run);
+        let (id, duration) = (format!("c1-{pair}"), config.fault_duration);
+        let Some(span) = back
+            .scene
+            .fault(kind, target, back.at, duration, &id, &mut rng)
+        else {
             continue;
         };
-        let fault_label = span.label.clone();
+        let fault1_label = span.label.clone();
         let fault1_rest = span.middle.iter().chain(&span.end).cloned().collect();
         // When the generated fault actually heals, which is not the duration it
         // was asked for: watching from the nominal end can skip the whole
         // recovery of a fault that finished early, and can start before a
         // crash-recovery span's final reboot.
-        let fault_healed_at = span.ends_at();
-        branch_run.extend_pending(span.into_inputs())?;
+        let healed_at = span.ends_at();
+        back.run.extend_pending(span.into_inputs())?;
         stage1_screened += 1;
 
         // Advance through fault #1 + recovery window, saving sparse post-fault checkpoints.
-        let rec_end = add_duration(fault_healed_at, config.recovery_window);
+        let recovery_end = add_duration(healed_at, config.recovery_window);
         // Start saving post-fault checkpoints once the fault has had a moment to
         // bite. The guard is capped at one checkpoint interval: a workload whose
         // entire recovery window is shorter than a fixed guard would otherwise
         // never save one, leaving Stage 2 nothing to rewind into.
         let settle_before_saving = config.checkpoint_interval.min(Duration::from_millis(50));
-        let save_from = add_duration(rewind_to, settle_before_saving);
-        let mut post_checkpoints: Vec<Branch<M::Snapshot>> = Vec::new();
+        let save_from = add_duration(back.at, settle_before_saving);
+        let mut checkpoints: Vec<Branch<M::Snapshot>> = Vec::new();
         let mut recovery_pcs = BTreeSet::new();
         let mut bursts: Vec<InterestingEvent> = Vec::new();
-        while branch_run.finished().is_none() && branch_run.now() < rec_end {
-            let mut next = add_duration(branch_run.now(), config.checkpoint_interval).min(rec_end);
+        let run = &mut back.run;
+        while run.finished().is_none() && run.now() < recovery_end {
+            let mut next = add_duration(run.now(), config.checkpoint_interval).min(recovery_end);
             // A burst can follow the heal at once, and is only worth finding
             // with a checkpoint before it.
-            if config.coverage.burst_threshold > 0 && branch_run.now() < fault_healed_at {
-                next = next.min(fault_healed_at);
+            if config.coverage.burst_threshold > 0 && run.now() < healed_at {
+                next = next.min(healed_at);
             }
-            let stop = branch_run.advance(next)?;
-            bursts.extend(coverage.observe_recovery(
-                branch_run.take_coverage()?,
-                fault_healed_at,
-                &stage0_pcs,
+            let stop = run.advance(next)?;
+            bursts.extend(search.coverage.observe_recovery(
+                run.take_coverage()?,
+                healed_at,
+                &clean_pcs,
                 &mut recovery_pcs,
             ));
-            if judging.detect(&mut branch_run)?.0.is_some() || matches!(stop, Stop::Finished(_)) {
+            if search.judging.detect(run)?.0.is_some() || matches!(stop, Stop::Finished(_)) {
                 break;
             }
-            if branch_run.now() >= save_from && branch_run.now() < rec_end {
+            if run.now() >= save_from && run.now() < recovery_end {
                 // Ignore store-full during speculative Stage-1 saves; we keep what fits.
-                if let Ok(cp) = branch_run.save() {
-                    post_checkpoints.push(cp);
-                }
+                checkpoints.extend(run.save().ok());
             }
         }
 
@@ -486,87 +316,51 @@ where
         // Stage-2 events are the ones the recovery produces, so look from the
         // point fault #1 heals rather than from a fixed offset that can land
         // after the whole recovery window on a short workload.
-        let rec_det = recovery_detector(&config.detector, fault_healed_at.as_nanos());
-        let mut rec_events = rec_det.detect(branch_run.trace(), trace_base);
-        add_bursts(&mut rec_events, bursts);
+        let mut events = recovery_detector(&config.detector, healed_at.as_nanos())
+            .detect(run.trace(), back.trace_base);
+        add_bursts(&mut events, bursts);
 
         // Empty-suffix health screen: run to probe_window with NO further faults!
-        let screen_until = add_duration(rewind_to, config.probe_window);
-        if branch_run.finished().is_none() && branch_run.now() < screen_until {
-            let _ = branch_run.advance(screen_until)?;
+        // The recovery walk above can already have passed that point.
+        let screen_until = add_duration(back.at, config.probe_window);
+        if run.finished().is_none() && run.now() < screen_until {
+            let _ = run.advance(screen_until)?;
         }
-        // Where the screen actually got to. The recovery walk above can
-        // already have passed `screen_until`, and stamping the requested
-        // horizon then saved a finding observed after the horizon its own file
-        // says to stop at.
-        let observed_at = branch_run.now();
-        let judged = judging.judge_unfinished(&mut branch_run)?;
-        let screen_observation = Observation {
-            until: observed_at,
-            judged,
-        };
-        let (end_view, footprint) =
-            branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
-        let screened = coverage.observe(branch_run.take_coverage()?);
-        recovery_pcs.extend(screened.pcs);
-        let pcs: Vec<_> = recovery_pcs.into_iter().collect();
-        let metrics = extract_metrics(branch_run.trace(), trace_base);
-        let features = extract_features(branch_run.trace(), trace_base, Some(&end_view));
-        let score = novelty
-            .observe_guided(guidance, &features, &metrics, Some(&footprint), &pcs)
-            .score;
-        let failure = judging.detect_at(&mut branch_run, screen_observation)?.0;
-        let decided = is_decided(&branch_run, &failure);
-        if decided {
-            decided_probes += 1;
-        }
-        let failed = failure.is_some();
-        let (prog1, trace1) = branch_run.into_parts();
+        let judged = search.judge(run, back.trace_base, recovery_pcs)?;
+        let end = run.now();
+        let (program, trace) = back.run.into_parts();
 
-        probes.push(ChainProbeRecord {
+        let probe = ProbeRecord {
             depth: 1,
             event: event.clone(),
-            rewind_to,
-            fault_label: fault_label.clone(),
-            decided,
-            failed,
-            elapsed: probe_timer.elapsed(),
-        });
-
-        if let Some(f) = failure {
-            let sig = triage_failure(&f).signature;
-            let _ = seen_sigs.insert(sig);
-            hits.record(probes.len() - 1, &f);
-            if config.auto_shrink && shrunk.is_empty() {
-                let shrink_cfg = ShrinkConfig {
-                    observation: f.observed,
-                    judging: judging.clone(),
-                    ..ShrinkConfig::default()
-                };
-                if let Ok(mut rep) = shrink(&checkpoints[0], &f, world, &shrink_cfg) {
-                    rep.source_index = Some(failures.len());
-                    shrunk.push(rep);
-                }
-            }
-            failures.push(f);
-            if config.stop_on_first_failure && hits.first().is_some() {
-                break;
-            }
-            // Do NOT promote a broken depth-1 root to Stage 2!
-            continue;
+            rewind_to: back.at,
+            fault_label: fault1_label.clone(),
+            decided: judged.decided,
+            failed: judged.failure.is_some(),
+            brand_new_features: judged.score.brand_new,
+            elapsed: back.started.elapsed(),
+        };
+        if let Some(failure) = &judged.failure {
+            let signature = triage_failure(failure).signature;
+            search.seen_signatures.insert(signature);
         }
-
-        // Only promote healthy roots that have at least one post-fault checkpoint & event.
-        if !post_checkpoints.is_empty() && !rec_events.is_empty() {
+        // Do NOT promote a broken depth-1 root to Stage 2! Only healthy ones
+        // with at least one post-fault checkpoint and event.
+        let healthy = judged.failure.is_none();
+        search.record(probe, judged.failure, root, world);
+        if healthy && !checkpoints.is_empty() && !events.is_empty() {
             promoted.push(PromotedRoot {
-                checkpoints: post_checkpoints,
-                program: prog1,
-                trace: trace1,
-                events: rec_events,
+                recovery: Walk {
+                    checkpoints,
+                    program,
+                    trace,
+                    events,
+                    end,
+                },
                 fault1_target: target,
-                fault1_label: fault_label,
+                fault1_label,
                 fault1_rest,
-                novelty_score: score.score + (score.brand_new as f64),
+                novelty_score: judged.score.score + (judged.score.brand_new as f64),
             });
             // Keep top `max_stage1_roots` by novelty score to bound snapshot RAM.
             if promoted.len() > config.max_stage1_roots {
@@ -580,183 +374,80 @@ where
         }
     }
 
-    let stage1_promoted = promoted.len();
-    let mut stage2_run = 0usize;
-
     // Stage 2: Online UCB1 look-back into post-fault recovery events of healthy Stage-1 roots!
-    if (!config.stop_on_first_failure || hits.first().is_none()) && !promoted.is_empty() {
-        struct Stage2Cell {
-            root_idx: usize,
-            ev_idx: usize,
-            kind: FaultKind,
-            arm: Arm,
-        }
-        let mut s2_cells = Vec::new();
-        for (r_idx, root) in promoted.iter().enumerate() {
-            for ev_idx in 0..root.events.len() {
-                for &kind in &config.faults {
-                    s2_cells.push(Stage2Cell {
-                        root_idx: r_idx,
-                        ev_idx,
-                        kind,
-                        arm: Arm::new(base_lead_ns),
-                    });
-                }
+    let mut stage2_run = 0usize;
+    if !search.done() {
+        let mut aims = Vec::new();
+        for (root, from) in promoted.iter().enumerate() {
+            for event in 0..from.recovery.events.len() {
+                aims.extend(config.faults.iter().map(|&kind| (root, event, kind)));
             }
         }
-        if s2_cells.len() > 1 {
-            for i in (1..s2_cells.len()).rev() {
-                let j = rng.range_usize(i + 1);
-                s2_cells.swap(i, j);
-            }
-        }
-
-        let warmup = (config.stage2_probes / 3).max(1).min(s2_cells.len());
-        // As in `scout`, a cell whose fault cannot be made is dropped without
-        // counting as a probe; left untried, the bandit would keep taking it.
-        while stage2_run < config.stage2_probes && !s2_cells.is_empty() {
-            let p_idx = stage2_run;
-            let (cell_idx, lead_ns) = if p_idx < warmup {
-                let idx = p_idx % s2_cells.len();
-                (idx, warmup_lead_ns(base_lead_ns, &mut rng))
-            } else {
-                let arms: Vec<&Arm> = s2_cells.iter().map(|c| &c.arm).collect();
-                let chosen = pick_ucb1(&arms, p_idx, &mut rng);
-                let lead = focused_lead_ns(&s2_cells[chosen].arm, base_lead_ns, &mut rng);
-                (chosen, lead)
+        let mut cells = Cells::new(aims, lead_ns, config.stage2_probes, &mut rng);
+        while stage2_run < config.stage2_probes && !search.done() {
+            let Some((cell, lead_ns)) = cells.choose(stage2_run, &mut rng) else {
+                break;
             };
-
-            let r_idx = s2_cells[cell_idx].root_idx;
-            let ev_idx = s2_cells[cell_idx].ev_idx;
-            let kind = s2_cells[cell_idx].kind;
-            let root = &promoted[r_idx];
-            let event = &root.events[ev_idx];
-            let min_cp_at = root.checkpoints[0].at();
-            let rewind_to = sub_duration(event.at, Duration::from_nanos(lead_ns)).max(min_cp_at);
-            let Some(anchor) = root.checkpoints.iter().rfind(|b| b.at() <= rewind_to) else {
-                s2_cells.remove(cell_idx);
+            let Some((from, event, kind)) = cells.get(cell) else {
+                break;
+            };
+            let from = &promoted[from];
+            let event = &from.recovery.events[event];
+            let mut back = from.recovery.rewind(event, lead_ns, world)?;
+            let target =
+                pick_stage2_target(event.machine, from.fault1_target, &back.scene, &mut rng);
+            let span = target.and_then(|target| {
+                let (id, duration) = (format!("c2-{stage2_run}"), config.fault_duration);
+                back.scene
+                    .fault(kind, target, back.at, duration, &id, &mut rng)
+            });
+            let Some(span) = span else {
+                cells.remove(cell);
                 continue;
             };
-            let root_hist = History {
-                program: &root.program,
-                trace: &root.trace,
-            };
-
-            let probe_timer = Instant::now();
-            let mut branch_run = anchor.rewind(root_hist, rewind_to, world)?;
-            let trace_base = branch_run.trace().len();
-            let (view, conns) = branch_run.barrier(|b| Ok((b.view()?, b.all_connections()?)))?;
-            let running = running_targets(&view);
-            let peers = all_service_targets(&view);
-            let Some(target) =
-                pick_stage2_target(event.machine, root.fault1_target, &running, &mut rng)
-            else {
-                drop(branch_run);
-                s2_cells.remove(cell_idx);
-                continue;
-            };
-            let id = format!("c2-{p_idx}");
-            let Some(span) = build_fault_with_connections(
-                kind,
-                target,
-                &peers,
-                &conns,
-                rewind_to,
-                config.fault_duration,
-                &id,
-                &mut rng,
-            ) else {
-                drop(branch_run);
-                s2_cells.remove(cell_idx);
-                continue;
-            };
-            let fault_label = format!("{} -> {}", root.fault1_label, span.label);
+            let fault_label = format!("{} -> {}", from.fault1_label, span.label);
             let mut next_inputs = span.into_inputs();
             // A rewind drops the inputs after it. If fault #1 had not finished
             // there, schedule the rest of it again: its last input alone does
             // not end every fault, since a crash-disk span reboots the machine
             // before it heals the disk mode.
-            let rest = root.fault1_rest.iter().filter(|i| i.at > rewind_to);
+            let rest = from.fault1_rest.iter().filter(|i| i.at > back.at);
             next_inputs.extend(rest.cloned());
-            branch_run.extend_pending(next_inputs)?;
+            back.run.extend_pending(next_inputs)?;
             stage2_run += 1;
 
-            let probe_until = add_duration(rewind_to, config.probe_window);
-            let _ = branch_run.advance(probe_until)?;
-            let observed_at = branch_run.now();
-            let judged = judging.judge_unfinished(&mut branch_run)?;
-            let observation = Observation {
-                until: observed_at,
-                judged,
-            };
-            let (end_view, footprint) =
-                branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
-            let pcs = coverage.observe(branch_run.take_coverage()?).pcs;
-            let metrics = extract_metrics(branch_run.trace(), trace_base);
-            let features = extract_features(branch_run.trace(), trace_base, Some(&end_view));
-            let score = novelty
-                .observe_guided(guidance, &features, &metrics, Some(&footprint), &pcs)
-                .score;
-            let failure = judging.detect_at(&mut branch_run, observation)?.0;
-            let decided = is_decided(&branch_run, &failure);
-            if decided {
-                decided_probes += 1;
-            }
-            let failed = failure.is_some();
-            drop(branch_run);
+            let _ = back
+                .run
+                .advance(add_duration(back.at, config.probe_window))?;
+            let judged = search.judge(&mut back.run, back.trace_base, BTreeSet::new())?;
+            drop(back.run);
 
-            record_outcome(
-                &mut s2_cells[cell_idx].arm,
-                &score,
-                failure.as_ref(),
-                &mut seen_sigs,
+            cells.credit(
+                cell,
+                &judged.score,
+                judged.failure.as_ref(),
+                &mut search.seen_signatures,
                 lead_ns,
             );
-
-            probes.push(ChainProbeRecord {
+            let probe = ProbeRecord {
                 depth: 2,
                 event: event.clone(),
-                rewind_to,
+                rewind_to: back.at,
                 fault_label,
-                decided,
-                failed,
-                elapsed: probe_timer.elapsed(),
-            });
-
-            if let Some(f) = failure {
-                hits.record(probes.len() - 1, &f);
-                if config.auto_shrink && shrunk.is_empty() {
-                    let shrink_cfg = ShrinkConfig {
-                        observation: f.observed,
-                        judging: judging.clone(),
-                        ..ShrinkConfig::default()
-                    };
-                    if let Ok(mut rep) = shrink(&checkpoints[0], &f, world, &shrink_cfg) {
-                        rep.source_index = Some(failures.len());
-                        shrunk.push(rep);
-                    }
-                }
-                failures.push(f);
-                if config.stop_on_first_failure && hits.first().is_some() {
-                    break;
-                }
-            }
+                decided: judged.decided,
+                failed: judged.failure.is_some(),
+                brand_new_features: judged.score.brand_new,
+                elapsed: back.started.elapsed(),
+            };
+            search.record(probe, judged.failure, root, world);
         }
     }
 
     Ok(ChainReport {
-        ready_at,
-        stage0_events: stage0_events.len(),
+        stage0_events: clean.events.len(),
         stage1_screened,
-        stage1_promoted,
+        stage1_promoted: promoted.len(),
         stage2_probes: stage2_run,
-        decided_probes,
-        unique_features: novelty.unique_features(),
-        coverage,
-        probes,
-        failures,
-        shrunk,
-        total_wall: started.elapsed(),
-        first_hit: hits.first(),
+        ..ChainReport::new(search)
     })
 }

@@ -14,28 +14,26 @@
 //!    novel features while narrowing the look-back offset.
 use crate::{
     add_duration,
-    bandit::{focused_lead_ns, pick_ucb1, record_outcome, warmup_lead_ns, Arm},
-    coverage::{add_bursts, CoverageConfig, CoverageTracker},
-    faults::{
-        all_service_targets, build_fault_with_connections, draw_fault, running_targets, FaultKind,
-    },
-    first_hit::{FirstHit, FirstHitClock},
-    general_oracles::{CleanBaseline, GeneralOracleConfig},
+    bandit::Cells,
+    coverage::{CoverageConfig, CoverageTracker},
+    faults::FaultKind,
+    first_hit::FirstHit,
     repro::Judging,
-    shrink::{shrink, ShrinkConfig, ShrinkReport},
-    signals::{extract_features, extract_metrics, Detector, InterestingEvent, Novelty},
-    sub_duration, triage_failure, Failure, Observation, Rng,
+    search::{finished_cleanly, Outcome, ProbeRecord, Scene, Search, SearchReport, Shrink},
+    shrink::ShrinkReport,
+    signals::{extract_features, Detector, InterestingEvent},
+    Failure, Rng, World,
 };
-use seedbox_branch::{Branch, Error as BranchError, Restore, Run, Stop};
-use seedbox_driver::driver::MachineId;
-use seedbox_machine::machine::{ExitReason, Machine, Timestamp};
-use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use seedbox_branch::{Error as BranchError, Restore, Run};
+use seedbox_machine::machine::Timestamp;
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug)]
 pub struct ScoutConfig {
     pub seed: u64,
-    pub ready_timeout: Duration,
     pub horizon: Duration,
     pub checkpoint_interval: Duration,
     pub lead_time: Duration,
@@ -51,20 +49,20 @@ pub struct ScoutConfig {
     /// cells for half the budget, then focus on hitting/novel cells with
     /// narrowed look-back offsets).
     pub reallocate: bool,
-    /// Optional host breakpoint name for [`Run::judge`] (e.g. `Some("finish")`).
-    pub finish_break: Option<String>,
-    pub judge_settle: Duration,
-    pub judge_patience: Duration,
-    pub general_oracles: GeneralOracleConfig,
-    pub baseline: Option<CleanBaseline>,
     pub coverage: CoverageConfig,
+    /// How every attempt reaches a verdict. Shrinking and any saved reproducer
+    /// re-judge a finding with the same value.
+    pub judging: Judging,
 }
 
 impl Default for ScoutConfig {
     fn default() -> Self {
         Self {
+            judging: Judging {
+                ready_timeout: Duration::from_secs(10),
+                ..Judging::default()
+            },
             seed: 1,
-            ready_timeout: Duration::from_secs(10),
             horizon: Duration::from_secs(10),
             checkpoint_interval: Duration::from_secs(2),
             lead_time: Duration::from_millis(50),
@@ -76,42 +74,9 @@ impl Default for ScoutConfig {
             stop_on_first_failure: true,
             auto_shrink: true,
             reallocate: false,
-            finish_break: None,
-            judge_settle: Duration::from_millis(200),
-            judge_patience: Duration::from_secs(5),
-            general_oracles: GeneralOracleConfig::default(),
-            baseline: None,
             coverage: CoverageConfig::default(),
         }
     }
-}
-
-impl ScoutConfig {
-    /// How this arm reaches a verdict, so shrinking and any saved reproducer
-    /// re-judge a finding exactly the way the probe that found it did.
-    pub fn judging(&self) -> Judging {
-        Judging {
-            finish_break: self.finish_break.clone(),
-            settle: self.judge_settle,
-            patience: self.judge_patience,
-            oracles: self.general_oracles.clone(),
-            baseline: self.baseline.clone(),
-            // Filled in from the run's own `ready`, which only the run knows.
-            ready: None,
-            ready_timeout: self.ready_timeout,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ProbeRecord {
-    pub event: InterestingEvent,
-    pub rewind_to: Timestamp,
-    pub fault_label: String,
-    pub decided: bool,
-    pub failed: bool,
-    pub brand_new_features: usize,
-    pub elapsed: Duration,
 }
 
 #[derive(Debug)]
@@ -131,169 +96,89 @@ pub struct ScoutReport {
     pub first_hit: Option<FirstHit>,
 }
 
-struct Cell {
-    event_idx: usize,
-    kind: FaultKind,
-    arm: Arm,
-}
-
-/// The arm's judging, with this run's own `ready` mark taken where the enabled
-/// oracles need one. Every probe in the arm rewinds into this same boot, so the
-/// mark is theirs too.
-fn judging_at_ready<M>(
-    run: &mut Run<M>,
-    config: &ScoutConfig,
-) -> Result<(Judging, Option<String>), BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
-    let mut judging = config.judging();
-    let (readiness, ready) = judging.acquire_ready(run)?;
-    judging.ready = ready;
-    let unmeasurable = unmeasurable_boot(&judging, readiness);
-    Ok((judging, unmeasurable))
-}
-
-/// Why this boot cannot be measured, if a required measurement has no boundary
-/// here. It is not an answer on its own: a boot whose oracle, property or
-/// service health has already failed is an attempt with a finding, and only a
-/// boot that nothing decided is refused.
-pub(crate) fn unmeasurable_boot(judging: &Judging, readiness: crate::Readiness) -> Option<String> {
-    (judging.needs_ready_mark() && judging.ready.is_none()).then(|| {
-        format!(
-            "this world never reported every service ready ({readiness:?}), so the run-wide \
-             checks have no window to measure; raise --ready-timeout-s or drop them"
-        )
-    })
-}
-
-/// The clean baseline walk, recorded as the attempt it is.
-///
-/// Its findings are reported like any other, so leaving it out of the attempts
-/// is what made a campaign report more hits than attempts.
-fn baseline_probe(
-    ready_at: Timestamp,
-    failed: bool,
-    decided: bool,
-    elapsed: Duration,
-) -> ProbeRecord {
-    ProbeRecord {
-        event: InterestingEvent {
-            at: ready_at,
-            machine: None,
-            reason: "baseline".into(),
-        },
-        rewind_to: ready_at,
-        fault_label: "none".into(),
-        decided,
-        failed,
-        brand_new_features: 0,
-        elapsed,
-    }
-}
-
-fn pick_target(
-    preferred: Option<MachineId>,
-    running: &[MachineId],
-    rng: &mut Rng,
-) -> Option<MachineId> {
-    if let Some(m) = preferred {
-        if m != MachineId::ORACLE && running.contains(&m) {
-            return Some(m);
+impl ScoutReport {
+    fn new(search: Search, scout_end: Timestamp, scout_wall: Duration) -> Self {
+        Self {
+            ready_at: search.ready_at,
+            scout_end,
+            checkpoints_taken: 0,
+            events_detected: 0,
+            decided_probes: search.decided,
+            unique_features: search.novelty.unique_features(),
+            first_hit: search.first_hit(),
+            coverage: search.coverage,
+            probes: search.probes,
+            failures: search.failures,
+            shrunk: search.shrunk,
+            scout_wall,
+            probes_wall: search.started.elapsed().saturating_sub(scout_wall),
         }
     }
-    if running.is_empty() {
-        return None;
-    }
-    Some(running[rng.range_usize(running.len())])
 }
 
-fn is_decided<M>(run: &Run<M>, failure: &Option<Failure>) -> bool
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
-    if failure.is_some() {
-        return true;
+impl From<ScoutReport> for Outcome {
+    fn from(report: ScoutReport) -> Self {
+        Self {
+            attempts: report.probes.len(),
+            decided: report.decided_probes,
+            failed_attempts: report.probes.iter().filter(|probe| probe.failed).count(),
+            unique_features: report.unique_features,
+            coverage: report.coverage,
+            failures: report.failures,
+            shrunk: report.shrunk,
+            first_hit: report.first_hit,
+        }
     }
-    matches!(run.finished(), Some(ExitReason::ProgramExit { code: 0 }))
+}
+
+impl SearchReport for ScoutReport {
+    fn failures(&self) -> &[Failure] {
+        &self.failures
+    }
+
+    fn shrunk(&self) -> &[ShrinkReport] {
+        &self.shrunk
+    }
 }
 
 /// Run an informed plain baseline starting from a single post-boot checkpoint:
 /// each attempt places one fault uniformly inside `[ready_at, ready_at + horizon]`,
 /// runs for `probe_window` (or until oracle finish), and checks/judges.
-pub fn run_plain<M>(
+pub fn run_plain<M: World>(
     mut run: Run<M>,
     world: &mut impl Restore<M>,
     config: &ScoutConfig,
-) -> Result<ScoutReport, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
-    let scout_start = Instant::now();
-    let mut hits = FirstHitClock::new(scout_start);
-    let (judging, unmeasurable) = judging_at_ready(&mut run, config)?;
-    let ready_at = run.now();
-
-    let mut novelty = Novelty::new();
-    let mut coverage = CoverageTracker::new(&config.coverage);
+) -> Result<ScoutReport, BranchError<M::Error>> {
+    let (mut search, booted) = Search::boot(
+        &mut run,
+        config.judging.clone(),
+        &config.coverage,
+        config.stop_on_first_failure,
+        Shrink::first(config.auto_shrink),
+    )?;
+    let ready_at = search.ready_at;
     let root_view = run.barrier(|b| b.view())?;
-    let _ = novelty.observe(&extract_features(run.trace(), 0, Some(&root_view)));
-    novelty.prime_pcs(coverage.observe(run.take_coverage()?).pcs);
-    coverage.mark_boot_complete();
-
-    let mut failures = Vec::new();
-    let boot_failure = judging.detect(&mut run)?.0;
-    if let Some(why) = unmeasurable.filter(|_| boot_failure.is_none()) {
-        return Err(BranchError::Held(why));
-    }
-    if let Some(failure) = boot_failure {
-        hits.record(0, &failure);
-        failures.push(failure);
-        return Ok(ScoutReport {
-            ready_at,
-            scout_end: run.now(),
-            checkpoints_taken: 0,
-            events_detected: 0,
-            decided_probes: 1,
-            unique_features: novelty.unique_features(),
-            coverage,
-            probes: vec![baseline_probe(ready_at, true, true, scout_start.elapsed())],
-            failures,
-            shrunk: Vec::new(),
-            scout_wall: scout_start.elapsed(),
-            probes_wall: Duration::ZERO,
-            first_hit: hits.first(),
-        });
+    let _ = search
+        .novelty
+        .observe(&extract_features(run.trace(), 0, Some(&root_view)));
+    search.novelty.prime_pcs(booted.pcs);
+    if search.boot_failed(&mut run)? {
+        let scout_wall = search.started.elapsed();
+        return Ok(ScoutReport::new(search, run.now(), scout_wall));
     }
 
     let root = run.save()?;
     let trace_base = root.trace().len();
-    let baseline_decided = matches!(run.finished(), Some(ExitReason::ProgramExit { code: 0 }));
+    search.baseline(false, finished_cleanly(&run));
     drop(run);
-    let scout_wall = scout_start.elapsed();
+    let scout_wall = search.started.elapsed();
 
-    let probes_start = Instant::now();
-    let mut probes = vec![baseline_probe(
-        ready_at,
-        false,
-        baseline_decided,
-        scout_wall,
-    )];
-    let mut shrunk = Vec::new();
-    let mut decided_probes = usize::from(baseline_decided);
     let mut rng = Rng::new(config.seed);
     // The latest moment a fault is placed at, as an offset from `ready_at`.
     let mut last_offset_ns = u64::try_from(config.horizon.as_nanos()).unwrap_or(u64::MAX);
     let mut probe_id = 0;
-
     while probe_id < config.max_probes && !config.faults.is_empty() {
-        let probe_timer = Instant::now();
+        let started = Instant::now();
         let offset = Duration::from_nanos(rng.range_u64(0, last_offset_ns));
         let fault_at = add_duration(ready_at, offset);
         // Run to the fault before choosing it, so the machines and connections
@@ -305,22 +190,20 @@ where
             // its end is never injected. This run had no fault in it, so it is
             // the rest of the clean walk: record how that came out, and place
             // every later fault before this end.
-            let failure = judging.detect(&mut branch_run)?.0;
-            let decided = is_decided(&branch_run, &failure);
-            if decided && !probes[0].decided {
-                decided_probes += 1;
-            }
-            probes[0].decided |= decided;
-            probes[0].failed |= failure.is_some();
-            novelty.prime_pcs(coverage.observe(branch_run.take_coverage()?).pcs);
+            let failure = search.judging.detect(&mut branch_run)?.0;
+            let decided = failure.is_some() || finished_cleanly(&branch_run);
+            let baseline = &mut search.probes[0];
+            search.decided += usize::from(decided && !baseline.decided);
+            baseline.decided |= decided;
+            baseline.failed |= failure.is_some();
+            let ran = search.coverage.observe(branch_run.take_coverage()?);
+            search.novelty.prime_pcs(ran.pcs);
             let ran_for = branch_run.now().as_nanos() - ready_at.as_nanos();
             drop(branch_run);
-            let failed = failure.is_some();
-            if let Some(failure) = &failure {
-                hits.record(0, failure);
+            if let Some(failure) = failure {
+                search.baseline_failure(failure);
             }
-            failures.extend(failure);
-            if ran_for == 0 || (failed && config.stop_on_first_failure) {
+            if ran_for == 0 || search.done() {
                 break;
             }
             last_offset_ns = ran_for - 1;
@@ -328,74 +211,24 @@ where
         }
         let id = format!("p{probe_id}");
         probe_id += 1;
-        let (view, conns) =
-            branch_run.barrier(|barrier| Ok((barrier.view()?, barrier.all_connections()?)))?;
-        let running = running_targets(&view);
-        let peers = all_service_targets(&view);
-        let Some(target) = pick_target(None, &running, &mut rng) else {
-            drop(branch_run);
-            continue;
-        };
-        let Some(span) = draw_fault(
-            &config.faults,
-            target,
-            &peers,
-            &conns,
-            fault_at,
-            config.fault_duration,
-            &id,
-            &mut rng,
-        ) else {
-            drop(branch_run);
+        let scene = Scene::of(&mut branch_run)?;
+        let fault = scene.any(&mut rng).and_then(|target| {
+            let duration = config.fault_duration;
+            let (_, span) =
+                scene.any_fault(&config.faults, target, fault_at, duration, &id, &mut rng)?;
+            Some((target, span))
+        });
+        let Some((target, span)) = fault else {
             continue;
         };
         let fault_label = span.label.clone();
         branch_run.extend_pending(span.into_inputs())?;
-        let probe_until = add_duration(fault_at, config.probe_window);
-        let _ = branch_run.advance(probe_until)?;
-        // Where the run actually got to, which is not always where it was asked
-        // to go: a run that finished early stopped sooner, and one that
-        // overshot a window stopped later. A finding is observed here.
-        let observed_at = branch_run.now();
-        let judged = judging.judge_unfinished(&mut branch_run)?;
-        let observation = Observation {
-            until: observed_at,
-            judged,
-        };
-        let (end_view, footprint) =
-            branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
-        let pcs = coverage.observe(branch_run.take_coverage()?).pcs;
-        let metrics = extract_metrics(branch_run.trace(), trace_base);
-        let features = extract_features(branch_run.trace(), trace_base, Some(&end_view));
-        let guidance = config.coverage.guidance;
-        let score = novelty
-            .observe_guided(guidance, &features, &metrics, Some(&footprint), &pcs)
-            .score;
-        let failure = judging.detect_at(&mut branch_run, observation)?.0;
-        let decided = is_decided(&branch_run, &failure);
-        if decided {
-            decided_probes += 1;
-        }
-        let failed = failure.is_some();
+        let _ = branch_run.advance(add_duration(fault_at, config.probe_window))?;
+        let judged = search.judge(&mut branch_run, trace_base, BTreeSet::new())?;
         drop(branch_run);
 
-        if let Some(f) = failure {
-            hits.record(probes.len(), &f);
-            if config.auto_shrink && shrunk.is_empty() {
-                let shrink_cfg = ShrinkConfig {
-                    observation: f.observed,
-                    judging: judging.clone(),
-                    ..ShrinkConfig::default()
-                };
-                if let Ok(mut report) = shrink(&root, &f, world, &shrink_cfg) {
-                    report.source_index = Some(failures.len());
-                    shrunk.push(report);
-                }
-            }
-            failures.push(f);
-        }
-
-        probes.push(ProbeRecord {
+        let probe = ProbeRecord {
+            depth: 1,
             event: InterestingEvent {
                 at: fault_at,
                 machine: Some(target),
@@ -403,31 +236,20 @@ where
             },
             rewind_to: fault_at,
             fault_label,
-            decided,
-            failed,
-            brand_new_features: score.brand_new,
-            elapsed: probe_timer.elapsed(),
-        });
-
-        if config.stop_on_first_failure && hits.first().is_some() {
+            decided: judged.decided,
+            failed: judged.failure.is_some(),
+            brand_new_features: judged.score.brand_new,
+            elapsed: started.elapsed(),
+        };
+        search.record(probe, judged.failure, &root, world);
+        if search.done() {
             break;
         }
     }
 
     Ok(ScoutReport {
-        ready_at,
-        scout_end: add_duration(ready_at, config.horizon),
         checkpoints_taken: 1,
-        events_detected: 0,
-        decided_probes,
-        unique_features: novelty.unique_features(),
-        coverage,
-        probes,
-        failures,
-        shrunk,
-        scout_wall,
-        probes_wall: probes_start.elapsed(),
-        first_hit: hits.first(),
+        ..ScoutReport::new(search, add_duration(ready_at, config.horizon), scout_wall)
     })
 }
 
@@ -436,296 +258,98 @@ where
 ///
 /// The caller passes `world` to restore/rewind checkpoints; `run` is dropped
 /// before the first rewind so in-place PV rewind reuses the parked workers.
-pub fn run_scout<M>(
+pub fn run_scout<M: World>(
     mut run: Run<M>,
     world: &mut impl Restore<M>,
     config: &ScoutConfig,
-) -> Result<ScoutReport, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
-    let scout_start = Instant::now();
-    let mut hits = FirstHitClock::new(scout_start);
-    let (judging, unmeasurable) = judging_at_ready(&mut run, config)?;
-    let ready_at = run.now();
-
-    let mut checkpoints: Vec<Branch<M::Snapshot>> = Vec::new();
-    let mut failures = Vec::new();
-    let mut shrunk = Vec::new();
-    let mut novelty = Novelty::new();
-    let mut coverage = CoverageTracker::new(&config.coverage);
-    let _ = coverage.observe(run.take_coverage()?);
-    coverage.mark_boot_complete();
-    let horizon_at = add_duration(ready_at, config.horizon);
-
-    let boot_failure = judging.detect(&mut run)?.0;
-    if let Some(why) = unmeasurable.filter(|_| boot_failure.is_none()) {
-        return Err(BranchError::Held(why));
+) -> Result<ScoutReport, BranchError<M::Error>> {
+    let (mut search, _) = Search::boot(
+        &mut run,
+        config.judging.clone(),
+        &config.coverage,
+        config.stop_on_first_failure,
+        Shrink::first(config.auto_shrink),
+    )?;
+    if search.boot_failed(&mut run)? {
+        let scout_wall = search.started.elapsed();
+        return Ok(ScoutReport::new(search, run.now(), scout_wall));
     }
-    if let Some(failure) = boot_failure {
-        hits.record(0, &failure);
-        failures.push(failure);
-        return Ok(ScoutReport {
-            ready_at,
-            scout_end: run.now(),
-            checkpoints_taken: 0,
-            events_detected: 0,
-            decided_probes: 1,
-            unique_features: 0,
-            coverage,
-            probes: vec![baseline_probe(ready_at, true, true, scout_start.elapsed())],
-            failures,
-            shrunk,
-            scout_wall: scout_start.elapsed(),
-            probes_wall: Duration::ZERO,
-            first_hit: hits.first(),
-        });
-    }
+    let walk = search.walk(
+        run,
+        config.horizon,
+        config.checkpoint_interval,
+        &config.detector,
+    )?;
+    let scout_wall = search.started.elapsed();
 
-    // Save post-boot checkpoint so every event after ready has a fast rewind anchor.
-    checkpoints.push(run.save()?);
-
-    let mut bursts: Vec<InterestingEvent> = Vec::new();
-
-    // One persistent failure is still one finding, however many checkpoints
-    // the walk re-detects it at.
-    let mut baseline_sigs: BTreeSet<String> = BTreeSet::new();
-    while run.finished().is_none() && run.now() < horizon_at {
-        let next = add_duration(run.now(), config.checkpoint_interval).min(horizon_at);
-        let stop = run.advance(next)?;
-        bursts.extend(coverage.observe_bursts(run.take_coverage()?));
-        if let Some(failure) = judging.detect(&mut run)?.0 {
-            hits.record(0, &failure);
-            if baseline_sigs.insert(triage_failure(&failure).signature) {
-                failures.push(failure);
-            }
-            if config.stop_on_first_failure {
-                break;
-            }
-        }
-        if matches!(stop, Stop::Finished(_)) {
-            break;
-        }
-        if run.now() < horizon_at {
-            checkpoints.push(run.save()?);
-        }
-    }
-
-    let scout_end = run.now();
-    let scout_finished_cleanly =
-        matches!(run.finished(), Some(ExitReason::ProgramExit { code: 0 }));
-    let _ = novelty.observe(&extract_features(run.trace(), 0, None));
-    novelty.prime_pcs(coverage.seen().iter().copied());
-    let mut detector = config.detector.clone();
-    detector.after_ns = detector.after_ns.max(ready_at.as_nanos());
-    let mut events = detector.detect(run.trace(), 0);
-    add_bursts(&mut events, bursts);
-    // Drop the scout Driver before rewinding so parked workers rewind in place.
-    let (scout_program, scout_trace) = run.into_parts();
-    let scout_history = seedbox_branch::History {
-        program: &scout_program,
-        trace: &scout_trace,
-    };
-    let scout_wall = scout_start.elapsed();
-
-    let probes_start = Instant::now();
-    let baseline_failed = !failures.is_empty();
-    let baseline_decided = baseline_failed || scout_finished_cleanly;
-    let mut probes = vec![baseline_probe(
-        ready_at,
-        baseline_failed,
-        baseline_decided,
-        scout_wall,
-    )];
-    let mut decided_probes = usize::from(baseline_decided);
-    let mut seen_signatures: BTreeSet<String> = BTreeSet::new();
     let mut rng = Rng::new(config.seed);
-
-    if baseline_failed && config.stop_on_first_failure {
-        return Ok(ScoutReport {
-            ready_at,
-            scout_end,
-            checkpoints_taken: checkpoints.len(),
-            events_detected: events.len(),
-            decided_probes,
-            unique_features: novelty.unique_features(),
-            coverage,
-            probes,
-            failures,
-            shrunk,
-            scout_wall,
-            probes_wall: probes_start.elapsed(),
-            first_hit: hits.first(),
-        });
+    let lead_ns = u64::try_from(config.lead_time.as_nanos()).unwrap_or(50_000_000);
+    let mut pairs = Vec::new();
+    for event in 0..walk.events.len() {
+        pairs.extend(config.faults.iter().map(|&kind| (event, kind)));
     }
+    let mut cells = Cells::new(pairs, lead_ns, config.max_probes, &mut rng);
 
-    let base_lead_ns = u64::try_from(config.lead_time.as_nanos()).unwrap_or(50_000_000);
-    let mut cells = Vec::new();
-    for (event_idx, _) in events.iter().enumerate() {
-        for &kind in &config.faults {
-            cells.push(Cell {
-                event_idx,
-                kind,
-                arm: Arm::new(base_lead_ns),
-            });
-        }
-    }
-    // Fisher-Yates. In table order a budget smaller than the menu would never
-    // reach the last faults or the second event, whatever the seed.
-    for i in (1..cells.len()).rev() {
-        let j = rng.range_usize(i + 1);
-        cells.swap(i, j);
-    }
-
-    // Online UCB1 bandit: seed an initial shuffled slice (~1/3 of budget), then
-    // select continuously via UCB1 so it adapts smoothly on any budget size.
-    let warmup = if config.reallocate {
-        (config.max_probes / 3).max(1).min(cells.len())
-    } else {
-        config.max_probes
-    };
-
-    // A pair whose fault cannot be made where it aims is dropped without
-    // counting as a probe. Left in, it would stay untried forever, and the
-    // bandit takes untried pairs first: it would pick nothing else.
     let mut probe_id = 0;
-    while probe_id < config.max_probes && !cells.is_empty() {
-        let (cell_idx, lead_ns) = if !config.reallocate {
-            if probe_id >= cells.len() {
-                break;
-            }
-            (probe_id, base_lead_ns)
-        } else if probe_id < warmup {
-            let idx = probe_id % cells.len();
-            (idx, warmup_lead_ns(base_lead_ns, &mut rng))
+    while probe_id < config.max_probes && !search.done() {
+        let chosen = if config.reallocate {
+            cells.choose(probe_id, &mut rng)
         } else {
-            let arms: Vec<&Arm> = cells.iter().map(|c| &c.arm).collect();
-            let chosen = pick_ucb1(&arms, probe_id, &mut rng);
-            let lead = focused_lead_ns(&cells[chosen].arm, base_lead_ns, &mut rng);
-            (chosen, lead)
+            Some((probe_id, lead_ns))
         };
-
-        let event = &events[cells[cell_idx].event_idx];
-        let kind = cells[cell_idx].kind;
-        let rewind_to = sub_duration(event.at, Duration::from_nanos(lead_ns)).max(ready_at);
-        let Some(anchor) = checkpoints.iter().rfind(|b| b.at() <= rewind_to) else {
-            cells.remove(cell_idx);
-            continue;
+        let Some((cell, lead_ns, (event, kind))) =
+            chosen.and_then(|(cell, lead_ns)| Some((cell, lead_ns, cells.get(cell)?)))
+        else {
+            break;
         };
-
-        let probe_timer = Instant::now();
-        let mut branch_run = anchor.rewind(scout_history, rewind_to, world)?;
-        let trace_base = branch_run.trace().len();
-        let (view, conns) =
-            branch_run.barrier(|barrier| Ok((barrier.view()?, barrier.all_connections()?)))?;
-        let running = running_targets(&view);
-        let peers = all_service_targets(&view);
-        let Some(target) = pick_target(event.machine, &running, &mut rng) else {
-            drop(branch_run);
-            cells.remove(cell_idx);
-            continue;
-        };
-        let id = format!("s{probe_id}");
-        let Some(span) = build_fault_with_connections(
-            kind,
-            target,
-            &peers,
-            &conns,
-            rewind_to,
-            config.fault_duration,
-            &id,
-            &mut rng,
-        ) else {
-            drop(branch_run);
-            cells.remove(cell_idx);
+        let event = &walk.events[event];
+        let mut back = walk.rewind(event, lead_ns, world)?;
+        let span = back
+            .scene
+            .target(event.machine, &mut rng)
+            .and_then(|target| {
+                let (id, duration) = (format!("s{probe_id}"), config.fault_duration);
+                back.scene
+                    .fault(kind, target, back.at, duration, &id, &mut rng)
+            });
+        // A pair whose fault cannot be made here does not count as a probe.
+        let Some(span) = span else {
+            cells.remove(cell);
             continue;
         };
         probe_id += 1;
         let fault_label = span.label.clone();
-        branch_run.extend_pending(span.into_inputs())?;
-        let probe_until = add_duration(rewind_to, config.probe_window);
-        let _ = branch_run.advance(probe_until)?;
-        let observed_at = branch_run.now();
-        let judged = judging.judge_unfinished(&mut branch_run)?;
-        let observation = Observation {
-            until: observed_at,
-            judged,
-        };
+        back.run.extend_pending(span.into_inputs())?;
+        let _ = back
+            .run
+            .advance(add_duration(back.at, config.probe_window))?;
+        let judged = search.judge(&mut back.run, back.trace_base, BTreeSet::new())?;
+        // The branch has to go before shrinking or the next rewind, so workers park.
+        drop(back.run);
 
-        let (end_view, footprint) =
-            branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
-        let pcs = coverage.observe(branch_run.take_coverage()?).pcs;
-        let metrics = extract_metrics(branch_run.trace(), trace_base);
-        let features = extract_features(branch_run.trace(), trace_base, Some(&end_view));
-        let guidance = config.coverage.guidance;
-        let score = novelty
-            .observe_guided(guidance, &features, &metrics, Some(&footprint), &pcs)
-            .score;
-        let failure = judging.detect_at(&mut branch_run, observation)?.0;
-        let decided = is_decided(&branch_run, &failure);
-        if decided {
-            decided_probes += 1;
-        }
-        let failed = failure.is_some();
-        // Drop branch_run before shrinking or next rewind so workers park.
-        drop(branch_run);
-
-        record_outcome(
-            &mut cells[cell_idx].arm,
-            &score,
-            failure.as_ref(),
-            &mut seen_signatures,
+        cells.credit(
+            cell,
+            &judged.score,
+            judged.failure.as_ref(),
+            &mut search.seen_signatures,
             lead_ns,
         );
-
-        if let Some(f) = failure {
-            hits.record(probes.len(), &f);
-            if config.auto_shrink && shrunk.is_empty() {
-                if let Some(root_anchor) = checkpoints.first() {
-                    let shrink_cfg = ShrinkConfig {
-                        observation: f.observed,
-                        judging: judging.clone(),
-                        ..ShrinkConfig::default()
-                    };
-                    if let Ok(mut report) = shrink(root_anchor, &f, world, &shrink_cfg) {
-                        report.source_index = Some(failures.len());
-                        shrunk.push(report);
-                    }
-                }
-            }
-            failures.push(f);
-        }
-
-        probes.push(ProbeRecord {
+        let probe = ProbeRecord {
+            depth: 1,
             event: event.clone(),
-            rewind_to,
+            rewind_to: back.at,
             fault_label,
-            decided,
-            failed,
-            brand_new_features: score.brand_new,
-            elapsed: probe_timer.elapsed(),
-        });
-
-        if config.stop_on_first_failure && hits.first().is_some() {
-            break;
-        }
+            decided: judged.decided,
+            failed: judged.failure.is_some(),
+            brand_new_features: judged.score.brand_new,
+            elapsed: back.started.elapsed(),
+        };
+        search.record(probe, judged.failure, &walk.checkpoints[0], world);
     }
 
     Ok(ScoutReport {
-        ready_at,
-        scout_end,
-        checkpoints_taken: checkpoints.len(),
-        events_detected: events.len(),
-        decided_probes,
-        unique_features: novelty.unique_features(),
-        coverage,
-        probes,
-        failures,
-        shrunk,
-        scout_wall,
-        probes_wall: probes_start.elapsed(),
-        first_hit: hits.first(),
+        checkpoints_taken: walk.checkpoints.len(),
+        events_detected: walk.events.len(),
+        ..ScoutReport::new(search, walk.end, scout_wall)
     })
 }
