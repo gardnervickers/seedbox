@@ -56,12 +56,18 @@ fn subsets_and_splits_have_jepsens_sizes() {
         assert_eq!([2, 3, 5].map(|n| subset.count(n)), sizes, "{subset:?}");
     }
     let mut rng = Rng::new(3);
+    let unsorted: Vec<String> = ["n5", "n2", "n4", "n1", "n3"]
+        .into_iter()
+        .map(String::from)
+        .collect();
     for split in [Split::Minority, Split::Halves, Split::Isolate] {
-        let (left, right) = split.sides(&mut rng, &nodes());
+        let (left, right) = split.sides(&mut rng, &unsorted);
         assert!(!left.is_empty() && !right.is_empty(), "{split:?}");
         assert_eq!(left.len() + right.len(), 5);
         assert!(left.windows(2).all(|w| w[0] < w[1]));
+        assert!(right.windows(2).all(|w| w[0] < w[1]));
         assert!(left.iter().all(|n| !right.contains(n)));
+        assert_eq!(split.sides(&mut rng, &[]), (Vec::new(), Vec::new()));
     }
 }
 

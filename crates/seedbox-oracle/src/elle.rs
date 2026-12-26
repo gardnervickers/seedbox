@@ -187,10 +187,14 @@ pub fn check_list_append(txns: &[Txn], level: IsolationLevel) -> Vec<ElleAnomaly
                         cycle: Vec::new(),
                     });
                 }
-                // Check duplicate elements inside a single observed list.
+                // Check duplicate elements inside a single observed list and track each
+                // other committed writer's observed subsequence to catch partial or
+                // reordered writes.
                 let mut uniq = BTreeSet::new();
+                let mut seen_by_writer: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
                 for &v in values {
-                    if !uniq.insert(v) {
+                    let first = uniq.insert(v);
+                    if !first {
                         anomalies.push(ElleAnomaly {
                             kind: "DUPLICATE_ELEMENT".into(),
                             detail: format!(
@@ -218,24 +222,39 @@ pub fn check_list_append(txns: &[Txn], level: IsolationLevel) -> Vec<ElleAnomaly
                             cycle: Vec::new(),
                         }),
                         Some(&(w_txn, true)) => {
-                            // G1b: if w_txn != t.id and w_txn appended multiple values to `key`,
-                            // observing an earlier write without w_txn's final write is an intermediate read.
-                            if w_txn != t.id {
-                                if let Some(ws) = txn_key_writes.get(&(w_txn, key.clone())) {
-                                    if let Some(&last_w) = ws.last() {
-                                        if v != last_w && !values.contains(&last_w) {
-                                            anomalies.push(ElleAnomaly {
-                                                kind: "G1b_INTERMEDIATE_READ".into(),
-                                                detail: format!(
-                                                    "txn {} observed intermediate value {} from txn {} without final value {} on key `{}`",
-                                                    t.id, v, w_txn, last_w, key
-                                                ),
-                                                cycle: Vec::new(),
-                                            });
-                                        }
-                                    }
-                                }
+                            if w_txn != t.id && first {
+                                seen_by_writer.entry(w_txn).or_default().push(v);
                             }
+                        }
+                    }
+                }
+                for (w_txn, seen) in seen_by_writer {
+                    if let Some(ws) = txn_key_writes.get(&(w_txn, key.clone())) {
+                        if seen != *ws {
+                            let all_present =
+                                seen.len() == ws.len() && ws.iter().all(|w| seen.contains(w));
+                            let (kind, detail) = if all_present {
+                                (
+                                    "INTERNAL_WRITE_ORDER",
+                                    format!(
+                                        "txn {} observed writes from txn {} on key `{}` out of order: saw {:?}, expected {:?}",
+                                        t.id, w_txn, key, seen, ws
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "G1b_INTERMEDIATE_READ",
+                                    format!(
+                                        "txn {} observed partial writes {:?} from txn {} (expected {:?}) on key `{}`",
+                                        t.id, seen, w_txn, ws, key
+                                    ),
+                                )
+                            };
+                            anomalies.push(ElleAnomaly {
+                                kind: kind.into(),
+                                detail,
+                                cycle: Vec::new(),
+                            });
                         }
                     }
                 }
@@ -785,5 +804,85 @@ mod tests {
         ];
         let si = check_list_append(&txns, IsolationLevel::SnapshotIsolation);
         assert!(si.iter().any(|a| a.kind == "G_SINGLE_SI_VIOLATION"));
+    }
+
+    #[test]
+    fn elle_reports_reordered_or_partial_writes_from_another_transaction() {
+        let reordered = vec![
+            Txn {
+                id: 1,
+                committed: true,
+                indeterminate: false,
+                ops: vec![
+                    ListOp::Append {
+                        key: "z".into(),
+                        value: 1,
+                    },
+                    ListOp::Append {
+                        key: "z".into(),
+                        value: 2,
+                    },
+                ],
+            },
+            Txn {
+                id: 2,
+                committed: true,
+                indeterminate: false,
+                ops: vec![ListOp::Read {
+                    key: "z".into(),
+                    values: vec![2, 1],
+                }],
+            },
+        ];
+        for level in [
+            IsolationLevel::ReadCommitted,
+            IsolationLevel::SnapshotIsolation,
+            IsolationLevel::Serializable,
+        ] {
+            let found = check_list_append(&reordered, level);
+            assert!(
+                found.iter().any(|a| a.kind == "INTERNAL_WRITE_ORDER"),
+                "{level:?}: {found:?}"
+            );
+        }
+
+        // Seeing a later write of T1 without an earlier write violates ReadCommitted too.
+        for observed in [vec![2], vec![1, 3]] {
+            let txns = vec![
+                Txn {
+                    id: 1,
+                    committed: true,
+                    indeterminate: false,
+                    ops: vec![
+                        ListOp::Append {
+                            key: "x".into(),
+                            value: 1,
+                        },
+                        ListOp::Append {
+                            key: "x".into(),
+                            value: 2,
+                        },
+                        ListOp::Append {
+                            key: "x".into(),
+                            value: 3,
+                        },
+                    ],
+                },
+                Txn {
+                    id: 2,
+                    committed: true,
+                    indeterminate: false,
+                    ops: vec![ListOp::Read {
+                        key: "x".into(),
+                        values: observed.clone(),
+                    }],
+                },
+            ];
+            let found = check_list_append(&txns, IsolationLevel::ReadCommitted);
+            assert!(
+                found.iter().any(|a| a.kind == "G1b_INTERMEDIATE_READ"),
+                "{observed:?}: {found:?}"
+            );
+        }
     }
 }
