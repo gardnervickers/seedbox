@@ -712,8 +712,10 @@ fn finished_oracle_and_permanent_stop_are_capturable_but_not_resumed() {
         reference_observer_session(&mut d);
         let expected = d.step(at(100)).unwrap();
         let publications = d.drain_events();
+        let finished = d.finished();
         drop(d);
         let mut b = restore(&c);
+        assert_eq!(b.finished(), finished);
         assert_eq!(b.step(at(100)).unwrap(), expected);
         assert_eq!(b.position(), before);
         assert_eq!(b.drain_events(), publications);

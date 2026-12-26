@@ -2395,6 +2395,11 @@ where
         self.execution.properties.assessment()
     }
 
+    /// The oracle's exit, once the simulation has completed.
+    pub fn finished(&self) -> Option<ExitReason> {
+        self.execution.finished.map(|(_, reason)| reason)
+    }
+
     fn check_valid(&self) -> Result<(), Error<M::Error>> {
         if self.execution.failed {
             Err(Error::Failed)
