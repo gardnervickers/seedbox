@@ -16,19 +16,15 @@ use crate::{
     signals::{
         extract_features, extract_metrics, Detector, InterestingEvent, Novelty, NoveltyScore,
     },
-    sub_duration, triage_failure, Failure, Observation, Rng,
+    sub_duration, triage_failure, Failure, Observation, Rng, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, History, Program, Restore, Run, Stop, Trace};
 use seedbox_driver::driver::{Connection, MachineId};
-use seedbox_machine::machine::{ExitReason, Machine, Timestamp};
+use seedbox_machine::machine::{ExitReason, Timestamp};
 use std::{
     collections::BTreeSet,
     time::{Duration, Instant},
 };
-
-/// A machine a search can branch.
-pub trait World: Machine<Context: 'static, Error: Send + 'static> + Send + 'static {}
-impl<M> World for M where M: Machine<Context: 'static, Error: Send + 'static> + Send + 'static {}
 
 /// Whether the workload ran to its end and its oracle was satisfied.
 pub(crate) fn finished_cleanly<M: World>(run: &Run<M>) -> bool {

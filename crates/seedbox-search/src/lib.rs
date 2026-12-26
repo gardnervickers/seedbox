@@ -71,6 +71,10 @@ use seedbox_machine::machine::{ExitReason, Machine, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+/// A machine a search can branch.
+pub trait World: Machine<Context: 'static, Error: Send + 'static> + Send + 'static {}
+impl<M> World for M where M: Machine<Context: 'static, Error: Send + 'static> + Send + 'static {}
+
 /// Prefix [`seedbox_branch::Run::judge`] gives the inputs it schedules itself.
 ///
 /// Those inputs belong to the judging, not to the finding: a reproducer saves
@@ -496,12 +500,7 @@ pub(crate) fn collect_diagnostics(trace: &seedbox_branch::Trace) -> Diagnostics 
 ///
 /// Oracle exit code `3` (incomplete) is not treated as a failure unless a
 /// property violation is also recorded.
-pub fn detect_failure<M>(run: &Run<M>) -> Option<Failure>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+pub fn detect_failure<M: World>(run: &Run<M>) -> Option<Failure> {
     if let Some(assessment) = run.properties() {
         if let Some(failure) = failure_from_properties(run, &assessment) {
             return Some(failure);
@@ -538,12 +537,7 @@ where
     }
 }
 
-fn failure_from_properties<M>(run: &Run<M>, assessment: &Assessment) -> Option<Failure>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+fn failure_from_properties<M: World>(run: &Run<M>, assessment: &Assessment) -> Option<Failure> {
     if let Some(v) = assessment.violations.first() {
         let diagnostics = collect_diagnostics(run.trace());
         return Some(Failure {
@@ -615,15 +609,10 @@ pub enum Readiness {
 /// The verdict is read from the trace at the end rather than from whichever
 /// stride boundary the watch happened to fire on, so a coarse stride can delay
 /// the stop but cannot change the answer.
-pub fn wait_ready<M>(
+pub fn wait_ready<M: World>(
     run: &mut Run<M>,
     timeout: Duration,
-) -> Result<Readiness, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+) -> Result<Readiness, BranchError<M::Error>> {
     let expected = run
         .barrier(|barrier| Ok(barrier.view()?.machines.len()))?
         .saturating_sub(1);

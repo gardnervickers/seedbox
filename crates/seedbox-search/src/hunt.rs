@@ -28,6 +28,7 @@ use crate::{
     shrink::ShrinkReport,
     signals::Detector,
     triage_failure, wait_ready, Failure, FailureClass, FailureTriage, Observation, Readiness,
+    World,
 };
 use seedbox_branch::{Program, Run};
 use seedbox_driver::driver::WorldFootprint;
@@ -274,18 +275,13 @@ pub struct ControlOutcome {
 /// oracle only reports its verdict at the breakpoint was reported as one the
 /// campaign is blind to; one helper is how that cannot happen to one control
 /// and not the other.
-pub fn evaluate_control<M>(
+pub fn evaluate_control<M: World<Error: std::fmt::Display>>(
     run: &mut Run<M>,
     judging: &Judging,
     ready_timeout: Duration,
     max_run: Duration,
     mut advance: impl FnMut(&mut Run<M>, Timestamp, Timestamp) -> Result<(), String>,
-) -> Result<ControlOutcome, String>
-where
-    M: seedbox_machine::machine::Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + std::fmt::Display + 'static,
-{
+) -> Result<ControlOutcome, String> {
     let readiness =
         wait_ready(run, ready_timeout).map_err(|e| format!("control wait_ready: {e}"))?;
     let ready_at = run.now();

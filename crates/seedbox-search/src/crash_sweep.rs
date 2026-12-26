@@ -9,8 +9,8 @@ use crate::{
     add_duration,
     faults::{build_crash_disk_span, build_crash_recovery_disk_span, running_targets},
     repro::Judging,
-    search::{checkpoint_before, finished_cleanly, judging_at_ready, World},
-    sub_duration, triage_failure, Failure, FailureClass, FailureTriage, Observation,
+    search::{checkpoint_before, finished_cleanly, judging_at_ready},
+    sub_duration, triage_failure, Failure, FailureClass, FailureTriage, Observation, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Program, Restore, Run, Stop};
 use seedbox_driver::{driver::MachineId, pv::CrashDiskMode};

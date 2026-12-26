@@ -19,10 +19,10 @@ use crate::{
     faults::FaultKind,
     first_hit::FirstHit,
     repro::Judging,
-    search::{finished_cleanly, Outcome, ProbeRecord, Scene, Search, SearchReport, Shrink, World},
+    search::{finished_cleanly, Outcome, ProbeRecord, Scene, Search, SearchReport, Shrink},
     shrink::ShrinkReport,
     signals::{extract_features, Detector, InterestingEvent},
-    Failure, Rng,
+    Failure, Rng, World,
 };
 use seedbox_branch::{Error as BranchError, Restore, Run};
 use seedbox_machine::machine::Timestamp;

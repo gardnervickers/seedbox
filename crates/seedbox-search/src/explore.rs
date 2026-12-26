@@ -13,10 +13,10 @@ use crate::{
     faults::{FaultKind, FaultSpan},
     first_hit::FirstHit,
     repro::Judging,
-    search::{finished_cleanly, Outcome, Scene, Search, SearchReport, Shrink, World},
+    search::{finished_cleanly, Outcome, Scene, Search, SearchReport, Shrink},
     shrink::ShrinkReport,
     signals::{extract_features, extract_metrics, NoveltyScore},
-    Failure, Observation, Rng,
+    Failure, Observation, Rng, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Restore, Run};
 use seedbox_machine::machine::Timestamp;

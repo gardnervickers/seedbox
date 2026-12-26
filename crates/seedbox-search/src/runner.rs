@@ -16,7 +16,7 @@ use crate::{
     scout::{run_plain, run_scout, ScoutConfig, ScoutReport},
     search::SearchReport,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
-    sub_duration, triage_failure, wait_ready, Failure, FailureClass, Observation,
+    sub_duration, triage_failure, wait_ready, Failure, FailureClass, Observation, World,
 };
 use seedbox_application::{
     config,
@@ -608,12 +608,7 @@ pub(crate) mod world {
     /// before it was due, or the Driver refused it, as it refuses to drop a
     /// connection this project never opened. Faults the saved run had not
     /// reached when it failed are not part of the question.
-    fn untested_fault<M>(repro: &Reproducer, run: &Run<M>) -> Option<String>
-    where
-        M: Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    fn untested_fault<M: World>(repro: &Reproducer, run: &Run<M>) -> Option<String> {
         let reached = repro.failure_at_ns.unwrap_or(u64::MAX).min(repro.until_ns);
         let faults = repro
             .inputs

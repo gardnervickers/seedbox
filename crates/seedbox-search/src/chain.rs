@@ -19,10 +19,10 @@ use crate::{
     faults::FaultKind,
     first_hit::FirstHit,
     repro::Judging,
-    search::{Outcome, ProbeRecord, Scene, Search, SearchReport, Shrink, Walk, World},
+    search::{Outcome, ProbeRecord, Scene, Search, SearchReport, Shrink, Walk},
     shrink::ShrinkReport,
     signals::{Detector, InterestingEvent},
-    triage_failure, Failure, Rng,
+    triage_failure, Failure, Rng, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Input, Restore, Run, Stop};
 use seedbox_driver::driver::MachineId;

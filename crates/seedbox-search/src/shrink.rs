@@ -5,11 +5,11 @@
 //! durations) that still reproduces the failure.
 use crate::{
     add_duration, matches_saved_failure, oracle_failure_tag, repro::Judging, Failure, FailureKind,
-    Observation,
+    Observation, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Input, Program, Restore, What};
 use seedbox_driver::driver::{Action, HealTarget};
-use seedbox_machine::machine::{Machine, Timestamp};
+use seedbox_machine::machine::Timestamp;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -159,17 +159,12 @@ fn finding_inputs(program: &Program) -> Vec<Input> {
 
 /// Minimize `failure`'s [`Program`] by restoring `anchor` (rewinding in place)
 /// and running pair-aware delta debugging + fault duration tightening.
-pub fn shrink<M>(
+pub fn shrink<M: World>(
     anchor: &Branch<M::Snapshot>,
     failure: &Failure,
     world: &mut impl Restore<M>,
     config: &ShrinkConfig,
-) -> Result<ShrinkReport, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+) -> Result<ShrinkReport, BranchError<M::Error>> {
     let started = Instant::now();
     let delivered_before = anchor.program().delivered().len();
     let all_inputs = finding_inputs(&failure.program);
@@ -342,7 +337,7 @@ where
     })
 }
 
-fn eval_candidate<M>(
+fn eval_candidate<M: World>(
     anchor: &Branch<M::Snapshot>,
     world: &mut impl Restore<M>,
     config: &ShrinkConfig,
@@ -350,12 +345,7 @@ fn eval_candidate<M>(
     target_tag: Option<&str>,
     evaluations: &mut usize,
     candidate: Vec<Input>,
-) -> Result<Option<Failure>, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+) -> Result<Option<Failure>, BranchError<M::Error>> {
     if *evaluations >= config.max_evaluations {
         return Ok(None);
     }
