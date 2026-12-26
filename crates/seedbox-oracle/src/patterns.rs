@@ -76,7 +76,10 @@ impl Split {
     /// The two sides, each sorted and nonempty for two or more nodes. Fewer
     /// nodes make an empty side; [`Partitions`] refuses them.
     pub fn sides(self, random: &mut dyn Random, nodes: &[String]) -> (Vec<String>, Vec<String>) {
-        let left = match self {
+        if nodes.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut left = match self {
             Self::Minority => pick(random, nodes, Subset::Minority),
             Self::Halves => {
                 let mut shuffled = nodes.to_vec();
@@ -86,13 +89,13 @@ impl Split {
             }
             Self::Isolate => vec![random.choice(nodes).clone()],
         };
-        let mut left: Vec<String> = left;
         left.sort();
-        let right = nodes
+        let mut right: Vec<String> = nodes
             .iter()
             .filter(|n| !left.contains(n))
             .cloned()
             .collect();
+        right.sort();
         (left, right)
     }
 }

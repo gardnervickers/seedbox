@@ -132,3 +132,13 @@ fn short_branches_and_loops_keep_their_original_predicate() {
         }
     }
 }
+
+#[test]
+fn mov_cr_dr_with_modrm_rm5_copies_without_rip_relocation() {
+    for op in 0x20u8..=0x23 {
+        let bytes = [0x0f, op, 0x05];
+        let s = compile(&bytes, 1);
+        assert_eq!(s.source_len, 3);
+        assert_eq!(&s.code[..3], &bytes);
+    }
+}
