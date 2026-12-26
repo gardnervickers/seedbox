@@ -12,9 +12,9 @@ use crate::{
         advance_capturing_quiet_branch, probe_quiet_window, quiet_measurement_gap, CleanBaseline,
         GeneralOracleConfig, QuietWindowReport,
     },
+    outcome::Outcome,
     repro::{mutate_for_sweep, Judging, Reproducer, SweepParam},
     scout::{run_plain, run_scout, ScoutConfig, ScoutReport},
-    search::SearchReport,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
     sub_duration, triage_failure, wait_ready, Failure, FailureClass, Observation, World,
 };
@@ -983,13 +983,14 @@ fn conclude_arm(
 }
 
 /// Run one arm on a real prepared project and conclude it.
-fn run_project_arm<R: SearchReport>(
+fn run_project_arm<R>(
     inputs: &ProjectInputs,
     coverage: &CoverageConfig,
     judging: &Judging,
     verify_cold: bool,
     save_reproducer: Option<&Path>,
     arm: impl FnOnce(Run<BranchMachine>, &mut SessionRestore<'_>) -> Result<R, String>,
+    outcome: impl FnOnce(&R) -> &Outcome,
 ) -> Result<(R, Option<ColdReplayResult>, Duration), String> {
     let (mut session, _work, prepare_wall) = open_project(inputs)?;
     coverage.enable(&mut session)?;
@@ -1001,7 +1002,7 @@ fn run_project_arm<R: SearchReport>(
         &services,
         inputs,
         judging,
-        report.best_failure(),
+        outcome(&report).best_failure(),
         save_reproducer,
         verify_cold,
     )?;
@@ -1022,6 +1023,7 @@ pub fn run_project_plain(
         verify_cold,
         save_reproducer,
         |run, world| run_plain(run, world, config).map_err(|e| format!("plain: {e}")),
+        |report| &report.outcome,
     )
 }
 
@@ -1040,6 +1042,7 @@ pub fn run_project_scout(
         verify_cold,
         save_reproducer,
         |run, world| run_scout(run, world, config).map_err(|e| format!("scout: {e}")),
+        |report| &report.outcome,
     )
 }
 
@@ -1057,6 +1060,7 @@ pub fn run_project_chain(
         verify_cold,
         save_reproducer,
         |run, world| run_chain(run, world, config).map_err(|e| format!("chain: {e}")),
+        |report| &report.outcome,
     )
 }
 
@@ -1074,6 +1078,7 @@ pub fn run_project_explore(
         verify_cold,
         save_reproducer,
         |run, world| explore(run, world, config).map_err(|e| format!("explore: {e}")),
+        |report| &report.outcome,
     )
 }
 

@@ -14,17 +14,17 @@
 use crate::{
     add_duration,
     chain::{run_chain, ChainConfig},
-    coverage::{CoverageConfig, CoverageTracker},
+    coverage::CoverageConfig,
     explore::{explore, ExploreConfig},
     faults::FaultKind,
     general_oracles::{
         advance_capturing_quiet_branch, probe_quiet_window, quiet_measurement_gap, CleanBaseline,
         QuietWindowReport, ReadyMark,
     },
+    outcome::{FaultTally, Outcome},
     repro::{Judging, Reproducer},
     runner::{boot_run, verify_cold_replay, PreparedProject, ProjectInputs, SessionRestore},
     scout::{run_plain, run_scout, ScoutConfig},
-    search::Outcome,
     shrink::ShrinkReport,
     signals::Detector,
     triage_failure, wait_ready, Failure, FailureClass, FailureTriage, Observation, Readiness,
@@ -156,6 +156,10 @@ pub struct TaskSummary {
     /// a baseline walk that sees a sick service and then a failing oracle is
     /// two findings from one evaluated world — so this is not `findings`.
     pub failed_attempts: usize,
+    /// Attempts with a fault that showed anything no earlier one had.
+    pub found_new: usize,
+    /// How many attempts made each kind of fault, and how many of those failed.
+    pub faults: BTreeMap<FaultKind, FaultTally>,
     /// Distinct findings this task reported, after deduplicating what the
     /// baseline walk re-detects.
     pub findings: usize,
@@ -167,6 +171,26 @@ pub struct TaskSummary {
     /// Which attempt that was; zero is the run before any fault.
     pub first_hit_step: Option<usize>,
     pub error: Option<String>,
+}
+
+impl TaskSummary {
+    fn new(arm: HuntArm, seed: u64) -> Self {
+        Self {
+            arm,
+            seed,
+            attempts: 0,
+            decided: 0,
+            failed_attempts: 0,
+            found_new: 0,
+            faults: BTreeMap::new(),
+            findings: 0,
+            unique_features: 0,
+            wall_ms: 0.0,
+            first_hit_wall_ms: None,
+            first_hit_step: None,
+            error: None,
+        }
+    }
 }
 
 /// Deduplicated failure bucket across all arms and lanes.
@@ -504,6 +528,10 @@ pub fn validate_hunt_coverage(arms: &[HuntArm], coverage: &CoverageConfig) -> Re
 pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<HuntReport, String> {
     let total_start = Instant::now();
     validate_hunt_coverage(&config.arms, &config.coverage)?;
+    // Tasks write here as they finish.
+    if let Some(dir) = &config.out_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("create out dir: {e}"))?;
+    }
     let prepared = PreparedProject::prepare(base_inputs)?;
     let prepare_wall_ms = prepared.prepare_wall.as_secs_f64() * 1e3;
     // Every task would fail the same way, so refuse the campaign instead.
@@ -580,17 +608,9 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
                     }
                     Err(err) => {
                         tasks_out.lock().unwrap().push(TaskSummary {
-                            arm,
-                            seed,
-                            attempts: 0,
-                            decided: 0,
-                            failed_attempts: 0,
-                            findings: 0,
-                            unique_features: 0,
                             wall_ms: task_start.elapsed().as_secs_f64() * 1e3,
-                            first_hit_wall_ms: None,
-                            first_hit_step: None,
                             error: Some(err),
+                            ..TaskSummary::new(arm, seed)
                         });
                     }
                 }
@@ -603,10 +623,6 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
     let found = found_out.into_inner().unwrap();
 
     let mut buckets = Vec::new();
-    if let Some(dir) = &config.out_dir {
-        fs::create_dir_all(dir).map_err(|e| format!("create out dir: {e}"))?;
-    }
-
     for (idx, (sig, items)) in bucket_failures(found).into_iter().enumerate() {
         let bucket_id = idx + 1;
         let count = items.len();
@@ -837,18 +853,22 @@ fn found_items(
         .collect()
 }
 
-fn write_task_coverage(
+fn write_task_files(
     config: &HuntConfig,
     arm: HuntArm,
     seed: u64,
-    coverage: &CoverageTracker,
+    outcome: &Outcome,
+    services: &[String],
 ) -> Result<(), String> {
-    match &config.out_dir {
-        Some(dir) if config.coverage.dump => {
-            coverage.write_json(&dir.join(format!("cov-{}-s{seed}.json", arm.as_str())))
-        }
-        _ => Ok(()),
+    let Some(dir) = &config.out_dir else {
+        return Ok(());
+    };
+    let name = |kind, extension| dir.join(format!("{kind}-{}-s{seed}.{extension}", arm.as_str()));
+    outcome.write_probes(&name("probes", "jsonl"), services)?;
+    if config.coverage.dump {
+        outcome.coverage.write_json(&name("cov", "json"))?;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -866,6 +886,7 @@ fn run_single_task(
     let (mut session, _lane_dir) = prepared.open_session(seed)?;
     task_coverage(&config.coverage, arm).enable(&mut session)?;
     let run = boot_run(&session)?;
+    let services = session.service_names();
     let mut restorer = SessionRestore(&mut session);
     let lane = LaneSizing {
         seed,
@@ -877,42 +898,40 @@ fn run_single_task(
     let outcome: Outcome = match arm {
         HuntArm::Plain => {
             let cfg = scout_arm_config(config, arm, lane, detector, judging);
-            run_plain(run, world, &cfg).map(Into::into)
+            run_plain(run, world, &cfg).map(|report| report.outcome)
         }
         HuntArm::Scout | HuntArm::Reallocate => {
             let cfg = scout_arm_config(config, arm, lane, detector, judging);
-            run_scout(run, world, &cfg).map(Into::into)
+            run_scout(run, world, &cfg).map(|report| report.outcome)
         }
         HuntArm::Chain => {
             let cfg = chain_arm_config(config, lane, detector, judging);
-            run_chain(run, world, &cfg).map(Into::into)
+            run_chain(run, world, &cfg).map(|report| report.outcome)
         }
         HuntArm::Explore | HuntArm::ExplorePcBandit => {
             let cfg = explore_arm_config(config, arm, lane, judging);
-            explore(run, world, &cfg).map(Into::into)
+            explore(run, world, &cfg).map(|report| report.outcome)
         }
     }
     .map_err(|e| format!("{}: {e}", arm.as_str()))?;
+    // The findings stand even if these cannot be written.
+    let error = write_task_files(config, arm, seed, &outcome, &services).err();
+    let mut summary = TaskSummary {
+        attempts: outcome.probes.len(),
+        decided: outcome.decided(),
+        failed_attempts: outcome.failed(),
+        found_new: outcome.found_new(),
+        faults: outcome.faults(),
+        unique_features: outcome.unique_features,
+        wall_ms: started.elapsed().as_secs_f64() * 1e3,
+        first_hit_wall_ms: outcome.first_hit.map(|hit| hit.wall.as_secs_f64() * 1e3),
+        first_hit_step: outcome.first_hit.map(|hit| hit.step),
+        error,
+        ..TaskSummary::new(arm, seed)
+    };
     let found = found_items(arm, seed, judging, outcome.failures, &outcome.shrunk);
-
-    // The findings stand even if this cannot be written.
-    let error = write_task_coverage(config, arm, seed, &outcome.coverage).err();
-    Ok((
-        TaskSummary {
-            arm,
-            seed,
-            attempts: outcome.attempts,
-            decided: outcome.decided,
-            failed_attempts: outcome.failed_attempts,
-            findings: found.len(),
-            unique_features: outcome.unique_features,
-            wall_ms: started.elapsed().as_secs_f64() * 1e3,
-            first_hit_wall_ms: outcome.first_hit.map(|hit| hit.wall.as_secs_f64() * 1e3),
-            first_hit_step: outcome.first_hit.map(|hit| hit.step),
-            error,
-        },
-        found,
-    ))
+    summary.findings = found.len();
+    Ok((summary, found))
 }
 
 /// Format a crisp human-readable summary of a [`HuntReport`].

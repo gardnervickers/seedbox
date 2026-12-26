@@ -15,18 +15,16 @@
 use crate::{
     add_duration,
     bandit::Cells,
-    coverage::{add_bursts, CoverageConfig, CoverageTracker},
+    coverage::{add_bursts, CoverageConfig},
     faults::FaultKind,
-    first_hit::FirstHit,
+    outcome::Outcome,
     repro::Judging,
-    search::{Outcome, ProbeRecord, Scene, Search, SearchReport, Shrink, Walk},
-    shrink::ShrinkReport,
+    search::{Scene, Search, Shrink, Walk},
     signals::{Detector, InterestingEvent},
-    triage_failure, Failure, Rng, World,
+    triage_failure, Rng, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Input, Restore, Run, Stop};
 use seedbox_driver::driver::MachineId;
-use seedbox_machine::machine::Timestamp;
 use std::{collections::BTreeSet, time::Duration};
 
 #[derive(Clone, Debug)]
@@ -83,23 +81,18 @@ impl Default for ChainConfig {
 
 #[derive(Debug)]
 pub struct ChainReport {
-    pub ready_at: Timestamp,
+    pub outcome: Outcome,
     pub stage0_events: usize,
     pub stage1_screened: usize,
     pub stage1_promoted: usize,
     pub stage2_probes: usize,
-    pub decided_probes: usize,
-    pub unique_features: usize,
-    pub coverage: CoverageTracker,
-    pub probes: Vec<ProbeRecord>,
-    pub failures: Vec<Failure>,
-    pub shrunk: Vec<ShrinkReport>,
     pub total_wall: Duration,
-    pub first_hit: Option<FirstHit>,
 }
 
 /// A healthy branch with one fault in it, for Stage 2 to go back into.
 struct PromotedRoot<S> {
+    /// The attempt that made it.
+    step: usize,
     recovery: Walk<S>,
     fault1_target: MachineId,
     fault1_label: String,
@@ -170,45 +163,13 @@ fn pick_stage2_target(
 impl ChainReport {
     fn new(search: Search) -> Self {
         Self {
-            ready_at: search.ready_at,
             stage0_events: 0,
             stage1_screened: 0,
             stage1_promoted: 0,
             stage2_probes: 0,
-            decided_probes: search.decided,
-            unique_features: search.novelty.unique_features(),
-            first_hit: search.first_hit(),
             total_wall: search.started.elapsed(),
-            coverage: search.coverage,
-            probes: search.probes,
-            failures: search.failures,
-            shrunk: search.shrunk,
+            outcome: search.finish(),
         }
-    }
-}
-
-impl From<ChainReport> for Outcome {
-    fn from(report: ChainReport) -> Self {
-        Self {
-            attempts: report.probes.len(),
-            decided: report.decided_probes,
-            failed_attempts: report.probes.iter().filter(|probe| probe.failed).count(),
-            unique_features: report.unique_features,
-            coverage: report.coverage,
-            failures: report.failures,
-            shrunk: report.shrunk,
-            first_hit: report.first_hit,
-        }
-    }
-}
-
-impl SearchReport for ChainReport {
-    fn failures(&self) -> &[Failure] {
-        &self.failures
-    }
-
-    fn shrunk(&self) -> &[ShrinkReport] {
-        &self.shrunk
     }
 }
 
@@ -326,30 +287,23 @@ pub fn run_chain<M: World>(
         if run.finished().is_none() && run.now() < screen_until {
             let _ = run.advance(screen_until)?;
         }
-        let judged = search.judge(run, back.trace_base, recovery_pcs)?;
+        let mut judged = search.judge(run, back.trace_base, recovery_pcs)?;
         let end = run.now();
+        let aim = back.aim(0, 1, event, (target, kind), fault1_label.clone());
         let (program, trace) = back.run.into_parts();
 
-        let probe = ProbeRecord {
-            depth: 1,
-            event: event.clone(),
-            rewind_to: back.at,
-            fault_label: fault1_label.clone(),
-            decided: judged.decided,
-            failed: judged.failure.is_some(),
-            brand_new_features: judged.score.brand_new,
-            elapsed: back.started.elapsed(),
-        };
         if let Some(failure) = &judged.failure {
             let signature = triage_failure(failure).signature;
             search.seen_signatures.insert(signature);
         }
         // Do NOT promote a broken depth-1 root to Stage 2! Only healthy ones
         // with at least one post-fault checkpoint and event.
-        let healthy = judged.failure.is_none();
-        search.record(probe, judged.failure, root, world);
-        if healthy && !checkpoints.is_empty() && !events.is_empty() {
+        judged.kept = judged.failure.is_none() && !checkpoints.is_empty() && !events.is_empty();
+        let (kept, score) = (judged.kept, judged.scored.guided.score);
+        let step = search.record(aim, judged, root, world);
+        if kept {
             promoted.push(PromotedRoot {
+                step,
                 recovery: Walk {
                     checkpoints,
                     program,
@@ -360,7 +314,7 @@ pub fn run_chain<M: World>(
                 fault1_target: target,
                 fault1_label,
                 fault1_rest,
-                novelty_score: judged.score.score + (judged.score.brand_new as f64),
+                novelty_score: score.score + (score.brand_new as f64),
             });
             // Keep top `max_stage1_roots` by novelty score to bound snapshot RAM.
             if promoted.len() > config.max_stage1_roots {
@@ -396,12 +350,14 @@ pub fn run_chain<M: World>(
             let mut back = from.recovery.rewind(event, lead_ns, world)?;
             let target =
                 pick_stage2_target(event.machine, from.fault1_target, &back.scene, &mut rng);
-            let span = target.and_then(|target| {
+            let made = target.and_then(|target| {
                 let (id, duration) = (format!("c2-{stage2_run}"), config.fault_duration);
-                back.scene
-                    .fault(kind, target, back.at, duration, &id, &mut rng)
+                let span = back
+                    .scene
+                    .fault(kind, target, back.at, duration, &id, &mut rng)?;
+                Some((target, span))
             });
-            let Some(span) = span else {
+            let Some((target, span)) = made else {
                 cells.remove(cell);
                 continue;
             };
@@ -420,26 +376,17 @@ pub fn run_chain<M: World>(
                 .run
                 .advance(add_duration(back.at, config.probe_window))?;
             let judged = search.judge(&mut back.run, back.trace_base, BTreeSet::new())?;
-            drop(back.run);
+            let aim = back.aim(from.step, 2, event, (target, kind), fault_label);
+            drop(back);
 
             cells.credit(
                 cell,
-                &judged.score,
+                &judged.scored.guided.score,
                 judged.failure.as_ref(),
                 &mut search.seen_signatures,
                 lead_ns,
             );
-            let probe = ProbeRecord {
-                depth: 2,
-                event: event.clone(),
-                rewind_to: back.at,
-                fault_label,
-                decided: judged.decided,
-                failed: judged.failure.is_some(),
-                brand_new_features: judged.score.brand_new,
-                elapsed: back.started.elapsed(),
-            };
-            search.record(probe, judged.failure, root, world);
+            search.record(aim, judged, root, world);
         }
     }
 

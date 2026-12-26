@@ -9,18 +9,21 @@
 use crate::{
     add_duration,
     bandit::FaultBandit,
-    coverage::{CoverageConfig, CoverageStep, CoverageTracker},
+    coverage::CoverageConfig,
     faults::{FaultKind, FaultSpan},
-    first_hit::FirstHit,
+    outcome::Outcome,
     repro::Judging,
-    search::{finished_cleanly, Outcome, Scene, Search, SearchReport, Shrink},
-    shrink::ShrinkReport,
-    signals::{extract_features, extract_metrics, NoveltyScore},
-    Failure, Observation, Rng, World,
+    search::{finished_cleanly, Aim, Judged, Scene, Search, Shrink},
+    signals::{extract_features, InterestingEvent, NoveltyScore},
+    Observation, Rng, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Restore, Run};
+use seedbox_driver::driver::MachineId;
 use seedbox_machine::machine::Timestamp;
-use std::time::Duration;
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug)]
 pub struct ExploreConfig {
@@ -81,6 +84,8 @@ impl Default for ExploreConfig {
 
 struct Node<S> {
     branch: Branch<S>,
+    /// The attempt that reached it.
+    step: usize,
     rank: Rank,
 }
 
@@ -112,68 +117,24 @@ impl Rank {
 
 #[derive(Debug)]
 pub struct ExploreReport {
-    pub ready_at: Timestamp,
-    pub steps_run: usize,
-    pub decided_branches: usize,
-    /// Steps that produced a failure, which is not the same as the number of
-    /// findings: one step can produce one finding, and the boot itself counts
-    /// as a step when it fails on its own.
-    pub failed_steps: usize,
+    pub outcome: Outcome,
     pub branches_saved: usize,
     pub branches_evicted: usize,
-    pub unique_features: usize,
-    pub coverage: CoverageTracker,
     pub max_depth_reached: usize,
-    pub failures: Vec<Failure>,
-    pub shrunk: Vec<ShrinkReport>,
     pub boot_wall: Duration,
     pub search_wall: Duration,
-    pub first_hit: Option<FirstHit>,
 }
 
 impl ExploreReport {
     fn new(search: Search, boot_wall: Duration) -> Self {
         Self {
-            ready_at: search.ready_at,
-            steps_run: 0,
-            decided_branches: search.decided,
-            failed_steps: 0,
             branches_saved: 0,
             branches_evicted: 0,
-            unique_features: search.novelty.unique_features(),
             max_depth_reached: 0,
-            first_hit: search.first_hit(),
             boot_wall,
             search_wall: search.started.elapsed().saturating_sub(boot_wall),
-            coverage: search.coverage,
-            failures: search.failures,
-            shrunk: search.shrunk,
+            outcome: search.finish(),
         }
-    }
-}
-
-impl From<ExploreReport> for Outcome {
-    fn from(report: ExploreReport) -> Self {
-        Self {
-            attempts: report.steps_run,
-            decided: report.decided_branches,
-            failed_attempts: report.failed_steps,
-            unique_features: report.unique_features,
-            coverage: report.coverage,
-            failures: report.failures,
-            shrunk: report.shrunk,
-            first_hit: report.first_hit,
-        }
-    }
-}
-
-impl SearchReport for ExploreReport {
-    fn failures(&self) -> &[Failure] {
-        &self.failures
-    }
-
-    fn shrunk(&self) -> &[ShrinkReport] {
-        &self.shrunk
     }
 }
 
@@ -218,6 +179,60 @@ fn evict_coldest<S>(frontier: &mut Vec<Node<S>>) -> bool {
     true
 }
 
+/// Choose up to `max_faults_per_step` faults on different running machines.
+fn pick_faults(
+    config: &ExploreConfig,
+    scene: &Scene,
+    now: Timestamp,
+    step: usize,
+    fault_seq: &mut usize,
+    bandit: &FaultBandit,
+    rng: &mut Rng,
+) -> Vec<(MachineId, FaultKind, FaultSpan)> {
+    let mut running = scene.running.clone();
+    if config.faults.is_empty() || running.is_empty() {
+        return Vec::new();
+    }
+    let nanos = |duration: Duration| u64::try_from(duration.as_nanos());
+    let shortest = nanos(config.fault_duration_min).unwrap_or(1);
+    let longest = nanos(config.fault_duration_max)
+        .unwrap_or(shortest)
+        .max(shortest);
+    let latest = nanos(config.step_window).unwrap_or(0) / 4;
+    let count = 1 + rng.range_usize(config.max_faults_per_step.max(1).min(running.len()));
+    let mut chosen = Vec::new();
+    for _ in 0..count {
+        // A quarter of the bandit's draws stay random.
+        let ranked = if config.coverage.bandit && !rng.chance(1, 4) {
+            bandit.rank(&running, &config.faults, rng)
+        } else {
+            Vec::new()
+        };
+        let random = ranked
+            .is_empty()
+            .then(|| running.swap_remove(rng.range_usize(running.len())));
+        let duration = Duration::from_nanos(rng.range_u64(shortest, longest));
+        let at = add_duration(now, Duration::from_nanos(rng.range_u64(0, latest)));
+        let id = format!("e{step}-{fault_seq}");
+        *fault_seq += 1;
+        // Take the next fault when one cannot be made here, so the step is
+        // not spent on a world with fewer faults than it chose, or none.
+        let made = if let Some(target) = random {
+            scene
+                .any_fault(&config.faults, target, at, duration, &id, rng)
+                .map(|(kind, span)| (target, kind, span))
+        } else {
+            ranked.into_iter().find_map(|(target, kind)| {
+                let span = scene.fault(kind, target, at, duration, &id, rng)?;
+                running.retain(|&machine| machine != target);
+                Some((target, kind, span))
+            })
+        };
+        chosen.extend(made);
+    }
+    chosen
+}
+
 /// Run novelty-guided multiverse tree search starting from a freshly booted `run`.
 pub fn explore<M: World<Error: std::fmt::Display>>(
     mut run: Run<M>,
@@ -246,20 +261,11 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         .score
         .score;
     if search.boot_failed(&mut run)? {
-        // The boot was evaluated, and it failed: a campaign that reported
-        // this as a finding with no attempt behind it had more hits than
-        // attempts.
         let boot_wall = search.started.elapsed();
-        return Ok(ExploreReport {
-            steps_run: 1,
-            failed_steps: 1,
-            ..ExploreReport::new(search, boot_wall)
-        });
+        return Ok(ExploreReport::new(search, boot_wall));
     }
 
     let root_branch = run.save()?;
-    let mut steps_run = 0usize;
-    let mut failed_steps = 0usize;
     // Before new code counts for anything, run on without a fault and mark what
     // that covers as seen. Otherwise the first steps are credited with the
     // workload's ordinary code, and so are the faults they happened to inject.
@@ -271,22 +277,12 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         }
         let trace_start = run.trace().len();
         let _ = run.advance(add_duration(search.ready_at, horizon))?;
-        let (view, footprint) = run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
-        let ran = search.coverage.observe(run.take_coverage()?);
-        let _ = search.novelty.observe_guided(
-            guidance,
-            &extract_features(run.trace(), trace_start, Some(&view)),
-            &extract_metrics(run.trace(), trace_start),
-            Some(&footprint),
-            &ran.pcs,
-        );
+        let _ = search.score(&mut run, trace_start, BTreeSet::new())?;
         // This is not a step of the budget unless it fails: then it is a
         // finding that needed no fault, and has to have an attempt behind it.
         if let Some(failure) = search.judging.detect(&mut run)?.0 {
             search.baseline_failure(failure);
-            search.decided += 1;
-            steps_run += 1;
-            failed_steps += 1;
+            search.baseline(run.now(), true);
         }
         // Everything the root can still show is known, so extend its children.
         root_score = 1.0;
@@ -297,6 +293,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
 
     let mut frontier: Vec<Node<M::Snapshot>> = vec![Node {
         branch: root_branch,
+        step: 0,
         rank: Rank::new(0, root_score),
     }];
 
@@ -307,11 +304,6 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
     let mut fault_seq = 0usize;
     let mut bandit = FaultBandit::default();
 
-    let dur_min_ns = u64::try_from(config.fault_duration_min.as_nanos()).unwrap_or(1);
-    let dur_max_ns = u64::try_from(config.fault_duration_max.as_nanos())
-        .unwrap_or(dur_min_ns)
-        .max(dur_min_ns);
-
     for step in 0..config.budget {
         if search.done() {
             break;
@@ -320,77 +312,28 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         frontier[parent_idx].rank.visits += 1;
         let parent_depth = frontier[parent_idx].rank.depth;
         let trace_start = frontier[parent_idx].branch.trace().len();
+        let parent = frontier[parent_idx].step;
 
+        let started = Instant::now();
         let mut candidate = frontier[parent_idx].branch.restore(world)?;
-        steps_run += 1;
         let now = candidate.now();
         let scene = Scene::of(&mut candidate)?;
-        let mut running = scene.running.clone();
 
-        // Inject 1..=max_faults_per_step faults on distinct running targets.
-        let count = if config.faults.is_empty() || running.is_empty() {
-            0
-        } else {
-            1 + rng.range_usize(config.max_faults_per_step.max(1).min(running.len()))
-        };
-        let mut injected = Vec::new();
-        let mut faults = Vec::new();
-        for _ in 0..count {
-            // A quarter of the bandit's draws stay random.
-            let ranked = if config.coverage.bandit && !rng.chance(1, 4) {
-                bandit.rank(&running, &config.faults, &mut rng)
-            } else {
-                Vec::new()
-            };
-            let random = ranked
-                .is_empty()
-                .then(|| running.swap_remove(rng.range_usize(running.len())));
-            let dur = Duration::from_nanos(rng.range_u64(dur_min_ns, dur_max_ns));
-            let offset_max = u64::try_from(config.step_window.as_nanos()).unwrap_or(0) / 4;
-            let at = add_duration(now, Duration::from_nanos(rng.range_u64(0, offset_max)));
-            let id = format!("e{step}-{fault_seq}");
-            fault_seq += 1;
-            // Take the next fault when one cannot be made here, so the step is
-            // not spent on a world with fewer faults than it chose, or none.
-            let mut inject = |target, kind, span: FaultSpan| {
-                faults.push((target, kind));
-                injected.extend(span.into_inputs());
-            };
-            if let Some(target) = random {
-                if let Some((kind, span)) =
-                    scene.any_fault(&config.faults, target, at, dur, &id, &mut rng)
-                {
-                    inject(target, kind, span);
-                }
-            } else {
-                let made = ranked.into_iter().find_map(|(target, kind)| {
-                    let span = scene.fault(kind, target, at, dur, &id, &mut rng)?;
-                    Some((target, kind, span))
-                });
-                if let Some((target, kind, span)) = made {
-                    running.retain(|&machine| machine != target);
-                    inject(target, kind, span);
-                }
-            }
-        }
-        if !injected.is_empty() {
-            candidate.extend_pending(injected)?;
+        let chosen = pick_faults(config, &scene, now, step, &mut fault_seq, &bandit, &mut rng);
+        let labels: Vec<_> = (chosen.iter()).map(|(_, _, span)| &*span.label).collect();
+        let fault_label = labels.join(" + ");
+        let faults: Vec<_> = (chosen.iter().map(|&(target, kind, _)| (target, kind))).collect();
+        if !chosen.is_empty() {
+            let inputs = chosen
+                .into_iter()
+                .flat_map(|(_, _, span)| span.into_inputs());
+            candidate.extend_pending(inputs.collect::<Vec<_>>())?;
         }
 
         let until = add_duration(now, config.step_window);
         let _ = candidate.advance(until)?;
-        let (end_view, footprint) = candidate.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
-        let pc_delta = search.coverage.observe(candidate.take_coverage()?);
-        let features = extract_features(candidate.trace(), trace_start, Some(&end_view));
-        let metrics = extract_metrics(candidate.trace(), trace_start);
-        let guided = search.novelty.observe_guided(
-            guidance,
-            &features,
-            &metrics,
-            Some(&footprint),
-            &pc_delta.pcs,
-        );
-        let score = guided.score;
+        let scored = search.score(&mut candidate, trace_start, BTreeSet::new())?;
+        let score = scored.guided.score;
         frontier[parent_idx].rank.credit(&score);
         let next_depth = parent_depth + 1;
         max_depth_reached = max_depth_reached.max(next_depth);
@@ -440,6 +383,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
                 } else {
                     frontier.push(Node {
                         branch,
+                        step: step + 1,
                         rank: Rank::new(next_depth, score.score),
                     });
                 }
@@ -474,33 +418,23 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         }
 
         if config.coverage.bandit {
-            bandit.credit(&faults, pc_delta.new + judge_pc_new, failure.as_ref());
+            bandit.credit(&faults, scored.code_new + judge_pc_new, failure.as_ref());
         }
 
-        search.coverage.steps.push(CoverageStep {
-            step,
-            parent_idx,
-            depth: next_depth,
-            sim_ms: candidate.now().as_nanos() / 1_000_000,
-            log_new: guided.log_new,
-            wire_new: guided.wire_new,
-            pc_service_exec_new: pc_delta.new,
-            pc_all_new: pc_delta.all_new,
-            pc_service_exec_batch: pc_delta.pcs.len(),
-            score: score.score,
-            brand_new: score.brand_new,
-            kept: keep_child,
-            failed: failure.is_some(),
-        });
-
-        let decided = failure.is_some() || finished_cleanly(&candidate);
-        search.decided += usize::from(decided);
+        let judged = Judged {
+            scored,
+            until: observation.until,
+            decided: failure.is_some() || finished_cleanly(&candidate),
+            kept: keep_child && failure.is_none(),
+            failure,
+        };
 
         // A child that failed when judged is not extended: it fails again with
         // no further fault, so every step from it would find the same thing.
-        if let Some(branch) = saved_for_judge.filter(|_| failure.is_none()) {
+        if let Some(branch) = saved_for_judge.filter(|_| judged.failure.is_none()) {
             frontier.push(Node {
                 branch,
+                step: step + 1,
                 rank: Rank::new(next_depth, score.score),
             });
         }
@@ -509,15 +443,23 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         // parked PV workers can rewind in place.
         drop(candidate);
 
-        if let Some(found) = failure {
-            failed_steps += 1;
-            search.found(step + 1, found, &frontier[0].branch, world);
-        }
+        let aim = Aim {
+            parent,
+            depth: next_depth,
+            event: InterestingEvent {
+                at: now,
+                machine: None,
+                reason: "state".into(),
+            },
+            rewind_to: now,
+            faults,
+            fault_label,
+            started,
+        };
+        search.record(aim, judged, &frontier[0].branch, world);
     }
 
     Ok(ExploreReport {
-        steps_run,
-        failed_steps,
         branches_saved,
         branches_evicted,
         max_depth_reached,

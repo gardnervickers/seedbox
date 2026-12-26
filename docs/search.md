@@ -86,6 +86,13 @@ threads, then deduplication. Its default arms are `reallocate`, `chain`,
   chosen by a fixed order (shrunk before unshrunk, fewest inputs, then arm,
   seed and failure time), so lane completion order never changes the output.
   The representative is verified from a cold boot.
+- **What each attempt did.** With `--out-dir`, every task also writes
+  `probes-ARM-sSEED.jsonl`, one line per attempt: the faults it added and to
+  which services, the attempt whose state it started from (`parent`; 0 is the
+  run without a fault), where it was judged, the signature of any failure, and
+  how much was new by signal. `report.json` sums these up for each task:
+  `found_new` counts the attempts that showed something new, and `faults` how
+  often each kind of fault was tried and how often that failed.
 - **Comparing arms.** Each task in `report.json` has `first_hit_step` and
   `first_hit_wall_ms`: which attempt first found something, and the host time
   it took before any shrinking. A service that stops on an injected I/O error is
