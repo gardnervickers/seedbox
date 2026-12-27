@@ -143,7 +143,15 @@ fn resolve_machine(
         }
     }
     let source = match (machine.image, machine.build) {
-        (Some(reference), None) => ImageSource::Registry { reference },
+        (Some(reference), None) => {
+            if reference.is_empty() {
+                return invalid(
+                    &format!("{path}.image"),
+                    "expected a nonempty image reference",
+                );
+            }
+            ImageSource::Registry { reference }
+        }
         (None, Some(build)) => {
             let context = local_path(
                 &Value::String(build.context.to_string_lossy().into_owned()),
@@ -177,6 +185,9 @@ fn resolve_machine(
                 "environment names must be nonempty and contain no '='; names and values must contain no NUL",
             );
         }
+    }
+    if machine.user.as_deref().is_some_and(|u| u.contains('\0')) {
+        return invalid(&format!("{path}.user"), "user must not contain NUL");
     }
     for args in [&machine.entrypoint, &machine.command]
         .into_iter()
@@ -404,5 +415,61 @@ mod tests {
                 && error.contains("volume sizes total 80GiB, above the 64GiB limit"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn spawned_machine_rejects_empty_image_and_nul_user() {
+        let sim = parse_native("name: demo\noracle: {image: test}\n").unwrap();
+        let arch = crate::guest::Architecture::Arm64;
+
+        let (service, configs) = spawned(
+            r#"{"image":"example/app:v1","user":"1000:1000"}"#,
+            "replica",
+            &sim,
+            arch,
+        )
+        .unwrap();
+        assert_eq!(
+            service.source,
+            ImageSource::Registry {
+                reference: "example/app:v1".into()
+            }
+        );
+        assert_eq!(service.user.as_deref(), Some("1000:1000"));
+        assert!(configs.is_empty());
+
+        let err = spawned(r#"{"image":""}"#, "replica", &sim, arch)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("spawn replica") && err.contains("nonempty"),
+            "{err}"
+        );
+
+        let err = spawned(
+            r#"{"image":"example/app:v1","user":"root\u0000extra"}"#,
+            "replica",
+            &sim,
+            arch,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("spawn replica.user") && err.contains("NUL"),
+            "{err}"
+        );
+
+        let err =
+            parse_native("name: demo\nmachines:\n  app: {image: ''}\noracle: {image: test}\n")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("nonempty"), "{err}");
+
+        let err = parse_native(
+            "name: demo\nmachines:\n  app: {image: app, user: \"root\\0extra\"}\noracle: {image: test}\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("$.machines.app.user"), "{err}");
     }
 }
