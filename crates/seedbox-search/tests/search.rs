@@ -31,6 +31,14 @@ fn at(ns: u64) -> Timestamp {
     Timestamp::from_nanos(ns)
 }
 
+/// Judge as usual, with `timeout` for the services to come up.
+fn ready_within(timeout: Duration) -> Judging {
+    Judging {
+        ready_timeout: timeout,
+        ..Judging::default()
+    }
+}
+
 fn key(text: &str) -> InputKey {
     InputKey::new(text).unwrap()
 }
@@ -744,7 +752,6 @@ fn scout_and_rewind_finds_election_window_bug_and_reproduces_from_boot() {
     .unwrap();
     let cfg = ScoutConfig {
         seed: 7,
-        ready_timeout: Duration::from_nanos(50),
         horizon: Duration::from_nanos(400),
         checkpoint_interval: Duration::from_nanos(100),
         lead_time: Duration::from_nanos(20),
@@ -758,7 +765,7 @@ fn scout_and_rewind_finds_election_window_bug_and_reproduces_from_boot() {
             after_ns: 0,
         },
         stop_on_first_failure: true,
-        finish_break: None,
+        judging: ready_within(Duration::from_nanos(50)),
         ..ScoutConfig::default()
     };
 
@@ -918,7 +925,6 @@ fn guided_multiverse_explore_finds_multi_fault_bug_and_handles_store_eviction() 
 
     let cfg = ExploreConfig {
         seed: 13,
-        ready_timeout: Duration::from_nanos(50),
         budget: 40,
         max_depth: 4,
         max_frontier: 4,
@@ -929,7 +935,7 @@ fn guided_multiverse_explore_finds_multi_fault_bug_and_handles_store_eviction() 
         faults: vec![FaultKind::Crash],
         stop_on_first_failure: true,
         auto_shrink: true,
-        finish_break: None,
+        judging: ready_within(Duration::from_nanos(50)),
         ..ExploreConfig::default()
     };
 
@@ -968,7 +974,6 @@ fn reallocation_and_plain_arms_find_election_bug_and_shrink() {
     .unwrap();
     let cfg = ScoutConfig {
         seed: 19,
-        ready_timeout: Duration::from_nanos(50),
         horizon: Duration::from_nanos(400),
         checkpoint_interval: Duration::from_nanos(100),
         lead_time: Duration::from_nanos(20),
@@ -984,7 +989,7 @@ fn reallocation_and_plain_arms_find_election_bug_and_shrink() {
         stop_on_first_failure: false,
         auto_shrink: true,
         reallocate: true,
-        finish_break: None,
+        judging: ready_within(Duration::from_nanos(50)),
         ..ScoutConfig::default()
     };
 
@@ -1036,7 +1041,6 @@ fn depth2_chain_screens_healthy_roots_and_finds_multi_fault_recovery_bug() {
     let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
     let cfg = seedbox_search::chain::ChainConfig {
         seed: 5,
-        ready_timeout: Duration::from_nanos(50),
         horizon: Duration::from_nanos(300),
         checkpoint_interval: Duration::from_nanos(40),
         lead_time: Duration::from_nanos(10),
@@ -1057,7 +1061,7 @@ fn depth2_chain_screens_healthy_roots_and_finds_multi_fault_recovery_bug() {
         },
         stop_on_first_failure: true,
         auto_shrink: true,
-        finish_break: None,
+        judging: ready_within(Duration::from_nanos(50)),
         ..seedbox_search::chain::ChainConfig::default()
     };
 
@@ -1654,7 +1658,6 @@ fn plain_places_every_fault_while_the_workload_runs() {
 
 fn budget_config(faults: Vec<FaultKind>) -> ScoutConfig {
     ScoutConfig {
-        ready_timeout: Duration::from_nanos(50),
         checkpoint_interval: Duration::from_nanos(100),
         lead_time: Duration::from_nanos(20),
         fault_duration: Duration::from_nanos(40),
@@ -1662,6 +1665,7 @@ fn budget_config(faults: Vec<FaultKind>) -> ScoutConfig {
         faults,
         stop_on_first_failure: false,
         auto_shrink: false,
+        judging: ready_within(Duration::from_nanos(50)),
         ..ScoutConfig::default()
     }
 }
@@ -1694,7 +1698,6 @@ fn property_violation_reproducer_round_trips_and_replays() {
     .unwrap();
     let cfg = ScoutConfig {
         seed: 7,
-        ready_timeout: Duration::from_nanos(50),
         horizon: Duration::from_nanos(400),
         checkpoint_interval: Duration::from_nanos(100),
         lead_time: Duration::from_nanos(20),
@@ -1708,6 +1711,7 @@ fn property_violation_reproducer_round_trips_and_replays() {
             after_ns: 0,
         },
         stop_on_first_failure: true,
+        judging: ready_within(Duration::from_nanos(50)),
         ..ScoutConfig::default()
     };
     let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
@@ -1757,7 +1761,6 @@ fn an_impossible_fault_does_not_spend_a_chains_budget() {
         let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
         let cfg = seedbox_search::chain::ChainConfig {
             seed,
-            ready_timeout: Duration::from_nanos(50),
             horizon: Duration::from_nanos(300),
             checkpoint_interval: Duration::from_nanos(40),
             lead_time: Duration::from_nanos(10),
@@ -1769,6 +1772,7 @@ fn an_impossible_fault_does_not_spend_a_chains_budget() {
             faults: vec![FaultKind::BridgePartition, FaultKind::Crash],
             stop_on_first_failure: false,
             auto_shrink: false,
+            judging: ready_within(Duration::from_nanos(50)),
             ..seedbox_search::chain::ChainConfig::default()
         };
         let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
@@ -1787,7 +1791,6 @@ fn every_explore_step_injects_a_fault() {
         let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
         let cfg = ExploreConfig {
             seed,
-            ready_timeout: Duration::from_nanos(50),
             budget: 12,
             step_window: Duration::from_nanos(1_200),
             fault_duration_min: Duration::from_nanos(20),
@@ -1795,6 +1798,7 @@ fn every_explore_step_injects_a_fault() {
             faults: vec![FaultKind::BridgePartition, FaultKind::Pause],
             stop_on_first_failure: false,
             auto_shrink: false,
+            judging: ready_within(Duration::from_nanos(50)),
             ..ExploreConfig::default()
         };
         let report = explore(run, &mut restore_driver, &cfg).unwrap();
@@ -1813,7 +1817,6 @@ fn explore_failing_world(
     let mode = BugMode::NoisyLogThenOracleFailure;
     let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
     let cfg = ExploreConfig {
-        ready_timeout: Duration::from_nanos(50),
         budget: 6,
         max_depth: 2,
         step_window: Duration::from_nanos(600),
@@ -1823,6 +1826,7 @@ fn explore_failing_world(
         stop_on_first_failure,
         auto_shrink: false,
         coverage,
+        judging: ready_within(Duration::from_nanos(50)),
         ..ExploreConfig::default()
     };
     explore(run, &mut restore_driver, &cfg).unwrap()
@@ -1881,7 +1885,6 @@ fn explore_does_not_extend_a_child_that_failed_when_judged() {
     let mode = BugMode::FailsLateAfterCrash;
     let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
     let cfg = ExploreConfig {
-        ready_timeout: Duration::from_nanos(50),
         budget: 24,
         step_window: Duration::from_nanos(100),
         fault_duration_min: Duration::from_nanos(20),
@@ -1891,6 +1894,7 @@ fn explore_does_not_extend_a_child_that_failed_when_judged() {
         faults: vec![FaultKind::Crash],
         stop_on_first_failure: false,
         auto_shrink: false,
+        judging: ready_within(Duration::from_nanos(50)),
         ..ExploreConfig::default()
     };
     let report = explore(run, &mut restore_driver, &cfg).unwrap();
@@ -1977,7 +1981,6 @@ fn chain_promotes_a_root_whose_screen_never_reached_a_verdict() {
     let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
     let cfg = seedbox_search::chain::ChainConfig {
         seed: 5,
-        ready_timeout: Duration::from_nanos(50),
         horizon: Duration::from_nanos(300),
         checkpoint_interval: Duration::from_nanos(40),
         lead_time: Duration::from_nanos(10),
@@ -1996,7 +1999,7 @@ fn chain_promotes_a_root_whose_screen_never_reached_a_verdict() {
         },
         stop_on_first_failure: true,
         auto_shrink: false,
-        finish_break: None,
+        judging: ready_within(Duration::from_nanos(50)),
         ..seedbox_search::chain::ChainConfig::default()
     };
 
@@ -2110,7 +2113,6 @@ fn a_chain_screen_saves_the_horizon_it_actually_reached() {
     .unwrap();
     let cfg = seedbox_search::chain::ChainConfig {
         seed: 3,
-        ready_timeout: Duration::from_nanos(50),
         horizon: Duration::from_nanos(400),
         checkpoint_interval: Duration::from_nanos(40),
         lead_time: Duration::from_nanos(30),
@@ -2129,7 +2131,7 @@ fn a_chain_screen_saves_the_horizon_it_actually_reached() {
         },
         stop_on_first_failure: true,
         auto_shrink: false,
-        finish_break: None,
+        judging: ready_within(Duration::from_nanos(50)),
         ..seedbox_search::chain::ChainConfig::default()
     };
 
@@ -2243,7 +2245,6 @@ fn the_baseline_walk_is_one_attempt_and_shrinking_keeps_its_own_failure() {
     .unwrap();
     let cfg = ScoutConfig {
         seed: 11,
-        ready_timeout: Duration::from_nanos(50),
         horizon: Duration::from_nanos(400),
         checkpoint_interval: Duration::from_nanos(40),
         lead_time: Duration::from_nanos(20),
@@ -2259,9 +2260,13 @@ fn the_baseline_walk_is_one_attempt_and_shrinking_keeps_its_own_failure() {
         },
         stop_on_first_failure: false,
         auto_shrink: true,
-        general_oracles: GeneralOracleConfig {
-            check_service_health: true,
-            ..GeneralOracleConfig::default()
+        judging: Judging {
+            ready_timeout: Duration::from_nanos(50),
+            oracles: GeneralOracleConfig {
+                check_service_health: true,
+                ..GeneralOracleConfig::default()
+            },
+            ..Judging::default()
         },
         ..ScoutConfig::default()
     };
@@ -2422,7 +2427,6 @@ fn crash_sweep_forks_every_mode_at_every_sampled_point() {
     )
     .unwrap();
     let cfg = CrashSweepConfig {
-        ready_timeout: Duration::from_micros(50),
         horizon: Duration::from_micros(400),
         probe_window: Duration::from_millis(2),
         checkpoint_interval: Duration::from_micros(40),
@@ -2430,7 +2434,7 @@ fn crash_sweep_forks_every_mode_at_every_sampled_point() {
         crash_duration: Duration::from_micros(20),
         double_crash: false,
         modes: modes.clone(),
-        ..CrashSweepConfig::default()
+        judging: ready_within(Duration::from_micros(50)),
     };
 
     let report = crash_sweep(run, &mut restore_driver, &cfg).unwrap();
@@ -2513,10 +2517,10 @@ fn crash_sweep_refuses_a_workload_that_fails_without_a_crash() {
     let mode = BugMode::NoisyLogThenOracleFailure;
     let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
     let cfg = CrashSweepConfig {
-        ready_timeout: Duration::from_nanos(50),
         horizon: Duration::from_nanos(2_000),
         probe_window: Duration::from_nanos(2_000),
         checkpoint_interval: Duration::from_nanos(200),
+        judging: ready_within(Duration::from_nanos(50)),
         ..CrashSweepConfig::default()
     };
     match crash_sweep(run, &mut restore_driver, &cfg) {
@@ -2577,18 +2581,20 @@ fn a_failure_on_the_boot_itself_is_still_one_attempt() {
     .unwrap();
     let cfg = ExploreConfig {
         seed: 2,
-        // The service exits 143 on its own at t=300, so waiting for readiness
-        // already carries the boot past its failure.
-        ready_timeout: Duration::from_nanos(1_100),
         budget: 4,
         step_window: Duration::from_nanos(100),
         faults: vec![FaultKind::Crash],
         stop_on_first_failure: true,
         auto_shrink: false,
-        finish_break: None,
-        general_oracles: seedbox_search::general_oracles::GeneralOracleConfig {
-            check_service_health: true,
-            ..seedbox_search::general_oracles::GeneralOracleConfig::default()
+        judging: Judging {
+            // The service exits 143 on its own at t=300, so waiting for readiness
+            // already carries the boot past its failure.
+            ready_timeout: Duration::from_nanos(1_100),
+            oracles: seedbox_search::general_oracles::GeneralOracleConfig {
+                check_service_health: true,
+                ..seedbox_search::general_oracles::GeneralOracleConfig::default()
+            },
+            ..Judging::default()
         },
         ..ExploreConfig::default()
     };
@@ -3528,11 +3534,14 @@ fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
     let scout_config = |baseline: &CleanBaseline| ScoutConfig {
         horizon: Duration::from_secs(3),
         probe_window,
-        // Longer than the oracle takes to fail, so the failure lands while
-        // the wait for the last service is still running.
-        ready_timeout: Duration::from_secs(1),
-        general_oracles: oracles.clone(),
-        baseline: Some(baseline.clone()),
+        judging: Judging {
+            // Longer than the oracle takes to fail, so the failure lands while
+            // the wait for the last service is still running.
+            ready_timeout: Duration::from_secs(1),
+            oracles: oracles.clone(),
+            baseline: Some(baseline.clone()),
+            ..Judging::default()
+        },
         ..ScoutConfig::default()
     };
 
@@ -3553,11 +3562,14 @@ fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
         &ChainConfig {
             horizon: Duration::from_secs(3),
             probe_window,
-            // Longer than the oracle takes to fail, so the failure lands while
-            // the wait for the last service is still running.
-            ready_timeout: Duration::from_secs(1),
-            general_oracles: oracles.clone(),
-            baseline: Some(baseline.clone()),
+            judging: Judging {
+                // Longer than the oracle takes to fail, so the failure lands while
+                // the wait for the last service is still running.
+                ready_timeout: Duration::from_secs(1),
+                oracles: oracles.clone(),
+                baseline: Some(baseline.clone()),
+                ..Judging::default()
+            },
             ..ChainConfig::default()
         },
     )
@@ -3571,11 +3583,14 @@ fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
         &ExploreConfig {
             budget: 4,
             step_window: Duration::from_millis(200),
-            // Longer than the oracle takes to fail, so the failure lands while
-            // the wait for the last service is still running.
-            ready_timeout: Duration::from_secs(1),
-            general_oracles: oracles,
-            baseline: Some(baseline),
+            judging: Judging {
+                // Longer than the oracle takes to fail, so the failure lands while
+                // the wait for the last service is still running.
+                ready_timeout: Duration::from_secs(1),
+                oracles,
+                baseline: Some(baseline),
+                ..Judging::default()
+            },
             ..ExploreConfig::default()
         },
     )
@@ -3591,7 +3606,6 @@ fn explore_stamps_first_hit_step_and_wall_on_genuine_failures() {
     // 1. Clean fault-free run leaves first_hit_* unset.
     let clean_cfg = ExploreConfig {
         seed: 7,
-        ready_timeout: Duration::from_millis(100),
         budget: 6,
         max_depth: 3,
         step_window: Duration::from_millis(50),
@@ -3600,6 +3614,7 @@ fn explore_stamps_first_hit_step_and_wall_on_genuine_failures() {
         auto_shrink: false,
         judge_every: 0,
         no_break_window: Duration::ZERO,
+        judging: ready_within(Duration::from_millis(100)),
         ..ExploreConfig::default()
     };
     let clean_run = Run::new(
@@ -3615,7 +3630,6 @@ fn explore_stamps_first_hit_step_and_wall_on_genuine_failures() {
     // pre-shrink first_hit_wall, and does not overwrite them on later failures.
     let hit_cfg = ExploreConfig {
         seed: 13,
-        ready_timeout: Duration::from_nanos(50),
         budget: 40,
         max_depth: 4,
         max_frontier: 4,
@@ -3626,7 +3640,7 @@ fn explore_stamps_first_hit_step_and_wall_on_genuine_failures() {
         faults: vec![FaultKind::Crash],
         stop_on_first_failure: false,
         auto_shrink: true,
-        finish_break: None,
+        judging: ready_within(Duration::from_nanos(50)),
         ..ExploreConfig::default()
     };
     let hit_run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
@@ -3679,7 +3693,6 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
         after_ns: 0,
     };
     let scout = ScoutConfig {
-        ready_timeout: Duration::from_nanos(50),
         horizon: Duration::from_nanos(400),
         checkpoint_interval: Duration::from_nanos(100),
         lead_time: Duration::from_nanos(20),
@@ -3691,8 +3704,11 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
         stop_on_first_failure: true,
         auto_shrink: false,
         reallocate: true,
-        finish_break: None,
-        general_oracles: oracles.clone(),
+        judging: Judging {
+            ready_timeout: Duration::from_nanos(50),
+            oracles: oracles.clone(),
+            ..Judging::default()
+        },
         ..ScoutConfig::default()
     };
     let plain = run_plain(fresh(), &mut restore_driver, &scout).unwrap();
@@ -3707,7 +3723,6 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
         fresh(),
         &mut restore_driver,
         &ChainConfig {
-            ready_timeout: Duration::from_nanos(50),
             horizon: Duration::from_nanos(400),
             checkpoint_interval: Duration::from_nanos(100),
             lead_time: Duration::from_nanos(20),
@@ -3717,8 +3732,11 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
             detector,
             stop_on_first_failure: true,
             auto_shrink: false,
-            finish_break: None,
-            general_oracles: oracles.clone(),
+            judging: Judging {
+                ready_timeout: Duration::from_nanos(50),
+                oracles: oracles.clone(),
+                ..Judging::default()
+            },
             ..ChainConfig::default()
         },
     )
@@ -3727,7 +3745,6 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
     assert_eq!(chained.first_hit, None);
 
     let explore_config = ExploreConfig {
-        ready_timeout: Duration::from_nanos(50),
         budget: 12,
         step_window: Duration::from_nanos(100),
         fault_duration_min: Duration::from_nanos(20),
@@ -3735,8 +3752,11 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
         faults,
         stop_on_first_failure: true,
         auto_shrink: false,
-        finish_break: None,
-        general_oracles: oracles,
+        judging: Judging {
+            ready_timeout: Duration::from_nanos(50),
+            oracles,
+            ..Judging::default()
+        },
         ..ExploreConfig::default()
     };
     let explored = explore(fresh(), &mut restore_driver, &explore_config).unwrap();
@@ -3830,9 +3850,12 @@ fn expected_eio_fail_stop_does_not_consume_auto_shrink_slot() {
         )
         .unwrap()
     };
-    let oracles = GeneralOracleConfig {
-        check_service_health: true,
-        ..GeneralOracleConfig::default()
+    let judging = Judging {
+        oracles: GeneralOracleConfig {
+            check_service_health: true,
+            ..GeneralOracleConfig::default()
+        },
+        ..ready_within(Duration::from_nanos(50))
     };
     let detector = Detector {
         keywords: vec!["elect".into()],
@@ -3843,7 +3866,6 @@ fn expected_eio_fail_stop_does_not_consume_auto_shrink_slot() {
     // Pure EIO fail-stop must never be auto-shrunk in any arm.
     let eio_scout = ScoutConfig {
         seed: 1,
-        ready_timeout: Duration::from_nanos(50),
         horizon: Duration::from_nanos(400),
         checkpoint_interval: Duration::from_nanos(100),
         lead_time: Duration::from_nanos(20),
@@ -3855,8 +3877,7 @@ fn expected_eio_fail_stop_does_not_consume_auto_shrink_slot() {
         stop_on_first_failure: true,
         auto_shrink: true,
         reallocate: false,
-        finish_break: None,
-        general_oracles: oracles.clone(),
+        judging: judging.clone(),
         ..ScoutConfig::default()
     };
     let plain_eio = run_plain(fresh_eio_only(), &mut restore_driver, &eio_scout).unwrap();
@@ -3872,7 +3893,6 @@ fn expected_eio_fail_stop_does_not_consume_auto_shrink_slot() {
         &mut restore_driver,
         &ChainConfig {
             seed: 1,
-            ready_timeout: Duration::from_nanos(50),
             horizon: Duration::from_nanos(400),
             checkpoint_interval: Duration::from_nanos(100),
             lead_time: Duration::from_nanos(20),
@@ -3884,8 +3904,7 @@ fn expected_eio_fail_stop_does_not_consume_auto_shrink_slot() {
             detector: detector.clone(),
             stop_on_first_failure: true,
             auto_shrink: true,
-            finish_break: None,
-            general_oracles: oracles.clone(),
+            judging: judging.clone(),
             ..ChainConfig::default()
         },
     )
@@ -3898,7 +3917,6 @@ fn expected_eio_fail_stop_does_not_consume_auto_shrink_slot() {
         &mut restore_driver,
         &ExploreConfig {
             seed: 1,
-            ready_timeout: Duration::from_nanos(50),
             budget: 6,
             step_window: Duration::from_nanos(100),
             fault_duration_min: Duration::from_nanos(20),
@@ -3906,8 +3924,7 @@ fn expected_eio_fail_stop_does_not_consume_auto_shrink_slot() {
             faults: vec![FaultKind::DiskEio],
             stop_on_first_failure: true,
             auto_shrink: true,
-            finish_break: None,
-            general_oracles: oracles.clone(),
+            judging: judging.clone(),
             ..ExploreConfig::default()
         },
     )
@@ -3954,7 +3971,6 @@ fn expected_eio_fail_stop_does_not_consume_auto_shrink_slot() {
     for seed in 1..=20 {
         let cfg = ChainConfig {
             seed,
-            ready_timeout: Duration::from_nanos(50),
             horizon: Duration::from_nanos(400),
             checkpoint_interval: Duration::from_nanos(100),
             lead_time: Duration::from_nanos(20),
@@ -3966,8 +3982,7 @@ fn expected_eio_fail_stop_does_not_consume_auto_shrink_slot() {
             detector: detector.clone(),
             stop_on_first_failure: true,
             auto_shrink: true,
-            finish_break: None,
-            general_oracles: oracles.clone(),
+            judging: judging.clone(),
             ..ChainConfig::default()
         };
         let rep = run_chain(fresh_mixed(), &mut restore_driver, &cfg).unwrap();
@@ -4080,7 +4095,7 @@ fn search_arms_respect_high_global_network_latency() {
 
     let scout_cfg = ScoutConfig {
         seed: 7,
-        ready_timeout: Duration::from_millis(100),
+        judging: ready_within(Duration::from_millis(100)),
         horizon: Duration::from_millis(300),
         checkpoint_interval: Duration::from_millis(100),
         lead_time: Duration::from_millis(20),
@@ -4102,7 +4117,7 @@ fn search_arms_respect_high_global_network_latency() {
 
     let chain_cfg = ChainConfig {
         seed: 7,
-        ready_timeout: Duration::from_millis(100),
+        judging: ready_within(Duration::from_millis(100)),
         horizon: Duration::from_millis(300),
         checkpoint_interval: Duration::from_millis(100),
         lead_time: Duration::from_millis(20),
@@ -4123,7 +4138,7 @@ fn search_arms_respect_high_global_network_latency() {
 
     let explore_cfg = ExploreConfig {
         seed: 7,
-        ready_timeout: Duration::from_millis(100),
+        judging: ready_within(Duration::from_millis(100)),
         budget: 8,
         max_depth: 3,
         max_frontier: 4,
