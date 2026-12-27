@@ -118,11 +118,14 @@ Every search counts new links in its attempt log, by kind of service
 (`link_new`) and by member (`link_new_members`). `links` lists each one's number
 in `links-ARM-sSEED.jsonl`, which has their text. With `--links` they also guide:
 a new link counts as new behaviour, and `scout` and `reallocate` also aim at the
-messages of the run without a fault, at the receiver as each is sent and at the
-sender once the receiver has acted on it.
+messages of the run without a fault, at the receiver just before each is sent and
+at the sender once the receiver has acted on it.
 
 To see one run's messages, use `replay --messages`. It prints every HTTP/1
-request and response with when it was sent and when it arrived.
+request and response with when it was sent and when it arrived, or that it was
+lost or still on its way when the run ended. It reads only the start of each
+frame: a first line that does not fit ends in `...`, and a request behind
+another in the same frame is not shown.
 
 ### Guiding a search by application code
 

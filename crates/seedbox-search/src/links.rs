@@ -103,7 +103,8 @@ struct Words {
 }
 
 impl Words {
-    /// The request or status line of an HTTP/1 message beginning with `head`.
+    /// The request or status line of an HTTP/1 message beginning with `head`,
+    /// which may end before the line does.
     fn of_message(head: &[u8]) -> Option<Self> {
         let line = head.split(|&byte| byte == b'\r').next()?;
         let line = std::str::from_utf8(line).ok()?;
@@ -127,9 +128,10 @@ impl Words {
         } else {
             text.to_ascii_lowercase()
         };
+        let cut = if head.contains(&b'\r') { "" } else { "..." };
         Some(Self {
             name,
-            text: text.to_owned(),
+            text: format!("{text}{cut}"),
         })
     }
 }
@@ -194,8 +196,10 @@ pub struct Message {
     pub from: MachineId,
     pub to: MachineId,
     pub sent: Timestamp,
-    /// None if it was lost.
+    /// When it is due there, which can be after the run ended. None if it was
+    /// lost.
     pub arrives: Option<Timestamp>,
+    /// Ends in `...` if the rest of its first line was not recorded.
     pub text: String,
 }
 
@@ -232,6 +236,7 @@ fn undelivered(frames: &[FrameFact]) -> Undelivered {
 /// When `frame` arrives, unless it is lost.
 fn arrival(frame: &FrameFact, undelivered: &Undelivered) -> Option<Timestamp> {
     let lost = frame.fate != FrameFate::Scheduled
+        || frame.reset
         || undelivered.contains(&(frame.from, frame.to, frame.due));
     frame.due.filter(|_| !lost)
 }
@@ -463,6 +468,7 @@ mod tests {
             due: Some(Timestamp::from_nanos(sent + MS)),
             bytes: 200,
             head: vec![0; 100],
+            reset: false,
             fate: FrameFate::Scheduled,
         }
     }
@@ -662,5 +668,27 @@ mod tests {
         );
         assert_eq!(read[3].arrives, None);
         assert_eq!(read[0].arrives, Some(Timestamp::from_nanos(2 * MS)));
+    }
+
+    #[test]
+    fn a_message_a_reset_replaced_is_lost_and_a_cut_line_says_so() {
+        let request = "GET /log/slot-7 HTTP/1.1\r\n";
+        let reset = FrameFact {
+            head: request.as_bytes().to_vec(),
+            reset: true,
+            ..frame(MS, 1, 4)
+        };
+        let cut = FrameFact {
+            head: request.as_bytes()[..11].to_vec(),
+            ..frame(2 * MS, 1, 4)
+        };
+        let read = messages(&[reset.clone(), cut]);
+        assert_eq!((&*read[0].text, read[0].arrives), ("GET /log/slot-7", None));
+        assert_eq!(read[1].text, "GET /log/sl...");
+        let links = found(vec![], &[reset]);
+        assert_eq!(
+            links[0].by_kind(&names()),
+            "n `get /log/slot-#` -> s3 never told"
+        );
     }
 }

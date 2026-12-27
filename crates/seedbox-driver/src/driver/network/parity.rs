@@ -187,6 +187,9 @@ pub struct FrameFact {
     /// How the TCP or UDP data in an IPv4 frame begins, at most [`FRAME_HEAD`] bytes
     /// of it. Empty for a frame without data, or one its receiver dropped.
     pub head: Vec<u8>,
+    /// Whether a fault sent a reset in its place: `bytes` is the reset's, and
+    /// `head` is of what never arrived.
+    pub reset: bool,
     pub fate: FrameFate,
 }
 /// The most of a frame's data a [`FrameFact`] keeps.
@@ -458,6 +461,7 @@ impl Network {
                 due: None,
                 bytes: bytes.len(),
                 head: observations.head(bytes),
+                reset: false,
                 fate: FrameFate::PartitionDropped,
             };
             if cut {
@@ -579,6 +583,7 @@ impl Network {
                 } {
                     if choose(&mut p.faults[4], f.tcp_reset_ppm) {
                         delivered = reset;
+                        fact.reset = true;
                         l.counts.tcp_reset += 1;
                     }
                 }
@@ -597,10 +602,7 @@ impl Network {
             self.wire_coverage.observe(from, to, &delivered);
             fact.fate = FrameFate::Scheduled;
             fact.due = Some(Timestamp::from_nanos(at));
-            if fact.bytes != delivered.len() {
-                fact.bytes = delivered.len();
-                fact.head = observations.head(&delivered);
-            }
+            fact.bytes = delivered.len();
             observations.record(fact.clone());
             if duplicate {
                 let due = at + 1;
@@ -674,6 +676,7 @@ impl Network {
                 due: Some(position.at),
                 bytes,
                 head: Vec::new(),
+                reset: false,
                 fate: FrameFate::ReceiverDropped,
             });
         } else {

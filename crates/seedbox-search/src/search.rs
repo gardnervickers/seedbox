@@ -276,6 +276,35 @@ pub(crate) struct Scored {
     pub code_new: usize,
 }
 
+/// Two moments for the first of `links` of each kind since the world was
+/// `ready`: its receiver can go before the message arrives, and its sender once
+/// the receiver has acted on it.
+fn message_events(links: &[Link], names: &[String], ready: Timestamp) -> Vec<InterestingEvent> {
+    let mut seen = BTreeSet::new();
+    let mut events = Vec::new();
+    for link in links.iter().filter(|link| link.sent >= ready) {
+        let reason = link.by_kind(names);
+        if !seen.insert(reason.clone()) {
+            continue;
+        }
+        let mut add = |what: &str, at, machine| {
+            events.push(InterestingEvent {
+                at,
+                machine: Some(machine),
+                reason: format!("{what}:{reason}"),
+                exact: true,
+            });
+        };
+        // What is sent at one time is routed before a fault due then.
+        let before = sub_duration(link.sent, Duration::from_nanos(1));
+        add("sent", before.max(ready), link.to);
+        if let Some((_, at)) = link.then {
+            add("acted", at, link.from);
+        }
+    }
+    events
+}
+
 /// One arm's search of one world: how it judges, what it has seen, and what it
 /// has found.
 pub(crate) struct Search {
@@ -404,33 +433,6 @@ impl Search {
         links
     }
 
-    /// Two moments for the first message to make each link since the world came
-    /// up: its receiver can go before it arrives, and its sender once the
-    /// receiver has acted on it.
-    fn message_events(&self, links: &[Link]) -> Vec<InterestingEvent> {
-        let mut seen = BTreeSet::new();
-        let mut events = Vec::new();
-        for link in links.iter().filter(|link| link.sent >= self.ready_at) {
-            let reason = link.by_kind(&self.names);
-            if !seen.insert(reason.clone()) {
-                continue;
-            }
-            let mut add = |what: &str, at, machine| {
-                events.push(InterestingEvent {
-                    at,
-                    machine: Some(machine),
-                    reason: format!("{what}:{reason}"),
-                    exact: true,
-                });
-            };
-            add("sent", link.sent, link.to);
-            if let Some((_, at)) = link.then {
-                add("acted", at, link.from);
-            }
-        }
-        events
-    }
-
     /// Count the code this run without a fault has run as seen.
     pub fn clean_code<M: World>(&mut self, run: &mut Run<M>) -> Result<(), BranchError<M::Error>> {
         let ran = self.coverage.observe(run.take_coverage()?);
@@ -494,7 +496,10 @@ impl Search {
         let mut events = detector.detect(run.trace(), 0);
         add_events(&mut events, bursts);
         if self.coverage_config.links {
-            add_events(&mut events, self.message_events(&messages));
+            add_events(
+                &mut events,
+                message_events(&messages, &self.names, self.ready_at),
+            );
         }
         let end = run.now();
         // This ends the Driver, so parked workers rewind in place.
@@ -653,5 +658,34 @@ impl Search {
             failures: self.failures,
             shrunk: self.shrunk,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fault_aimed_at_a_message_is_due_before_it_is_routed() {
+        let at = Timestamp::from_nanos;
+        let link = |sent, then: Option<u64>| Link {
+            from: MachineId::at(1),
+            said: "get /tail".into(),
+            sent: at(sent),
+            to: MachineId::at(2),
+            then: then.map(|then| ("200 ok".into(), at(then))),
+        };
+        let names = ["oracle", "n1", "s3-a"].map(str::to_owned);
+        // One from before the world was ready, and a second of the same kind.
+        let links = [
+            link(5, Some(9)),
+            link(100, Some(140)),
+            link(300, Some(340)),
+            link(400, None),
+        ];
+        let events: Vec<_> = (message_events(&links, &names, at(10)).iter())
+            .map(|event| (event.at.as_nanos(), event.machine.unwrap().index()))
+            .collect();
+        assert_eq!(events, [(99, 2), (140, 1), (399, 2)]);
     }
 }

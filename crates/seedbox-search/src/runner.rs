@@ -597,7 +597,7 @@ pub(crate) mod world {
             None => Vec::new(),
         };
         let frames = run.take_frames();
-        let messages = describe_messages(&frames, services);
+        let messages = describe_messages(&frames, services, run.now());
         let reproduced = evaluation.failure.is_some();
         let matched_kind = evaluation
             .failure
@@ -1195,7 +1195,8 @@ fn replay_decoded_project(
     Ok(report)
 }
 
-fn describe_messages(frames: &[FrameFact], services: &[String]) -> Vec<String> {
+/// `end` is where the run stopped: what was due then may not have arrived.
+fn describe_messages(frames: &[FrameFact], services: &[String], end: Timestamp) -> Vec<String> {
     let name = |machine: MachineId| match machine.index().checked_sub(1) {
         None => "oracle",
         Some(index) => services.get(index).map_or("?", String::as_str),
@@ -1204,7 +1205,11 @@ fn describe_messages(frames: &[FrameFact], services: &[String]) -> Vec<String> {
     messages(frames)
         .iter()
         .map(|message| {
-            let arrives = message.arrives.map_or_else(|| "lost".to_owned(), seconds);
+            let arrives = match message.arrives {
+                None => "lost".to_owned(),
+                Some(at) if at >= end => "on its way".to_owned(),
+                Some(at) => seconds(at),
+            };
             let (from, to) = (name(message.from), name(message.to));
             let sent = seconds(message.sent);
             format!("[{sent} {from} -> {to} {arrives}] {}", message.text)
@@ -1865,6 +1870,36 @@ mod tests {
         assert!(
             oracle_check_indeterminate(true, clean, run, &quiet_checks, Some(&quiet(exited)))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn a_message_due_when_the_run_ends_is_still_on_its_way() {
+        let at = Timestamp::from_nanos;
+        let frame = |sent| FrameFact {
+            position: seedbox_driver::driver::Position {
+                boundary_index: 0,
+                completed_quanta: 0,
+                at: at(sent),
+            },
+            from: MachineId::at(1),
+            to: MachineId::ORACLE,
+            sent: at(sent),
+            due: Some(at(sent + 5_000_000)),
+            bytes: 80,
+            head: b"HTTP/1.1 200 OK\r\n".to_vec(),
+            reset: false,
+            fate: seedbox_driver::driver::FrameFate::Scheduled,
+        };
+        let frames = [frame(4_000_000), frame(5_000_000), frame(9_000_000)];
+        let lines = describe_messages(&frames, &["n1".to_owned()], at(10_000_000));
+        assert_eq!(
+            lines,
+            [
+                "[0.0040s n1 -> oracle 0.0090s] 200 OK",
+                "[0.0050s n1 -> oracle on its way] 200 OK",
+                "[0.0090s n1 -> oracle on its way] 200 OK",
+            ]
         );
     }
 }
