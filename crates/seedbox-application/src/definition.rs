@@ -115,6 +115,12 @@ pub fn prepared(definition: &Definition, store: &ContentStore) -> Result<Prepare
         .start
         .validate_overrides(&definition.overrides)
         .map_err(Error::Setup)?;
+    if definition.machines.contains_key(definition.oracle_name()) {
+        return Err(Error::Setup(format!(
+            "machine {:?} collides with the oracle machine name",
+            definition.oracle_name()
+        )));
+    }
     let mut settings = definition.runtime.execution.clone();
     let settings = settings
         .as_object_mut()
@@ -1322,6 +1328,35 @@ mod tests {
             }
             assert!(!output.join("world.json").exists());
         }
+    }
+
+    #[test]
+    fn prepared_rejects_machine_colliding_with_oracle_name() {
+        let (_temporary, store, mut definition, _) = fixture();
+        let mut colliding = definition.oracle.clone();
+        colliding.name = None;
+        colliding.boot_archive = Asset(format!("sha256:{}", "ff".repeat(32)));
+
+        // Default oracle name ("oracle") collision.
+        definition.oracle.name = None;
+        definition
+            .machines
+            .insert("oracle".into(), colliding.clone());
+        let error = prepared(&definition, &store).unwrap_err().to_string();
+        assert!(
+            error.contains("\"oracle\"") && error.contains("collides with the oracle"),
+            "{error}"
+        );
+
+        // Custom oracle.name ("db") collision.
+        definition.machines.clear();
+        definition.oracle.name = Some("db".into());
+        definition.machines.insert("db".into(), colliding);
+        let error = prepared(&definition, &store).unwrap_err().to_string();
+        assert!(
+            error.contains("\"db\"") && error.contains("collides with the oracle"),
+            "{error}"
+        );
     }
 
     #[test]

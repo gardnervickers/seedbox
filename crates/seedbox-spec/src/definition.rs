@@ -205,6 +205,12 @@ impl Definition {
     }
     pub fn configuration(&self, name: &str) -> Result<crate::Simulation, String> {
         self.runtime.driver_backend()?;
+        if self.machines.contains_key(self.oracle_name()) {
+            return Err(format!(
+                "machine {:?} collides with the oracle machine name",
+                self.oracle_name()
+            ));
+        }
         let mut services = BTreeMap::new();
         for (name, machine) in self
             .machines
@@ -400,6 +406,65 @@ mod tests {
             .validate_overrides(&[input("replacement", 1)])
             .is_ok());
     }
+    #[test]
+    fn configuration_rejects_machine_colliding_with_oracle_name() {
+        let machine = |name: Option<&str>| Machine {
+            image: None,
+            name: name.map(str::to_owned),
+            boot_archive: Asset(format!("sha256:{}", "0".repeat(64))),
+            memory_bytes: 256 * 1024 * 1024,
+            process: Process {
+                argv: vec!["/bin/true".into()],
+                environment: BTreeMap::new(),
+                working_directory: "/".into(),
+                user: "0:0".into(),
+            },
+            volumes: BTreeMap::new(),
+            anonymous_volumes: Vec::new(),
+            allow_crashes: false,
+        };
+        let mut definition = Definition {
+            architecture: Architecture::X86_64,
+            seed: 1,
+            clock: Clock {
+                epoch_seconds: 86_400,
+            },
+            runtime: Runtime {
+                execution: json!({"backend": "fixture"}),
+            },
+            machines: BTreeMap::from([("oracle".into(), machine(None))]),
+            oracle: machine(None),
+            network: crate::Network {
+                name: "default".into(),
+                latency_ns: 1_000_000,
+                jitter_ns: 0,
+                bandwidth_bps: None,
+                queue_bound_ns: None,
+                links: Vec::new(),
+            },
+            simulator: Simulator {
+                quantum_ns: std::num::NonZeroU64::new(1_000_000).unwrap(),
+                progress_budget: Default::default(),
+                schedule: Default::default(),
+                disk: Default::default(),
+                oracle_control: true,
+            },
+            start: Start::Fresh,
+            overrides: Vec::new(),
+        };
+        let error = definition.configuration("default-collision").unwrap_err();
+        assert!(error.contains("collides with the oracle"), "{error}");
+
+        definition.machines.clear();
+        definition.machines.insert("db".into(), machine(None));
+        definition.oracle.name = Some("db".into());
+        let error = definition.configuration("custom-collision").unwrap_err();
+        assert!(
+            error.contains("\"db\"") && error.contains("collides with the oracle"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn checkpoint_requires_a_valid_override_cursor() {
         for program in [

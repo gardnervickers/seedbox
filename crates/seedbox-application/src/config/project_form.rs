@@ -139,6 +139,7 @@ fn validate_service(simulation: &Simulation, name: &str, service: &Service) -> R
         }
         targets.push(&mount.target);
     }
+    let mut volume_sources = std::collections::BTreeSet::new();
     for volume in &service.volumes {
         guest_path(&volume.target, &format!("{path}.volumes"))?;
         if !identifier(&volume.source)
@@ -152,7 +153,18 @@ fn validate_service(simulation: &Simulation, name: &str, service: &Service) -> R
                 "volume targets must not overlap files, other volumes, or the guest root",
             );
         }
+        if !volume_sources.insert(volume.source.as_str()) {
+            return invalid(
+                &format!("{path}.volumes"),
+                format!("duplicate volume name {:?}", volume.source),
+            );
+        }
         targets.push(&volume.target);
+    }
+    if let Err(error) =
+        seedbox_spec::project::machine_disk_bytes(service.volumes.iter().map(|v| v.size_bytes))
+    {
+        return invalid(&format!("{path}.volumes"), error);
     }
     if service.network != "default" {
         return invalid(
@@ -204,7 +216,7 @@ mod tests {
             edit(simulation.services.get_mut("app").unwrap());
             simulation
         };
-        let cases: [(&str, Simulation); 12] = [
+        let cases: [(&str, Simulation); 16] = [
             ("$.services.oracle", {
                 let mut s = simulation.clone();
                 s.services.remove("oracle");
@@ -236,6 +248,36 @@ mod tests {
             (
                 "$.services.app.volumes",
                 app(|s| s.volumes[0].target = "/etc".into()),
+            ),
+            (
+                "$.services.app.volumes",
+                app(|s| {
+                    let duplicate = VolumeMount {
+                        source: s.volumes[0].source.clone(),
+                        target: "/other".into(),
+                        size_bytes: None,
+                    };
+                    s.volumes.push(duplicate);
+                }),
+            ),
+            (
+                "$.services.app.volumes",
+                app(|s| s.volumes[0].size_bytes = Some(1)),
+            ),
+            (
+                "$.services.app.volumes",
+                app(|s| s.volumes[0].size_bytes = Some(1 << 20)),
+            ),
+            (
+                "$.services.app.volumes",
+                app(|s| {
+                    s.volumes[0].size_bytes = Some(40 << 30);
+                    s.volumes.push(VolumeMount {
+                        source: "app-extra".into(),
+                        target: "/extra".into(),
+                        size_bytes: Some(40 << 30),
+                    });
+                }),
             ),
             (
                 "$.services.app.configs",
