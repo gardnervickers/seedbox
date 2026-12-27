@@ -264,6 +264,9 @@ impl FaultSpan {
 /// a network fault needs another peer, [`FaultKind::BridgePartition`] two, and
 /// [`FaultKind::DropConn`] a live [`Connection`], which only
 /// [`build_fault_with_connections`] takes.
+///
+/// Uses a 2 ms network latency floor; pass the cluster's actual floor via
+/// [`build_fault_with_connections`] when global network latency may exceed 2 ms.
 pub fn build_fault(
     kind: FaultKind,
     target: MachineId,
@@ -273,7 +276,7 @@ pub fn build_fault(
     id: &str,
     rng: &mut Rng,
 ) -> Option<FaultSpan> {
-    build_fault_with_connections(kind, target, peers, &[], at, duration, id, rng)
+    build_fault_with_connections(kind, target, peers, &[], 2_000_000, at, duration, id, rng)
 }
 
 /// Deduplicate `peers` in first-seen order so partition/shape sides never
@@ -297,13 +300,17 @@ fn other_peers(peers: &[MachineId], target: MachineId) -> Vec<MachineId> {
 }
 
 /// Variant of [`build_fault`] that also accepts observed live TCP connections
-/// from [`seedbox_driver::driver::Barrier::all_connections`] for [`FaultKind::DropConn`].
+/// from [`seedbox_driver::driver::Barrier::all_connections`] for [`FaultKind::DropConn`]
+/// and the cluster's global network latency floor (`min_latency_ns`, from
+/// [`seedbox_driver::driver::Barrier::network_latency_ns`]) so network-shaping
+/// faults always satisfy the Driver's latency floor.
 #[allow(clippy::too_many_arguments)]
 pub fn build_fault_with_connections(
     kind: FaultKind,
     target: MachineId,
     peers: &[MachineId],
     connections: &[Connection],
+    min_latency_ns: u64,
     at: Timestamp,
     duration: Duration,
     id: &str,
@@ -522,8 +529,15 @@ pub fn build_fault_with_connections(
             let peer = others[rng.range_usize(others.len())];
             let handle = FaultHandle::named(format!("h-{id}")).ok()?;
             let ms = [30u64, 75, 150, 250][rng.range_usize(4)];
+            let latency_ns = (ms * 1_000_000).max(min_latency_ns);
+            let jitter_ns = (latency_ns / 3).min(latency_ns.saturating_sub(1));
             Some(FaultSpan::pair(
-                format!("peer-delay(m{}->m{},{ms}ms)", target.index(), peer.index()),
+                format!(
+                    "peer-delay(m{}->m{},{}ms)",
+                    target.index(),
+                    peer.index(),
+                    latency_ns / 1_000_000
+                ),
                 Input {
                     at,
                     key: key_start,
@@ -532,8 +546,8 @@ pub fn build_fault_with_connections(
                             from: vec![target_ref],
                             to: vec![Target::Machine(peer)],
                             policy: NetworkPolicy {
-                                latency_ns: ms * 1_000_000,
-                                jitter_ns: (ms * 1_000_000) / 3,
+                                latency_ns,
+                                jitter_ns,
                                 loss_ppm: 0,
                                 bandwidth_bps: None,
                                 queue_bound_ns: None,
@@ -594,7 +608,7 @@ pub fn build_fault_with_connections(
                             from,
                             to,
                             policy: NetworkPolicy {
-                                latency_ns: 2_000_000,
+                                latency_ns: min_latency_ns.max(2_000_000),
                                 jitter_ns: 0,
                                 loss_ppm: 1_000_000,
                                 bandwidth_bps: None,
@@ -624,10 +638,16 @@ pub fn build_fault_with_connections(
             let handle = FaultHandle::named(format!("h-{id}")).ok()?;
             let latencies_ms = [20u64, 60, 150];
             let ms = latencies_ms[rng.range_usize(latencies_ms.len())];
+            let latency_ns = (ms * 1_000_000).max(min_latency_ns);
+            let jitter_ns = (latency_ns / 3).min(latency_ns.saturating_sub(1));
             let loss_ppm = [50_000u64, 150_000, 300_000][rng.range_usize(3)];
             let reorder_ppm = [0u64, 100_000, 250_000][rng.range_usize(3)];
             Some(FaultSpan {
-                label: format!("net-shape(m{},{ms}ms,loss={loss_ppm})", target.index()),
+                label: format!(
+                    "net-shape(m{},{}ms,loss={loss_ppm})",
+                    target.index(),
+                    latency_ns / 1_000_000
+                ),
                 start: Input {
                     at,
                     key: key_start,
@@ -636,8 +656,8 @@ pub fn build_fault_with_connections(
                             from: vec![target_ref],
                             to: right,
                             policy: NetworkPolicy {
-                                latency_ns: ms * 1_000_000,
-                                jitter_ns: (ms * 1_000_000) / 3,
+                                latency_ns,
+                                jitter_ns,
                                 loss_ppm,
                                 bandwidth_bps: None,
                                 queue_bound_ns: None,
@@ -684,7 +704,7 @@ pub fn build_fault_with_connections(
                             from: vec![target_ref],
                             to: right,
                             policy: NetworkPolicy {
-                                latency_ns: 2_000_000,
+                                latency_ns: min_latency_ns.max(2_000_000),
                                 jitter_ns: 0,
                                 loss_ppm: 0,
                                 bandwidth_bps: None,
@@ -1148,6 +1168,7 @@ pub(crate) fn draw_fault(
     target: MachineId,
     peers: &[MachineId],
     connections: &[Connection],
+    min_latency_ns: u64,
     at: Timestamp,
     duration: Duration,
     id: &str,
@@ -1156,8 +1177,17 @@ pub(crate) fn draw_fault(
     let mut menu = menu.to_vec();
     while !menu.is_empty() {
         let kind = menu.swap_remove(rng.range_usize(menu.len()));
-        let span =
-            build_fault_with_connections(kind, target, peers, connections, at, duration, id, rng);
+        let span = build_fault_with_connections(
+            kind,
+            target,
+            peers,
+            connections,
+            min_latency_ns,
+            at,
+            duration,
+            id,
+            rng,
+        );
         if span.is_some() {
             return span;
         }

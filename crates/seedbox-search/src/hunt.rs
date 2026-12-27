@@ -313,7 +313,8 @@ where
     advance(run, ready_at, until)?;
 
     let judging = Judging {
-        ready: Some(ReadyMark::from_footprint(&ready_footprint, ready_at)),
+        ready: (readiness == Readiness::Ready)
+            .then(|| ReadyMark::from_footprint(&ready_footprint, ready_at)),
         ..judging.clone()
     };
     let observation = Observation {
@@ -1333,5 +1334,137 @@ mod tests {
         assert!(HuntArm::parse_list("").is_err());
         let err = HuntArm::parse_list("plain,wander").unwrap_err();
         assert!(err.contains("wander"), "{err}");
+    }
+
+    #[test]
+    fn evaluate_control_reports_unmeasured_when_services_never_report_ready() {
+        use crate::general_oracles::MachineCounters;
+        use seedbox_driver::{
+            driver::Driver,
+            pv::{Output, Response},
+            test_support::{definition, floor},
+        };
+        use seedbox_machine::machine::{Machine, RunContext, StopReason};
+
+        #[derive(Clone)]
+        struct ControlNode {
+            exit_at_ns: Option<u64>,
+            exited: bool,
+        }
+        impl Machine for ControlNode {
+            type Context = ();
+            type Error = std::io::Error;
+            type Snapshot = Self;
+            fn run(
+                &mut self,
+                context: &mut RunContext<'_, ()>,
+                upto: Timestamp,
+            ) -> Result<StopReason, Self::Error> {
+                let now = context.clock.now();
+                if let Some(exit_at) = self.exit_at_ns {
+                    if !self.exited && upto.as_nanos() >= exit_at {
+                        self.exited = true;
+                        let at = Timestamp::from_nanos(exit_at.max(now));
+                        context
+                            .outbox
+                            .emit(Output {
+                                at,
+                                payload: Response::ApplicationOutcome { code: 0 },
+                            })
+                            .unwrap();
+                        return Ok(StopReason::Exited {
+                            reached: at,
+                            reason: ExitReason::ProgramExit { code: 0 },
+                        });
+                    }
+                    if !self.exited {
+                        return Ok(StopReason::Blocked {
+                            reached: upto,
+                            deadline: Some(Timestamp::from_nanos(exit_at)),
+                        });
+                    }
+                }
+                Ok(StopReason::Blocked {
+                    reached: upto,
+                    deadline: None,
+                })
+            }
+            fn snapshot(&mut self) -> Result<Self, Self::Error> {
+                Ok(self.clone())
+            }
+        }
+
+        let baseline = CleanBaseline {
+            ready_at_ns: 10_000_000,
+            duration_ns: 1_000_000_000,
+            total_service_sent: 10,
+            per_machine_names: vec!["oracle".into(), "n1".into()],
+            at_ready: MachineCounters {
+                sent: vec![0, 0],
+                busy_ns: vec![0, 0],
+                saturations: vec![0, 0],
+            },
+            at_finish: MachineCounters {
+                sent: vec![0, 10],
+                busy_ns: vec![0, 10_000_000],
+                saturations: vec![0, 1],
+            },
+        };
+        let judging = Judging {
+            oracles: GeneralOracleConfig::all(),
+            baseline: Some(baseline),
+            ready: None,
+            ready_timeout: Duration::from_millis(50),
+            ..Judging::default()
+        };
+
+        for (oracle_exit_ns, expected_readiness) in [
+            (None, Readiness::TimedOut),
+            (Some(20_000_000), Readiness::Finished),
+        ] {
+            let mut nodes = vec![
+                ControlNode {
+                    exit_at_ns: oracle_exit_ns,
+                    exited: false,
+                },
+                ControlNode {
+                    exit_at_ns: None,
+                    exited: false,
+                },
+            ]
+            .into_iter();
+            let step = Duration::from_millis(1);
+            let driver = Driver::new_seeded(
+                Timestamp::from_nanos(0),
+                step,
+                1,
+                || Ok(()),
+                definition("oracle"),
+                vec![definition("n1")],
+                vec![],
+                floor(step),
+                move |_| Ok(nodes.next().unwrap()),
+            )
+            .unwrap();
+            let mut run = Run::new(driver, Program::default()).unwrap();
+            let outcome = evaluate_control(
+                &mut run,
+                &judging,
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                |run, _ready_at, until| {
+                    let _ = run.advance(until).map_err(|e| e.to_string())?;
+                    Ok(())
+                },
+            )
+            .expect("control evaluates");
+            assert_eq!(outcome.readiness, expected_readiness);
+            assert!(outcome.failure.is_none(), "{outcome:?}");
+            let gap = outcome
+                .unmeasured
+                .as_deref()
+                .expect("baseline-backed control without readiness must report unmeasured");
+            assert!(gap.contains("ready"), "{gap}");
+        }
     }
 }
