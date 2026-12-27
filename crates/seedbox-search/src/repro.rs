@@ -1076,6 +1076,88 @@ fn whole_fault(inputs: &[SavedInput], idx: usize) -> Vec<usize> {
         .collect()
 }
 
+/// Update a fault's duration while keeping multi-step faults ordered and
+/// coherent:
+/// - Adjacent start/partner pairs (ordinary 2-input faults, each crash/reboot
+///   pair in `CrashRecovery` or `CrashRecoveryDiskSpan`, the inner crash/reboot
+///   of `CrashDiskSpan`, or any burst of `PctPreempt`) move `partner` to
+///   `start + dur_ns` and shift every later step of the same fault by the same
+///   signed delta so recovery windows, trailing heals, and subsequent bursts
+///   stay intact.
+/// - Wrapper pairs with interior steps strictly between `start` and `partner`
+///   (such as `CrashDiskSpan`'s or `CrashRecoveryDiskSpan`'s outer `DeviceFault`
+///   and `HealHandle`) keep the first interior step anchored right after `start`,
+///   place the last interior step at `(start + dur_ns).max(first + 1ms)` (scaling
+///   any intermediate steps proportionally while preserving strict order), and
+///   place `partner` right after the last interior step.
+fn set_fault_duration(inputs: &mut [SavedInput], fault_idx: usize, partner: usize, dur_ns: u64) {
+    let t_start = inputs[fault_idx].at_ns;
+    let old_end = inputs[partner].at_ns;
+    let mut members = whole_fault(inputs, fault_idx);
+    members.sort_by_key(|&i| (inputs[i].at_ns, i));
+    let Some(pos_start) = members.iter().position(|&i| i == fault_idx) else {
+        inputs[partner].at_ns = t_start.saturating_add(dur_ns);
+        return;
+    };
+    let Some(pos_end) = members.iter().position(|&i| i == partner) else {
+        inputs[partner].at_ns = t_start.saturating_add(dur_ns);
+        return;
+    };
+    if pos_end <= pos_start {
+        inputs[partner].at_ns = t_start.saturating_add(dur_ns);
+        return;
+    }
+
+    let interior = &members[pos_start + 1..pos_end];
+    let trailing = &members[pos_end + 1..];
+
+    let new_end = if interior.is_empty() {
+        t_start.saturating_add(dur_ns)
+    } else if interior.len() == 1 {
+        let t_first = inputs[interior[0]].at_ns;
+        t_start
+            .saturating_add(dur_ns)
+            .max(t_first.saturating_add(1))
+    } else {
+        let first_in = interior[0];
+        let last_in = *interior.last().unwrap();
+        let t_first = inputs[first_in].at_ns;
+        let old_last = inputs[last_in].at_ns;
+        let min_span = (interior.len() as u64 - 1).max(1_000_000);
+        let new_last = t_start
+            .saturating_add(dur_ns)
+            .max(t_first.saturating_add(min_span));
+        let old_span = old_last.saturating_sub(t_first);
+        let new_span = new_last.saturating_sub(t_first);
+        let mut prev_t = t_first;
+        for (offset, &mid_idx) in interior[1..interior.len() - 1].iter().enumerate() {
+            let step_no = (offset + 1) as u64;
+            let remaining = (interior.len() - 1 - (offset + 1)) as u64;
+            let scaled = if old_span > 0 {
+                let rel = u128::from(inputs[mid_idx].at_ns.saturating_sub(t_first));
+                ((rel * u128::from(new_span)) / u128::from(old_span)) as u64
+            } else {
+                step_no.saturating_mul(new_span / (interior.len() as u64 - 1))
+            };
+            let t = t_first
+                .saturating_add(scaled)
+                .max(prev_t.saturating_add(1))
+                .min(new_last.saturating_sub(remaining));
+            inputs[mid_idx].at_ns = t;
+            prev_t = t;
+        }
+        inputs[last_in].at_ns = new_last;
+        let heal_tail = old_end.saturating_sub(old_last).max(1);
+        new_last.saturating_add(heal_tail)
+    };
+
+    inputs[partner].at_ns = new_end;
+    for &k in trailing {
+        let after = inputs[k].at_ns.saturating_sub(old_end);
+        inputs[k].at_ns = new_end.saturating_add(after);
+    }
+}
+
 /// Produce a mutated copy of `base` for a single sweep point `value` (ms, signed for `OffsetMs`).
 pub fn mutate_for_sweep(
     base: &Reproducer,
@@ -1122,7 +1204,7 @@ pub fn mutate_for_sweep(
                 ));
             };
             let dur_ns = (value_ms as u64).saturating_mul(1_000_000);
-            copy.inputs[j].at_ns = copy.inputs[fault_idx].at_ns.saturating_add(dur_ns);
+            set_fault_duration(&mut copy.inputs, fault_idx, j, dur_ns);
         }
         SweepParam::LatencyMs => {
             if value_ms < 1 {
@@ -1320,6 +1402,222 @@ mod tests {
         let pair = saved(pair);
         let down = mutate_for_sweep(&pair, SweepParam::DurationMs, 0, 30).unwrap();
         assert_eq!(down.inputs[1].at_ns - down.inputs[0].at_ns, 30_000_000);
+    }
+
+    #[test]
+    fn duration_sweep_preserves_multistep_fault_ordering() {
+        use crate::faults::{
+            build_crash_disk_span, build_crash_recovery_disk_span, build_fault, FaultKind,
+        };
+        use seedbox_driver::pv::CrashDiskMode;
+
+        let services = vec!["n1".to_owned(), "n2".to_owned()];
+        let target = MachineId::at(1);
+        let t0 = Timestamp::from_nanos(1_000_000_000);
+        let saved = |inputs: Vec<Input>| Reproducer {
+            inputs: inputs
+                .iter()
+                .map(|i| SavedInput::from_input(i, &services).unwrap())
+                .collect(),
+            ..Reproducer::from_failure(
+                1,
+                false,
+                &Judging::default(),
+                &services,
+                &Failure {
+                    at: Timestamp::from_nanos(1),
+                    kind: FailureKind::OracleFailed { code: 1 },
+                    program: Program::default(),
+                    detail: String::new(),
+                    oracle_tail: Vec::new(),
+                    service_alerts: Vec::new(),
+                    oracle_class: None,
+                    observed: Observation::at(Timestamp::from_nanos(1)),
+                },
+            )
+            .unwrap()
+        };
+
+        // 1. CrashRecovery: Crash -> Reboot -> Crash -> Reboot stays strictly ordered
+        // when extending or shortening the first crash's duration, and sibling faults
+        // stay untouched.
+        let mut cr_inputs = build_fault(
+            FaultKind::CrashRecovery,
+            target,
+            &[],
+            t0,
+            Duration::from_millis(500),
+            "cr0",
+            &mut crate::Rng::new(7),
+        )
+        .unwrap()
+        .into_inputs();
+        let sibling = build_fault(
+            FaultKind::Pause,
+            MachineId::at(2),
+            &[],
+            Timestamp::from_nanos(5_000_000_000),
+            Duration::from_millis(200),
+            "sib",
+            &mut crate::Rng::new(1),
+        )
+        .unwrap()
+        .into_inputs();
+        cr_inputs.extend(sibling);
+        let cr_base = saved(cr_inputs);
+        let orig_boot_window = cr_base.inputs[2].at_ns - cr_base.inputs[1].at_ns;
+        let orig_second_down = cr_base.inputs[3].at_ns - cr_base.inputs[2].at_ns;
+
+        for dur_ms in [10i64, 500, 1500] {
+            let swept = mutate_for_sweep(&cr_base, SweepParam::DurationMs, 0, dur_ms).unwrap();
+            let cr: Vec<&SavedInput> = swept
+                .inputs
+                .iter()
+                .filter(|i| i.key.starts_with("cr0-"))
+                .collect();
+            assert_eq!(cr.len(), 4);
+            assert!(matches!(cr[0].what, SavedWhat::Crash { .. }));
+            assert!(matches!(cr[1].what, SavedWhat::Reboot { .. }));
+            assert!(matches!(cr[2].what, SavedWhat::Crash { .. }));
+            assert!(matches!(cr[3].what, SavedWhat::Reboot { .. }));
+            assert_eq!(cr[1].at_ns - cr[0].at_ns, (dur_ms as u64) * 1_000_000);
+            assert_eq!(cr[2].at_ns - cr[1].at_ns, orig_boot_window);
+            assert_eq!(cr[3].at_ns - cr[2].at_ns, orig_second_down);
+            // Sibling fault did not move.
+            let sib: Vec<&SavedInput> = swept
+                .inputs
+                .iter()
+                .filter(|i| i.key.starts_with("sib-"))
+                .collect();
+            assert_eq!(sib[0].at_ns, 5_000_000_000);
+            assert_eq!(sib[1].at_ns, 5_200_000_000);
+        }
+
+        // 2. CrashDiskSpan: DeviceFault -> Crash -> Reboot -> HealHandle stays ordered
+        // whether sweeping idx=0 (DeviceFault wrapper) or idx=1 (inner Crash).
+        let cd_base = saved(
+            build_crash_disk_span(
+                target,
+                CrashDiskMode::PrefixPermille { permille: 500 },
+                t0,
+                Duration::from_millis(500),
+                "cd0",
+            )
+            .unwrap()
+            .into_inputs(),
+        );
+        for dur_ms in [1i64, 50, 1200] {
+            let by_wrapper = mutate_for_sweep(&cd_base, SweepParam::DurationMs, 0, dur_ms).unwrap();
+            assert!(matches!(
+                by_wrapper.inputs[0].what,
+                SavedWhat::DeviceFault { .. }
+            ));
+            assert!(matches!(by_wrapper.inputs[1].what, SavedWhat::Crash { .. }));
+            assert!(matches!(
+                by_wrapper.inputs[2].what,
+                SavedWhat::Reboot { .. }
+            ));
+            assert!(matches!(
+                by_wrapper.inputs[3].what,
+                SavedWhat::HealHandle { .. }
+            ));
+            assert!(by_wrapper.inputs[0].at_ns < by_wrapper.inputs[1].at_ns);
+            assert!(by_wrapper.inputs[1].at_ns < by_wrapper.inputs[2].at_ns);
+            assert_eq!(by_wrapper.inputs[3].at_ns, by_wrapper.inputs[2].at_ns + 1);
+            let expected_reboot = (t0.as_nanos() + (dur_ms as u64) * 1_000_000)
+                .max(by_wrapper.inputs[1].at_ns + 1_000_000);
+            assert_eq!(by_wrapper.inputs[2].at_ns, expected_reboot);
+
+            let by_crash = mutate_for_sweep(&cd_base, SweepParam::DurationMs, 1, dur_ms).unwrap();
+            assert!(matches!(
+                by_crash.inputs[0].what,
+                SavedWhat::DeviceFault { .. }
+            ));
+            assert!(matches!(by_crash.inputs[1].what, SavedWhat::Crash { .. }));
+            assert!(matches!(by_crash.inputs[2].what, SavedWhat::Reboot { .. }));
+            assert!(matches!(
+                by_crash.inputs[3].what,
+                SavedWhat::HealHandle { .. }
+            ));
+            assert_eq!(
+                by_crash.inputs[2].at_ns - by_crash.inputs[1].at_ns,
+                (dur_ms as u64) * 1_000_000
+            );
+            assert_eq!(by_crash.inputs[3].at_ns, by_crash.inputs[2].at_ns + 1);
+        }
+
+        // 3. CrashRecoveryDiskSpan: DeviceFault -> Crash1 -> Reboot1 -> Crash2 -> Reboot2 -> Heal
+        // stays strictly ordered whether sweeping idx=0, idx=1, or idx=3.
+        let crd_base = saved(
+            build_crash_recovery_disk_span(
+                target,
+                CrashDiskMode::Tear4k { keep_upper: true },
+                t0,
+                Duration::from_millis(100),
+                Duration::from_millis(50),
+                "crd0",
+            )
+            .unwrap()
+            .into_inputs(),
+        );
+        for idx in [0usize, 1, 3] {
+            for dur_ms in [1i64, 50, 600] {
+                let swept =
+                    mutate_for_sweep(&crd_base, SweepParam::DurationMs, idx, dur_ms).unwrap();
+                assert!(matches!(
+                    swept.inputs[0].what,
+                    SavedWhat::DeviceFault { .. }
+                ));
+                assert!(matches!(swept.inputs[1].what, SavedWhat::Crash { .. }));
+                assert!(matches!(swept.inputs[2].what, SavedWhat::Reboot { .. }));
+                assert!(matches!(swept.inputs[3].what, SavedWhat::Crash { .. }));
+                assert!(matches!(swept.inputs[4].what, SavedWhat::Reboot { .. }));
+                assert!(matches!(swept.inputs[5].what, SavedWhat::HealHandle { .. }));
+                for pair in swept.inputs.windows(2) {
+                    assert!(
+                        pair[0].at_ns < pair[1].at_ns,
+                        "idx={idx} dur_ms={dur_ms}: {} ({}) not before {} ({})",
+                        pair[0].key,
+                        pair[0].at_ns,
+                        pair[1].key,
+                        pair[1].at_ns
+                    );
+                }
+                assert_eq!(swept.inputs[5].at_ns, swept.inputs[4].at_ns + 1);
+            }
+        }
+
+        // 4. PctPreempt with multiple bursts: extending burst 0 shifts later bursts cleanly
+        // so burst handles never overlap or invert.
+        let pct_inputs = (0u64..100)
+            .find_map(|seed| {
+                let inputs = build_fault(
+                    FaultKind::PctPreempt,
+                    target,
+                    &[],
+                    t0,
+                    Duration::from_millis(500),
+                    "pct0",
+                    &mut crate::Rng::new(seed),
+                )
+                .unwrap()
+                .into_inputs();
+                (inputs.len() >= 4).then_some(inputs)
+            })
+            .expect("some seed yields depth >= 2");
+        let pct_base = saved(pct_inputs);
+        let swept = mutate_for_sweep(&pct_base, SweepParam::DurationMs, 0, 250).unwrap();
+        assert_eq!(swept.inputs[1].at_ns - swept.inputs[0].at_ns, 250_000_000);
+        let (chunks, rem) = swept.inputs.as_chunks::<2>();
+        assert!(rem.is_empty());
+        for [start, end] in chunks {
+            assert!(matches!(start.what, SavedWhat::DeviceFault { .. }));
+            assert!(matches!(end.what, SavedWhat::HealHandle { .. }));
+            assert!(start.at_ns < end.at_ns);
+        }
+        for pair in swept.inputs.windows(2) {
+            assert!(pair[0].at_ns < pair[1].at_ns);
+        }
     }
 
     /// A reproducer whose failure needed no faults at all still has one point

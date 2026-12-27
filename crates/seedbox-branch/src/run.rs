@@ -53,6 +53,7 @@ where
     /// input of its own; `program` supplies them all from here.
     pub fn new(mut driver: Driver<M>, program: Program) -> Result<Self, Error<M::Error>> {
         let now = driver.with_barrier(|barrier| Ok(barrier.playback().position.at))?;
+        let finished = driver.finished();
         let mut trace = Trace::default();
         trace.take(driver.drain_observations().events);
         if program.next_at().is_some_and(|at| at < now) {
@@ -64,7 +65,7 @@ where
             program,
             trace,
             missed: Vec::new(),
-            finished: None,
+            finished,
         })
     }
 
@@ -285,6 +286,7 @@ where
             program: self.program.clone(),
             trace: self.trace.fork(),
             missed: self.missed.clone(),
+            finished: self.finished,
         })
     }
 }
@@ -321,6 +323,7 @@ pub struct Branch<S> {
     program: Program,
     trace: Trace,
     missed: Vec<InputKey>,
+    finished: Option<ExitReason>,
 }
 
 impl<S> Branch<S> {
@@ -343,6 +346,11 @@ impl<S> Branch<S> {
         }
     }
 
+    /// The oracle's exit, if the run had already finished when saved.
+    pub fn finished(&self) -> Option<ExitReason> {
+        self.finished
+    }
+
     /// A run continuing from this point with the inputs that were pending
     /// when it was saved.
     pub fn restore<M>(&self, world: &mut impl Restore<M>) -> Result<Run<M>, Error<M::Error>>
@@ -351,13 +359,15 @@ impl<S> Branch<S> {
         M::Context: 'static,
         M::Error: Send + 'static,
     {
+        let driver = world.restore(&self.checkpoint)?;
+        let finished = self.finished.or_else(|| driver.finished());
         Ok(Run {
-            driver: world.restore(&self.checkpoint)?,
+            driver,
             now: self.at,
             program: self.program.clone(),
             trace: self.trace.continued(),
             missed: self.missed.clone(),
-            finished: None,
+            finished,
         })
     }
 
@@ -406,7 +416,9 @@ impl<S> Branch<S> {
             .collect();
         let mut run = self.restore(world)?;
         run.replace_pending(between)?;
-        run.advance(until)?;
+        if let Stop::Finished(_) = run.advance(until)? {
+            run.replace_pending(Vec::new())?;
+        }
         // Records stamped before this are all in the replay's trace; later
         // ones may still be held by its Driver.
         let frontier = run

@@ -15,7 +15,10 @@ use crate::{
     Error, Nemesis, Pace, Random, World,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 /// The fault count a profile allows when it does not say.
 pub const DEFAULT_MAX_FAULTS: u32 = 64;
@@ -109,8 +112,9 @@ struct State {
     faults: InForce,
     /// Teardowns not yet due, in the order their faults started.
     ending: Vec<Ending>,
-    /// The domains faults of this profile hold, by target.
-    busy: BTreeSet<(Domain, String)>,
+    /// Active hold count per `(Domain, target)` for faults of this profile and
+    /// any inherited `in_force` faults.
+    busy: BTreeMap<(Domain, String), usize>,
     /// Kinds the world refused as unsupported.
     unsupported: BTreeSet<&'static str>,
     pace: Box<dyn Pace>,
@@ -123,7 +127,7 @@ impl Default for State {
         Self {
             faults: InForce::default(),
             ending: Vec::new(),
-            busy: BTreeSet::new(),
+            busy: BTreeMap::new(),
             unsupported: BTreeSet::new(),
             pace: Box::new(Sleep),
             planned: None,
@@ -265,7 +269,11 @@ impl Profile {
         self.state.planned = Some(Vec::new());
         for fault in in_force.iter().filter(|fault| fault.end_ns > origin_ns) {
             for domain in fault.domains {
-                self.state.busy.insert((*domain, fault.target.clone()));
+                *self
+                    .state
+                    .busy
+                    .entry((*domain, fault.target.clone()))
+                    .or_insert(0) += 1;
             }
             self.state.ending.push(Ending {
                 at_ns: fault.end_ns,
@@ -318,7 +326,7 @@ impl Profile {
             .filter(|target| {
                 domains
                     .iter()
-                    .all(|domain| !self.state.busy.contains(&(*domain, (*target).clone())))
+                    .all(|domain| !self.state.busy.contains_key(&(*domain, (*target).clone())))
             })
             .cloned()
             .collect();
@@ -352,7 +360,11 @@ impl Profile {
         }
         let applied = world.now_ns()?;
         for domain in domains {
-            self.state.busy.insert((*domain, target.clone()));
+            *self
+                .state
+                .busy
+                .entry((*domain, target.clone()))
+                .or_insert(0) += 1;
         }
         let end_ns = applied.saturating_add(drawn.hold_ns);
         if let Some(planned) = &mut self.state.planned {
@@ -381,7 +393,13 @@ impl Profile {
         }
         let ended = self.state.ending.remove(index);
         for domain in ended.domains {
-            self.state.busy.remove(&(*domain, ended.target.clone()));
+            let key = (*domain, ended.target.clone());
+            if let Some(count) = self.state.busy.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 {
+                    self.state.busy.remove(&key);
+                }
+            }
         }
         Ok(())
     }
@@ -697,6 +715,9 @@ impl Fault {
         let sides = |field: &str, side: &[String]| -> Result<(), String> {
             if side.iter().any(String::is_empty) {
                 return Err(format!("{field} must name machines"));
+            }
+            if side.iter().collect::<BTreeSet<_>>().len() != side.len() {
+                return Err(format!("{field} must be distinct"));
             }
             match own
                 .iter()

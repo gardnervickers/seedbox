@@ -16,7 +16,7 @@ use crate::{
     signals::{
         extract_features, extract_metrics, Detector, InterestingEvent, Novelty, NoveltyScore,
     },
-    sub_duration, triage_failure, Failure, Observation, Rng, World,
+    sub_duration, triage_failure, Failure, FailureClass, Observation, Rng, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, History, Program, Restore, Run, Stop, Trace};
 use seedbox_driver::driver::{Connection, MachineId};
@@ -91,10 +91,32 @@ pub trait SearchReport: Into<Outcome> {
     fn failures(&self) -> &[Failure];
     fn shrunk(&self) -> &[ShrinkReport];
 
-    /// The failure to save: the first one, minimized if any was.
+    /// The failure to save.
     fn best_failure(&self) -> Option<&Failure> {
-        (self.shrunk().first().map(|report| &report.failure)).or(self.failures().first())
+        select_best_failure(self.failures(), self.shrunk())
     }
+}
+
+/// Pick the arm's highest-priority failure for `--reproducer` and
+/// `--verify-cold`, preferring minimized non-EIO findings over expected
+/// fail-stops on injected disk EIO.
+fn select_best_failure<'a>(
+    failures: &'a [Failure],
+    shrunk: &'a [ShrinkReport],
+) -> Option<&'a Failure> {
+    shrunk
+        .iter()
+        .map(|s| &s.failure)
+        .filter(|f| triage_failure(f).class != FailureClass::ExpectedFailStopOnEio)
+        .min_by_key(|f| triage_failure(f).class)
+        .or_else(|| {
+            failures
+                .iter()
+                .filter(|f| triage_failure(f).class != FailureClass::ExpectedFailStopOnEio)
+                .min_by_key(|f| triage_failure(f).class)
+        })
+        .or_else(|| shrunk.first().map(|s| &s.failure))
+        .or_else(|| failures.first())
 }
 
 /// Wait for this world's services and fill in its own `ready` mark. Everything
@@ -132,16 +154,24 @@ pub(crate) struct Scene {
     pub running: Vec<MachineId>,
     pub peers: Vec<MachineId>,
     pub connections: Vec<Connection>,
+    /// The least latency the Driver lets a network fault have.
+    min_latency_ns: u64,
 }
 
 impl Scene {
     pub fn of<M: World>(run: &mut Run<M>) -> Result<Self, BranchError<M::Error>> {
-        let (view, connections) =
-            run.barrier(|barrier| Ok((barrier.view()?, barrier.all_connections()?)))?;
+        let (view, connections, min_latency_ns) = run.barrier(|barrier| {
+            Ok((
+                barrier.view()?,
+                barrier.all_connections()?,
+                barrier.network_latency_ns()?,
+            ))
+        })?;
         Ok(Self {
             running: running_targets(&view),
             peers: all_service_targets(&view),
             connections,
+            min_latency_ns,
         })
     }
 
@@ -195,6 +225,7 @@ impl Scene {
             target,
             &self.peers,
             &self.connections,
+            self.min_latency_ns,
             at,
             duration,
             id,
@@ -369,6 +400,11 @@ impl Search {
         interval: Duration,
         detector: &Detector,
     ) -> Result<Walk<M::Snapshot>, BranchError<M::Error>> {
+        if interval.is_zero() {
+            return Err(BranchError::Held(
+                "checkpoint_interval must be positive".into(),
+            ));
+        }
         let horizon_at = add_duration(self.ready_at, horizon);
         // The first checkpoint is at `ready`, so there is one before every event.
         let mut checkpoints = vec![run.save()?];
@@ -471,7 +507,9 @@ impl Search {
         }
     }
 
-    /// Keep a failure attempt `step` found, minimized from `root` if asked.
+    /// Keep a failure attempt `step` found, minimized from `root` if asked. A
+    /// service that stopped on an injected disk error did as it should, and is
+    /// not worth minimizing.
     pub fn found<M: World>(
         &mut self,
         step: usize,
@@ -485,7 +523,7 @@ impl Search {
             Shrink::First => self.shrunk.is_empty(),
             Shrink::Every => true,
         };
-        if minimize {
+        if minimize && triage_failure(&failure).class != FailureClass::ExpectedFailStopOnEio {
             let config = ShrinkConfig {
                 observation: failure.observed,
                 judging: self.judging.clone(),
@@ -506,5 +544,95 @@ impl Search {
 
     pub fn first_hit(&self) -> Option<FirstHit> {
         self.hits.first()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_best_failure_prefers_genuine_bugs_over_expected_eio() {
+        use crate::FailureKind;
+        use seedbox_branch::Input;
+        use seedbox_driver::{
+            driver::{Action, InputKey, Target},
+            pv::DeviceFault,
+        };
+        use seedbox_engine_protocol::control::{DiskEffect, DiskOp, DiskScope};
+
+        let eio_program = Program::new(vec![Input::action(
+            Timestamp::from_nanos(10),
+            InputKey::new("eio").unwrap(),
+            Action::DeviceFault {
+                target: Target::Name("n1".into()),
+                fault: DeviceFault::DiskError {
+                    op: DiskOp::Write,
+                    ppm: 1_000_000,
+                    effect: DiskEffect::Eio,
+                    scope: DiskScope::Data,
+                },
+            },
+        )])
+        .unwrap();
+        let eio = Failure {
+            at: Timestamp::from_nanos(20),
+            kind: FailureKind::ServiceUnhealthy {
+                machine: "n1".into(),
+                reason: "fatal log: Input/output error".into(),
+            },
+            program: eio_program,
+            detail: "eio fail-stop".into(),
+            oracle_tail: Vec::new(),
+            service_alerts: vec!["[0.020s m1] fatal: Input/output error".into()],
+            oracle_class: None,
+            observed: Observation::at(Timestamp::from_nanos(20)),
+        };
+        assert_eq!(
+            triage_failure(&eio).class,
+            FailureClass::ExpectedFailStopOnEio
+        );
+
+        let data_loss = Failure {
+            at: Timestamp::from_nanos(30),
+            kind: FailureKind::OracleFailed { code: 1 },
+            program: Program::default(),
+            detail: "lost write".into(),
+            oracle_tail: vec!["RESULT fail LOST_WRITE key=k1".into()],
+            service_alerts: Vec::new(),
+            oracle_class: Some("LOST_WRITE".into()),
+            observed: Observation::at(Timestamp::from_nanos(30)),
+        };
+        assert_eq!(
+            triage_failure(&data_loss).class,
+            FailureClass::ConsistencyOrDataLoss
+        );
+
+        // An earlier expected EIO fail-stop must not steal selection from a
+        // later ConsistencyOrDataLoss finding.
+        let both = [eio.clone(), data_loss.clone()];
+        let picked = select_best_failure(&both, &[]).unwrap();
+        assert_eq!(picked.detail, "lost write");
+
+        // Minimized genuine failures beat raw failures, and rank by class.
+        let shrunk = [ShrinkReport {
+            original_inputs: 4,
+            minimized_inputs: 2,
+            evaluations: 5,
+            failure: Failure {
+                detail: "shrunk lost write".into(),
+                ..data_loss
+            },
+            elapsed: Duration::ZERO,
+            source_index: Some(1),
+        }];
+        let picked = select_best_failure(&both, &shrunk).unwrap();
+        assert_eq!(picked.detail, "shrunk lost write");
+
+        // When only expected EIO fail-stops were seen, still fall back to one.
+        let eio_only = [eio];
+        let picked = select_best_failure(&eio_only, &[]).unwrap();
+        assert_eq!(picked.detail, "eio fail-stop");
+        assert!(select_best_failure(&[], &[]).is_none());
     }
 }

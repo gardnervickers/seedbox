@@ -83,6 +83,10 @@ impl Machine for Guest {
 
 /// An oracle and three services on one network, and the services' identities.
 fn world(program: Program) -> (Run<Guest>, Vec<MachineId>) {
+    world_with_latency(program, Duration::from_millis(1))
+}
+
+fn world_with_latency(program: Program, latency: Duration) -> (Run<Guest>, Vec<MachineId>) {
     let machine = |index: u8| {
         let mut machine = definition(format!("m{index}"));
         let mac = MacAddress::new([2, 0, 0, 0, 0, index + 1]).unwrap();
@@ -90,16 +94,15 @@ fn world(program: Program) -> (Run<Guest>, Vec<MachineId>) {
         machine.network = Some(NetworkInterface::new(mac, address, 24).unwrap());
         machine
     };
-    let step = Duration::from_millis(1);
     let driver = Driver::new_seeded(
         Timestamp::from_nanos(0),
-        step,
+        latency,
         7,
         || Ok(()),
         machine(0),
         (1..=3).map(machine).collect(),
         vec![],
-        floor(step),
+        floor(latency),
         |_| Ok(Guest::default()),
     )
     .unwrap();
@@ -163,7 +166,17 @@ fn a_fault_its_peers_cannot_make_is_refused() {
     let build = |kind, peers: &[MachineId], connections: &[Connection]| {
         let rng = &mut Rng::new(1);
         let (target, length) = (services[0], LENGTHS[1]);
-        build_fault_with_connections(kind, target, peers, connections, START, length, "f", rng)
+        build_fault_with_connections(
+            kind,
+            target,
+            peers,
+            connections,
+            2_000_000,
+            START,
+            length,
+            "f",
+            rng,
+        )
     };
     for kind in KINDS {
         let needed = match kind {
@@ -211,4 +224,71 @@ fn none_parses_to_empty_fault_list_while_blank_is_rejected() {
     assert_eq!(FaultKind::parse_list("  NONE  ").unwrap(), Vec::new());
     assert!(FaultKind::parse_list("").is_err());
     assert!(FaultKind::parse_list(" , ").is_err());
+}
+
+#[test]
+fn network_shaping_faults_respect_high_global_network_latency() {
+    let shape_kinds = [AsymPartition, TcpReset, NetShape, PeerDelay];
+    for latency in [Duration::from_millis(5), Duration::from_millis(50)] {
+        let (mut probe_run, services) = world_with_latency(Program::default(), latency);
+        let min_latency_ns = probe_run
+            .barrier(|barrier| barrier.network_latency_ns())
+            .unwrap();
+        assert_eq!(min_latency_ns, latency.as_nanos() as u64);
+
+        for kind in shape_kinds {
+            for seed in 0..SEEDS {
+                let what = format!("{kind:?} at {latency:?} latency with seed {seed}");
+                let rng = &mut Rng::new(seed);
+                let span = build_fault_with_connections(
+                    kind,
+                    services[0],
+                    &services,
+                    &[],
+                    min_latency_ns,
+                    START,
+                    Duration::from_millis(200),
+                    "f",
+                    rng,
+                )
+                .unwrap_or_else(|| panic!("no {what}"));
+                let ends = span.ends_at();
+                let inputs = span.into_inputs();
+                let count = inputs.len();
+                let (mut run, _) = world_with_latency(Program::new(inputs).unwrap(), latency);
+                let mut healthy = |until| {
+                    run.advance(until).unwrap();
+                    let view = run.barrier(|barrier| barrier.view()).unwrap();
+                    let mut states = view.machines.iter().map(|machine| machine.state);
+                    view.handles.is_empty() && states.all(|state| state == MachineState::Running)
+                };
+                assert!(healthy(START), "{what}: before the start");
+                assert!(
+                    !healthy(add_duration(START, Duration::from_millis(100))),
+                    "{what}: no effect"
+                );
+                assert!(
+                    healthy(add_duration(ends, Duration::from_millis(100))),
+                    "{what}: left behind"
+                );
+                let mut settled = 0;
+                for record in run.trace().records() {
+                    let Entry::Event(event) = &record.entry else {
+                        continue;
+                    };
+                    match &**event {
+                        EventKind::InputRejected { key, rejection } => {
+                            panic!("{what}: {} rejected: {rejection:?}", key.as_str())
+                        }
+                        EventKind::FaultSettled { status, detail, .. } => {
+                            assert_eq!(*status, SettlementStatus::Applied, "{what}: {detail}");
+                            settled += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(settled, count, "{what}: settlements");
+            }
+        }
+    }
 }

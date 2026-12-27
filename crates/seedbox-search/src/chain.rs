@@ -128,7 +128,7 @@ fn recovery_detector(base: &Detector, after_ns: u64) -> Detector {
         "stream",
         "publishing",
     ] {
-        if !keywords.iter().any(|k| k == extra) {
+        if !keywords.iter().any(|k| k.eq_ignore_ascii_case(extra)) {
             keywords.push(extra.to_owned());
         }
     }
