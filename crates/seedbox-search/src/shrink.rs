@@ -171,7 +171,12 @@ where
     M::Error: Send + 'static,
 {
     let started = Instant::now();
-    let delivered_before = anchor.program().delivered().len();
+    let delivered_before = anchor
+        .program()
+        .delivered()
+        .iter()
+        .filter(|input| !crate::is_judge_input(input))
+        .count();
     let all_inputs = finding_inputs(&failure.program);
     let original_inputs = all_inputs.len();
 
@@ -393,5 +398,139 @@ mod tests {
         let kept = finding_inputs(&program);
         let keys: Vec<_> = kept.iter().map(|input| input.key.as_str()).collect();
         assert_eq!(keys, ["s1-start", "s1-end"]);
+    }
+
+    /// Judge inputs already delivered before the anchor must not shift the
+    /// index into `finding_inputs` (which filters judge inputs out) and hide
+    /// post-anchor faults from minimization.
+    #[test]
+    fn pre_anchor_judge_inputs_do_not_hide_post_anchor_faults() {
+        use seedbox_branch::Run;
+        use seedbox_driver::{
+            driver::{Checkpoint, Driver, Error as DriverError},
+            test_support::{definition, floor},
+        };
+        use seedbox_machine::machine::{ExitReason, RunContext, StopReason};
+
+        #[derive(Clone)]
+        struct AlwaysFailOracle {
+            fail_at: Option<Timestamp>,
+        }
+
+        impl Machine for AlwaysFailOracle {
+            type Context = ();
+            type Error = std::io::Error;
+            type Snapshot = Self;
+
+            fn run(
+                &mut self,
+                context: &mut RunContext<'_, ()>,
+                limit: Timestamp,
+            ) -> Result<StopReason, Self::Error> {
+                let now = Timestamp::from_nanos(context.clock.now());
+                while context.inbox.take().is_some() {}
+                if let Some(fail_at) = self.fail_at {
+                    if limit >= fail_at {
+                        return Ok(StopReason::Exited {
+                            reached: fail_at,
+                            reason: ExitReason::ProgramExit { code: 1 },
+                        });
+                    }
+                    return Ok(StopReason::Blocked {
+                        reached: now,
+                        deadline: Some(fail_at),
+                    });
+                }
+                Ok(StopReason::Blocked {
+                    reached: now,
+                    deadline: None,
+                })
+            }
+
+            fn snapshot(&mut self) -> Result<Self, Self::Error> {
+                Ok(self.clone())
+            }
+        }
+
+        let at = Timestamp::from_nanos;
+        let key = |k: &str| InputKey::new(k).unwrap();
+        let step = Duration::from_millis(1);
+        let fail_at = at(50_000_000);
+        let driver = Driver::new_seeded(
+            at(0),
+            step,
+            1,
+            || Ok(()),
+            definition("oracle"),
+            vec![definition("n1")],
+            vec![],
+            floor(step),
+            move |def| {
+                Ok(AlwaysFailOracle {
+                    fail_at: (def.name == "oracle").then_some(fail_at),
+                })
+            },
+        )
+        .unwrap();
+
+        let mut restore = |cp: &Checkpoint<AlwaysFailOracle>| -> Result<Driver<AlwaysFailOracle>, DriverError<std::io::Error>> {
+            Driver::from_checkpoint(
+                cp,
+                || Ok(()),
+                |snap: &AlwaysFailOracle| Ok(snap.clone()),
+                |_| unreachable!("no spawns"),
+            )
+        };
+
+        // Deliver two judge-* inputs before taking the anchor.
+        let pre_judge = Program::new(vec![
+            Input::host_break(at(5_000_000), key("judge-pre-0"), "finish"),
+            Input::host_break(at(10_000_000), key("judge-pre-1"), "finish"),
+        ])
+        .unwrap();
+        let mut run = Run::new(driver, pre_judge).unwrap();
+        run.advance(at(15_000_000)).unwrap();
+        assert_eq!(run.program().delivered().len(), 2);
+        let anchor = run.save().unwrap();
+        drop(run);
+
+        // Schedule an unnecessary paired fault after the anchor; the oracle
+        // fails at 50ms regardless of the fault.
+        let mut failing = anchor.restore(&mut restore).unwrap();
+        failing
+            .replace_pending(vec![
+                Input::action(
+                    at(20_000_000),
+                    key("s1-start"),
+                    Action::Pause(Target::Name("n1".into())),
+                ),
+                Input::action(
+                    at(30_000_000),
+                    key("s1-end"),
+                    Action::Resume(Target::Name("n1".into())),
+                ),
+            ])
+            .unwrap();
+        failing.advance(at(60_000_000)).unwrap();
+        let failure = crate::detect_failure(&failing).expect("oracle fails at 50ms");
+        drop(failing);
+
+        let report = shrink(
+            &anchor,
+            &failure,
+            &mut restore,
+            &ShrinkConfig {
+                observation: Observation::at(at(60_000_000)),
+                ..ShrinkConfig::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.original_inputs, 2);
+        assert!(
+            report.evaluations >= 1,
+            "must evaluate candidate without post-anchor fault"
+        );
+        assert_eq!(report.minimized_inputs, 0);
     }
 }

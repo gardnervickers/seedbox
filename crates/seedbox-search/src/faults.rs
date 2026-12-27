@@ -276,6 +276,26 @@ pub fn build_fault(
     build_fault_with_connections(kind, target, peers, &[], at, duration, id, rng)
 }
 
+/// Deduplicate `peers` in first-seen order so partition/shape sides never
+/// carry repeated targets or miscount distinct peers.
+fn distinct_peers(peers: &[MachineId]) -> Vec<MachineId> {
+    let mut unique = Vec::with_capacity(peers.len());
+    for &peer in peers {
+        if !unique.contains(&peer) {
+            unique.push(peer);
+        }
+    }
+    unique
+}
+
+/// Distinct peers excluding `target`, preserving first-seen order.
+fn other_peers(peers: &[MachineId], target: MachineId) -> Vec<MachineId> {
+    distinct_peers(peers)
+        .into_iter()
+        .filter(|&m| m != target)
+        .collect()
+}
+
 /// Variant of [`build_fault`] that also accepts observed live TCP connections
 /// from [`seedbox_driver::driver::Barrier::all_connections`] for [`FaultKind::DropConn`].
 #[allow(clippy::too_many_arguments)]
@@ -378,10 +398,8 @@ pub fn build_fault_with_connections(
             Input::action(end_at, key_end, Action::Resume(target_ref)),
         )),
         FaultKind::Partition => {
-            let right: Vec<Target> = peers
-                .iter()
-                .copied()
-                .filter(|&m| m != target)
+            let right: Vec<Target> = other_peers(peers, target)
+                .into_iter()
                 .map(Target::Machine)
                 .collect();
             if right.is_empty() {
@@ -405,10 +423,10 @@ pub fn build_fault_with_connections(
             ))
         }
         FaultKind::QuorumSplit => {
-            if peers.len() < 2 {
+            let mut ordered: Vec<MachineId> = distinct_peers(peers);
+            if ordered.len() < 2 {
                 return None;
             }
-            let mut ordered: Vec<MachineId> = peers.to_vec();
             if ordered.len() > 1 {
                 for i in (1..ordered.len()).rev() {
                     let j = rng.range_usize(i + 1);
@@ -443,7 +461,7 @@ pub fn build_fault_with_connections(
         FaultKind::BridgePartition => {
             // Intransitive partition: cut target <-> one peer, leaving all other
             // peers (bridge nodes) able to communicate with both sides!
-            let others: Vec<MachineId> = peers.iter().copied().filter(|&m| m != target).collect();
+            let others = other_peers(peers, target);
             if others.len() < 2 {
                 return None;
             }
@@ -468,10 +486,12 @@ pub fn build_fault_with_connections(
         FaultKind::ClientMinority => {
             // Partition target+oracle from the remaining majority peers so the
             // client continues talking to an isolated minority replica!
-            let majority: Vec<Target> = peers
-                .iter()
-                .copied()
-                .filter(|&m| m != target)
+            if target == MachineId::ORACLE {
+                return None;
+            }
+            let majority: Vec<Target> = other_peers(peers, target)
+                .into_iter()
+                .filter(|&m| m != MachineId::ORACLE)
                 .map(Target::Machine)
                 .collect();
             if majority.is_empty() {
@@ -495,7 +515,7 @@ pub fn build_fault_with_connections(
             ))
         }
         FaultKind::PeerDelay => {
-            let others: Vec<MachineId> = peers.iter().copied().filter(|&m| m != target).collect();
+            let others = other_peers(peers, target);
             if others.is_empty() {
                 return None;
             }
@@ -550,10 +570,8 @@ pub fn build_fault_with_connections(
             ))
         }
         FaultKind::AsymPartition => {
-            let right: Vec<Target> = peers
-                .iter()
-                .copied()
-                .filter(|&m| m != target)
+            let right: Vec<Target> = other_peers(peers, target)
+                .into_iter()
                 .map(Target::Machine)
                 .collect();
             if right.is_empty() {
@@ -596,10 +614,8 @@ pub fn build_fault_with_connections(
             })
         }
         FaultKind::NetShape => {
-            let right: Vec<Target> = peers
-                .iter()
-                .copied()
-                .filter(|&m| m != target)
+            let right: Vec<Target> = other_peers(peers, target)
+                .into_iter()
                 .map(Target::Machine)
                 .collect();
             if right.is_empty() {
@@ -649,10 +665,8 @@ pub fn build_fault_with_connections(
             })
         }
         FaultKind::TcpReset => {
-            let right: Vec<Target> = peers
-                .iter()
-                .copied()
-                .filter(|&m| m != target)
+            let right: Vec<Target> = other_peers(peers, target)
+                .into_iter()
                 .map(Target::Machine)
                 .collect();
             if right.is_empty() {
@@ -1158,4 +1172,128 @@ pub fn all_service_targets(view: &WorldView) -> Vec<MachineId> {
         .filter(|m| m.id != MachineId::ORACLE)
         .map(|m| m.id)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn assert_disjoint_distinct(a: &[Target], b: &[Target], context: &str) {
+        assert!(!a.is_empty(), "{context}: first side empty");
+        assert!(!b.is_empty(), "{context}: second side empty");
+        let a_set: BTreeSet<String> = a.iter().map(|t| format!("{t:?}")).collect();
+        let b_set: BTreeSet<String> = b.iter().map(|t| format!("{t:?}")).collect();
+        assert_eq!(
+            a_set.len(),
+            a.len(),
+            "{context}: duplicates in first side: {a:?}"
+        );
+        assert_eq!(
+            b_set.len(),
+            b.len(),
+            "{context}: duplicates in second side: {b:?}"
+        );
+        assert!(
+            a_set.is_disjoint(&b_set),
+            "{context}: overlapping sides: {a:?} vs {b:?}"
+        );
+    }
+
+    fn sides_of(span: &FaultSpan) -> (&[Target], &[Target]) {
+        match &span.start.what {
+            What::Action {
+                action: Action::Partition { left, right },
+                ..
+            } => (left, right),
+            What::Action {
+                action: Action::Shape { from, to, .. },
+                ..
+            } => (from, to),
+            other => panic!("expected network action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_and_oracle_peers_never_produce_overlapping_or_duplicate_sides() {
+        let m1 = MachineId::at(1);
+        let m2 = MachineId::at(2);
+        let m3 = MachineId::at(3);
+        let at = Timestamp::from_nanos(1_000_000_000);
+        let dur = Duration::from_millis(100);
+
+        let net_kinds = [
+            FaultKind::Partition,
+            FaultKind::QuorumSplit,
+            FaultKind::BridgePartition,
+            FaultKind::ClientMinority,
+            FaultKind::PeerDelay,
+            FaultKind::AsymPartition,
+            FaultKind::NetShape,
+            FaultKind::TcpReset,
+        ];
+
+        // Duplicate-only peers must not fool QuorumSplit or BridgePartition.
+        for seed in 0..8 {
+            assert!(build_fault(
+                FaultKind::QuorumSplit,
+                m1,
+                &[m1, m1],
+                at,
+                dur,
+                "q",
+                &mut Rng::new(seed)
+            )
+            .is_none());
+            assert!(build_fault(
+                FaultKind::BridgePartition,
+                m1,
+                &[m1, m2, m2],
+                at,
+                dur,
+                "b",
+                &mut Rng::new(seed)
+            )
+            .is_none());
+            // ClientMinority cannot target ORACLE or partition against ORACLE only.
+            assert!(build_fault(
+                FaultKind::ClientMinority,
+                MachineId::ORACLE,
+                &[m1, m2],
+                at,
+                dur,
+                "cm0",
+                &mut Rng::new(seed)
+            )
+            .is_none());
+            assert!(build_fault(
+                FaultKind::ClientMinority,
+                m1,
+                &[MachineId::ORACLE, m1, MachineId::ORACLE],
+                at,
+                dur,
+                "cm1",
+                &mut Rng::new(seed)
+            )
+            .is_none());
+        }
+
+        // Duplicate entries and ORACLE in peers yield clean, disjoint, duplicate-free sides.
+        let messy_peers = [MachineId::ORACLE, m1, m2, m2, m3, m1, MachineId::ORACLE];
+        for kind in net_kinds {
+            for seed in 0..16 {
+                let span = build_fault(kind, m1, &messy_peers, at, dur, "f", &mut Rng::new(seed))
+                    .unwrap_or_else(|| panic!("{kind:?} should build"));
+                let (a, b) = sides_of(&span);
+                assert_disjoint_distinct(a, b, &format!("{kind:?} seed={seed}"));
+                if kind == FaultKind::ClientMinority {
+                    assert_eq!(
+                        a,
+                        &[Target::Machine(MachineId::ORACLE), Target::Machine(m1)]
+                    );
+                    assert_eq!(b, &[Target::Machine(m2), Target::Machine(m3)]);
+                }
+            }
+        }
+    }
 }
