@@ -597,24 +597,30 @@ pub(crate) mod world {
         })
     }
 
-    /// Why a run that did not fail never faced the saved finding's faults, if
-    /// it did not: an offset moved one past the horizon, the workload was over
-    /// before it was due, or the Driver refused it, as it refuses to drop a
-    /// connection this project never opened. Faults the saved run had not
-    /// reached when it failed are not part of the question.
-    fn untested_fault<M>(repro: &Reproducer, run: &Run<M>) -> Option<String>
+    /// Why a run that did not fail never faced the faults it was asked to test,
+    /// if it did not: an offset moved one past the horizon, the workload was
+    /// over before it was due, or the Driver refused it, as it refuses to drop a
+    /// connection this project never opened. Faults neither the saved finding
+    /// nor this sweep point scheduled before the saved run failed are not part
+    /// of the question.
+    fn untested_fault<M>(repro: &Reproducer, mutated: &Reproducer, run: &Run<M>) -> Option<String>
     where
         M: Machine + Send + 'static,
         M::Context: 'static,
         M::Error: Send + 'static,
     {
         let reached = repro.failure_at_ns.unwrap_or(u64::MAX).min(repro.until_ns);
-        let faults = repro
+        let mut checked = std::collections::BTreeSet::new();
+        let faults = mutated
             .inputs
             .iter()
+            .chain(&repro.inputs)
             .filter(|input| input.at_ns <= reached && !input.what.is_recovery());
         for input in faults {
             let key = input.key.as_str();
+            if !checked.insert(key) {
+                continue;
+            }
             let mut delivered = run.program().delivered().iter();
             if !delivered.any(|given| given.key.as_str() == key) {
                 return Some(format!(
@@ -695,7 +701,7 @@ pub(crate) mod world {
             let untested = if failed {
                 None
             } else {
-                untested_fault(repro, &run)
+                untested_fault(repro, &m, &run)
             };
             drop(run);
             points.push(SweepPoint {

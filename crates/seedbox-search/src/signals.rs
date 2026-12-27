@@ -477,6 +477,11 @@ impl Detector {
     pub fn detect(&self, trace: &Trace, from: usize) -> Vec<InterestingEvent> {
         let mut events = Vec::new();
         let mut last_at: BTreeMap<Option<MachineId>, u64> = BTreeMap::new();
+        let lowered_keywords: Vec<(&str, String)> = self
+            .keywords
+            .iter()
+            .map(|kw| (kw.as_str(), kw.to_ascii_lowercase()))
+            .collect();
         for record in trace.since(from) {
             let at_ns = record.at.as_nanos();
             if at_ns < self.after_ns {
@@ -490,10 +495,10 @@ impl Detector {
                 Entry::Transition { change, .. } => Some(format!("transition:{change:?}")),
                 Entry::Line { text, .. } => {
                     let lower = text.to_ascii_lowercase();
-                    self.keywords
+                    lowered_keywords
                         .iter()
-                        .find(|kw| lower.contains(kw.as_str()))
-                        .map(|kw| format!("log:{kw}"))
+                        .find(|(_, kw_lower)| lower.contains(kw_lower.as_str()))
+                        .map(|(kw, _)| format!("log:{kw}"))
                 }
                 Entry::Exit { code } => Some(format!("exit:{code}")),
                 Entry::Ready => None,
@@ -580,5 +585,47 @@ mod tests {
         let second = novelty.observe(&a);
         assert_eq!(second.brand_new, 0);
         assert!(second.score < first.score);
+    }
+
+    #[test]
+    fn detector_matches_mixed_case_keywords_case_insensitively() {
+        use seedbox_driver::{
+            driver::{Event, MachineResponse, Position},
+            pv::{Response, Stream},
+        };
+
+        let mut trace = Trace::default();
+        let line = |seq, ns, bytes: &[u8]| Event {
+            sequence: seq,
+            at: Timestamp::from_nanos(ns),
+            position: Position {
+                boundary_index: 0,
+                completed_quanta: 0,
+                at: Timestamp::from_nanos(ns),
+            },
+            kind: EventKind::Output(MachineResponse {
+                machine: MachineId::ORACLE,
+                boot: 0,
+                at: Timestamp::from_nanos(ns),
+                payload: Response::ApplicationOutput {
+                    stream: Stream::Stdout,
+                    bytes: bytes.to_vec(),
+                },
+            }),
+        };
+        trace.take([
+            line(1, 100_000_000, b"elected new leader in term 3\n"),
+            line(2, 400_000_000, b"SNAPSHOT COMPLETE\n"),
+        ]);
+
+        let detector = Detector {
+            keywords: vec!["Leader".into(), "SnapShot".into()],
+            cooldown_ns: 100_000_000,
+            after_ns: 0,
+        };
+        let events = detector.detect(&trace, 0);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].reason, "log:Leader");
+        assert_eq!(events[1].reason, "log:SnapShot");
     }
 }

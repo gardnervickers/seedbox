@@ -1,10 +1,10 @@
 //! Runs, branches and rewinds over scripted machines, through the Driver's
 //! public API.
-use seedbox_branch::{Branch, Entry, Error, Input, Program, Record, Run, Stop};
+use seedbox_branch::{Branch, Entry, Error, Input, Program, Record, Recovered, Run, Stop};
 use seedbox_driver::{
     driver::{
-        faults::Engine, Action, Checkpoint, Driver, InputKey, MachineId, MachineState, Target,
-        Transition,
+        faults::Engine, Action, Checkpoint, Driver, InputKey, MachineId, MachineState, StepOutcome,
+        Target, Transition,
     },
     pv::{CommandResult, Output, Request, Response, SimulationControlId, Stream},
     test_support::definition,
@@ -966,4 +966,104 @@ fn a_watch_is_asked_every_stride_and_where_it_stops_changes_nothing() {
     assert!(watched.program().delivered().is_empty());
     watched.advance(at(100)).unwrap();
     assert_eq!(occurrences(&watched), occurrences(&every));
+}
+
+#[test]
+fn saving_and_restoring_a_finished_run_preserves_finished_state_and_avoids_stranded_inputs() {
+    let scripts = vec![
+        vec![(15, Response::ApplicationOutcome { code: 0 })],
+        vec![(5, says("serving\n"))],
+    ];
+    let exit = ExitReason::ProgramExit { code: 0 };
+    let inputs = vec![
+        input(10, "pause", Action::Pause(machine(1))),
+        input(100, "later", Action::Crash(machine(1))),
+    ];
+    let mut scout = run(scripts, inputs);
+    scout.advance(at(5)).unwrap();
+    let early = scout.save().unwrap();
+    assert_eq!(early.finished(), None);
+
+    assert_eq!(scout.advance(at(100)).unwrap(), Stop::Finished(exit));
+    assert_eq!(scout.finished(), Some(exit));
+    assert_eq!(scout.program().pending().len(), 1);
+
+    let saved = scout.save().unwrap();
+    assert_eq!(saved.finished(), Some(exit));
+
+    let mut resumed = restored(&saved);
+    assert_eq!(resumed.finished(), Some(exit));
+    assert_eq!(resumed.advance(at(200)).unwrap(), Stop::Finished(exit));
+    let recovered = resumed.recover("r-", Duration::from_nanos(10), 4).unwrap();
+    assert_eq!(
+        recovered,
+        Recovered {
+            clean: false,
+            dropped: vec![key("later")],
+        }
+    );
+    assert!(resumed.program().pending().is_empty());
+
+    let mut judged = restored(&saved);
+    let verdict = judged
+        .judge(
+            "finish",
+            Duration::from_nanos(10),
+            Duration::from_nanos(200),
+        )
+        .unwrap();
+    assert!(!verdict.recovered);
+    assert!(!verdict.signalled);
+    assert_eq!(verdict.finished, Some(exit));
+    assert_eq!(verdict.dropped, [key("later")]);
+    assert!(judged.program().pending().is_empty());
+
+    // Rewinding from either the saved finished point or an earlier branch
+    // past the finish stops cleanly with no pending inputs left behind.
+    let rewound_from_end = saved
+        .rewind(scout.history(), at(100), &mut restore)
+        .unwrap();
+    assert_eq!(rewound_from_end.finished(), Some(exit));
+    assert!(rewound_from_end.program().pending().is_empty());
+
+    let rewound_from_early = early
+        .rewind(scout.history(), at(100), &mut restore)
+        .unwrap();
+    assert_eq!(rewound_from_early.finished(), Some(exit));
+    assert!(rewound_from_early.program().pending().is_empty());
+}
+
+#[test]
+fn run_new_on_an_already_finished_driver_reports_finished() {
+    let scripts = vec![
+        vec![(5, Response::ApplicationOutcome { code: 3 })],
+        vec![(1, says("ready\n"))],
+    ];
+    let exit = ExitReason::ProgramExit { code: 3 };
+    let mut raw = driver(scripts);
+    let outcome = loop {
+        match raw.step_toward_external(at(100)).unwrap() {
+            outcome @ StepOutcome::Finished { .. } => break outcome,
+            StepOutcome::BarrierReached { .. } | StepOutcome::Blocked { .. } => continue,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    };
+    assert!(matches!(outcome, StepOutcome::Finished { reason, .. } if reason == exit));
+    assert_eq!(raw.finished(), Some(exit));
+
+    let program = Program::new(vec![input(100, "later", Action::Pause(machine(1)))]).unwrap();
+    let mut finished_run = Run::new(raw, program).unwrap();
+    assert_eq!(finished_run.finished(), Some(exit));
+    assert_eq!(finished_run.advance(at(200)).unwrap(), Stop::Finished(exit));
+    let recovered = finished_run
+        .recover("r-", Duration::from_nanos(10), 4)
+        .unwrap();
+    assert_eq!(
+        recovered,
+        Recovered {
+            clean: true,
+            dropped: vec![key("later")],
+        }
+    );
+    assert!(finished_run.program().pending().is_empty());
 }
