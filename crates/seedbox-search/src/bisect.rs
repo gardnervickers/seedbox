@@ -123,6 +123,11 @@ pub fn bisect_point_of_no_return<M: World>(
     services: &[String],
     config: &BisectConfig,
 ) -> Result<BisectReport, BranchError<M::Error>> {
+    if config.checkpoint_interval.is_zero() {
+        return Err(BranchError::Held(
+            "checkpoint_interval must be positive".into(),
+        ));
+    }
     let started = Instant::now();
     let mut checkpoints: Vec<Branch<M::Snapshot>> = Vec::new();
     let first_input_ns = run

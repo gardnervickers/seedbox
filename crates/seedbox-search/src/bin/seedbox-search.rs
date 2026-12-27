@@ -421,10 +421,19 @@ impl CoverageArgs {
     }
 }
 
+fn require_positive_checkpoint_interval(checkpoint_interval_ms: u64) -> Result<Duration, String> {
+    if checkpoint_interval_ms == 0 {
+        return Err("--checkpoint-interval-ms must be at least 1ms".to_owned());
+    }
+    Ok(Duration::from_millis(checkpoint_interval_ms))
+}
+
 impl ProbeArgs {
     fn to_config(&self, arm: &'static str, reallocate: bool) -> Result<ScoutConfig, String> {
         let faults = FaultKind::parse_list(&self.faults)?;
         let general_oracles = self.oracles.config_without_baseline(arm)?;
+        let checkpoint_interval =
+            require_positive_checkpoint_interval(self.checkpoint_interval_ms)?;
         let mut detector = Detector::default();
         if let Some(kw) = &self.keywords {
             detector.keywords = kw
@@ -441,7 +450,7 @@ impl ProbeArgs {
         Ok(ScoutConfig {
             seed: self.common.seed,
             horizon: Duration::from_secs(self.horizon_s),
-            checkpoint_interval: Duration::from_millis(self.checkpoint_interval_ms),
+            checkpoint_interval,
             lead_time: Duration::from_millis(self.lead_ms),
             fault_duration: Duration::from_millis(self.fault_duration_ms),
             probe_window: Duration::from_millis(self.probe_window_ms),
@@ -1322,6 +1331,8 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             .and_then(|arm_list| {
                 let seed_list = parse_seeds(&seeds)?;
                 let fault_list = FaultKind::parse_list(&faults)?;
+                let checkpoint_interval =
+                    require_positive_checkpoint_interval(checkpoint_interval_ms)?;
                 if max_faults_per_step == 0 {
                     return Err("--max-faults-per-step must be at least 1; use `--faults none` \
                                 for a campaign without faults"
@@ -1381,7 +1392,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     keywords: kw,
                     horizon: horizon_s.map(Duration::from_secs),
                     probe_window: probe_window_ms.map(Duration::from_millis),
-                    checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
+                    checkpoint_interval,
                     lead_time: Duration::from_millis(lead_ms),
                     fault_duration: Duration::from_millis(fault_duration_ms),
                     probes_per_task,
@@ -1502,13 +1513,17 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             resolution_ms,
             checkpoint_interval_ms,
             max_steps,
-        } => bisect_project_reproducer(
-            &common.inputs()?,
-            &repro,
-            Duration::from_millis(resolution_ms),
-            Duration::from_millis(checkpoint_interval_ms),
-            max_steps,
-        )
+        } => {
+            let checkpoint_interval =
+                require_positive_checkpoint_interval(checkpoint_interval_ms)?;
+            bisect_project_reproducer(
+                &common.inputs()?,
+                &repro,
+                Duration::from_millis(resolution_ms),
+                checkpoint_interval,
+                max_steps,
+            )
+        }
         .and_then(|(r, prep)| {
             let width_ms =
                 r.broken_at.as_nanos().saturating_sub(r.safe_at.as_nanos()) as f64 / 1e6;
@@ -1676,10 +1691,12 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             out_dir,
             oracles,
         } => oracles.config_without_baseline("crash-sweep").and_then(|general_oracles| {
+            let checkpoint_interval =
+                require_positive_checkpoint_interval(checkpoint_interval_ms)?;
             let cfg = CrashSweepConfig {
                 horizon: Duration::from_secs(horizon_s),
                 probe_window: Duration::from_millis(probe_window_ms),
-                checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
+                checkpoint_interval,
                 crash_points,
                 crash_duration: Duration::from_millis(crash_duration_ms),
                 double_crash: !no_double_crash,
@@ -2296,5 +2313,61 @@ mod tests {
             }
             _ => panic!("expected Command::Hunt"),
         }
+    }
+
+    #[test]
+    fn zero_checkpoint_interval_is_refused_before_preparation() {
+        for subcmd in [
+            "plain",
+            "scout",
+            "reallocate",
+            "chain",
+            "hunt",
+            "crash-sweep",
+        ] {
+            let cli = Cli::try_parse_from([
+                "seedbox-search",
+                subcmd,
+                "nonexistent-project",
+                "--engine",
+                "engine",
+                "--runtime",
+                "runtime.tar.gz",
+                "--cache",
+                "cache",
+                "--checkpoint-interval-ms",
+                "0",
+            ])
+            .unwrap();
+            let mut exit = EXIT_OK;
+            let err = run(cli.command, &mut exit).expect_err(subcmd);
+            assert!(
+                err.contains("--checkpoint-interval-ms"),
+                "{subcmd}: unexpected error: {err}"
+            );
+        }
+
+        let bisect_cli = Cli::try_parse_from([
+            "seedbox-search",
+            "bisect",
+            "nonexistent-project",
+            "--engine",
+            "engine",
+            "--runtime",
+            "runtime.tar.gz",
+            "--cache",
+            "cache",
+            "--repro",
+            "nonexistent-repro.json",
+            "--checkpoint-interval-ms",
+            "0",
+        ])
+        .unwrap();
+        let mut exit = EXIT_OK;
+        let err = run(bisect_cli.command, &mut exit).expect_err("bisect");
+        assert!(
+            err.contains("--checkpoint-interval-ms"),
+            "bisect: unexpected error: {err}"
+        );
     }
 }

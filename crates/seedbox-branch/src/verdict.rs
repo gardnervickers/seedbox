@@ -60,6 +60,10 @@ where
                 clean = Some(true);
                 break;
             }
+            if self.finished().is_some() {
+                clean = Some(false);
+                break;
+            }
             self.extend_pending(undo)?;
             if let Stop::Finished(_) = self.advance(after(self.now(), settle))? {
                 clean = Some(false);

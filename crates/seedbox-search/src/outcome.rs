@@ -1,7 +1,7 @@
 //! What a search did and found, in the same terms for every arm.
 use crate::{
     coverage::CoverageTracker, faults::FaultKind, first_hit::FirstHit, shrink::ShrinkReport,
-    signals::InterestingEvent, Failure,
+    signals::InterestingEvent, triage_failure, Failure, FailureClass,
 };
 use seedbox_driver::driver::MachineId;
 use seedbox_machine::machine::Timestamp;
@@ -93,9 +93,9 @@ impl Outcome {
         self.probes.iter().filter(|probe| counts(probe)).count()
     }
 
-    /// The failure to save: the first one, minimized if any was.
+    /// The failure to save.
     pub fn best_failure(&self) -> Option<&Failure> {
-        (self.shrunk.first().map(|report| &report.failure)).or(self.failures.first())
+        select_best_failure(&self.failures, &self.shrunk)
     }
 
     /// An attempt counts once for each kind of fault it added.
@@ -184,4 +184,116 @@ struct ProbeLine<'a> {
     code_new: usize,
     kept: bool,
     wall_ms: f64,
+}
+
+/// Pick the arm's highest-priority failure for `--reproducer` and
+/// `--verify-cold`, preferring minimized non-EIO findings over expected
+/// fail-stops on injected disk EIO.
+fn select_best_failure<'a>(
+    failures: &'a [Failure],
+    shrunk: &'a [ShrinkReport],
+) -> Option<&'a Failure> {
+    shrunk
+        .iter()
+        .map(|s| &s.failure)
+        .filter(|f| triage_failure(f).class != FailureClass::ExpectedFailStopOnEio)
+        .min_by_key(|f| triage_failure(f).class)
+        .or_else(|| {
+            failures
+                .iter()
+                .filter(|f| triage_failure(f).class != FailureClass::ExpectedFailStopOnEio)
+                .min_by_key(|f| triage_failure(f).class)
+        })
+        .or_else(|| shrunk.first().map(|s| &s.failure))
+        .or_else(|| failures.first())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_best_failure_prefers_genuine_bugs_over_expected_eio() {
+        use crate::{FailureKind, Observation};
+        use seedbox_branch::{Input, Program};
+        use seedbox_driver::{
+            driver::{Action, InputKey, Target},
+            pv::DeviceFault,
+        };
+        use seedbox_engine_protocol::control::{DiskEffect, DiskOp, DiskScope};
+
+        let eio_program = Program::new(vec![Input::action(
+            Timestamp::from_nanos(10),
+            InputKey::new("eio").unwrap(),
+            Action::DeviceFault {
+                target: Target::Name("n1".into()),
+                fault: DeviceFault::DiskError {
+                    op: DiskOp::Write,
+                    ppm: 1_000_000,
+                    effect: DiskEffect::Eio,
+                    scope: DiskScope::Data,
+                },
+            },
+        )])
+        .unwrap();
+        let eio = Failure {
+            at: Timestamp::from_nanos(20),
+            kind: FailureKind::ServiceUnhealthy {
+                machine: "n1".into(),
+                reason: "fatal log: Input/output error".into(),
+            },
+            program: eio_program,
+            detail: "eio fail-stop".into(),
+            oracle_tail: Vec::new(),
+            service_alerts: vec!["[0.020s m1] fatal: Input/output error".into()],
+            oracle_class: None,
+            observed: Observation::at(Timestamp::from_nanos(20)),
+        };
+        assert_eq!(
+            triage_failure(&eio).class,
+            FailureClass::ExpectedFailStopOnEio
+        );
+
+        let data_loss = Failure {
+            at: Timestamp::from_nanos(30),
+            kind: FailureKind::OracleFailed { code: 1 },
+            program: Program::default(),
+            detail: "lost write".into(),
+            oracle_tail: vec!["RESULT fail LOST_WRITE key=k1".into()],
+            service_alerts: Vec::new(),
+            oracle_class: Some("LOST_WRITE".into()),
+            observed: Observation::at(Timestamp::from_nanos(30)),
+        };
+        assert_eq!(
+            triage_failure(&data_loss).class,
+            FailureClass::ConsistencyOrDataLoss
+        );
+
+        // An earlier expected EIO fail-stop must not steal selection from a
+        // later ConsistencyOrDataLoss finding.
+        let both = [eio.clone(), data_loss.clone()];
+        let picked = select_best_failure(&both, &[]).unwrap();
+        assert_eq!(picked.detail, "lost write");
+
+        // Minimized genuine failures beat raw failures, and rank by class.
+        let shrunk = [ShrinkReport {
+            original_inputs: 4,
+            minimized_inputs: 2,
+            evaluations: 5,
+            failure: Failure {
+                detail: "shrunk lost write".into(),
+                ..data_loss
+            },
+            elapsed: Duration::ZERO,
+            source_index: Some(1),
+        }];
+        let picked = select_best_failure(&both, &shrunk).unwrap();
+        assert_eq!(picked.detail, "shrunk lost write");
+
+        // When only expected EIO fail-stops were seen, still fall back to one.
+        let eio_only = [eio];
+        let picked = select_best_failure(&eio_only, &[]).unwrap();
+        assert_eq!(picked.detail, "eio fail-stop");
+        assert!(select_best_failure(&[], &[]).is_none());
+    }
 }

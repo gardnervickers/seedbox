@@ -159,6 +159,11 @@ pub fn crash_sweep<M: World>(
     world: &mut impl Restore<M>,
     config: &CrashSweepConfig,
 ) -> Result<CrashSweepReport, BranchError<M::Error>> {
+    if config.checkpoint_interval.is_zero() {
+        return Err(BranchError::Held(
+            "checkpoint_interval must be positive".into(),
+        ));
+    }
     let total_started = Instant::now();
     let scout_started = Instant::now();
     let (judging, unmeasurable) = judging_at_ready(&mut scout, config.judging.clone())?;

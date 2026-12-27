@@ -17,7 +17,7 @@ use crate::{
     signals::{
         extract_features, extract_metrics, Detector, GuidedScore, InterestingEvent, Novelty,
     },
-    sub_duration, triage_failure, Failure, Observation, Rng, World,
+    sub_duration, triage_failure, Failure, FailureClass, Observation, Rng, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, History, Program, Restore, Run, Stop, Trace};
 use seedbox_driver::driver::{Connection, MachineId};
@@ -93,16 +93,24 @@ pub(crate) struct Scene {
     pub running: Vec<MachineId>,
     pub peers: Vec<MachineId>,
     pub connections: Vec<Connection>,
+    /// The least latency the Driver lets a network fault have.
+    min_latency_ns: u64,
 }
 
 impl Scene {
     pub fn of<M: World>(run: &mut Run<M>) -> Result<Self, BranchError<M::Error>> {
-        let (view, connections) =
-            run.barrier(|barrier| Ok((barrier.view()?, barrier.all_connections()?)))?;
+        let (view, connections, min_latency_ns) = run.barrier(|barrier| {
+            Ok((
+                barrier.view()?,
+                barrier.all_connections()?,
+                barrier.network_latency_ns()?,
+            ))
+        })?;
         Ok(Self {
             running: running_targets(&view),
             peers: all_service_targets(&view),
             connections,
+            min_latency_ns,
         })
     }
 
@@ -156,6 +164,7 @@ impl Scene {
             target,
             &self.peers,
             &self.connections,
+            self.min_latency_ns,
             at,
             duration,
             id,
@@ -392,6 +401,11 @@ impl Search {
         interval: Duration,
         detector: &Detector,
     ) -> Result<Walk<M::Snapshot>, BranchError<M::Error>> {
+        if interval.is_zero() {
+            return Err(BranchError::Held(
+                "checkpoint_interval must be positive".into(),
+            ));
+        }
         let horizon_at = add_duration(self.ready_at, horizon);
         // The first checkpoint is at `ready`, so there is one before every event.
         let mut checkpoints = vec![run.save()?];
@@ -532,6 +546,9 @@ impl Search {
         self.steps
     }
 
+    /// Keep a failure attempt `step` found, minimized from `root` if asked. A
+    /// service that stopped on an injected disk error did as it should, and is
+    /// not worth minimizing.
     fn found<M: World>(
         &mut self,
         failure: Failure,
@@ -544,7 +561,7 @@ impl Search {
             Shrink::First => self.shrunk.is_empty(),
             Shrink::Every => true,
         };
-        if minimize {
+        if minimize && triage_failure(&failure).class != FailureClass::ExpectedFailStopOnEio {
             let config = ShrinkConfig {
                 observation: failure.observed,
                 judging: self.judging.clone(),

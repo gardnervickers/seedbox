@@ -163,12 +163,27 @@ fn entries_are_refused_with_their_actions_own_errors() {
             .0,
         "fault profile partition: targets must be distinct"
     );
+    assert_eq!(
+        with(json!({"kind": "partition", "duration_ns": range, "from": ["db2", "db2"]}))
+            .unwrap_err()
+            .0,
+        "fault profile partition: from must be distinct"
+    );
     // A shape's `to` narrows the same way.
     let shape = json!({"kind": "shape", "duration_ns": range, "to": ["db1"],
                        "latency_ns": {"min": 1_000_000, "max": 2_000_000}});
     assert_eq!(
         with(shape.clone()).unwrap_err().0,
         "fault profile shape: to needs a machine other than db1"
+    );
+    assert_eq!(
+        with(
+            json!({"kind": "shape", "duration_ns": range, "to": ["db2", "db2"],
+                    "latency_ns": {"min": 1_000_000, "max": 2_000_000}})
+        )
+        .unwrap_err()
+        .0,
+        "fault profile shape: to must be distinct"
     );
     let mut narrowed = shape.clone();
     narrowed["targets"] = json!(["db2", "db3"]);
@@ -579,4 +594,61 @@ fn a_plan_starts_nothing_on_domains_a_fault_in_force_holds() {
             .plan(12_000_000_000, "", &[], &mut crate::Rng::new(5))
             .unwrap()
     );
+}
+
+#[test]
+fn a_plan_keeps_a_domain_busy_until_every_in_force_fault_holding_it_ends() {
+    let mut profile: Profile = serde_yaml_ng::from_str(
+        "{end_ns: 20000000000, interval_ns: 1000000000, targets: [n1], faults: [
+           {kind: crash, downtime_ns: {min: 1000000000, max: 2000000000}},
+           {kind: clock_drift, duration_ns: {min: 1000000000, max: 2000000000}, max_rate_ppb: 1000}]}",
+    )
+    .unwrap();
+    // Two in-force faults on n1 that both hold Domain::Lifecycle: the earlier
+    // one (ClockSkew, also holding Clock) ends at 4s while the later Crash
+    // holds Lifecycle until 12s. Ending the first at 4s must free Clock but
+    // keep Lifecycle held until 12s.
+    let first = Planned {
+        start_ns: 1_000_000_000,
+        start: Action::ClockSkew {
+            handle: "h1".into(),
+            machine: "n1".into(),
+            offset_ns: Some(1_000),
+            max_offset_ns: None,
+        },
+        end_ns: 4_000_000_000,
+        end: Action::Heal {
+            handle: "h1".into(),
+        },
+        target: "n1".into(),
+        domains: &[Domain::Clock, Domain::Lifecycle],
+    };
+    let second = Planned {
+        start_ns: 6_000_000_000,
+        start: Action::Crash {
+            machine: "n1".into(),
+        },
+        end_ns: 12_000_000_000,
+        end: Action::Reboot {
+            machine: "n1".into(),
+        },
+        target: "n1".into(),
+        domains: &[Domain::Lifecycle],
+    };
+    let plan = profile
+        .plan(0, "", &[first, second], &mut crate::Rng::new(5))
+        .unwrap();
+    // Lifecycle stays busy on n1 until 12s despite the first fault ending at 4s.
+    assert!(plan.iter().all(|fault| {
+        !fault.domains.contains(&Domain::Lifecycle) || fault.start_ns >= 12_000_000_000
+    }));
+    // Clock becomes free at 4s (before 12s), and Lifecycle becomes free at 12s.
+    assert!(plan.iter().any(|fault| {
+        fault.domains.contains(&Domain::Clock)
+            && fault.start_ns >= 4_000_000_000
+            && fault.start_ns < 12_000_000_000
+    }));
+    assert!(plan.iter().any(|fault| {
+        fault.domains.contains(&Domain::Lifecycle) && fault.start_ns >= 12_000_000_000
+    }));
 }

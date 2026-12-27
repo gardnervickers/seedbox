@@ -123,8 +123,18 @@ fn transfer_operand_sizes_are_independent_of_stack_and_address_sizes() {
 fn absent_feature_encodings_take_the_faulting_form() {
     // AMD XOP. Only the escape byte and its map selector are consumed: the
     // faulting form ends the slot, so the operands are never reached.
-    for selector in [0x48, 0xc8, 0xe8, 0xe9, 0xea, 0xff] {
+    for selector in [0x2d, 0x48, 0xc8, 0xe8, 0xe9, 0xea, 0xff] {
         check(&[0x8f, selector], Op::Invalid);
+        assert!(!decode(&[0x8f, selector]).unwrap().relative());
+    }
+    // MOV to/from control and debug registers ignores ModRM.mod and never
+    // carries a RIP-relative displacement, even when ModRM & 0xc7 == 5.
+    for op in 0x20u8..=0x23 {
+        for m in [0x05u8, 0x0d, 0x35, 0xc5] {
+            let bytes = [0x0f, op, m];
+            check(&bytes, Op::Copy);
+            assert!(!decode(&bytes).unwrap().relative(), "{bytes:x?}");
+        }
     }
     // POP with the same escape byte keeps its ModRM and displacement.
     check(&[0x8f, 0xc0], Op::Copy);
@@ -167,6 +177,14 @@ fn distinguish_entropy_timestamp_and_string_forms() {
     check(&[0x0f, 0xc7, 0x30], Op::Copy);
     check(&[0xf3, 0x0f, 0xc7, 0xf8], Op::ProcessorId { register: 0 });
     check(
+        &[0x66, 0xf3, 0x0f, 0xc7, 0xf8],
+        Op::ProcessorId { register: 0 },
+    );
+    check(
+        &[0xf3, 0x66, 0x0f, 0xc7, 0xf8],
+        Op::ProcessorId { register: 0 },
+    );
+    check(
         &[0xf3, 0x49, 0x0f, 0xc7, 0xff],
         Op::ProcessorId { register: 15 },
     );
@@ -174,7 +192,6 @@ fn distinguish_entropy_timestamp_and_string_forms() {
         &[0xf3, 0x0f, 0xc7, 0xf0][..],
         &[0xf2, 0x0f, 0xc7, 0xf0],
         &[0xf2, 0x0f, 0xc7, 0xf8],
-        &[0x66, 0xf3, 0x0f, 0xc7, 0xf8],
     ] {
         check(invalid, Op::Invalid);
     }
