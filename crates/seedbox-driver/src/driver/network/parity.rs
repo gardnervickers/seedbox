@@ -184,8 +184,16 @@ pub struct FrameFact {
     pub sent: Timestamp,
     pub due: Option<Timestamp>,
     pub bytes: usize,
+    /// How the TCP or UDP data in an IPv4 frame begins, at most [`FRAME_HEAD`] bytes
+    /// of it. Empty for a frame without data, or one its receiver dropped.
+    pub head: Vec<u8>,
+    /// Whether a fault sent a reset in its place: `bytes` is the reset's, and
+    /// `head` is of what never arrived.
+    pub reset: bool,
     pub fate: FrameFate,
 }
+/// The most of a frame's data a [`FrameFact`] keeps.
+pub const FRAME_HEAD: usize = 256;
 /// One bounded observation drain. omitted counts facts not retained since the
 /// last drain; authoritative per-pair counters do not depend on observation.
 /// Omitted saturates at u64::MAX. Initially disabled observation returns an
@@ -452,6 +460,8 @@ impl Network {
                 sent: Timestamp::from_nanos(sent),
                 due: None,
                 bytes: bytes.len(),
+                head: observations.head(bytes),
+                reset: false,
                 fate: FrameFate::PartitionDropped,
             };
             if cut {
@@ -573,6 +583,7 @@ impl Network {
                 } {
                     if choose(&mut p.faults[4], f.tcp_reset_ppm) {
                         delivered = reset;
+                        fact.reset = true;
                         l.counts.tcp_reset += 1;
                     }
                 }
@@ -664,6 +675,8 @@ impl Network {
                 sent: Timestamp::from_nanos(sent),
                 due: Some(position.at),
                 bytes,
+                head: Vec::new(),
+                reset: false,
                 fate: FrameFate::ReceiverDropped,
             });
         } else {

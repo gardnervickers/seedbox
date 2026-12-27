@@ -596,3 +596,29 @@ fn tracker_capacity_and_conversion_items_reject_before_element_reads() {
         Err(CodecError::Limit("aggregate items"))
     ));
 }
+
+#[test]
+fn a_reset_in_place_of_data_is_recorded_with_the_data_it_replaced() {
+    let mut n = fresh();
+    n.observations.capacity = 4;
+    let faults = NetworkFaults {
+        tcp_reset_ppm: 1_000_000,
+        ..NetworkFaults::default()
+    };
+    let (from, to) = ([MachineId(0)], [MachineId(1)]);
+    n.shape(1, "all".into(), &from, &to, policy(10), faults);
+    let data = b"GET / HTTP/1.1\r\n";
+    let mut frame = tcp(0, 1, (1234, 80), 8, 1, 0x18);
+    // Without the padding of a frame that carries nothing.
+    frame.truncate(54);
+    frame.extend(data);
+    let packet = (frame.len() - 14) as u16;
+    frame[16..18].copy_from_slice(&packet.to_be_bytes());
+    n.route(MachineId(0), 0, &frame).unwrap();
+    let delivered = n.in_flight().remove(0).3;
+    assert_ne!(delivered, frame);
+    let fact = &n.observations.frames[0];
+    assert!(fact.reset);
+    assert_eq!(fact.head, data);
+    assert_eq!(fact.bytes, delivered.len());
+}

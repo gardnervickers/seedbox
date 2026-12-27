@@ -64,6 +64,9 @@ impl Guidance {
 #[derive(Clone, Debug, Default)]
 pub struct CoverageConfig {
     pub guidance: Guidance,
+    /// Whether a message leading from something one service did to something
+    /// another did, for the first time, is new behaviour too.
+    pub links: bool,
     /// The services whose code guides the search; empty for all of them. A
     /// dump covers every machine regardless.
     pub machines: Vec<String>,
@@ -365,16 +368,17 @@ fn bursts(ran: Vec<Ran>, threshold: usize, reason: &str) -> Vec<InterestingEvent
             at: Timestamp::from_nanos(at),
             machine: Some(ran.machine),
             reason: format!("{reason}:{}", ran.blocks.len()),
+            exact: false,
         })
     };
     ran.into_iter().filter_map(burst).collect()
 }
 
-/// Add bursts to the moments a detector found, by time. The detector's own
+/// Add `more` to the moments a detector found, by time. The detector's own
 /// order is not quite that, and stays as it is when there are none.
-pub(crate) fn add_bursts(events: &mut Vec<InterestingEvent>, bursts: Vec<InterestingEvent>) {
-    if !bursts.is_empty() {
-        events.extend(bursts);
+pub(crate) fn add_events(events: &mut Vec<InterestingEvent>, more: Vec<InterestingEvent>) {
+    if !more.is_empty() {
+        events.extend(more);
         events.sort_by_key(|event| event.at);
     }
 }
@@ -518,14 +522,15 @@ mod tests {
             at: Timestamp::from_nanos(at),
             machine: None,
             reason: at.to_string(),
+            exact: false,
         };
         let times = |events: &[InterestingEvent]| -> Vec<u64> {
             events.iter().map(|e| e.at.as_nanos()).collect()
         };
         let mut events = vec![event(20), event(10)];
-        add_bursts(&mut events, vec![]);
+        add_events(&mut events, vec![]);
         assert_eq!(times(&events), [20, 10]);
-        add_bursts(&mut events, vec![event(15)]);
+        add_events(&mut events, vec![event(15)]);
         assert_eq!(times(&events), [10, 15, 20]);
     }
 

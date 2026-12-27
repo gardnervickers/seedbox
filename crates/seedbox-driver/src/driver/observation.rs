@@ -13,6 +13,22 @@ pub struct FlushResults {
     pub frames: FrameFacts,
 }
 
+/// The data a first TCP or UDP fragment over IPv4 carries.
+fn transport_data(frame: &[u8]) -> Option<&[u8]> {
+    let packet = frame.get(12..)?.strip_prefix(&[8, 0])?;
+    let total = u16::from_be_bytes([*packet.get(2)?, *packet.get(3)?]);
+    // An Ethernet frame can be padded past the packet's end.
+    let packet = packet.get(..usize::from(total))?;
+    let fragment = u16::from_be_bytes([*packet.get(6)?, *packet.get(7)?]) & 0x1fff;
+    let segment = packet.get(usize::from(packet[0] & 0x0f) * 4..)?;
+    let header = match (*packet.get(9)?, fragment) {
+        (6, 0) => usize::from(*segment.get(12)? >> 4) * 4,
+        (17, 0) => 8,
+        _ => return None,
+    };
+    segment.get(header..)
+}
+
 /// Bounded copies of routing facts, owned only by the host observer session.
 #[derive(Clone, Default)]
 pub(super) struct FrameObservations {
@@ -30,6 +46,14 @@ impl FrameObservations {
         } else {
             self.omitted = self.omitted.saturating_add(1);
         }
+    }
+    /// How the data in `frame` begins, if anyone will see it.
+    pub(super) fn head(&self, frame: &[u8]) -> Vec<u8> {
+        if self.capacity == 0 {
+            return Vec::new();
+        }
+        let data = transport_data(frame).unwrap_or_default();
+        data[..data.len().min(FRAME_HEAD)].to_vec()
     }
     pub(super) fn set_capacity(&mut self, capacity: usize) {
         self.capacity = capacity;

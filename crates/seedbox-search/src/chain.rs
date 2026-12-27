@@ -15,7 +15,7 @@
 use crate::{
     add_duration,
     bandit::Cells,
-    coverage::{add_bursts, CoverageConfig},
+    coverage::{add_events, CoverageConfig},
     faults::FaultKind,
     outcome::Outcome,
     repro::Judging,
@@ -279,7 +279,7 @@ pub fn run_chain<M: World>(
         // after the whole recovery window on a short workload.
         let mut events = recovery_detector(&config.detector, healed_at.as_nanos())
             .detect(run.trace(), back.trace_base);
-        add_bursts(&mut events, bursts);
+        add_events(&mut events, bursts);
 
         // Empty-suffix health screen: run to probe_window with NO further faults!
         // The recovery walk above can already have passed that point.

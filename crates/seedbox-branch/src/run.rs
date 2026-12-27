@@ -1,6 +1,6 @@
 //! A live run with its program and trace, and saved points of it.
 use crate::{Error, Input, Program, Record, Trace, What};
-use seedbox_driver::driver::{Barrier, Checkpoint, Driver, InputKey, StepOutcome};
+use seedbox_driver::driver::{Barrier, Checkpoint, Driver, FrameFact, InputKey, StepOutcome};
 use seedbox_engine_protocol::property::Assessment;
 use seedbox_machine::machine::{ExitReason, Machine, Timestamp};
 use std::time::Duration;
@@ -34,6 +34,8 @@ pub struct Run<M: Machine> {
     trace: Trace,
     missed: Vec<InputKey>,
     finished: Option<ExitReason>,
+    /// What was sent since it was last taken, if this run records it.
+    frames: Option<Vec<FrameFact>>,
 }
 
 /// A run's program and trace, live or saved.
@@ -66,6 +68,7 @@ where
             trace,
             missed: Vec::new(),
             finished,
+            frames: None,
         })
     }
 
@@ -128,6 +131,27 @@ where
         Ok(self
             .driver
             .with_barrier(|barrier| barrier.take_coverage())?)
+    }
+
+    /// Record every frame sent from here on, also in runs restored from
+    /// branches saved later. It is only watched: the run is the same.
+    pub fn record_frames(&mut self) {
+        self.driver.set_frame_capacity(usize::MAX);
+        self.frames.get_or_insert_default();
+    }
+
+    /// The frames sent since this was last called, or since this run was
+    /// restored or rewound, in the order they were routed.
+    pub fn take_frames(&mut self) -> Vec<FrameFact> {
+        self.frames.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    fn drain(&mut self) {
+        let seen = self.driver.drain_observations();
+        self.trace.take(seen.events);
+        if let Some(frames) = &mut self.frames {
+            frames.extend(seen.frames.facts);
+        }
     }
 
     /// Replace everything the program has not yet delivered.
@@ -198,7 +222,7 @@ where
             // Time moves toward the bound also while every machine is idle:
             // the next input, the watch or the caller is waiting there.
             let outcome = self.driver.step_toward_external(upto)?;
-            self.trace.take(self.driver.drain_observations().events);
+            self.drain();
             let at = match outcome {
                 StepOutcome::BarrierReached { at } | StepOutcome::Blocked { at } => at,
                 StepOutcome::Finished { at, reason } => {
@@ -247,7 +271,7 @@ where
             delivered = true;
         }
         if delivered {
-            self.trace.take(self.driver.drain_observations().events);
+            self.drain();
         }
         Ok(delivered)
     }
@@ -286,6 +310,7 @@ where
             program: self.program.clone(),
             trace: self.trace.fork(),
             missed: self.missed.clone(),
+            records_frames: self.frames.is_some(),
             finished: self.finished,
         })
     }
@@ -323,6 +348,7 @@ pub struct Branch<S> {
     program: Program,
     trace: Trace,
     missed: Vec<InputKey>,
+    records_frames: bool,
     finished: Option<ExitReason>,
 }
 
@@ -361,14 +387,19 @@ impl<S> Branch<S> {
     {
         let driver = world.restore(&self.checkpoint)?;
         let finished = self.finished.or_else(|| driver.finished());
-        Ok(Run {
+        let mut run = Run {
             driver,
             now: self.at,
             program: self.program.clone(),
             trace: self.trace.continued(),
             missed: self.missed.clone(),
             finished,
-        })
+            frames: None,
+        };
+        if self.records_frames {
+            run.record_frames();
+        }
+        Ok(run)
     }
 
     /// Go back to just before something `history` saw: restore this branch,
@@ -448,6 +479,7 @@ impl<S> Branch<S> {
                 return Err(Error::diverged(Some(missing), None));
             }
         }
+        run.take_frames();
         Ok(run)
     }
 }

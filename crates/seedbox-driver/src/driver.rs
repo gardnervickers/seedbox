@@ -63,7 +63,7 @@ pub use input::{
 pub use network::{
     Connection, FrameFact, FrameFacts, FrameFate, InvalidNetworkConfig, LinkPolicy, NetworkConfig,
     NetworkFaultCounts, NetworkFaults, NetworkPair, NetworkPairCounts, NetworkPolicy,
-    NetworkSettlement, NetworkSetup, QueueCounts, SelectionCounts, WorldFootprint,
+    NetworkSettlement, NetworkSetup, QueueCounts, SelectionCounts, WorldFootprint, FRAME_HEAD,
 };
 /// Committed per-directed-pair network counters indexed by `(sender, receiver)`.
 pub type NetworkPairCountMap = BTreeMap<(MachineId, MachineId), NetworkPairCounts>;

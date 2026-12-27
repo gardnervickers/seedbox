@@ -122,6 +122,7 @@ pub fn run_plain<M: World>(
         .novelty
         .observe(&extract_features(run.trace(), 0, Some(&root_view)));
     search.novelty.prime_pcs(booted.pcs);
+    search.clean_links(&mut run);
     if search.boot_failed(&mut run)? {
         let scout_wall = search.started.elapsed();
         return Ok(ScoutReport::new(search, run.now(), scout_wall));
@@ -194,6 +195,7 @@ pub fn run_plain<M: World>(
                 at: fault_at,
                 machine: Some(target),
                 reason: "plain".into(),
+                exact: true,
             },
             rewind_to: fault_at,
             faults: vec![(target, kind)],
