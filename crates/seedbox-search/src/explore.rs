@@ -320,9 +320,10 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         let scene = Scene::of(&mut candidate)?;
 
         let chosen = pick_faults(config, &scene, now, step, &mut fault_seq, &bandit, &mut rng);
-        let labels: Vec<_> = (chosen.iter()).map(|(_, _, span)| &*span.label).collect();
-        let fault_label = labels.join(" + ");
         let faults: Vec<_> = (chosen.iter().map(|&(target, kind, _)| (target, kind))).collect();
+        let starts: Vec<_> = (chosen.iter())
+            .map(|(_, _, span)| (span.start.key.clone(), span.label.clone()))
+            .collect();
         if !chosen.is_empty() {
             let inputs = chosen
                 .into_iter()
@@ -347,6 +348,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
             && next_depth < config.max_depth
             && (score.brand_new > 0 || rng.chance(1, 4));
         let mut saved_for_judge: Option<Branch<M::Snapshot>> = None;
+        let mut saved_child = false;
 
         if keep_child {
             while frontier.len() >= config.max_frontier {
@@ -374,6 +376,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
             };
             if let Some(branch) = saved {
                 branches_saved += 1;
+                saved_child = true;
                 let periodic_judge = config.judge_every > 0 && (step + 1) % config.judge_every == 0;
                 if (config.judging.finish_break.is_some() || !config.no_break_window.is_zero())
                     && periodic_judge
@@ -425,7 +428,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
             scored,
             until: observation.until,
             decided: failure.is_some() || finished_cleanly(&candidate),
-            kept: keep_child && failure.is_none(),
+            kept: saved_child && failure.is_none(),
             failure,
         };
 
@@ -438,6 +441,13 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
                 rank: Rank::new(next_depth, score.score),
             });
         }
+
+        // A run that ended early never got to its later faults.
+        let delivered = candidate.program().delivered();
+        let (faults, labels): (Vec<_>, Vec<_>) = (faults.into_iter().zip(starts))
+            .filter(|(_, (start, _))| delivered.iter().any(|input| input.key == *start))
+            .map(|(fault, (_, label))| (fault, label))
+            .unzip();
 
         // Always drop `candidate` before shrinking or starting the next step so
         // parked PV workers can rewind in place.
@@ -453,7 +463,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
             },
             rewind_to: now,
             faults,
-            fault_label,
+            fault_label: labels.join(" + "),
             started,
         };
         search.record(aim, judged, &frontier[0].branch, world);

@@ -20,7 +20,8 @@ pub struct ProbeRecord {
     /// What it was aimed at.
     pub event: InterestingEvent,
     pub rewind_to: Timestamp,
-    /// The faults it added to its parent's.
+    /// The faults it added to its parent's, without any still to come when it
+    /// ended, and what each was aimed at.
     pub faults: Vec<(MachineId, FaultKind)>,
     pub fault_label: String,
     pub verdict: Verdict,
@@ -134,7 +135,7 @@ impl Outcome {
                 until_ns: verdict.until.as_nanos(),
                 faults: (probe.faults.iter())
                     .map(|&(machine, kind)| FaultLine {
-                        service: name(machine),
+                        service: kind.hits_target().then(|| name(machine)),
                         kind,
                     })
                     .collect(),
@@ -160,7 +161,8 @@ impl Outcome {
 
 #[derive(Serialize)]
 struct FaultLine<'a> {
-    service: &'a str,
+    /// None for a fault that is not made to one service: see `detail`.
+    service: Option<&'a str>,
     kind: FaultKind,
 }
 

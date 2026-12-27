@@ -328,6 +328,11 @@ pub fn run_chain<M: World>(
         }
     }
 
+    for probe in &mut search.probes {
+        let kept = promoted.iter().any(|root| root.step == probe.step);
+        probe.verdict.kept &= probe.step == 0 || kept;
+    }
+
     // Stage 2: Online UCB1 look-back into post-fault recovery events of healthy Stage-1 roots!
     let mut stage2_run = 0usize;
     if !search.done() {

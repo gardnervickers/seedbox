@@ -3906,6 +3906,78 @@ fn every_attempt_is_logged_with_its_faults_and_its_verdict() {
     let first = &chained.probes[second.parent];
     assert_eq!((first.step, first.depth), (second.parent, 1));
     assert!(first.verdict.kept && !first.failed());
+
+    // Only the roots still there for the second faults were kept.
+    let kept = |max_stage1_roots| {
+        let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
+        let config = ChainConfig {
+            max_stage1_roots,
+            stage1_candidates: 8,
+            faults: vec![FaultKind::Crash, FaultKind::CrashRecovery, FaultKind::Pause],
+            detector: Detector {
+                keywords: vec!["rare".into(), "recover".into(), "elect".into()],
+                ..config.detector.clone()
+            },
+            ..config.clone()
+        };
+        let chained = run_chain(run, &mut restore_driver, &config).unwrap();
+        let kept = (chained.outcome.probes.iter()).filter(|p| p.depth == 1 && p.verdict.kept);
+        kept.count()
+    };
+    assert_eq!((kept(1), kept(2)), (1, 2));
+
+    // A split of the whole cluster is not made to the service it was aimed at.
+    let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
+    let config = ExploreConfig {
+        budget: 2,
+        faults: vec![FaultKind::QuorumSplit],
+        step_window: Duration::from_nanos(100),
+        judging: ready_within(Duration::from_nanos(50)),
+        ..ExploreConfig::default()
+    };
+    let split = explore(run, &mut restore_driver, &config).unwrap().outcome;
+    for line in logged(&split).iter().filter(|line| line["step"] != 0) {
+        assert_eq!(line["faults"][0]["kind"], "quorum-split", "{line}");
+        assert!(line["faults"][0]["service"].is_null(), "{line}");
+        assert!(line["detail"].as_str().unwrap().contains("1v1"), "{line}");
+    }
+}
+
+/// A step can choose a fault for a time its run never reaches.
+#[test]
+fn explore_records_only_the_faults_a_step_got_to() {
+    let mode = BugMode::NoisyLogThenOracleFailure;
+    let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
+    // The oracle fails at 1000, and faults are placed up to 1000 after ready.
+    let config = ExploreConfig {
+        budget: 12,
+        max_depth: 1,
+        step_window: Duration::from_nanos(4_000),
+        max_faults_per_step: 2,
+        faults: vec![FaultKind::Pause],
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        judging: ready_within(Duration::from_nanos(900)),
+        ..ExploreConfig::default()
+    };
+    let outcome = explore(run, &mut restore_driver, &config).unwrap().outcome;
+    let failed: Vec<_> = (outcome.probes.iter())
+        .filter(|probe| probe.step > 0 && probe.failed())
+        .collect();
+    assert_eq!(failed.len(), outcome.failures.len());
+    let starts = |inputs: &[Input]| {
+        let starts = inputs.iter().filter(|i| i.key.as_str().ends_with("-start"));
+        starts.count()
+    };
+    let mut never_reached = 0;
+    for (probe, failure) in failed.iter().zip(&outcome.failures) {
+        let made = starts(failure.program.delivered());
+        assert_eq!(probe.faults.len(), made, "step {}", probe.step);
+        let labels = probe.fault_label.split(" + ").filter(|l| !l.is_empty());
+        assert_eq!(labels.count(), made, "step {}", probe.step);
+        never_reached += starts(failure.program.pending());
+    }
+    assert!(never_reached > 0, "no step chose a fault it never reached");
 }
 
 #[test]

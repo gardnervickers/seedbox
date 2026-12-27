@@ -261,6 +261,14 @@ impl FaultSpan {
     }
 }
 
+impl FaultKind {
+    /// Whether the fault is made to the machine it was aimed at. The others
+    /// pick what they cut themselves, from the whole world.
+    pub fn hits_target(self) -> bool {
+        !matches!(self, Self::DropConn | Self::QuorumSplit)
+    }
+}
+
 /// Build a single targeted [`FaultSpan`] against `target` at `at` lasting
 /// `duration`, given the live peers. `None` when they cannot make this fault:
 /// a network fault needs another peer, [`FaultKind::BridgePartition`] two, and
