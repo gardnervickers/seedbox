@@ -610,7 +610,8 @@ enum Command {
         /// Skip cold-boot verification of bucket representatives.
         #[arg(long)]
         no_verify_cold: bool,
-        /// Directory to write report.json and bucket-*.json reproducers.
+        /// Directory to write report.json, bucket-*.json reproducers and a
+        /// probes-*.jsonl log of each task's attempts.
         #[arg(long)]
         out_dir: Option<PathBuf>,
         #[command(flatten)]
@@ -930,30 +931,30 @@ fn print_scout_report(
         r.probes_wall.as_secs_f64() * 1e3,
         r.checkpoints_taken,
         r.events_detected,
-        r.probes.len(),
-        r.decided_probes,
-        r.unique_features,
-        r.failures.len(),
-        r.shrunk.len(),
-        coverage_fields(&config.coverage, &r.coverage),
+        r.outcome.probes.len(),
+        r.outcome.decided(),
+        r.outcome.unique_features,
+        r.outcome.failures.len(),
+        r.outcome.shrunk.len(),
+        coverage_fields(&config.coverage, &r.outcome.coverage),
     );
-    for (i, p) in r.probes.iter().enumerate() {
+    for (i, p) in r.outcome.probes.iter().enumerate() {
         out!(
             "  probe #{:02}: @{:.3}s ({}) {} decided={} failed={} new_feat={} wall={:.1}ms",
             i + 1,
             p.rewind_to.as_nanos() as f64 / 1e9,
             p.event.reason,
             p.fault_label,
-            p.decided,
-            p.failed,
-            p.brand_new_features,
-            p.elapsed.as_secs_f64() * 1e3,
+            p.verdict.decided,
+            p.failed(),
+            p.verdict.brand_new,
+            p.verdict.elapsed.as_secs_f64() * 1e3,
         );
     }
-    for f in r.failures.iter().take(3) {
+    for f in r.outcome.failures.iter().take(3) {
         print_failure("FAILURE", f)?;
     }
-    for s in &r.shrunk {
+    for s in &r.outcome.shrunk {
         print_shrunk(s)?;
     }
     print_cold(cold)
@@ -1137,7 +1138,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             )
             .and_then(|(r, cold, prep)| {
                 print_scout_report("plain", &cfg, &r, cold.as_ref(), prep)?;
-                write_coverage(args.coverage_out.as_deref(), &r.coverage)
+                write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
             })
         }),
         Command::Scout(args) => args.to_config("scout", false).and_then(|cfg| {
@@ -1149,7 +1150,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             )
             .and_then(|(r, cold, prep)| {
                 print_scout_report("scout", &cfg, &r, cold.as_ref(), prep)?;
-                write_coverage(args.coverage_out.as_deref(), &r.coverage)
+                write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
             })
         }),
         Command::Reallocate(args) => args.to_config("reallocate", true).and_then(|cfg| {
@@ -1161,7 +1162,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             )
             .and_then(|(r, cold, prep)| {
                 print_scout_report("reallocate", &cfg, &r, cold.as_ref(), prep)?;
-                write_coverage(args.coverage_out.as_deref(), &r.coverage)
+                write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
             })
         }),
         Command::Chain {
@@ -1191,13 +1192,13 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     r.stage1_screened,
                     r.stage1_promoted,
                     r.stage2_probes,
-                    r.decided_probes,
-                    r.unique_features,
-                    r.failures.len(),
-                    r.shrunk.len(),
-                    coverage_fields(&cfg.coverage, &r.coverage),
+                    r.outcome.decided(),
+                    r.outcome.unique_features,
+                    r.outcome.failures.len(),
+                    r.outcome.shrunk.len(),
+                    coverage_fields(&cfg.coverage, &r.outcome.coverage),
                 );
-                for (i, p) in r.probes.iter().enumerate() {
+                for (i, p) in r.outcome.probes.iter().enumerate() {
                     out!(
                         "  probe #{:02} [d{}]: @{:.3}s ({}) {} decided={} failed={} wall={:.1}ms",
                         i + 1,
@@ -1205,19 +1206,19 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                         p.rewind_to.as_nanos() as f64 / 1e9,
                         p.event.reason,
                         p.fault_label,
-                        p.decided,
-                        p.failed,
-                        p.elapsed.as_secs_f64() * 1e3,
+                        p.verdict.decided,
+                        p.failed(),
+                        p.verdict.elapsed.as_secs_f64() * 1e3,
                     );
                 }
-                for f in r.failures.iter().take(3) {
+                for f in r.outcome.failures.iter().take(3) {
                     print_failure("FAILURE", f)?;
                 }
-                for s in &r.shrunk {
+                for s in &r.outcome.shrunk {
                     print_shrunk(s)?;
                 }
                 print_cold(cold.as_ref())?;
-                write_coverage(args.coverage_out.as_deref(), &r.coverage)
+                write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
             })
         }),
         Command::Explore {
@@ -1277,24 +1278,24 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                         prep.as_secs_f64() * 1e3,
                         r.boot_wall.as_secs_f64() * 1e3,
                         r.search_wall.as_secs_f64() * 1e3,
-                        r.steps_run,
-                        r.decided_branches,
+                        r.outcome.probes.len(),
+                        r.outcome.decided(),
                         r.branches_saved,
                         r.branches_evicted,
-                        r.unique_features,
+                        r.outcome.unique_features,
                         r.max_depth_reached,
-                        r.failures.len(),
-                        r.shrunk.len(),
-                        coverage_fields(&cfg.coverage, &r.coverage),
+                        r.outcome.failures.len(),
+                        r.outcome.shrunk.len(),
+                        coverage_fields(&cfg.coverage, &r.outcome.coverage),
                     );
-                    for f in r.failures.iter().take(3) {
+                    for f in r.outcome.failures.iter().take(3) {
                         print_failure("FAILURE", f)?;
                     }
-                    for s in &r.shrunk {
+                    for s in &r.outcome.shrunk {
                         print_shrunk(s)?;
                     }
                     print_cold(cold.as_ref())?;
-                    write_coverage(coverage_out.as_deref(), &r.coverage)
+                    write_coverage(coverage_out.as_deref(), &r.outcome.coverage)
                 })
         }),
         Command::Hunt {

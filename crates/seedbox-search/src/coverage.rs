@@ -139,25 +139,6 @@ pub struct PcDelta {
     pub pcs: Vec<Pc>,
 }
 
-/// One step of `explore`, with what each signal found new in it whether or not
-/// it was the one guiding the search.
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct CoverageStep {
-    pub step: usize,
-    pub parent_idx: usize,
-    pub depth: usize,
-    pub sim_ms: u64,
-    pub log_new: usize,
-    pub wire_new: usize,
-    pub pc_service_exec_new: usize,
-    pub pc_all_new: usize,
-    pub pc_service_exec_batch: usize,
-    pub score: f64,
-    pub brand_new: usize,
-    pub kept: bool,
-    pub failed: bool,
-}
-
 /// Blocks by module hash, as hex, each `[file_offset, instructions]`.
 type Blocks = BTreeMap<String, Vec<[u64; 2]>>;
 
@@ -173,7 +154,6 @@ struct CoverageDump<'a> {
     machines: BTreeMap<&'a str, Blocks>,
     /// Every service's blocks together.
     service_union: Blocks,
-    steps: &'a [CoverageStep],
 }
 
 type Counts = BTreeMap<Pc, u16>;
@@ -194,7 +174,6 @@ pub struct CoverageTracker {
     services: Counts,
     pub boot_blocks: usize,
     boot_all_blocks: usize,
-    pub steps: Vec<CoverageStep>,
 }
 
 /// The guided blocks one machine compiled in one batch, and when.
@@ -342,7 +321,6 @@ impl CoverageTracker {
                 .map(|(name, counts)| (name.as_str(), by_module(counts)))
                 .collect(),
             service_union: by_module(&self.services),
-            steps: &self.steps,
         };
         let write = || -> std::io::Result<()> {
             if let Some(parent) = path.parent() {

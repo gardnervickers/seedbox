@@ -10,11 +10,13 @@ use seedbox_driver::{
 };
 use seedbox_engine_protocol::control::{DiskEffect, DiskOp, DiskScope, PROCESS_EFFECT_TIMEOUT_NS};
 use seedbox_machine::{clock::ClockRate, execution::ExecutionConfig, machine::Timestamp};
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroI64;
 use std::time::Duration;
 
 /// Fault families available to search probes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum FaultKind {
     Crash,
     /// Double crash: crashes target, reboots it, then crashes again mid-boot/recovery.
@@ -256,6 +258,14 @@ impl FaultSpan {
             out.push(end);
         }
         out
+    }
+}
+
+impl FaultKind {
+    /// Whether the fault is made to the machine it was aimed at. The others
+    /// pick what they cut themselves, from the whole world.
+    pub fn hits_target(self) -> bool {
+        !matches!(self, Self::DropConn | Self::QuorumSplit)
     }
 }
 
