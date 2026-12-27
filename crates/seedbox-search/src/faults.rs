@@ -10,11 +10,13 @@ use seedbox_driver::{
 };
 use seedbox_engine_protocol::control::{DiskEffect, DiskOp, DiskScope, PROCESS_EFFECT_TIMEOUT_NS};
 use seedbox_machine::{clock::ClockRate, execution::ExecutionConfig, machine::Timestamp};
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroI64;
 use std::time::Duration;
 
 /// Fault families available to search probes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum FaultKind {
     Crash,
     /// Double crash: crashes target, reboots it, then crashes again mid-boot/recovery.
@@ -259,11 +261,22 @@ impl FaultSpan {
     }
 }
 
+impl FaultKind {
+    /// Whether the fault is made to the machine it was aimed at. The others
+    /// pick what they cut themselves, from the whole world.
+    pub fn hits_target(self) -> bool {
+        !matches!(self, Self::DropConn | Self::QuorumSplit)
+    }
+}
+
 /// Build a single targeted [`FaultSpan`] against `target` at `at` lasting
 /// `duration`, given the live peers. `None` when they cannot make this fault:
 /// a network fault needs another peer, [`FaultKind::BridgePartition`] two, and
 /// [`FaultKind::DropConn`] a live [`Connection`], which only
 /// [`build_fault_with_connections`] takes.
+///
+/// Uses a 2 ms network latency floor; pass the cluster's actual floor via
+/// [`build_fault_with_connections`] when global network latency may exceed 2 ms.
 pub fn build_fault(
     kind: FaultKind,
     target: MachineId,
@@ -273,17 +286,41 @@ pub fn build_fault(
     id: &str,
     rng: &mut Rng,
 ) -> Option<FaultSpan> {
-    build_fault_with_connections(kind, target, peers, &[], at, duration, id, rng)
+    build_fault_with_connections(kind, target, peers, &[], 2_000_000, at, duration, id, rng)
+}
+
+/// Deduplicate `peers` in first-seen order so partition/shape sides never
+/// carry repeated targets or miscount distinct peers.
+fn distinct_peers(peers: &[MachineId]) -> Vec<MachineId> {
+    let mut unique = Vec::with_capacity(peers.len());
+    for &peer in peers {
+        if !unique.contains(&peer) {
+            unique.push(peer);
+        }
+    }
+    unique
+}
+
+/// Distinct peers excluding `target`, preserving first-seen order.
+fn other_peers(peers: &[MachineId], target: MachineId) -> Vec<MachineId> {
+    distinct_peers(peers)
+        .into_iter()
+        .filter(|&m| m != target)
+        .collect()
 }
 
 /// Variant of [`build_fault`] that also accepts observed live TCP connections
-/// from [`seedbox_driver::driver::Barrier::all_connections`] for [`FaultKind::DropConn`].
+/// from [`seedbox_driver::driver::Barrier::all_connections`] for [`FaultKind::DropConn`]
+/// and the cluster's global network latency floor (`min_latency_ns`, from
+/// [`seedbox_driver::driver::Barrier::network_latency_ns`]) so network-shaping
+/// faults always satisfy the Driver's latency floor.
 #[allow(clippy::too_many_arguments)]
 pub fn build_fault_with_connections(
     kind: FaultKind,
     target: MachineId,
     peers: &[MachineId],
     connections: &[Connection],
+    min_latency_ns: u64,
     at: Timestamp,
     duration: Duration,
     id: &str,
@@ -378,10 +415,8 @@ pub fn build_fault_with_connections(
             Input::action(end_at, key_end, Action::Resume(target_ref)),
         )),
         FaultKind::Partition => {
-            let right: Vec<Target> = peers
-                .iter()
-                .copied()
-                .filter(|&m| m != target)
+            let right: Vec<Target> = other_peers(peers, target)
+                .into_iter()
                 .map(Target::Machine)
                 .collect();
             if right.is_empty() {
@@ -405,10 +440,10 @@ pub fn build_fault_with_connections(
             ))
         }
         FaultKind::QuorumSplit => {
-            if peers.len() < 2 {
+            let mut ordered: Vec<MachineId> = distinct_peers(peers);
+            if ordered.len() < 2 {
                 return None;
             }
-            let mut ordered: Vec<MachineId> = peers.to_vec();
             if ordered.len() > 1 {
                 for i in (1..ordered.len()).rev() {
                     let j = rng.range_usize(i + 1);
@@ -443,7 +478,7 @@ pub fn build_fault_with_connections(
         FaultKind::BridgePartition => {
             // Intransitive partition: cut target <-> one peer, leaving all other
             // peers (bridge nodes) able to communicate with both sides!
-            let others: Vec<MachineId> = peers.iter().copied().filter(|&m| m != target).collect();
+            let others = other_peers(peers, target);
             if others.len() < 2 {
                 return None;
             }
@@ -468,10 +503,12 @@ pub fn build_fault_with_connections(
         FaultKind::ClientMinority => {
             // Partition target+oracle from the remaining majority peers so the
             // client continues talking to an isolated minority replica!
-            let majority: Vec<Target> = peers
-                .iter()
-                .copied()
-                .filter(|&m| m != target)
+            if target == MachineId::ORACLE {
+                return None;
+            }
+            let majority: Vec<Target> = other_peers(peers, target)
+                .into_iter()
+                .filter(|&m| m != MachineId::ORACLE)
                 .map(Target::Machine)
                 .collect();
             if majority.is_empty() {
@@ -495,15 +532,22 @@ pub fn build_fault_with_connections(
             ))
         }
         FaultKind::PeerDelay => {
-            let others: Vec<MachineId> = peers.iter().copied().filter(|&m| m != target).collect();
+            let others = other_peers(peers, target);
             if others.is_empty() {
                 return None;
             }
             let peer = others[rng.range_usize(others.len())];
             let handle = FaultHandle::named(format!("h-{id}")).ok()?;
             let ms = [30u64, 75, 150, 250][rng.range_usize(4)];
+            let latency_ns = (ms * 1_000_000).max(min_latency_ns);
+            let jitter_ns = (latency_ns / 3).min(latency_ns.saturating_sub(1));
             Some(FaultSpan::pair(
-                format!("peer-delay(m{}->m{},{ms}ms)", target.index(), peer.index()),
+                format!(
+                    "peer-delay(m{}->m{},{}ms)",
+                    target.index(),
+                    peer.index(),
+                    latency_ns / 1_000_000
+                ),
                 Input {
                     at,
                     key: key_start,
@@ -512,8 +556,8 @@ pub fn build_fault_with_connections(
                             from: vec![target_ref],
                             to: vec![Target::Machine(peer)],
                             policy: NetworkPolicy {
-                                latency_ns: ms * 1_000_000,
-                                jitter_ns: (ms * 1_000_000) / 3,
+                                latency_ns,
+                                jitter_ns,
                                 loss_ppm: 0,
                                 bandwidth_bps: None,
                                 queue_bound_ns: None,
@@ -550,10 +594,8 @@ pub fn build_fault_with_connections(
             ))
         }
         FaultKind::AsymPartition => {
-            let right: Vec<Target> = peers
-                .iter()
-                .copied()
-                .filter(|&m| m != target)
+            let right: Vec<Target> = other_peers(peers, target)
+                .into_iter()
                 .map(Target::Machine)
                 .collect();
             if right.is_empty() {
@@ -576,7 +618,7 @@ pub fn build_fault_with_connections(
                             from,
                             to,
                             policy: NetworkPolicy {
-                                latency_ns: 2_000_000,
+                                latency_ns: min_latency_ns.max(2_000_000),
                                 jitter_ns: 0,
                                 loss_ppm: 1_000_000,
                                 bandwidth_bps: None,
@@ -596,10 +638,8 @@ pub fn build_fault_with_connections(
             })
         }
         FaultKind::NetShape => {
-            let right: Vec<Target> = peers
-                .iter()
-                .copied()
-                .filter(|&m| m != target)
+            let right: Vec<Target> = other_peers(peers, target)
+                .into_iter()
                 .map(Target::Machine)
                 .collect();
             if right.is_empty() {
@@ -608,10 +648,16 @@ pub fn build_fault_with_connections(
             let handle = FaultHandle::named(format!("h-{id}")).ok()?;
             let latencies_ms = [20u64, 60, 150];
             let ms = latencies_ms[rng.range_usize(latencies_ms.len())];
+            let latency_ns = (ms * 1_000_000).max(min_latency_ns);
+            let jitter_ns = (latency_ns / 3).min(latency_ns.saturating_sub(1));
             let loss_ppm = [50_000u64, 150_000, 300_000][rng.range_usize(3)];
             let reorder_ppm = [0u64, 100_000, 250_000][rng.range_usize(3)];
             Some(FaultSpan {
-                label: format!("net-shape(m{},{ms}ms,loss={loss_ppm})", target.index()),
+                label: format!(
+                    "net-shape(m{},{}ms,loss={loss_ppm})",
+                    target.index(),
+                    latency_ns / 1_000_000
+                ),
                 start: Input {
                     at,
                     key: key_start,
@@ -620,8 +666,8 @@ pub fn build_fault_with_connections(
                             from: vec![target_ref],
                             to: right,
                             policy: NetworkPolicy {
-                                latency_ns: ms * 1_000_000,
-                                jitter_ns: (ms * 1_000_000) / 3,
+                                latency_ns,
+                                jitter_ns,
                                 loss_ppm,
                                 bandwidth_bps: None,
                                 queue_bound_ns: None,
@@ -649,10 +695,8 @@ pub fn build_fault_with_connections(
             })
         }
         FaultKind::TcpReset => {
-            let right: Vec<Target> = peers
-                .iter()
-                .copied()
-                .filter(|&m| m != target)
+            let right: Vec<Target> = other_peers(peers, target)
+                .into_iter()
                 .map(Target::Machine)
                 .collect();
             if right.is_empty() {
@@ -670,7 +714,7 @@ pub fn build_fault_with_connections(
                             from: vec![target_ref],
                             to: right,
                             policy: NetworkPolicy {
-                                latency_ns: 2_000_000,
+                                latency_ns: min_latency_ns.max(2_000_000),
                                 jitter_ns: 0,
                                 loss_ppm: 0,
                                 bandwidth_bps: None,
@@ -1123,39 +1167,134 @@ pub fn running_targets(view: &WorldView) -> Vec<MachineId> {
         .collect()
 }
 
-/// Draw a fault from `menu` that this target and these peers can make.
-///
-/// Some kinds cannot be made everywhere: a partition needs a peer, a dropped
-/// connection a live one. Drawing one of those takes it off the menu and draws
-/// again, so it does not cost the probe. `None` when nothing on the menu fits.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_fault(
-    menu: &[FaultKind],
-    target: MachineId,
-    peers: &[MachineId],
-    connections: &[Connection],
-    at: Timestamp,
-    duration: Duration,
-    id: &str,
-    rng: &mut Rng,
-) -> Option<FaultSpan> {
-    let mut menu = menu.to_vec();
-    while !menu.is_empty() {
-        let kind = menu.swap_remove(rng.range_usize(menu.len()));
-        let span =
-            build_fault_with_connections(kind, target, peers, connections, at, duration, id, rng);
-        if span.is_some() {
-            return span;
-        }
-    }
-    None
-}
-
-/// Return all non-oracle machines in `view` (for partition peer sets).
 pub fn all_service_targets(view: &WorldView) -> Vec<MachineId> {
     view.machines
         .iter()
         .filter(|m| m.id != MachineId::ORACLE)
         .map(|m| m.id)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn assert_disjoint_distinct(a: &[Target], b: &[Target], context: &str) {
+        assert!(!a.is_empty(), "{context}: first side empty");
+        assert!(!b.is_empty(), "{context}: second side empty");
+        let a_set: BTreeSet<String> = a.iter().map(|t| format!("{t:?}")).collect();
+        let b_set: BTreeSet<String> = b.iter().map(|t| format!("{t:?}")).collect();
+        assert_eq!(
+            a_set.len(),
+            a.len(),
+            "{context}: duplicates in first side: {a:?}"
+        );
+        assert_eq!(
+            b_set.len(),
+            b.len(),
+            "{context}: duplicates in second side: {b:?}"
+        );
+        assert!(
+            a_set.is_disjoint(&b_set),
+            "{context}: overlapping sides: {a:?} vs {b:?}"
+        );
+    }
+
+    fn sides_of(span: &FaultSpan) -> (&[Target], &[Target]) {
+        match &span.start.what {
+            What::Action {
+                action: Action::Partition { left, right },
+                ..
+            } => (left, right),
+            What::Action {
+                action: Action::Shape { from, to, .. },
+                ..
+            } => (from, to),
+            other => panic!("expected network action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_and_oracle_peers_never_produce_overlapping_or_duplicate_sides() {
+        let m1 = MachineId::at(1);
+        let m2 = MachineId::at(2);
+        let m3 = MachineId::at(3);
+        let at = Timestamp::from_nanos(1_000_000_000);
+        let dur = Duration::from_millis(100);
+
+        let net_kinds = [
+            FaultKind::Partition,
+            FaultKind::QuorumSplit,
+            FaultKind::BridgePartition,
+            FaultKind::ClientMinority,
+            FaultKind::PeerDelay,
+            FaultKind::AsymPartition,
+            FaultKind::NetShape,
+            FaultKind::TcpReset,
+        ];
+
+        // Duplicate-only peers must not fool QuorumSplit or BridgePartition.
+        for seed in 0..8 {
+            assert!(build_fault(
+                FaultKind::QuorumSplit,
+                m1,
+                &[m1, m1],
+                at,
+                dur,
+                "q",
+                &mut Rng::new(seed)
+            )
+            .is_none());
+            assert!(build_fault(
+                FaultKind::BridgePartition,
+                m1,
+                &[m1, m2, m2],
+                at,
+                dur,
+                "b",
+                &mut Rng::new(seed)
+            )
+            .is_none());
+            // ClientMinority cannot target ORACLE or partition against ORACLE only.
+            assert!(build_fault(
+                FaultKind::ClientMinority,
+                MachineId::ORACLE,
+                &[m1, m2],
+                at,
+                dur,
+                "cm0",
+                &mut Rng::new(seed)
+            )
+            .is_none());
+            assert!(build_fault(
+                FaultKind::ClientMinority,
+                m1,
+                &[MachineId::ORACLE, m1, MachineId::ORACLE],
+                at,
+                dur,
+                "cm1",
+                &mut Rng::new(seed)
+            )
+            .is_none());
+        }
+
+        // Duplicate entries and ORACLE in peers yield clean, disjoint, duplicate-free sides.
+        let messy_peers = [MachineId::ORACLE, m1, m2, m2, m3, m1, MachineId::ORACLE];
+        for kind in net_kinds {
+            for seed in 0..16 {
+                let span = build_fault(kind, m1, &messy_peers, at, dur, "f", &mut Rng::new(seed))
+                    .unwrap_or_else(|| panic!("{kind:?} should build"));
+                let (a, b) = sides_of(&span);
+                assert_disjoint_distinct(a, b, &format!("{kind:?} seed={seed}"));
+                if kind == FaultKind::ClientMinority {
+                    assert_eq!(
+                        a,
+                        &[Target::Machine(MachineId::ORACLE), Target::Machine(m1)]
+                    );
+                    assert_eq!(b, &[Target::Machine(m2), Target::Machine(m3)]);
+                }
+            }
+        }
+    }
 }

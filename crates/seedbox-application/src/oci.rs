@@ -109,13 +109,13 @@ pub fn image_created_epoch(config: &[u8]) -> Result<Option<i64>> {
 
 /// Whole Unix seconds of an RFC 3339 timestamp; fractional seconds are dropped.
 fn rfc3339_seconds(text: &str) -> Option<i64> {
-    let number = |range: std::ops::Range<usize>| -> Option<i64> {
-        let digits = text.get(range)?;
+    let parse_digits = |digits: &str| -> Option<i64> {
         digits
             .bytes()
             .all(|b| b.is_ascii_digit())
             .then(|| digits.parse().ok())?
     };
+    let number = |range: std::ops::Range<usize>| -> Option<i64> { parse_digits(text.get(range)?) };
     let bytes = text.as_bytes();
     if bytes.len() < 20
         || bytes[4] != b'-'
@@ -128,12 +128,19 @@ fn rfc3339_seconds(text: &str) -> Option<i64> {
     }
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
     let mut rest = &text[19..];
@@ -147,8 +154,11 @@ fn rfc3339_seconds(text: &str) -> Option<i64> {
     let offset = match rest {
         "Z" | "z" => 0,
         _ if rest.len() == 6 && rest.as_bytes()[3] == b':' => {
-            let hours = rest.get(1..3)?.parse::<i64>().ok()?;
-            let minutes = rest.get(4..6)?.parse::<i64>().ok()?;
+            let hours = parse_digits(rest.get(1..3)?)?;
+            let minutes = parse_digits(rest.get(4..6)?)?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
             let sign = match rest.as_bytes()[0] {
                 b'+' => 1,
                 b'-' => -1,
@@ -301,7 +311,10 @@ mod created_time_tests {
             ("2026-10-09T04:05:33.987654321Z", 1_791_518_733),
             ("2026-10-09T06:05:33+02:00", 1_791_518_733),
             ("2026-10-08T23:05:33-05:00", 1_791_518_733),
+            ("2026-10-09T09:35:33+05:30", 1_791_518_733),
+            ("2026-10-08T04:06:33-23:59", 1_791_518_733),
             ("2000-02-29T00:00:00Z", 951_782_400),
+            ("2024-02-29T00:00:00Z", 1_709_164_800),
             ("0001-01-01T00:00:00Z", -62_135_596_800),
         ] {
             assert_eq!(rfc3339_seconds(text), Some(seconds), "{text}");
@@ -311,8 +324,18 @@ mod created_time_tests {
             "2026-10-09",
             "2026-10-09T04:05:33",
             "2026-13-09T04:05:33Z",
+            "2026-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2026-02-31T00:00:00Z",
+            "2026-04-31T00:00:00Z",
             "2026-10-09T04:05:33.Z",
             "2026-10-09T04:05:33+0200",
+            "2026-10-09T04:05:33+-1:00",
+            "2026-10-09T04:05:33++1:00",
+            "2026-10-09T04:05:33+01:-5",
+            "2026-10-09T04:05:33+24:00",
+            "2026-10-09T04:05:33+00:60",
+            "2026-10-09T04:05:33+99:99",
             "２026-10-09T04:05:33Z",
         ] {
             assert_eq!(rfc3339_seconds(text), None, "{text}");

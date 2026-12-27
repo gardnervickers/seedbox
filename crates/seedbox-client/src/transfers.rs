@@ -58,11 +58,9 @@ impl Client {
         cancelled: impl Fn() -> bool,
     ) -> Result<u64, Error> {
         validate_limit(max_bytes)?;
+        let path = crate::simulation_path(id, &["checkpoints", checkpoint, "bundle"])?;
         let request = self
-            .request(
-                Method::GET,
-                &format!("/v1/simulations/{id}/checkpoints/{checkpoint}/bundle"),
-            )
+            .request(Method::GET, &path)
             .query(&BundleTransferQuery { max_bytes });
         let response = cancellable(&cancelled, async { Ok(request.send().await?) }).await?;
         self.binary(
@@ -926,5 +924,49 @@ mod tests {
                 .await,
             Err(Error::Binary(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn export_checkpoint_bundle_encodes_checkpoint_as_a_single_path_component() {
+        let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let socket = root.path().join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {CHECKPOINT_CONTENT_TYPE}\r\nContent-Length: 5\r\n\r\nhello"
+            )
+            .unwrap();
+            request_line
+        });
+        let mut output = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+        let written = Client::connect_to(&socket)
+            .unwrap()
+            .export_checkpoint_bundle(
+                &"k7m2p9qx".parse().unwrap(),
+                "../a/b c?x=1#frag",
+                &mut output,
+                5,
+                || false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(written, 5);
+        let request_line = thread.join().unwrap();
+        assert_eq!(
+            request_line,
+            "GET /v1/simulations/k7m2p9qx/checkpoints/..%2Fa%2Fb%20c%3Fx=1%23frag/bundle?maxBytes=5 HTTP/1.1\r\n"
+        );
     }
 }

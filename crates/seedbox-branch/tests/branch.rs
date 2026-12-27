@@ -1,16 +1,17 @@
 //! Runs, branches and rewinds over scripted machines, through the Driver's
 //! public API.
-use seedbox_branch::{Branch, Entry, Error, Input, Program, Record, Run, Stop};
+use seedbox_branch::{Branch, Entry, Error, Input, Program, Record, Recovered, Run, Stop};
 use seedbox_driver::{
     driver::{
-        faults::Engine, Action, Checkpoint, Driver, InputKey, MachineId, MachineState, Target,
-        Transition,
+        faults::Engine, Action, Checkpoint, Driver, InputKey, MachineId, MachineState, StepOutcome,
+        Target, Transition,
     },
     pv::{CommandResult, Output, Request, Response, SimulationControlId, Stream},
     test_support::definition,
 };
 use seedbox_machine::{
     clock::ClockRate,
+    definition::{MacAddress, NetworkInterface},
     machine::{ExitReason, Machine, RunContext, StopReason, Timestamp},
 };
 use std::{num::NonZeroU32, time::Duration};
@@ -21,11 +22,14 @@ fn at(nanos: u64) -> Timestamp {
 fn key(text: &str) -> InputKey {
     InputKey::new(text).unwrap()
 }
-fn says(text: &str) -> Response {
+fn says_bytes(bytes: &[u8]) -> Response {
     Response::ApplicationOutput {
         stream: Stream::Stdout,
-        bytes: text.as_bytes().to_vec(),
+        bytes: bytes.to_vec(),
     }
+}
+fn says(text: &str) -> Response {
+    says_bytes(text.as_bytes())
 }
 fn call(n: u32, fields: &str) -> Response {
     Response::SimulationControl {
@@ -119,9 +123,22 @@ fn engine() -> Engine {
         architecture: seedbox_spec::definition::Architecture::Aarch64,
     }
 }
+fn mac(index: usize) -> MacAddress {
+    MacAddress::new([2, 0, 0, 0, 0, index as u8]).unwrap()
+}
+fn sends(to: usize) -> Response {
+    let mut bytes = mac(to).octets().to_vec();
+    bytes.extend_from_slice(&[2, 0, 0, 0, 0, 9, 0x88, 0xb5, 1]);
+    Response::TransmitFrame { bytes }
+}
 fn driver(scripts: Scripts) -> Driver<Speaker> {
     let mut scripts = scripts.into_iter();
-    let names = |index: usize| definition(format!("m{index}"));
+    let names = |index: usize| {
+        let address = std::net::Ipv4Addr::new(10, 0, 0, index as u8 + 1);
+        let mut machine = definition(format!("m{index}"));
+        machine.network = Some(NetworkInterface::new(mac(index), address, 24).unwrap());
+        machine
+    };
     let mut driver = Driver::new_seeded(
         at(0),
         Duration::from_nanos(10),
@@ -498,6 +515,75 @@ fn rewind_refuses_a_replay_missing_a_line_the_history_wrote() {
     assert!(early
         .rewind(imposter.history(), at(75), &mut restore)
         .is_ok());
+}
+
+#[test]
+fn rewind_matches_incomplete_lines_with_non_utf8_and_split_utf8_bytes() {
+    let scripts = || {
+        vec![
+            vec![],
+            vec![
+                // Non-UTF-8 bytes split across the rewind frontier.
+                (5, says_bytes(b"\x00")),
+                (15, says_bytes(b"\x80")),
+                (35, says_bytes(b"done\n")),
+                // Valid 4-byte UTF-8 and CRLF split across rewind frontiers.
+                (45, says_bytes(b"hi \xf0\x9f")),
+                (65, says_bytes(b"\x98\x80\r")),
+                (75, says_bytes(b"\n")),
+                // Incomplete UTF-8 followed by an invalid continuation across a frontier.
+                (85, says_bytes(b"bad \xf0\x9f")),
+                (105, says_bytes(b"!\n")),
+            ],
+        ]
+    };
+    let mut scout = run(scripts(), vec![]);
+    let early = scout.save().unwrap();
+    scout.advance(at(120)).unwrap();
+    assert_eq!(
+        lines(&scout),
+        [
+            (5, "\0\u{FFFD}done".to_owned()),
+            (45, "hi \u{1f600}".to_owned()),
+            (85, "bad \u{FFFD}!".to_owned()),
+        ]
+    );
+
+    // Each frontier lands while one of the lines above is incomplete.
+    for until in [25, 55, 70, 95] {
+        let mut rewound = early
+            .rewind(scout.history(), at(until), &mut restore)
+            .unwrap();
+        assert_eq!(rewound.now(), at(until));
+        rewound.advance(at(120)).unwrap();
+        assert_eq!(occurrences(&rewound), occurrences(&scout));
+    }
+
+    // A history whose completed non-UTF-8 line disagrees with the partial bytes
+    // already written before the frontier is still rejected as diverged.
+    let mut diverged = scripts();
+    diverged[1][2] = (35, says_bytes(b"other\n"));
+    let mut imposter = run(diverged, vec![]);
+    imposter.advance(at(120)).unwrap();
+    let mut honest = run(
+        vec![
+            vec![],
+            vec![
+                (5, says_bytes(b"\x00")),
+                (15, says_bytes(b"\x80d")),
+                (35, says_bytes(b"one\n")),
+            ],
+        ],
+        vec![],
+    );
+    let honest_early = honest.save().unwrap();
+    assert!(matches!(
+        honest_early.rewind(imposter.history(), at(25), &mut restore),
+        Err(Error::Diverged {
+            expected: Some(_),
+            found: None,
+        })
+    ));
 }
 
 /// At nine tenths of simulation time, simulation nanoseconds 10 and 11
@@ -966,4 +1052,143 @@ fn a_watch_is_asked_every_stride_and_where_it_stops_changes_nothing() {
     assert!(watched.program().delivered().is_empty());
     watched.advance(at(100)).unwrap();
     assert_eq!(occurrences(&watched), occurrences(&every));
+}
+
+#[test]
+fn a_run_hands_over_each_frame_once_and_so_do_runs_continuing_it() {
+    let scripts = || {
+        vec![
+            vec![],
+            vec![(25, sends(2)), (65, sends(2))],
+            vec![(80, says("done\n"))],
+        ]
+    };
+    let mut parent = run(scripts(), vec![]);
+    parent.record_frames();
+    parent.advance(at(40)).unwrap();
+    let sent = |run: &mut Run<Speaker>| -> Vec<(usize, usize, u64)> {
+        (run.take_frames().iter())
+            .map(|frame| (frame.from.index(), frame.to.index(), frame.sent.as_nanos()))
+            .collect()
+    };
+    let saved = parent.save().unwrap();
+    assert_eq!(sent(&mut parent), [(1, 2, 25)]);
+    parent.advance(at(100)).unwrap();
+    assert_eq!(sent(&mut parent), [(1, 2, 65)]);
+    assert_eq!(sent(&mut parent), []);
+
+    let mut child = restored(&saved);
+    child.advance(at(100)).unwrap();
+    assert_eq!(sent(&mut child), [(1, 2, 65)]);
+    // What was sent on the way back to a point was sent before it.
+    let mut back = saved
+        .rewind(parent.history(), at(75), &mut restore)
+        .unwrap();
+    assert_eq!(sent(&mut back), []);
+
+    // A run nobody asked keeps none, and is the same run.
+    let mut plain = run(scripts(), vec![]);
+    plain.advance(at(100)).unwrap();
+    assert_eq!(sent(&mut plain), []);
+    assert_eq!(occurrences(&plain), occurrences(&parent));
+}
+
+#[test]
+fn saving_and_restoring_a_finished_run_preserves_finished_state_and_avoids_stranded_inputs() {
+    let scripts = vec![
+        vec![(15, Response::ApplicationOutcome { code: 0 })],
+        vec![(5, says("serving\n"))],
+    ];
+    let exit = ExitReason::ProgramExit { code: 0 };
+    let inputs = vec![
+        input(10, "pause", Action::Pause(machine(1))),
+        input(100, "later", Action::Crash(machine(1))),
+    ];
+    let mut scout = run(scripts, inputs);
+    scout.advance(at(5)).unwrap();
+    let early = scout.save().unwrap();
+    assert_eq!(early.finished(), None);
+
+    assert_eq!(scout.advance(at(100)).unwrap(), Stop::Finished(exit));
+    assert_eq!(scout.finished(), Some(exit));
+    assert_eq!(scout.program().pending().len(), 1);
+
+    let saved = scout.save().unwrap();
+    assert_eq!(saved.finished(), Some(exit));
+
+    let mut resumed = restored(&saved);
+    assert_eq!(resumed.finished(), Some(exit));
+    assert_eq!(resumed.advance(at(200)).unwrap(), Stop::Finished(exit));
+    let recovered = resumed.recover("r-", Duration::from_nanos(10), 4).unwrap();
+    assert_eq!(
+        recovered,
+        Recovered {
+            clean: false,
+            dropped: vec![key("later")],
+        }
+    );
+    assert!(resumed.program().pending().is_empty());
+
+    let mut judged = restored(&saved);
+    let verdict = judged
+        .judge(
+            "finish",
+            Duration::from_nanos(10),
+            Duration::from_nanos(200),
+        )
+        .unwrap();
+    assert!(!verdict.recovered);
+    assert!(!verdict.signalled);
+    assert_eq!(verdict.finished, Some(exit));
+    assert_eq!(verdict.dropped, [key("later")]);
+    assert!(judged.program().pending().is_empty());
+
+    // Rewinding from either the saved finished point or an earlier branch
+    // past the finish stops cleanly with no pending inputs left behind.
+    let rewound_from_end = saved
+        .rewind(scout.history(), at(100), &mut restore)
+        .unwrap();
+    assert_eq!(rewound_from_end.finished(), Some(exit));
+    assert!(rewound_from_end.program().pending().is_empty());
+
+    let rewound_from_early = early
+        .rewind(scout.history(), at(100), &mut restore)
+        .unwrap();
+    assert_eq!(rewound_from_early.finished(), Some(exit));
+    assert!(rewound_from_early.program().pending().is_empty());
+}
+
+#[test]
+fn run_new_on_an_already_finished_driver_reports_finished() {
+    let scripts = vec![
+        vec![(5, Response::ApplicationOutcome { code: 3 })],
+        vec![(1, says("ready\n"))],
+    ];
+    let exit = ExitReason::ProgramExit { code: 3 };
+    let mut raw = driver(scripts);
+    let outcome = loop {
+        match raw.step_toward_external(at(100)).unwrap() {
+            outcome @ StepOutcome::Finished { .. } => break outcome,
+            StepOutcome::BarrierReached { .. } | StepOutcome::Blocked { .. } => continue,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    };
+    assert!(matches!(outcome, StepOutcome::Finished { reason, .. } if reason == exit));
+    assert_eq!(raw.finished(), Some(exit));
+
+    let program = Program::new(vec![input(100, "later", Action::Pause(machine(1)))]).unwrap();
+    let mut finished_run = Run::new(raw, program).unwrap();
+    assert_eq!(finished_run.finished(), Some(exit));
+    assert_eq!(finished_run.advance(at(200)).unwrap(), Stop::Finished(exit));
+    let recovered = finished_run
+        .recover("r-", Duration::from_nanos(10), 4)
+        .unwrap();
+    assert_eq!(
+        recovered,
+        Recovered {
+            clean: true,
+            dropped: vec![key("later")],
+        }
+    );
+    assert!(finished_run.program().pending().is_empty());
 }

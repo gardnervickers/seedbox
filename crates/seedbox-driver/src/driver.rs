@@ -63,7 +63,7 @@ pub use input::{
 pub use network::{
     Connection, FrameFact, FrameFacts, FrameFate, InvalidNetworkConfig, LinkPolicy, NetworkConfig,
     NetworkFaultCounts, NetworkFaults, NetworkPair, NetworkPairCounts, NetworkPolicy,
-    NetworkSettlement, NetworkSetup, QueueCounts, SelectionCounts, WorldFootprint,
+    NetworkSettlement, NetworkSetup, QueueCounts, SelectionCounts, WorldFootprint, FRAME_HEAD,
 };
 /// Committed per-directed-pair network counters indexed by `(sender, receiver)`.
 pub type NetworkPairCountMap = BTreeMap<(MachineId, MachineId), NetworkPairCounts>;
@@ -2395,6 +2395,11 @@ where
         self.execution.properties.assessment()
     }
 
+    /// The oracle's exit, once the simulation has completed.
+    pub fn finished(&self) -> Option<ExitReason> {
+        self.execution.finished.map(|(_, reason)| reason)
+    }
+
     fn check_valid(&self) -> Result<(), Error<M::Error>> {
         if self.execution.failed {
             Err(Error::Failed)
@@ -2678,6 +2683,14 @@ where
         &self,
     ) -> Result<BTreeSet<(MachineId, MachineId)>, Error<M::Error>> {
         Ok(self.driver.execution.network.active_cuts())
+    }
+
+    /// Observe the global network latency floor in nanoseconds. Strictly
+    /// observational: reads configured state without running machines or
+    /// drawing RNG.
+    pub fn network_latency_ns(&self) -> Result<u64, Error<M::Error>> {
+        self.driver.check_valid()?;
+        Ok(self.driver.execution.network.latency_ns())
     }
 
     /// How far committed output reaches at this barrier, exclusively: every

@@ -5,11 +5,11 @@
 //! durations) that still reproduces the failure.
 use crate::{
     add_duration, matches_saved_failure, oracle_failure_tag, repro::Judging, Failure, FailureKind,
-    Observation,
+    Observation, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Input, Program, Restore, What};
 use seedbox_driver::driver::{Action, HealTarget};
-use seedbox_machine::machine::{Machine, Timestamp};
+use seedbox_machine::machine::Timestamp;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -159,19 +159,19 @@ fn finding_inputs(program: &Program) -> Vec<Input> {
 
 /// Minimize `failure`'s [`Program`] by restoring `anchor` (rewinding in place)
 /// and running pair-aware delta debugging + fault duration tightening.
-pub fn shrink<M>(
+pub fn shrink<M: World>(
     anchor: &Branch<M::Snapshot>,
     failure: &Failure,
     world: &mut impl Restore<M>,
     config: &ShrinkConfig,
-) -> Result<ShrinkReport, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+) -> Result<ShrinkReport, BranchError<M::Error>> {
     let started = Instant::now();
-    let delivered_before = anchor.program().delivered().len();
+    let delivered_before = anchor
+        .program()
+        .delivered()
+        .iter()
+        .filter(|input| !crate::is_judge_input(input))
+        .count();
     let all_inputs = finding_inputs(&failure.program);
     let original_inputs = all_inputs.len();
 
@@ -276,7 +276,9 @@ where
 
     // Phase 3: binary-search shorter durations for surviving 2-input units
     // (optionally dropping the recovery half only if `allow_drop_recovery`).
-    let min_ns = u64::try_from(config.min_duration.as_nanos()).unwrap_or(1);
+    let min_ns = u64::try_from(config.min_duration.as_nanos())
+        .unwrap_or(1)
+        .max(1);
     for idx in 0..units.len() {
         if evaluations >= config.max_evaluations {
             break;
@@ -342,7 +344,7 @@ where
     })
 }
 
-fn eval_candidate<M>(
+fn eval_candidate<M: World>(
     anchor: &Branch<M::Snapshot>,
     world: &mut impl Restore<M>,
     config: &ShrinkConfig,
@@ -350,12 +352,7 @@ fn eval_candidate<M>(
     target_tag: Option<&str>,
     evaluations: &mut usize,
     candidate: Vec<Input>,
-) -> Result<Option<Failure>, BranchError<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+) -> Result<Option<Failure>, BranchError<M::Error>> {
     if *evaluations >= config.max_evaluations {
         return Ok(None);
     }
@@ -393,5 +390,335 @@ mod tests {
         let kept = finding_inputs(&program);
         let keys: Vec<_> = kept.iter().map(|input| input.key.as_str()).collect();
         assert_eq!(keys, ["s1-start", "s1-end"]);
+    }
+
+    #[test]
+    fn shrink_with_zero_min_duration_terminates_and_tightens_every_unit() {
+        use seedbox_branch::Run;
+        use seedbox_driver::{
+            driver::{Checkpoint, Driver},
+            pv::{Output, Request, Response},
+            test_support::{definition, floor},
+        };
+        use seedbox_machine::machine::{ExitReason, Machine, RunContext, StopReason};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        #[derive(Clone, Default)]
+        struct SharedDown {
+            m1_enough: Arc<AtomicBool>,
+            m2_enough: Arc<AtomicBool>,
+        }
+
+        #[derive(Clone)]
+        struct TwoUnitGuest {
+            role: u8,
+            ready: bool,
+            crashed_at: Option<u64>,
+            enough_downtime: bool,
+            shared: SharedDown,
+        }
+
+        impl Machine for TwoUnitGuest {
+            type Context = ();
+            type Error = String;
+            type Snapshot = Self;
+
+            fn run(
+                &mut self,
+                context: &mut RunContext<'_, ()>,
+                upto: Timestamp,
+            ) -> Result<StopReason, Self::Error> {
+                let now = context.clock.now();
+                while let Some(input) = context.inbox.take() {
+                    match input.payload {
+                        Request::Crash => self.crashed_at = Some(now),
+                        Request::Reboot => {
+                            if let Some(down_at) = self.crashed_at.take() {
+                                if now.saturating_sub(down_at) >= 5 {
+                                    self.enough_downtime = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if self.crashed_at.is_some() {
+                    return Ok(StopReason::Exited {
+                        reached: Timestamp::from_nanos(now),
+                        reason: ExitReason::Crashed,
+                    });
+                }
+                if !self.ready {
+                    self.ready = true;
+                    context
+                        .outbox
+                        .emit(Output {
+                            at: Timestamp::from_nanos(now),
+                            payload: Response::Ready,
+                        })
+                        .unwrap();
+                }
+                if self.role == 1 && self.enough_downtime {
+                    self.shared.m1_enough.store(true, Ordering::SeqCst);
+                } else if self.role == 2 && self.enough_downtime {
+                    self.shared.m2_enough.store(true, Ordering::SeqCst);
+                } else if self.role == 0 && upto.as_nanos() >= 350 {
+                    let both = self.shared.m1_enough.load(Ordering::SeqCst)
+                        && self.shared.m2_enough.load(Ordering::SeqCst);
+                    return Ok(StopReason::Exited {
+                        reached: Timestamp::from_nanos(350u64.max(now)),
+                        reason: ExitReason::ProgramExit {
+                            code: i32::from(both),
+                        },
+                    });
+                }
+                Ok(StopReason::BoundaryReached)
+            }
+
+            fn snapshot(&mut self) -> Result<Self::Snapshot, Self::Error> {
+                Ok(self.clone())
+            }
+        }
+
+        let make_driver = || {
+            let step = Duration::from_nanos(1);
+            let shared = SharedDown::default();
+            let role_of = |name: &str| match name {
+                "oracle" => 0,
+                "m1" => 1,
+                _ => 2,
+            };
+            Driver::new_seeded(
+                Timestamp::from_nanos(0),
+                step,
+                1,
+                || Ok(()),
+                definition("oracle"),
+                vec![definition("m1"), definition("m2")],
+                vec![],
+                floor(step),
+                move |def| {
+                    Ok(TwoUnitGuest {
+                        role: role_of(def.name.as_str()),
+                        ready: false,
+                        crashed_at: None,
+                        enough_downtime: false,
+                        shared: shared.clone(),
+                    })
+                },
+            )
+            .unwrap()
+        };
+
+        let mut restore = |cp: &Checkpoint<TwoUnitGuest>| {
+            let shared = SharedDown::default();
+            Driver::from_checkpoint(
+                cp,
+                || Ok(()),
+                move |snap: &TwoUnitGuest| {
+                    let mut g = snap.clone();
+                    g.shared = shared.clone();
+                    Ok(g)
+                },
+                |_| unreachable!("no spawns"),
+            )
+        };
+
+        let at = Timestamp::from_nanos;
+        let key = |k: &str| InputKey::new(k).unwrap();
+        let mut run = Run::new(make_driver(), Program::default()).unwrap();
+        let _ = run.advance(at(20)).unwrap();
+        let anchor = run.save().unwrap();
+        drop(run);
+
+        let inputs = vec![
+            Input::action(
+                at(100),
+                key("u1-start"),
+                Action::Crash(Target::Name("m1".into())),
+            ),
+            Input::action(
+                at(180),
+                key("u1-end"),
+                Action::Reboot(Target::Name("m1".into())),
+            ),
+            Input::action(
+                at(200),
+                key("u2-start"),
+                Action::Crash(Target::Name("m2".into())),
+            ),
+            Input::action(
+                at(280),
+                key("u2-end"),
+                Action::Reboot(Target::Name("m2".into())),
+            ),
+        ];
+        let mut failing = anchor.restore(&mut restore).unwrap();
+        failing.replace_pending(inputs).unwrap();
+        let _ = failing.advance(at(400)).unwrap();
+        let failure = crate::detect_failure(&failing).expect("two-unit program fails");
+        drop(failing);
+
+        let report = shrink(
+            &anchor,
+            &failure,
+            &mut restore,
+            &ShrinkConfig {
+                observation: Observation::at(at(400)),
+                min_duration: Duration::ZERO,
+                max_evaluations: 64,
+                ..ShrinkConfig::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.minimized_inputs, 4);
+        assert!(
+            report.evaluations < 40,
+            "zero min_duration must not stall and burn max_evaluations; used {}",
+            report.evaluations
+        );
+        let delivered = report.failure.program.delivered();
+        let d1 = delivered[1].at.as_nanos() - delivered[0].at.as_nanos();
+        let d2 = delivered[3].at.as_nanos() - delivered[2].at.as_nanos();
+        assert!(d1 <= 6, "first unit should tighten from 80ns, got {d1}ns");
+        assert!(d2 <= 6, "second unit should tighten from 80ns, got {d2}ns");
+    }
+
+    /// Judge inputs already delivered before the anchor must not shift the
+    /// index into `finding_inputs` (which filters judge inputs out) and hide
+    /// post-anchor faults from minimization.
+    #[test]
+    fn pre_anchor_judge_inputs_do_not_hide_post_anchor_faults() {
+        use seedbox_branch::Run;
+        use seedbox_driver::{
+            driver::{Checkpoint, Driver, Error as DriverError},
+            test_support::{definition, floor},
+        };
+        use seedbox_machine::machine::{ExitReason, Machine, RunContext, StopReason};
+
+        #[derive(Clone)]
+        struct AlwaysFailOracle {
+            fail_at: Option<Timestamp>,
+        }
+
+        impl Machine for AlwaysFailOracle {
+            type Context = ();
+            type Error = std::io::Error;
+            type Snapshot = Self;
+
+            fn run(
+                &mut self,
+                context: &mut RunContext<'_, ()>,
+                limit: Timestamp,
+            ) -> Result<StopReason, Self::Error> {
+                let now = Timestamp::from_nanos(context.clock.now());
+                while context.inbox.take().is_some() {}
+                if let Some(fail_at) = self.fail_at {
+                    if limit >= fail_at {
+                        return Ok(StopReason::Exited {
+                            reached: fail_at,
+                            reason: ExitReason::ProgramExit { code: 1 },
+                        });
+                    }
+                    return Ok(StopReason::Blocked {
+                        reached: now,
+                        deadline: Some(fail_at),
+                    });
+                }
+                Ok(StopReason::Blocked {
+                    reached: now,
+                    deadline: None,
+                })
+            }
+
+            fn snapshot(&mut self) -> Result<Self, Self::Error> {
+                Ok(self.clone())
+            }
+        }
+
+        let at = Timestamp::from_nanos;
+        let key = |k: &str| InputKey::new(k).unwrap();
+        let step = Duration::from_millis(1);
+        let fail_at = at(50_000_000);
+        let driver = Driver::new_seeded(
+            at(0),
+            step,
+            1,
+            || Ok(()),
+            definition("oracle"),
+            vec![definition("n1")],
+            vec![],
+            floor(step),
+            move |def| {
+                Ok(AlwaysFailOracle {
+                    fail_at: (def.name == "oracle").then_some(fail_at),
+                })
+            },
+        )
+        .unwrap();
+
+        let mut restore = |cp: &Checkpoint<AlwaysFailOracle>| -> Result<Driver<AlwaysFailOracle>, DriverError<std::io::Error>> {
+            Driver::from_checkpoint(
+                cp,
+                || Ok(()),
+                |snap: &AlwaysFailOracle| Ok(snap.clone()),
+                |_| unreachable!("no spawns"),
+            )
+        };
+
+        // Deliver two judge-* inputs before taking the anchor.
+        let pre_judge = Program::new(vec![
+            Input::host_break(at(5_000_000), key("judge-pre-0"), "finish"),
+            Input::host_break(at(10_000_000), key("judge-pre-1"), "finish"),
+        ])
+        .unwrap();
+        let mut run = Run::new(driver, pre_judge).unwrap();
+        run.advance(at(15_000_000)).unwrap();
+        assert_eq!(run.program().delivered().len(), 2);
+        let anchor = run.save().unwrap();
+        drop(run);
+
+        // Schedule an unnecessary paired fault after the anchor; the oracle
+        // fails at 50ms regardless of the fault.
+        let mut failing = anchor.restore(&mut restore).unwrap();
+        failing
+            .replace_pending(vec![
+                Input::action(
+                    at(20_000_000),
+                    key("s1-start"),
+                    Action::Pause(Target::Name("n1".into())),
+                ),
+                Input::action(
+                    at(30_000_000),
+                    key("s1-end"),
+                    Action::Resume(Target::Name("n1".into())),
+                ),
+            ])
+            .unwrap();
+        failing.advance(at(60_000_000)).unwrap();
+        let failure = crate::detect_failure(&failing).expect("oracle fails at 50ms");
+        drop(failing);
+
+        let report = shrink(
+            &anchor,
+            &failure,
+            &mut restore,
+            &ShrinkConfig {
+                observation: Observation::at(at(60_000_000)),
+                ..ShrinkConfig::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.original_inputs, 2);
+        assert!(
+            report.evaluations >= 1,
+            "must evaluate candidate without post-anchor fault"
+        );
+        assert_eq!(report.minimized_inputs, 0);
     }
 }

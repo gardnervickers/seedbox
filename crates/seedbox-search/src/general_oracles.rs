@@ -34,10 +34,10 @@
 //! the rates to compare against, while the run being judged carries its own
 //! [`ReadyMark`] and is measured from there.
 
-use crate::{add_duration, collect_diagnostics, Failure, FailureKind, Observation};
+use crate::{add_duration, collect_diagnostics, Failure, FailureKind, Observation, World};
 use seedbox_branch::{Branch, Entry, Input, Run, Stop};
 use seedbox_driver::driver::{Action, InputKey, MachineId, Target, Transition, WorldFootprint};
-use seedbox_machine::machine::{Machine, Timestamp};
+use seedbox_machine::machine::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
 
@@ -233,12 +233,7 @@ impl ReadyMark {
     }
 
     /// Take the mark of `run` where it stands.
-    pub fn capture<M>(run: &mut Run<M>) -> Result<Self, seedbox_branch::Error<M::Error>>
-    where
-        M: Machine + Send + 'static,
-        M::Context: 'static,
-        M::Error: Send + 'static,
-    {
+    pub fn capture<M: World>(run: &mut Run<M>) -> Result<Self, seedbox_branch::Error<M::Error>> {
         let at = run.now();
         let fp = run.barrier(|b| b.world_footprint())?;
         Ok(Self::from_footprint(&fp, at))
@@ -386,12 +381,7 @@ pub(crate) fn fatal_log_reason(line: &str) -> String {
 /// Check a run's [`Trace`](seedbox_branch::Trace) for silent non-oracle service
 /// failures: unexpected non-zero exits (without a requested shutdown) or fatal
 /// panic/assertion/sanitizer output.
-pub fn check_service_health<M>(run: &mut Run<M>) -> Option<Failure>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+pub fn check_service_health<M: World>(run: &mut Run<M>) -> Option<Failure> {
     let mut shutdown_requested: BTreeSet<(usize, u64)> = BTreeSet::new();
     let names: Vec<String> = run
         .barrier(|b| b.world_footprint())
@@ -474,17 +464,12 @@ where
 
 /// Evaluate all enabled run-wide general-purpose oracles on a completed (or
 /// post-probe) [`Run`]. Zero extra simulation cost.
-pub fn check_run_general_oracles<M>(
+pub fn check_run_general_oracles<M: World>(
     run: &mut Run<M>,
     config: &GeneralOracleConfig,
     baseline: Option<&CleanBaseline>,
     ready: Option<&ReadyMark>,
-) -> Result<(Option<Failure>, Coverage), seedbox_branch::Error<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+) -> Result<(Option<Failure>, Coverage), seedbox_branch::Error<M::Error>> {
     let mut coverage = Coverage::default();
     if !config.any_enabled() {
         return Ok((None, coverage));
@@ -743,17 +728,12 @@ fn sent_since_ready(fp: &WorldFootprint, ready: &ReadyMark, idx: usize) -> u64 {
 ///   only the latest live checkpoint. This automatically probes the
 ///   post-warmup, late-workload state regardless of how long startup takes,
 ///   while keeping retained snapshot memory O(1).
-pub fn advance_capturing_quiet_branch<M>(
+pub fn advance_capturing_quiet_branch<M: World<Error: std::fmt::Display>>(
     run: &mut Run<M>,
     ready_at: Timestamp,
     max_until: Timestamp,
     explicit_offset: Option<Duration>,
-) -> Result<Option<Branch<M::Snapshot>>, String>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + std::fmt::Display + 'static,
-{
+) -> Result<Option<Branch<M::Snapshot>>, String> {
     if let Some(offset) = explicit_offset {
         let warm_at = add_duration(ready_at, offset).min(max_until);
         let _ = run
@@ -832,15 +812,10 @@ where
 /// Returns `(report, Option<Failure>)`. The returned `Failure` carries the
 /// exact `Program` (including the `Pause(oracle)` input) so it replays from
 /// cold boot.
-pub fn probe_quiet_window<M>(
+pub fn probe_quiet_window<M: World<Error: std::fmt::Display>>(
     run: &mut Run<M>,
     config: &GeneralOracleConfig,
-) -> Result<(QuietWindowReport, Option<Failure>), String>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + std::fmt::Display + 'static,
-{
+) -> Result<(QuietWindowReport, Option<Failure>), String> {
     let paused_at = run.now();
     // Drop any future scheduled faults beyond the quiet probe start.
     let key = InputKey::new("oracle-quiet-pause").map_err(|e| format!("quiet key: {e}"))?;
@@ -1101,17 +1076,12 @@ pub fn quiet_measurement_gap(
 
 /// Evaluate a [`Run`] for both standard oracle/property failures and optional
 /// general-purpose runtime oracles.
-pub fn detect_failure_with_oracles<M>(
+pub fn detect_failure_with_oracles<M: World>(
     run: &mut Run<M>,
     oracles: &GeneralOracleConfig,
     baseline: Option<&CleanBaseline>,
     ready: Option<&ReadyMark>,
-) -> Result<(Option<Failure>, Coverage), seedbox_branch::Error<M::Error>>
-where
-    M: Machine + Send + 'static,
-    M::Context: 'static,
-    M::Error: Send + 'static,
-{
+) -> Result<(Option<Failure>, Coverage), seedbox_branch::Error<M::Error>> {
     match crate::detect_failure(run) {
         // A failure the oracle or a property already decided needs no
         // measurement behind it.

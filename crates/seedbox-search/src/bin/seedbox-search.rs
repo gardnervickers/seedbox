@@ -14,12 +14,12 @@ use seedbox_search::{
     hunt::{
         format_hunt_summary, parse_seeds, run_hunt, validate_hunt_coverage, HuntArm, HuntConfig,
     },
-    repro::SweepParam,
+    repro::{Judging, SweepParam},
     runner::{
         bench_rewind, bisect_project_reproducer, check_project_oracles, crash_sweep_project,
         replay_project_reproducer, run_project_chain, run_project_explore, run_project_plain,
         run_project_scout, shrink_project_reproducer, sweep_project_reproducer,
-        verify_fix_reproducer, ColdReplayResult, FixVerdict, ProjectInputs, SweepPoint,
+        verify_fix_reproducer, ColdReplayResult, FixVerdict, ProjectInputs, Show, SweepPoint,
     },
     scout::{ScoutConfig, ScoutReport},
     shrink::ShrinkReport,
@@ -397,6 +397,11 @@ struct CoverageArgs {
     /// frames), pc (application code), log+pc or all.
     #[arg(long, default_value = "log+wire", value_parser = Guidance::parse)]
     guidance: Guidance,
+    /// Also guide by messages: what one service said, then what the service it
+    /// told said next, counts as new behaviour, and scout and reallocate aim at
+    /// messages too.
+    #[arg(long)]
+    links: bool,
     /// Comma-separated services whose code counts (default: all of them).
     #[arg(long, value_delimiter = ',')]
     cov_machines: Vec<String>,
@@ -411,6 +416,7 @@ impl CoverageArgs {
     ) -> Result<CoverageConfig, String> {
         let config = CoverageConfig {
             guidance: self.guidance,
+            links: self.links,
             machines: self.cov_machines,
             burst_threshold,
             bandit,
@@ -421,10 +427,19 @@ impl CoverageArgs {
     }
 }
 
+fn require_positive_checkpoint_interval(checkpoint_interval_ms: u64) -> Result<Duration, String> {
+    if checkpoint_interval_ms == 0 {
+        return Err("--checkpoint-interval-ms must be at least 1ms".to_owned());
+    }
+    Ok(Duration::from_millis(checkpoint_interval_ms))
+}
+
 impl ProbeArgs {
     fn to_config(&self, arm: &'static str, reallocate: bool) -> Result<ScoutConfig, String> {
         let faults = FaultKind::parse_list(&self.faults)?;
         let general_oracles = self.oracles.config_without_baseline(arm)?;
+        let checkpoint_interval =
+            require_positive_checkpoint_interval(self.checkpoint_interval_ms)?;
         let mut detector = Detector::default();
         if let Some(kw) = &self.keywords {
             detector.keywords = kw
@@ -440,9 +455,8 @@ impl ProbeArgs {
             (self.coverage.clone()).config(self.pc_triggers, false, self.coverage_out.is_some())?;
         Ok(ScoutConfig {
             seed: self.common.seed,
-            ready_timeout: Duration::from_secs(self.ready_timeout_s),
             horizon: Duration::from_secs(self.horizon_s),
-            checkpoint_interval: Duration::from_millis(self.checkpoint_interval_ms),
+            checkpoint_interval,
             lead_time: Duration::from_millis(self.lead_ms),
             fault_duration: Duration::from_millis(self.fault_duration_ms),
             probe_window: Duration::from_millis(self.probe_window_ms),
@@ -452,12 +466,15 @@ impl ProbeArgs {
             stop_on_first_failure: !self.keep_going,
             auto_shrink: !self.no_auto_shrink,
             reallocate,
-            finish_break: self.finish_break.clone(),
-            judge_settle: Duration::from_millis(self.judge_settle_ms),
-            judge_patience: Duration::from_millis(self.judge_patience_ms),
-            general_oracles,
             coverage,
-            ..ScoutConfig::default()
+            judging: Judging {
+                ready_timeout: Duration::from_secs(self.ready_timeout_s),
+                finish_break: self.finish_break.clone(),
+                settle: Duration::from_millis(self.judge_settle_ms),
+                patience: Duration::from_millis(self.judge_patience_ms),
+                oracles: general_oracles,
+                ..Judging::default()
+            },
         })
     }
 }
@@ -599,7 +616,8 @@ enum Command {
         /// Skip cold-boot verification of bucket representatives.
         #[arg(long)]
         no_verify_cold: bool,
-        /// Directory to write report.json and bucket-*.json reproducers.
+        /// Directory to write report.json, bucket-*.json reproducers and a
+        /// probes-*.jsonl log of each task's attempts.
         #[arg(long)]
         out_dir: Option<PathBuf>,
         #[command(flatten)]
@@ -639,6 +657,10 @@ enum Command {
         /// Optional machine name (e.g. "n2", "m2", "oracle", or "all") whose logs to dump.
         #[arg(long)]
         dump_logs: Option<String>,
+        /// Also print each HTTP/1 request and response the machines sent, with
+        /// when it was sent and when it arrived.
+        #[arg(long)]
+        messages: bool,
         /// Override replay horizon in simulated milliseconds.
         #[arg(long)]
         until_ms: Option<u64>,
@@ -919,40 +941,36 @@ fn print_scout_report(
         r.probes_wall.as_secs_f64() * 1e3,
         r.checkpoints_taken,
         r.events_detected,
-        r.probes.len(),
-        r.decided_probes,
-        r.unique_features,
-        r.failures.len(),
-        r.shrunk.len(),
-        coverage_fields(&config.coverage, &r.coverage),
+        r.outcome.probes.len(),
+        r.outcome.decided(),
+        r.outcome.unique_features,
+        r.outcome.failures.len(),
+        r.outcome.shrunk.len(),
+        coverage_fields(&config.coverage, &r.outcome.coverage),
     );
-    for (i, p) in r.probes.iter().enumerate() {
+    for (i, p) in r.outcome.probes.iter().enumerate() {
         out!(
             "  probe #{:02}: @{:.3}s ({}) {} decided={} failed={} new_feat={} wall={:.1}ms",
             i + 1,
             p.rewind_to.as_nanos() as f64 / 1e9,
             p.event.reason,
             p.fault_label,
-            p.decided,
-            p.failed,
-            p.brand_new_features,
-            p.elapsed.as_secs_f64() * 1e3,
+            p.verdict.decided,
+            p.failed(),
+            p.verdict.brand_new,
+            p.verdict.elapsed.as_secs_f64() * 1e3,
         );
     }
-    for f in r.failures.iter().take(3) {
+    for f in r.outcome.failures.iter().take(3) {
         print_failure("FAILURE", f)?;
     }
-    for s in &r.shrunk {
+    for s in &r.outcome.shrunk {
         print_shrunk(s)?;
     }
     print_cold(cold)
 }
 
 /// Build the depth-2 chain configuration from the shared probe arguments.
-///
-/// Every field a probe argument sets has to be carried across, the runtime
-/// oracles included: assembling the struct field by field is how `chain` came
-/// to accept the --check-* flags and then run no oracle at all.
 fn chain_config(
     scout: ScoutConfig,
     stage1_candidates: usize,
@@ -961,7 +979,6 @@ fn chain_config(
 ) -> ChainConfig {
     ChainConfig {
         seed: scout.seed,
-        ready_timeout: scout.ready_timeout,
         horizon: scout.horizon,
         checkpoint_interval: scout.checkpoint_interval,
         lead_time: scout.lead_time,
@@ -975,12 +992,8 @@ fn chain_config(
         detector: scout.detector,
         stop_on_first_failure: scout.stop_on_first_failure,
         auto_shrink: scout.auto_shrink,
-        finish_break: scout.finish_break,
-        judge_settle: scout.judge_settle,
-        judge_patience: scout.judge_patience,
-        general_oracles: scout.general_oracles,
-        baseline: scout.baseline,
         coverage: scout.coverage,
+        judging: scout.judging,
     }
 }
 
@@ -1135,7 +1148,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             )
             .and_then(|(r, cold, prep)| {
                 print_scout_report("plain", &cfg, &r, cold.as_ref(), prep)?;
-                write_coverage(args.coverage_out.as_deref(), &r.coverage)
+                write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
             })
         }),
         Command::Scout(args) => args.to_config("scout", false).and_then(|cfg| {
@@ -1147,7 +1160,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             )
             .and_then(|(r, cold, prep)| {
                 print_scout_report("scout", &cfg, &r, cold.as_ref(), prep)?;
-                write_coverage(args.coverage_out.as_deref(), &r.coverage)
+                write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
             })
         }),
         Command::Reallocate(args) => args.to_config("reallocate", true).and_then(|cfg| {
@@ -1159,7 +1172,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             )
             .and_then(|(r, cold, prep)| {
                 print_scout_report("reallocate", &cfg, &r, cold.as_ref(), prep)?;
-                write_coverage(args.coverage_out.as_deref(), &r.coverage)
+                write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
             })
         }),
         Command::Chain {
@@ -1189,13 +1202,13 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     r.stage1_screened,
                     r.stage1_promoted,
                     r.stage2_probes,
-                    r.decided_probes,
-                    r.unique_features,
-                    r.failures.len(),
-                    r.shrunk.len(),
-                    coverage_fields(&cfg.coverage, &r.coverage),
+                    r.outcome.decided(),
+                    r.outcome.unique_features,
+                    r.outcome.failures.len(),
+                    r.outcome.shrunk.len(),
+                    coverage_fields(&cfg.coverage, &r.outcome.coverage),
                 );
-                for (i, p) in r.probes.iter().enumerate() {
+                for (i, p) in r.outcome.probes.iter().enumerate() {
                     out!(
                         "  probe #{:02} [d{}]: @{:.3}s ({}) {} decided={} failed={} wall={:.1}ms",
                         i + 1,
@@ -1203,19 +1216,19 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                         p.rewind_to.as_nanos() as f64 / 1e9,
                         p.event.reason,
                         p.fault_label,
-                        p.decided,
-                        p.failed,
-                        p.elapsed.as_secs_f64() * 1e3,
+                        p.verdict.decided,
+                        p.failed(),
+                        p.verdict.elapsed.as_secs_f64() * 1e3,
                     );
                 }
-                for f in r.failures.iter().take(3) {
+                for f in r.outcome.failures.iter().take(3) {
                     print_failure("FAILURE", f)?;
                 }
-                for s in &r.shrunk {
+                for s in &r.outcome.shrunk {
                     print_shrunk(s)?;
                 }
                 print_cold(cold.as_ref())?;
-                write_coverage(args.coverage_out.as_deref(), &r.coverage)
+                write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
             })
         }),
         Command::Explore {
@@ -1246,7 +1259,6 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             let general_oracles = oracles.config_without_baseline("explore")?;
             let cfg = ExploreConfig {
                 seed: common.seed,
-                ready_timeout: Duration::from_secs(ready_timeout_s),
                 budget,
                 max_depth,
                 max_frontier,
@@ -1257,14 +1269,17 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 faults: fault_kinds,
                 stop_on_first_failure: !keep_going,
                 auto_shrink: !no_auto_shrink,
-                finish_break,
                 judge_every,
-                judge_settle: Duration::from_millis(judge_settle_ms),
-                judge_patience: Duration::from_millis(judge_patience_ms),
                 no_break_window: Duration::from_millis(judge_patience_ms),
-                general_oracles,
                 coverage,
-                ..ExploreConfig::default()
+                judging: Judging {
+                    ready_timeout: Duration::from_secs(ready_timeout_s),
+                    finish_break,
+                    settle: Duration::from_millis(judge_settle_ms),
+                    patience: Duration::from_millis(judge_patience_ms),
+                    oracles: general_oracles,
+                    ..Judging::default()
+                },
             };
             run_project_explore(&common.inputs()?, &cfg, verify_cold, reproducer.as_deref())
                 .and_then(|(r, cold, prep)| {
@@ -1273,24 +1288,24 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                         prep.as_secs_f64() * 1e3,
                         r.boot_wall.as_secs_f64() * 1e3,
                         r.search_wall.as_secs_f64() * 1e3,
-                        r.steps_run,
-                        r.decided_branches,
+                        r.outcome.probes.len(),
+                        r.outcome.decided(),
                         r.branches_saved,
                         r.branches_evicted,
-                        r.unique_features,
+                        r.outcome.unique_features,
                         r.max_depth_reached,
-                        r.failures.len(),
-                        r.shrunk.len(),
-                        coverage_fields(&cfg.coverage, &r.coverage),
+                        r.outcome.failures.len(),
+                        r.outcome.shrunk.len(),
+                        coverage_fields(&cfg.coverage, &r.outcome.coverage),
                     );
-                    for f in r.failures.iter().take(3) {
+                    for f in r.outcome.failures.iter().take(3) {
                         print_failure("FAILURE", f)?;
                     }
-                    for s in &r.shrunk {
+                    for s in &r.outcome.shrunk {
                         print_shrunk(s)?;
                     }
                     print_cold(cold.as_ref())?;
-                    write_coverage(coverage_out.as_deref(), &r.coverage)
+                    write_coverage(coverage_out.as_deref(), &r.outcome.coverage)
                 })
         }),
         Command::Hunt {
@@ -1326,6 +1341,8 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             .and_then(|arm_list| {
                 let seed_list = parse_seeds(&seeds)?;
                 let fault_list = FaultKind::parse_list(&faults)?;
+                let checkpoint_interval =
+                    require_positive_checkpoint_interval(checkpoint_interval_ms)?;
                 if max_faults_per_step == 0 {
                     return Err("--max-faults-per-step must be at least 1; use `--faults none` \
                                 for a campaign without faults"
@@ -1344,6 +1361,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 }
                 let coverage = CoverageConfig {
                     guidance: coverage.guidance,
+                    links: coverage.links,
                     machines: coverage.cov_machines,
                     burst_threshold: pc_triggers,
                     bandit: pc_bandit,
@@ -1383,25 +1401,28 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     lanes,
                     faults: fault_list,
                     keywords: kw,
-                    ready_timeout: Duration::from_secs(ready_timeout_s),
                     horizon: horizon_s.map(Duration::from_secs),
                     probe_window: probe_window_ms.map(Duration::from_millis),
-                    checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
+                    checkpoint_interval,
                     lead_time: Duration::from_millis(lead_ms),
                     fault_duration: Duration::from_millis(fault_duration_ms),
                     probes_per_task,
-                    finish_break,
-                    judge_settle: Duration::from_millis(judge_settle_ms),
-                    judge_patience: Duration::from_millis(judge_patience_ms),
                     skip_preflight,
                     damaged_project,
                     verify_cold: !no_verify_cold,
                     out_dir,
-                    general_oracles,
                     coverage,
                     max_faults_per_step,
                     stop_on_first_failure,
                     auto_shrink: !no_auto_shrink,
+                    judging: Judging {
+                        ready_timeout: Duration::from_secs(ready_timeout_s),
+                        finish_break,
+                        settle: Duration::from_millis(judge_settle_ms),
+                        patience: Duration::from_millis(judge_patience_ms),
+                        oracles: general_oracles,
+                        ..Judging::default()
+                    },
                 };
                 run_hunt(&common.inputs()?, &cfg)
             })
@@ -1413,8 +1434,17 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             common,
             repro,
             dump_logs,
+            messages,
             until_ms,
-        } => replay_project_reproducer(&common.inputs()?, &repro, dump_logs.as_deref(), until_ms)
+        } => replay_project_reproducer(
+            &common.inputs()?,
+            &repro,
+            Show {
+                logs: dump_logs.as_deref(),
+                messages,
+            },
+            until_ms,
+        )
             .and_then(|r| {
                 out!(
                     "replay prepare={:.1}ms replay={:.1}ms reproduced={} matched_kind={}",
@@ -1428,6 +1458,12 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 }
                 if let Some(f) = &r.failure {
                     print_failure("REPLAYED", f)?;
+                }
+                if messages {
+                    out!("  messages ({}):", r.messages.len());
+                    for line in &r.messages {
+                        out!("    {line}");
+                    }
                 }
                 if !r.dumped_logs.is_empty() {
                     out!("  dumped_logs ({}):", r.dumped_logs.len());
@@ -1503,13 +1539,17 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             resolution_ms,
             checkpoint_interval_ms,
             max_steps,
-        } => bisect_project_reproducer(
-            &common.inputs()?,
-            &repro,
-            Duration::from_millis(resolution_ms),
-            Duration::from_millis(checkpoint_interval_ms),
-            max_steps,
-        )
+        } => {
+            let checkpoint_interval =
+                require_positive_checkpoint_interval(checkpoint_interval_ms)?;
+            bisect_project_reproducer(
+                &common.inputs()?,
+                &repro,
+                Duration::from_millis(resolution_ms),
+                checkpoint_interval,
+                max_steps,
+            )
+        }
         .and_then(|(r, prep)| {
             let width_ms =
                 r.broken_at.as_nanos().saturating_sub(r.safe_at.as_nanos()) as f64 / 1e6;
@@ -1677,18 +1717,23 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             out_dir,
             oracles,
         } => oracles.config_without_baseline("crash-sweep").and_then(|general_oracles| {
+            let checkpoint_interval =
+                require_positive_checkpoint_interval(checkpoint_interval_ms)?;
             let cfg = CrashSweepConfig {
-                ready_timeout: Duration::from_secs(ready_timeout_s),
                 horizon: Duration::from_secs(horizon_s),
                 probe_window: Duration::from_millis(probe_window_ms),
-                checkpoint_interval: Duration::from_millis(checkpoint_interval_ms),
+                checkpoint_interval,
                 crash_points,
                 crash_duration: Duration::from_millis(crash_duration_ms),
                 double_crash: !no_double_crash,
-                finish_break,
-                judge_settle: Duration::from_millis(judge_settle_ms),
-                judge_patience: Duration::from_millis(judge_patience_ms),
-                general_oracles,
+                judging: Judging {
+                    ready_timeout: Duration::from_secs(ready_timeout_s),
+                    finish_break,
+                    settle: Duration::from_millis(judge_settle_ms),
+                    patience: Duration::from_millis(judge_patience_ms),
+                    oracles: general_oracles,
+                    ..Judging::default()
+                },
                 ..CrashSweepConfig::default()
             };
             crash_sweep_project(&common.inputs()?, &cfg, out_dir.as_deref())
@@ -1906,8 +1951,8 @@ mod tests {
         let cfg = probe_args(&["--check-service-health"])
             .to_config("plain", false)
             .expect("accepted");
-        assert!(cfg.general_oracles.check_service_health);
-        assert!(!cfg.general_oracles.needs_baseline());
+        assert!(cfg.judging.oracles.check_service_health);
+        assert!(!cfg.judging.oracles.needs_baseline());
     }
 
     fn oracle_args(extra: &[&str]) -> OracleArgs {
@@ -2046,11 +2091,9 @@ mod tests {
             .to_config("chain", false)
             .expect("accepted");
         let cfg = chain_config(scout.clone(), 6, 4, Duration::from_millis(3_000));
-        assert_eq!(cfg.general_oracles, scout.general_oracles);
-        assert!(cfg.general_oracles.check_service_health);
-        assert_eq!(cfg.finish_break.as_deref(), Some("done"));
-        assert_eq!(cfg.judge_settle, scout.judge_settle);
-        assert_eq!(cfg.judge_patience, scout.judge_patience);
+        assert_eq!(cfg.judging, scout.judging);
+        assert!(cfg.judging.oracles.check_service_health);
+        assert_eq!(cfg.judging.finish_break.as_deref(), Some("done"));
         assert_eq!(cfg.stage2_probes, scout.max_probes);
         assert_eq!(cfg.recovery_window, Duration::from_millis(3_000));
     }
@@ -2296,5 +2339,61 @@ mod tests {
             }
             _ => panic!("expected Command::Hunt"),
         }
+    }
+
+    #[test]
+    fn zero_checkpoint_interval_is_refused_before_preparation() {
+        for subcmd in [
+            "plain",
+            "scout",
+            "reallocate",
+            "chain",
+            "hunt",
+            "crash-sweep",
+        ] {
+            let cli = Cli::try_parse_from([
+                "seedbox-search",
+                subcmd,
+                "nonexistent-project",
+                "--engine",
+                "engine",
+                "--runtime",
+                "runtime.tar.gz",
+                "--cache",
+                "cache",
+                "--checkpoint-interval-ms",
+                "0",
+            ])
+            .unwrap();
+            let mut exit = EXIT_OK;
+            let err = run(cli.command, &mut exit).expect_err(subcmd);
+            assert!(
+                err.contains("--checkpoint-interval-ms"),
+                "{subcmd}: unexpected error: {err}"
+            );
+        }
+
+        let bisect_cli = Cli::try_parse_from([
+            "seedbox-search",
+            "bisect",
+            "nonexistent-project",
+            "--engine",
+            "engine",
+            "--runtime",
+            "runtime.tar.gz",
+            "--cache",
+            "cache",
+            "--repro",
+            "nonexistent-repro.json",
+            "--checkpoint-interval-ms",
+            "0",
+        ])
+        .unwrap();
+        let mut exit = EXIT_OK;
+        let err = run(bisect_cli.command, &mut exit).expect_err("bisect");
+        assert!(
+            err.contains("--checkpoint-interval-ms"),
+            "bisect: unexpected error: {err}"
+        );
     }
 }

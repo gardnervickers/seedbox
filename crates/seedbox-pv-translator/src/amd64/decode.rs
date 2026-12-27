@@ -244,11 +244,14 @@ pub fn decode(input: &[u8]) -> Result<Instruction<'_>, Error> {
     // replaces the instruction also ends the slot.
     let mut xop = false;
     if has_modrm(map, op, vector != 0) {
-        modrm = cursor.pos;
+        let pos = cursor.pos;
         m = cursor.byte()?;
         xop = map == 0 && op == 0x8f && m & 31 >= 8;
-        // MOV to/from control and debug registers ignores ModRM.mod.
+        // MOV to/from control and debug registers ignores ModRM.mod and has no
+        // memory addressing mode, so leave `modrm` zero to avoid RIP-relative
+        // classification. Same for XOP's map selector byte.
         if !xop && !(map == 1 && vector == 0 && matches!(op, 0x20..=0x23)) {
+            modrm = pos;
             cursor.addressing(m)?;
         }
     }
@@ -291,8 +294,9 @@ pub fn decode(input: &[u8]) -> Result<Instruction<'_>, Error> {
         (1, 0x31) => Op::Timestamp { auxiliary: false },
         (1, 0x01) if m == 0xf9 => Op::Timestamp { auxiliary: true },
         (1, 0xc7) if m >= 0xf0 => {
-            if group == 7 && rep == 0xf3 && !short {
+            if group == 7 && rep == 0xf3 {
                 // RDPID reads the virtual CPU's TSC_AUX, as does RDTSCP.
+                // Both Intel SDM and AMD APM ignore 66H on RDPID.
                 Op::ProcessorId {
                     register: (m & 7) | ((rex & 1) << 3),
                 }

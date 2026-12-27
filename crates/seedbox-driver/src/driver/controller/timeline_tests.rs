@@ -238,3 +238,267 @@ fn pending_old_boot_call_cannot_steal_reused_successor_rpc_identity() {
     assert_eq!(states(&branch), expected_states);
     assert_eq!(replies(&branch).len(), 1);
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ControllerGuest {
+    sends: VecDeque<(u64, Response)>,
+    declared: Vec<String>,
+    held: bool,
+    crashed: bool,
+    replies: Vec<(u64, serde_json::Value)>,
+}
+
+impl Machine for ControllerGuest {
+    type Context = ();
+    type Error = Io;
+    type Snapshot = Self;
+
+    fn run(&mut self, c: &mut RunContext<'_, ()>, upto: Timestamp) -> Result<StopReason, Io> {
+        let now = c.clock.now();
+        while let Some(input) = c.inbox.take() {
+            match input.payload {
+                crate::pv::Request::Crash => {
+                    self.crashed = true;
+                    self.held = false;
+                }
+                crate::pv::Request::DeclareBreaks { names } => self.declared = names,
+                crate::pv::Request::StepRealtime { id, .. } => {
+                    let item = (
+                        now + 3,
+                        Response::CommandAcknowledged {
+                            id,
+                            result: crate::pv::CommandResult::Rejected,
+                        },
+                    );
+                    let index = self.sends.partition_point(|(t, _)| *t <= item.0);
+                    self.sends.insert(index, item);
+                }
+                crate::pv::Request::SimulationReply { payload, .. } => {
+                    self.replies
+                        .push((now, serde_json::from_slice(&payload).unwrap()));
+                }
+                _ => {}
+            }
+        }
+        if self.crashed {
+            return Ok(StopReason::Exited {
+                reached: at(now),
+                reason: ExitReason::Crashed,
+            });
+        }
+        if self.held {
+            return Ok(StopReason::Blocked {
+                reached: at(now),
+                deadline: None,
+            });
+        }
+        while self
+            .sends
+            .front()
+            .is_some_and(|(t, _)| *t <= upto.as_nanos())
+        {
+            let (t, payload) = self.sends.pop_front().unwrap();
+            let t = t.max(now);
+            if let Response::Break { name } = &payload {
+                if !self.declared.contains(name) {
+                    continue;
+                }
+                self.held = true;
+                c.outbox
+                    .emit(crate::pv::Output { at: at(t), payload })
+                    .unwrap();
+                return Ok(StopReason::Blocked {
+                    reached: at(t),
+                    deadline: None,
+                });
+            }
+            c.outbox
+                .emit(crate::pv::Output { at: at(t), payload })
+                .unwrap();
+        }
+        Ok(StopReason::BoundaryReached)
+    }
+
+    fn snapshot(&mut self) -> Result<Self, Io> {
+        Ok(self.clone())
+    }
+}
+
+fn controller_guest_driver(
+    oracle: Vec<(u64, Response)>,
+    worker: Vec<(u64, Response)>,
+) -> Driver<ControllerGuest> {
+    let setup =
+        NetworkSetup::from(NetworkConfig::new(Duration::from_nanos(2), Duration::ZERO, 0).unwrap())
+            .with_controller(Some(MachineId::ORACLE), Duration::from_nanos(5))
+            .unwrap();
+    let mut scripts = vec![oracle, worker].into_iter();
+    Driver::new_seeded(
+        at(0),
+        Duration::from_nanos(10),
+        51,
+        || Ok(()),
+        fixture::definition(0),
+        vec![fixture::definition(1)],
+        vec![],
+        setup,
+        move |_| {
+            Ok(ControllerGuest {
+                sends: scripts.next().unwrap().into(),
+                ..Default::default()
+            })
+        },
+    )
+    .unwrap()
+}
+
+fn roundtrip_guest_checkpoint(d: &mut Driver<ControllerGuest>) -> Driver<ControllerGuest> {
+    let mut store = BTreeMap::new();
+    let mut next = 0u64;
+    let refs = d
+        .checkpoint_map(|snapshot| {
+            let mut digest = [0u8; 32];
+            digest[..8].copy_from_slice(&next.to_le_bytes());
+            next += 1;
+            store.insert(digest, snapshot);
+            Ok::<_, Io>(SnapshotReference::new(digest, 1))
+        })
+        .unwrap();
+    let mut bytes = Vec::new();
+    refs.write_to(&mut bytes).unwrap();
+    let decoded = Checkpoint::read_from(&mut &bytes[..], limits()).unwrap();
+    let checkpoint = decoded
+        .try_map_snapshots(|reference| Ok::<_, Io>(store[reference.digest()].clone()))
+        .unwrap();
+    Driver::<ControllerGuest>::from_checkpoint(
+        &checkpoint,
+        || Ok(()),
+        |saved| Ok(saved.clone()),
+        |_| unreachable!("no spawns"),
+    )
+    .unwrap()
+}
+
+fn advance_guest(d: &mut Driver<ControllerGuest>, end: u64) -> Vec<Event> {
+    let mut events = d.drain_events();
+    for _ in 0..1000 {
+        if d.now() >= at(end) || d.execution.finished.is_some() {
+            return events;
+        }
+        let outcome = d.step(at(end)).unwrap();
+        events.extend(d.drain_events());
+        assert!(matches!(outcome, StepOutcome::BarrierReached { .. }));
+    }
+    panic!("controller guest continuation did not finish");
+}
+
+fn guest_states(d: &Driver<ControllerGuest>) -> Vec<ControllerGuest> {
+    d.execution
+        .machines
+        .iter()
+        .map(|e| e.machine.as_ref().unwrap().clone())
+        .collect()
+}
+
+#[test]
+fn rejected_clock_skew_reply_uses_observed_time_and_checkpoints_in_flight() {
+    let mut d = controller_guest_driver(
+        vec![
+            (0, Response::Ready),
+            (
+                3,
+                call(
+                    1,
+                    r#""op":"clock_skew","target":{"machine":"fixture-1"},"offset_ns":1"#,
+                ),
+            ),
+        ],
+        vec![(0, Response::Ready)],
+    );
+    // Call at 3 is admitted at 8; fixture-1 rejects StepRealtime at 11, which
+    // commits at 12 while act = 11 + 2 = 13 > 12 and the reply is in flight until 16.
+    advance_guest(&mut d, 12);
+    assert_eq!(d.now(), at(12));
+    assert!(d.execution.events.get(&at(16)).is_some_and(|queue| {
+        queue
+            .iter()
+            .any(|event| matches!(event, Scheduled::Control(control::Event::Reply { .. })))
+    }));
+    let mut restored = roundtrip_guest_checkpoint(&mut d);
+    d.drain_observations();
+    d.observations = ObservationState::default();
+    let expected = advance_guest(&mut d, 30);
+    let expected_states = guest_states(&d);
+    assert_eq!(advance_guest(&mut restored, 30), expected);
+    assert_eq!(guest_states(&restored), expected_states);
+    let r = &expected_states[0].replies;
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].0, 16);
+    assert_eq!(r[0].1["ok"], false);
+    assert_eq!(r[0].1["error"]["code"], "invalid_state");
+    assert_eq!(r[0].1["requested_at_ns"], 3);
+    assert_eq!(r[0].1["admitted_at_ns"], 8);
+    assert!(r[0].1["effect_at_ns"].is_null());
+    assert_eq!(r[0].1["replied_at_ns"], 16);
+}
+
+#[test]
+fn wait_break_reply_uses_hit_time_and_checkpoints_in_flight_after_crash() {
+    let pv = faults::Engine {
+        backend: seedbox_spec::backend::CpuBackend::Pv,
+        architecture: seedbox_spec::definition::Architecture::Aarch64,
+    };
+    let mut d = controller_guest_driver(
+        vec![
+            (0, call(1, r#""op":"declare_breaks","names":["leader"]"#)),
+            (1, call(2, r#""op":"wait_break","timeout_ns":1000"#)),
+        ],
+        vec![(
+            11,
+            Response::Break {
+                name: "leader".into(),
+            },
+        )],
+    );
+    d.set_engine(pv);
+    // declare_breaks is admitted at 5; wait_break is admitted and parked at 6.
+    // fixture-1 hits "leader" at 11, committing at 12 (act = 13 > 12), waking
+    // wait_break with effect_at_ns = 11 and reply due at 16. Crashing fixture-1
+    // at 12 clears the suspension while the reply is still in flight.
+    d.schedule(
+        at(12),
+        key("crash-worker"),
+        Action::Crash(Target::Machine(MachineId(1))),
+    )
+    .unwrap();
+    advance_guest(&mut d, 12);
+    assert_eq!(
+        d.step(at(12)).unwrap(),
+        StepOutcome::BarrierReached { at: at(12) }
+    );
+    assert_eq!(d.now(), at(12));
+    assert!(!d.execution.control.service.breaks.any_suspended());
+    assert!(d.execution.events.get(&at(16)).is_some_and(|queue| {
+        queue
+            .iter()
+            .any(|event| matches!(event, Scheduled::Control(control::Event::Reply { .. })))
+    }));
+    let mut restored = roundtrip_guest_checkpoint(&mut d);
+    restored.set_engine(pv);
+    d.drain_observations();
+    d.observations = ObservationState::default();
+    let expected = advance_guest(&mut d, 30);
+    let expected_states = guest_states(&d);
+    assert_eq!(advance_guest(&mut restored, 30), expected);
+    assert_eq!(guest_states(&restored), expected_states);
+    let r = &expected_states[0].replies;
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[1].0, 16);
+    assert_eq!(r[1].1["ok"], true);
+    assert_eq!(r[1].1["requested_at_ns"], 1);
+    assert_eq!(r[1].1["admitted_at_ns"], 6);
+    assert_eq!(r[1].1["effect_at_ns"], 11);
+    assert_eq!(r[1].1["replied_at_ns"], 16);
+    assert_eq!(r[1].1["result"]["break_id"], 1);
+    assert_eq!(r[1].1["result"]["at_ns"], 11);
+}

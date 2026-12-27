@@ -190,7 +190,7 @@ fn layout(guest: &Guest<'_>, kernel: &Kernel) -> Result<Layout, String> {
     // The PV loader places the Image at RAM base plus its text offset.
     let kimage_pa = base
         .checked_add(word(&header[8..]))
-        .ok_or("kernel Image text_offset overflows physical address")?;
+        .ok_or("kernel Image text offset overflow")?;
     let kimage_voffset = kernel.text.wrapping_sub(kimage_pa);
     let kernel_word = |symbol: u64| {
         physical(guest, symbol.wrapping_sub(kimage_voffset), 8)
@@ -267,23 +267,25 @@ fn release(guest: &Guest<'_>, layout: &Layout, kernel: &Kernel) -> Result<String
 
 fn build_id(guest: &Guest<'_>, layout: &Layout, kernel: &Kernel) -> Option<String> {
     let (start, stop) = kernel.notes?;
-    let len = usize::try_from(stop.checked_sub(start)?).ok()?;
-    let notes = kernel_bytes(guest, layout, start, len)?;
-    let mut at = 0usize;
-    while let Some(name_at) = at.checked_add(12).filter(|&end| end <= notes.len()) {
-        let field = |offset: usize| {
-            u32::from_le_bytes(notes[at + offset..at + offset + 4].try_into().unwrap()) as usize
-        };
-        let (name, desc, kind) = (field(0), field(4), field(8));
+    let length = usize::try_from(stop.checked_sub(start)?).ok()?;
+    let notes = kernel_bytes(guest, layout, start, length)?;
+    let mut at: usize = 0;
+    while let Some(header) = notes.get(at..).and_then(|rest| rest.get(..12)) {
+        let field =
+            |offset: usize| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
+        let (name, desc, kind) = (field(0) as usize, field(4) as usize, field(8));
+        let name_at = at.checked_add(12)?;
         let name_end = name_at.checked_add(name)?;
+        let name_padded = name.checked_next_multiple_of(4)?;
+        let desc_at = name_at.checked_add(name_padded)?;
         let owner = notes.get(name_at..name_end)?;
-        let desc_at = name_at.checked_add(name.checked_next_multiple_of(4)?)?;
-        if kind as u32 == NT_GNU_BUILD_ID && owner == b"GNU\0" {
+        if kind == NT_GNU_BUILD_ID && owner == b"GNU\0" {
             let desc_end = desc_at.checked_add(desc)?;
             let id = notes.get(desc_at..desc_end)?;
             return Some(id.iter().map(|b| format!("{b:02x}")).collect());
         }
-        at = desc_at.checked_add(desc.checked_next_multiple_of(4)?)?;
+        let desc_padded = desc.checked_next_multiple_of(4)?;
+        at = desc_at.checked_add(desc_padded)?;
     }
     None
 }
@@ -424,17 +426,16 @@ fn write(guest: &Guest<'_>, kernel: &Kernel, out: &mut impl Write) -> Result<Cor
     )];
     let mut kimage = None;
     let image_length = kernel.end - kernel.text;
+    let kimage_end = layout.kimage_pa.checked_add(image_length);
     for &(base, bytes) in &guest.ram {
         let length = bytes.len() as u64;
-        if layout.kimage_pa >= base
-            && layout
-                .kimage_pa
-                .checked_add(image_length)
-                .zip(base.checked_add(length))
-                .is_some_and(|(image_end, ram_end)| image_end <= ram_end)
-        {
+        let seg_end = base.checked_add(length);
+        if layout.kimage_pa >= base && kimage_end.zip(seg_end).is_some_and(|(ke, se)| ke <= se) {
+            let offset = at
+                .checked_add(layout.kimage_pa - base)
+                .ok_or("core file offset overflow")?;
             kimage = Some(Load {
-                offset: at + (layout.kimage_pa - base),
+                offset,
                 virtual_address: kernel.text,
                 physical_address: layout.kimage_pa,
                 length: image_length,

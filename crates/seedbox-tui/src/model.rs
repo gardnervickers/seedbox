@@ -695,6 +695,9 @@ impl Focus {
         if let Some((sample, _)) = &self.playback {
             now = now.max(sample.state.position.simulated_time_ns);
         }
+        if let Some(at) = self.transitions.iter().map(|t| t.at_ns).max() {
+            now = now.max(at);
+        }
         now
     }
 
@@ -2923,6 +2926,8 @@ pub(crate) mod tests {
             Instant::now(),
         ));
         assert_eq!(focus.now_ns(Instant::now() + Duration::from_secs(20)), 25);
+        focus.record(40, "a", 0, Change::Crashed);
+        assert_eq!(focus.now_ns(Instant::now()), 40);
     }
 
     #[test]

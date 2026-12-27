@@ -391,6 +391,7 @@ pub fn derive(
         };
         let recovery = transitions[index + 1..].iter().find(|later| {
             later.machine == transition.machine
+                && later.at_ns >= transition.at_ns
                 && recovers.iter().any(|change| change == &later.change)
         });
         let item = Item {
@@ -579,6 +580,29 @@ mod tests {
         assert_eq!(activity.active[0].action, "exited 1");
         let lanes = activity.lanes(None);
         assert_eq!(lanes, [Lane::Machine("n3".into())]);
+    }
+
+    #[test]
+    fn earlier_out_of_order_recovery_does_not_close_a_later_downtime() {
+        let transitions = vec![
+            Transition {
+                at_ns: 40,
+                machine: "n3".into(),
+                incarnation: 0,
+                change: Change::Crashed,
+            },
+            Transition {
+                at_ns: 10,
+                machine: "n3".into(),
+                incarnation: 1,
+                change: Change::Rebooted,
+            },
+        ];
+        let activity = derive(None, &[], &transitions, 60);
+        assert!(activity.history.is_empty());
+        assert_eq!(activity.active.len(), 1);
+        assert_eq!(activity.active[0].start_ns, 40);
+        assert_eq!(activity.active[0].end_ns, None);
     }
 
     #[test]

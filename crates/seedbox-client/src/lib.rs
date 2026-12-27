@@ -151,11 +151,8 @@ impl Client {
         id: &SimulationId,
         checkpoint: &str,
     ) -> Result<CheckpointExportStream, Error> {
-        let response = self
-            .event_response(&format!(
-                "/v1/simulations/{id}/checkpoints/{checkpoint}/definition"
-            ))
-            .await?;
+        let path = simulation_path(id, &["checkpoints", checkpoint, "definition"])?;
+        let response = self.event_response(&path).await?;
         Ok(sse::checkpoint_exports(response))
     }
 
@@ -448,7 +445,7 @@ fn document<T: DeserializeOwned>(success: bool, bytes: &[u8]) -> Result<T, Error
 }
 
 /// Percent-encode each segment as one path component, never as API syntax.
-fn simulation_path(id: &SimulationId, segments: &[&str]) -> Result<String, Error> {
+pub(crate) fn simulation_path(id: &SimulationId, segments: &[&str]) -> Result<String, Error> {
     let mut url = reqwest::Url::parse("http://seedbox.local/v1/simulations/")
         .map_err(|e| Error::Stream(e.to_string()))?;
     url.path_segments_mut()
@@ -496,6 +493,53 @@ mod tests {
         assert_eq!(
             simulation_path(&id, &["logs", "a/b c?"]).unwrap(),
             "/v1/simulations/k7m2p9qx/logs/a%2Fb%20c%3F"
+        );
+        assert_eq!(
+            simulation_path(&id, &["checkpoints", "../a/b c?x=1#frag", "definition"]).unwrap(),
+            "/v1/simulations/k7m2p9qx/checkpoints/..%2Fa%2Fb%20c%3Fx=1%23frag/definition"
+        );
+        assert_eq!(
+            simulation_path(&id, &["checkpoints", "../a/b c?x=1#frag", "bundle"]).unwrap(),
+            "/v1/simulations/k7m2p9qx/checkpoints/..%2Fa%2Fb%20c%3Fx=1%23frag/bundle"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_export_encodes_checkpoint_as_a_single_path_component() {
+        use std::{
+            io::{BufRead, Write},
+            os::unix::net::UnixListener,
+        };
+        let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let socket = root.path().join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .unwrap();
+            request_line
+        });
+        let id: SimulationId = "k7m2p9qx".parse().unwrap();
+        let _stream = Client::connect_to(&socket)
+            .unwrap()
+            .checkpoint_export(&id, "../a/b c?x=1#frag")
+            .await
+            .unwrap();
+        let request_line = thread.join().unwrap();
+        assert_eq!(
+            request_line,
+            "GET /v1/simulations/k7m2p9qx/checkpoints/..%2Fa%2Fb%20c%3Fx=1%23frag/definition HTTP/1.1\r\n"
         );
     }
 }

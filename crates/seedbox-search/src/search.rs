@@ -1,0 +1,691 @@
+//! What every search arm does the same way: boot a world, walk it once without
+//! a fault, look at a branch, judge it, and keep what it found.
+//!
+//! An arm decides which checkpoint to go back to, which fault to inject there
+//! and when. Everything else belongs here, so that two arms can only differ in
+//! those decisions.
+use crate::{
+    add_duration,
+    coverage::{add_events, CoverageConfig, CoverageTracker, Pc, PcDelta},
+    faults::{
+        all_service_targets, build_fault_with_connections, running_targets, FaultKind, FaultSpan,
+    },
+    first_hit::FirstHitClock,
+    links::{extract_links, Link, LinkBook, Linked},
+    outcome::{Outcome, ProbeRecord, Verdict},
+    repro::Judging,
+    shrink::{shrink, ShrinkConfig, ShrinkReport},
+    signals::{
+        extract_features, extract_metrics, Detector, GuidedScore, InterestingEvent, Novelty,
+    },
+    sub_duration, triage_failure, Failure, FailureClass, Observation, Rng, World,
+};
+use seedbox_branch::{Branch, Error as BranchError, History, Program, Restore, Run, Stop, Trace};
+use seedbox_driver::driver::{Connection, MachineId};
+use seedbox_machine::machine::{ExitReason, Timestamp};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
+
+/// What a new link scores: as much as a new log line.
+const LINK_BONUS: f64 = 2.0;
+
+/// Whether the workload ran to its end and its oracle was satisfied.
+pub(crate) fn finished_cleanly<M: World>(run: &Run<M>) -> bool {
+    matches!(run.finished(), Some(ExitReason::ProgramExit { code: 0 }))
+}
+
+/// Which findings an arm minimizes itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shrink {
+    Never,
+    First,
+    Every,
+}
+
+impl Shrink {
+    pub fn first(enabled: bool) -> Self {
+        if enabled {
+            Self::First
+        } else {
+            Self::Never
+        }
+    }
+
+    pub fn every(enabled: bool) -> Self {
+        if enabled {
+            Self::Every
+        } else {
+            Self::Never
+        }
+    }
+}
+
+/// Wait for this world's services and fill in its own `ready` mark. Everything
+/// an arm tries goes back into this boot, so the mark is theirs too.
+///
+/// Also returns why this boot cannot be measured, if a required measurement has
+/// no boundary here. That is not an answer on its own: a boot whose oracle,
+/// property or service health has already failed is an attempt with a finding,
+/// and only a boot that nothing decided is refused.
+pub(crate) fn judging_at_ready<M: World>(
+    run: &mut Run<M>,
+    mut judging: Judging,
+) -> Result<(Judging, Option<String>), BranchError<M::Error>> {
+    let (readiness, ready) = judging.acquire_ready(run)?;
+    judging.ready = ready;
+    let unmeasurable = (judging.needs_ready_mark() && judging.ready.is_none()).then(|| {
+        format!(
+            "this world never reported every service ready ({readiness:?}), so the run-wide \
+             checks have no window to measure; raise --ready-timeout-s or drop them"
+        )
+    });
+    Ok((judging, unmeasurable))
+}
+
+/// The latest checkpoint at or before `at`, or the first one.
+pub(crate) fn checkpoint_before<S>(checkpoints: &[Branch<S>], at: Timestamp) -> &Branch<S> {
+    checkpoints
+        .iter()
+        .rfind(|branch| branch.at() <= at)
+        .unwrap_or(&checkpoints[0])
+}
+
+/// What a fault can be aimed at in one world, now.
+pub(crate) struct Scene {
+    pub running: Vec<MachineId>,
+    pub peers: Vec<MachineId>,
+    pub connections: Vec<Connection>,
+    /// The least latency the Driver lets a network fault have.
+    min_latency_ns: u64,
+}
+
+impl Scene {
+    pub fn of<M: World>(run: &mut Run<M>) -> Result<Self, BranchError<M::Error>> {
+        let (view, connections, min_latency_ns) = run.barrier(|barrier| {
+            Ok((
+                barrier.view()?,
+                barrier.all_connections()?,
+                barrier.network_latency_ns()?,
+            ))
+        })?;
+        Ok(Self {
+            running: running_targets(&view),
+            peers: all_service_targets(&view),
+            connections,
+            min_latency_ns,
+        })
+    }
+
+    /// The machine an event happened on if it can take a fault, or any that can.
+    pub fn target(&self, preferred: Option<MachineId>, rng: &mut Rng) -> Option<MachineId> {
+        preferred
+            .filter(|machine| self.running.contains(machine))
+            .or_else(|| self.any(rng))
+    }
+
+    pub fn any(&self, rng: &mut Rng) -> Option<MachineId> {
+        self.running
+            .get(rng.range_usize(self.running.len()))
+            .copied()
+    }
+
+    /// Any fault from `menu` that can be made here. One that cannot is taken off
+    /// the menu and another drawn, so it does not cost the probe: a partition
+    /// needs a peer, a dropped connection a live one.
+    pub fn any_fault(
+        &self,
+        menu: &[FaultKind],
+        target: MachineId,
+        at: Timestamp,
+        duration: Duration,
+        id: &str,
+        rng: &mut Rng,
+    ) -> Option<(FaultKind, FaultSpan)> {
+        let mut menu = menu.to_vec();
+        while !menu.is_empty() {
+            let kind = menu.swap_remove(rng.range_usize(menu.len()));
+            if let Some(span) = self.fault(kind, target, at, duration, id, rng) {
+                return Some((kind, span));
+            }
+        }
+        None
+    }
+
+    /// `None` when this fault cannot be made here.
+    pub fn fault(
+        &self,
+        kind: FaultKind,
+        target: MachineId,
+        at: Timestamp,
+        duration: Duration,
+        id: &str,
+        rng: &mut Rng,
+    ) -> Option<FaultSpan> {
+        build_fault_with_connections(
+            kind,
+            target,
+            &self.peers,
+            &self.connections,
+            self.min_latency_ns,
+            at,
+            duration,
+            id,
+            rng,
+        )
+    }
+}
+
+/// A run's checkpoints and the moments in it worth aiming at.
+pub(crate) struct Walk<S> {
+    pub checkpoints: Vec<Branch<S>>,
+    pub program: Program,
+    pub trace: Trace,
+    pub events: Vec<InterestingEvent>,
+    /// How far the run got.
+    pub end: Timestamp,
+}
+
+/// A walk rewound to just before one of its moments.
+pub(crate) struct Rewound<M: World> {
+    pub run: Run<M>,
+    pub at: Timestamp,
+    /// Where the rewound run's own trace starts.
+    pub trace_base: usize,
+    pub scene: Scene,
+    pub started: Instant,
+}
+
+impl<M: World> Rewound<M> {
+    /// The attempt that adds `fault` here.
+    pub fn aim(
+        &self,
+        parent: usize,
+        depth: usize,
+        event: &InterestingEvent,
+        fault: (MachineId, FaultKind),
+        fault_label: String,
+    ) -> Aim {
+        Aim {
+            parent,
+            depth,
+            event: event.clone(),
+            rewind_to: self.at,
+            faults: vec![fault],
+            fault_label,
+            started: self.started,
+        }
+    }
+}
+
+impl<S> Walk<S> {
+    /// Go back to `lead_ns` before `event`, or to `event` itself if that is
+    /// where the fault belongs, but not to before the first checkpoint.
+    pub fn rewind<M: World<Snapshot = S>>(
+        &self,
+        event: &InterestingEvent,
+        lead_ns: u64,
+        world: &mut impl Restore<M>,
+    ) -> Result<Rewound<M>, BranchError<M::Error>> {
+        let lead = Duration::from_nanos(if event.exact { 0 } else { lead_ns });
+        let at = sub_duration(event.at, lead).max(self.checkpoints[0].at());
+        let started = Instant::now();
+        let history = History {
+            program: &self.program,
+            trace: &self.trace,
+        };
+        let mut run = checkpoint_before(&self.checkpoints, at).rewind(history, at, world)?;
+        let trace_base = run.trace().len();
+        let scene = Scene::of(&mut run)?;
+        Ok(Rewound {
+            run,
+            at,
+            trace_base,
+            scene,
+            started,
+        })
+    }
+}
+
+/// An attempt before anything is known of how it came out.
+pub(crate) struct Aim {
+    pub parent: usize,
+    pub depth: usize,
+    pub event: InterestingEvent,
+    pub rewind_to: Timestamp,
+    pub faults: Vec<(MachineId, FaultKind)>,
+    pub fault_label: String,
+    pub started: Instant,
+}
+
+/// How one branch came out.
+pub(crate) struct Judged {
+    pub scored: Scored,
+    pub until: Timestamp,
+    pub failure: Option<Failure>,
+    pub decided: bool,
+    pub kept: bool,
+}
+
+/// What a branch showed that nothing before it had.
+#[derive(Clone)]
+pub(crate) struct Scored {
+    pub guided: GuidedScore,
+    pub linked: Linked,
+    pub code_new: usize,
+}
+
+/// Two moments for the first of `links` of each kind since the world was
+/// `ready`: its receiver can go before the message arrives, and its sender once
+/// the receiver has acted on it.
+fn message_events(links: &[Link], names: &[String], ready: Timestamp) -> Vec<InterestingEvent> {
+    let mut seen = BTreeSet::new();
+    let mut events = Vec::new();
+    for link in links.iter().filter(|link| link.sent >= ready) {
+        let reason = link.by_kind(names);
+        if !seen.insert(reason.clone()) {
+            continue;
+        }
+        let mut add = |what: &str, at, machine| {
+            events.push(InterestingEvent {
+                at,
+                machine: Some(machine),
+                reason: format!("{what}:{reason}"),
+                exact: true,
+            });
+        };
+        // What is sent at one time is routed before a fault due then.
+        let before = sub_duration(link.sent, Duration::from_nanos(1));
+        add("sent", before.max(ready), link.to);
+        if let Some((_, at)) = link.then {
+            add("acted", at, link.from);
+        }
+    }
+    events
+}
+
+/// One arm's search of one world: how it judges, what it has seen, and what it
+/// has found.
+pub(crate) struct Search {
+    pub judging: Judging,
+    pub ready_at: Timestamp,
+    pub started: Instant,
+    steps: usize,
+    /// How much code had run when it was last asked what was new.
+    known_code: usize,
+    pub novelty: Novelty,
+    pub coverage: CoverageTracker,
+    links: LinkBook,
+    /// Every machine's name in order, the oracle's first.
+    names: Vec<String>,
+    pub probes: Vec<ProbeRecord>,
+    pub failures: Vec<Failure>,
+    pub shrunk: Vec<ShrinkReport>,
+    pub seen_signatures: BTreeSet<String>,
+    hits: FirstHitClock,
+    unmeasurable: Option<String>,
+    coverage_config: CoverageConfig,
+    stop_on_first_failure: bool,
+    shrink: Shrink,
+}
+
+impl Search {
+    /// Wait for the world to come up. Also returns the code its boot ran.
+    pub fn boot<M: World>(
+        run: &mut Run<M>,
+        judging: Judging,
+        coverage_config: &CoverageConfig,
+        stop_on_first_failure: bool,
+        shrink: Shrink,
+    ) -> Result<(Self, PcDelta), BranchError<M::Error>> {
+        let started = Instant::now();
+        run.record_frames();
+        let (judging, unmeasurable) = judging_at_ready(run, judging)?;
+        let mut coverage = CoverageTracker::new(coverage_config);
+        let booted = coverage.observe(run.take_coverage()?);
+        coverage.mark_boot_complete();
+        let search = Self {
+            judging,
+            ready_at: run.now(),
+            started,
+            steps: 0,
+            known_code: coverage.blocks(),
+            novelty: Novelty::new(),
+            coverage,
+            links: LinkBook::default(),
+            names: run.barrier(|b| Ok(b.world_footprint()?.per_machine_names))?,
+            probes: Vec::new(),
+            failures: Vec::new(),
+            shrunk: Vec::new(),
+            seen_signatures: BTreeSet::new(),
+            hits: FirstHitClock::new(started),
+            unmeasurable,
+            coverage_config: coverage_config.clone(),
+            stop_on_first_failure,
+            shrink,
+        };
+        Ok((search, booted))
+    }
+
+    /// Whether the boot itself failed, which ends the search with one attempt
+    /// and one finding. A boot that cannot be measured is refused.
+    pub fn boot_failed<M: World>(
+        &mut self,
+        run: &mut Run<M>,
+    ) -> Result<bool, BranchError<M::Error>> {
+        let failure = self.judging.detect(run)?.0;
+        if let Some(why) = self.unmeasurable.take().filter(|_| failure.is_none()) {
+            return Err(BranchError::Held(why));
+        }
+        let failed = failure.is_some();
+        if let Some(failure) = failure {
+            self.baseline_failure(failure);
+            self.baseline(run.now(), true);
+        }
+        Ok(failed)
+    }
+
+    /// Keep a failure that needed no fault.
+    pub fn baseline_failure(&mut self, failure: Failure) {
+        self.hits.record(0, &failure);
+        self.failures.push(failure);
+    }
+
+    /// Record the run without a fault as the attempt it is. Its findings are
+    /// reported like any other, so leaving it out made a campaign report more
+    /// hits than attempts.
+    pub fn baseline(&mut self, until: Timestamp, decided: bool) {
+        self.probes.push(ProbeRecord {
+            step: 0,
+            parent: 0,
+            depth: 0,
+            event: InterestingEvent {
+                at: self.ready_at,
+                machine: None,
+                reason: "baseline".into(),
+                exact: false,
+            },
+            rewind_to: self.ready_at,
+            faults: Vec::new(),
+            fault_label: "none".into(),
+            verdict: Verdict {
+                until,
+                decided,
+                failure: self.failures.first().map(|f| triage_failure(f).signature),
+                score: 0.0,
+                brand_new: 0,
+                log_new: 0,
+                wire_new: 0,
+                linked: Linked::default(),
+                code_new: 0,
+                kept: true,
+                elapsed: self.started.elapsed(),
+            },
+        });
+    }
+
+    /// Count how this run without a fault has linked its services as seen.
+    pub fn clean_links<M: World>(&mut self, run: &mut Run<M>) -> Vec<Link> {
+        let frames = run.take_frames();
+        let links = extract_links(run.trace(), 0, &frames);
+        self.links.observe(&links, &self.names);
+        links
+    }
+
+    /// Count the code this run without a fault has run as seen.
+    pub fn clean_code<M: World>(&mut self, run: &mut Run<M>) -> Result<(), BranchError<M::Error>> {
+        let ran = self.coverage.observe(run.take_coverage()?);
+        self.novelty.prime_pcs(ran.pcs);
+        self.known_code = self.coverage.blocks();
+        Ok(())
+    }
+
+    /// Run the world on for `horizon` without a fault, with a checkpoint every
+    /// `interval`, and find the moments worth aiming at. What it does counts as
+    /// seen from here on.
+    pub fn walk<M: World>(
+        &mut self,
+        mut run: Run<M>,
+        horizon: Duration,
+        interval: Duration,
+        detector: &Detector,
+    ) -> Result<Walk<M::Snapshot>, BranchError<M::Error>> {
+        if interval.is_zero() {
+            return Err(BranchError::Held(
+                "checkpoint_interval must be positive".into(),
+            ));
+        }
+        let horizon_at = add_duration(self.ready_at, horizon);
+        // The first checkpoint is at `ready`, so there is one before every event.
+        let mut checkpoints = vec![run.save()?];
+        let mut bursts = Vec::new();
+        // One persistent failure is still one finding, however many checkpoints
+        // the walk re-detects it at.
+        let mut signatures = BTreeSet::new();
+        while run.finished().is_none() && run.now() < horizon_at {
+            let next = add_duration(run.now(), interval).min(horizon_at);
+            let stop = run.advance(next)?;
+            bursts.extend(self.coverage.observe_bursts(run.take_coverage()?));
+            if let Some(failure) = self.judging.detect(&mut run)?.0 {
+                if signatures.insert(triage_failure(&failure).signature) {
+                    self.baseline_failure(failure);
+                }
+                if self.stop_on_first_failure {
+                    break;
+                }
+            }
+            if matches!(stop, Stop::Finished(_)) {
+                break;
+            }
+            if run.now() < horizon_at {
+                checkpoints.push(run.save()?);
+            }
+        }
+        let decided = !self.failures.is_empty() || finished_cleanly(&run);
+        self.baseline(run.now(), decided);
+
+        let _ = self
+            .novelty
+            .observe(&extract_features(run.trace(), 0, None));
+        let messages = self.clean_links(&mut run);
+        self.novelty.prime_pcs(self.coverage.seen().iter().copied());
+        self.known_code = self.coverage.blocks();
+        let mut detector = detector.clone();
+        detector.after_ns = detector.after_ns.max(self.ready_at.as_nanos());
+        let mut events = detector.detect(run.trace(), 0);
+        add_events(&mut events, bursts);
+        if self.coverage_config.links {
+            add_events(
+                &mut events,
+                message_events(&messages, &self.names, self.ready_at),
+            );
+        }
+        let end = run.now();
+        // This ends the Driver, so parked workers rewind in place.
+        let (program, trace) = run.into_parts();
+        Ok(Walk {
+            checkpoints,
+            program,
+            trace,
+            events,
+            end,
+        })
+    }
+
+    /// Score what a branch did since `trace_base`, and count it as seen.
+    /// `recovered` is code it ran that was already taken from it.
+    pub fn score<M: World>(
+        &mut self,
+        run: &mut Run<M>,
+        trace_base: usize,
+        mut recovered: BTreeSet<Pc>,
+    ) -> Result<Scored, BranchError<M::Error>> {
+        let (view, footprint) = run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+        recovered.extend(self.coverage.observe(run.take_coverage()?).pcs);
+        let pcs: Vec<Pc> = recovered.into_iter().collect();
+        let mut guided = self.novelty.observe_guided(
+            self.coverage_config.guidance,
+            &extract_features(run.trace(), trace_base, Some(&view)),
+            &extract_metrics(run.trace(), trace_base),
+            Some(&footprint),
+            &pcs,
+        );
+        let frames = run.take_frames();
+        let links = extract_links(run.trace(), trace_base, &frames);
+        let linked = self.links.observe(&links, &self.names);
+        if self.coverage_config.links {
+            for _ in 0..linked.new {
+                guided.score.add(LINK_BONUS);
+            }
+        }
+        let known = std::mem::replace(&mut self.known_code, self.coverage.blocks());
+        Ok(Scored {
+            guided,
+            linked,
+            code_new: self.known_code - known,
+        })
+    }
+
+    /// Take a branch from where it stands to a verdict, and score it.
+    pub fn judge<M: World>(
+        &mut self,
+        run: &mut Run<M>,
+        trace_base: usize,
+        recovered: BTreeSet<Pc>,
+    ) -> Result<Judged, BranchError<M::Error>> {
+        // Where the run actually got to, which is not always where it was asked
+        // to go: a run that finished early stopped sooner, and one that
+        // overshot a window stopped later. A finding is observed here.
+        let until = run.now();
+        let judged = self.judging.judge_unfinished(run)?;
+        let scored = self.score(run, trace_base, recovered)?;
+        let failure = self
+            .judging
+            .detect_at(run, Observation { until, judged })?
+            .0;
+        Ok(Judged {
+            scored,
+            until,
+            decided: failure.is_some() || finished_cleanly(run),
+            failure,
+            kept: false,
+        })
+    }
+
+    /// Record an attempt and keep what it found, minimized from `root` if
+    /// asked. Returns its number. The branch it ran has to be gone by now, or
+    /// shrinking cannot rewind the workers in place.
+    pub fn record<M: World>(
+        &mut self,
+        aim: Aim,
+        judged: Judged,
+        root: &Branch<M::Snapshot>,
+        world: &mut impl Restore<M>,
+    ) -> usize {
+        self.steps += 1;
+        let score = judged.scored.guided;
+        self.probes.push(ProbeRecord {
+            step: self.steps,
+            parent: aim.parent,
+            depth: aim.depth,
+            event: aim.event,
+            rewind_to: aim.rewind_to,
+            faults: aim.faults,
+            fault_label: aim.fault_label,
+            verdict: Verdict {
+                until: judged.until,
+                decided: judged.decided,
+                failure: (judged.failure.as_ref()).map(|f| triage_failure(f).signature),
+                score: score.score.score,
+                brand_new: score.score.brand_new,
+                log_new: score.log_new,
+                wire_new: score.wire_new,
+                linked: judged.scored.linked,
+                code_new: judged.scored.code_new,
+                kept: judged.kept,
+                elapsed: aim.started.elapsed(),
+            },
+        });
+        if let Some(failure) = judged.failure {
+            self.found(failure, root, world);
+        }
+        self.steps
+    }
+
+    /// Keep a failure attempt `step` found, minimized from `root` if asked. A
+    /// service that stopped on an injected disk error did as it should, and is
+    /// not worth minimizing.
+    fn found<M: World>(
+        &mut self,
+        failure: Failure,
+        root: &Branch<M::Snapshot>,
+        world: &mut impl Restore<M>,
+    ) {
+        self.hits.record(self.steps, &failure);
+        let minimize = match self.shrink {
+            Shrink::Never => false,
+            Shrink::First => self.shrunk.is_empty(),
+            Shrink::Every => true,
+        };
+        if minimize && triage_failure(&failure).class != FailureClass::ExpectedFailStopOnEio {
+            let config = ShrinkConfig {
+                observation: failure.observed,
+                judging: self.judging.clone(),
+                ..ShrinkConfig::default()
+            };
+            if let Ok(mut report) = shrink(root, &failure, world, &config) {
+                report.source_index = Some(self.failures.len());
+                self.shrunk.push(report);
+            }
+        }
+        self.failures.push(failure);
+    }
+
+    /// Whether the arm was told to stop at its first hit, and has one.
+    pub fn done(&self) -> bool {
+        self.stop_on_first_failure && self.hits.first().is_some()
+    }
+
+    pub fn finish(self) -> Outcome {
+        Outcome {
+            ready_at: self.ready_at,
+            probes: self.probes,
+            unique_features: self.novelty.unique_features(),
+            links: self.links,
+            first_hit: self.hits.first(),
+            coverage: self.coverage,
+            failures: self.failures,
+            shrunk: self.shrunk,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fault_aimed_at_a_message_is_due_before_it_is_routed() {
+        let at = Timestamp::from_nanos;
+        let link = |sent, then: Option<u64>| Link {
+            from: MachineId::at(1),
+            said: "get /tail".into(),
+            sent: at(sent),
+            to: MachineId::at(2),
+            then: then.map(|then| ("200 ok".into(), at(then))),
+        };
+        let names = ["oracle", "n1", "s3-a"].map(str::to_owned);
+        // One from before the world was ready, and a second of the same kind.
+        let links = [
+            link(5, Some(9)),
+            link(100, Some(140)),
+            link(300, Some(340)),
+            link(400, None),
+        ];
+        let events: Vec<_> = (message_events(&links, &names, at(10)).iter())
+            .map(|event| (event.at.as_nanos(), event.machine.unwrap().index()))
+            .collect();
+        assert_eq!(events, [(99, 2), (140, 1), (399, 2)]);
+    }
+}
