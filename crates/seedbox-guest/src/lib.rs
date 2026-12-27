@@ -411,8 +411,9 @@ fn lost_record(count: u64, reason: &str) -> Vec<u8> {
 
 /// The record's bytes, within [`MAX_RECORD_BYTES`] whatever its contents, so
 /// that every evaluation reaches the engine. Oversized details go first (an
-/// assertion says it lost them); an ID or name still too long is cut to one
-/// byte past the limit, which the engine reports as lost evidence.
+/// assertion says it lost them); an ID still too long is cut to the first
+/// character boundary past the limit, which the engine reports as lost
+/// evidence.
 fn fit(mut record: Value) -> Vec<u8> {
     let encode = |record: &Value| serde_json::to_vec(record).expect("JSON values serialize");
     let mut bytes = encode(&record);
@@ -425,11 +426,13 @@ fn fit(mut record: Value) -> Vec<u8> {
                 body.insert("details_truncated".into(), true.into());
             }
             if let Some(Value::String(text)) = body.get_mut("id") {
-                let mut end = text.len().min(MAX_ID_BYTES + 1);
-                while !text.is_char_boundary(end) {
-                    end -= 1;
+                if text.len() > MAX_ID_BYTES {
+                    let mut end = MAX_ID_BYTES + 1;
+                    while end < text.len() && !text.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    text.truncate(end);
                 }
-                text.truncate(end);
             }
         }
     }

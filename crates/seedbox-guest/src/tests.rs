@@ -226,9 +226,49 @@ fn oversized_records_keep_their_evaluation_and_mark_lost_details() {
         Record::parse(&bytes),
         Err("invalid property id".to_string())
     );
-    // A multibyte ID is cut on a character boundary.
+    // A multibyte ID is cut on a character boundary past MAX_ID_BYTES so
+    // the engine still rejects it as lost evidence.
     let wide = "é".repeat(MAX_RECORD_BYTES);
-    assert!(fit(require_record(&wide)).len() <= MAX_RECORD_BYTES);
+    let bytes = fit(require_record(&wide));
+    assert!(bytes.len() <= MAX_RECORD_BYTES);
+    assert_eq!(
+        Record::parse(&bytes),
+        Err("invalid property id".to_string())
+    );
+}
+
+#[test]
+fn oversized_multibyte_property_ids_stay_past_the_limit_after_fit() {
+    let big_details = json!({"log": "x".repeat(2 * MAX_RECORD_BYTES)});
+    let boundary_two = format!("{}é", "a".repeat(MAX_ID_BYTES - 1));
+    let boundary_four = format!("{}😀", "a".repeat(MAX_ID_BYTES - 1));
+    for id in [
+        "é".repeat(3000),
+        "€".repeat(2000),
+        "😀".repeat(2000),
+        boundary_two,
+        boundary_four,
+    ] {
+        for record in [
+            require_record(&id),
+            assert_record(&id, Kind::Always, false, big_details.clone()),
+        ] {
+            let bytes = fit(record);
+            assert!(bytes.len() <= MAX_RECORD_BYTES);
+            let encoded: Value = serde_json::from_slice(&bytes).unwrap();
+            let body = encoded.as_object().unwrap().values().next().unwrap();
+            let truncated = body["id"].as_str().unwrap();
+            assert!(
+                truncated.len() > MAX_ID_BYTES,
+                "truncated id len {} <= MAX_ID_BYTES ({MAX_ID_BYTES})",
+                truncated.len()
+            );
+            assert_eq!(
+                Record::parse(&bytes),
+                Err("invalid property id".to_string())
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

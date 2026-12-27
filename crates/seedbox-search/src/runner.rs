@@ -616,19 +616,29 @@ pub(crate) mod world {
         })
     }
 
-    /// Why a run that did not fail never faced the saved finding's faults, if
-    /// it did not: an offset moved one past the horizon, the workload was over
-    /// before it was due, or the Driver refused it, as it refuses to drop a
-    /// connection this project never opened. Faults the saved run had not
-    /// reached when it failed are not part of the question.
-    fn untested_fault<M: World>(repro: &Reproducer, run: &Run<M>) -> Option<String> {
+    /// Why a run that did not fail never faced the faults it was asked to test,
+    /// if it did not: an offset moved one past the horizon, the workload was
+    /// over before it was due, or the Driver refused it, as it refuses to drop a
+    /// connection this project never opened. Faults neither the saved finding
+    /// nor this sweep point scheduled before the saved run failed are not part
+    /// of the question.
+    fn untested_fault<M: World>(
+        repro: &Reproducer,
+        mutated: &Reproducer,
+        run: &Run<M>,
+    ) -> Option<String> {
         let reached = repro.failure_at_ns.unwrap_or(u64::MAX).min(repro.until_ns);
-        let faults = repro
+        let mut checked = std::collections::BTreeSet::new();
+        let faults = mutated
             .inputs
             .iter()
+            .chain(&repro.inputs)
             .filter(|input| input.at_ns <= reached && !input.what.is_recovery());
         for input in faults {
             let key = input.key.as_str();
+            if !checked.insert(key) {
+                continue;
+            }
             let mut delivered = run.program().delivered().iter();
             if !delivered.any(|given| given.key.as_str() == key) {
                 return Some(format!(
@@ -709,7 +719,7 @@ pub(crate) mod world {
             let untested = if failed {
                 None
             } else {
-                untested_fault(repro, &run)
+                untested_fault(repro, &m, &run)
             };
             drop(run);
             points.push(SweepPoint {
@@ -914,19 +924,40 @@ pub fn check_project_oracles(
 fn offset_grid(range_ms: i64, step_ms: i64, neighbourhood: bool) -> Vec<i64> {
     let mut values = vec![0i64];
     if neighbourhood {
-        let range = range_ms.abs();
+        let range = range_ms.saturating_abs();
         let step = step_ms.max(1);
         let mut value = -range;
         while value <= range {
             if value != 0 {
                 values.push(value);
             }
-            value = value.saturating_add(step);
+            let Some(next) = value.checked_add(step) else {
+                break;
+            };
+            value = next;
         }
         values[1..].sort_unstable();
         values.dedup();
     }
     values
+}
+
+/// Build the inclusive sweep value list `[min_ms..=max_ms]` stepping by
+/// `step_ms` without overflowing at `i64::MAX`.
+fn sweep_grid(min_ms: i64, max_ms: i64, step_ms: i64) -> Result<Vec<i64>, String> {
+    if step_ms <= 0 || max_ms < min_ms {
+        return Err("sweep requires step_ms > 0 and max_ms >= min_ms".into());
+    }
+    let mut values = Vec::new();
+    let mut v = min_ms;
+    while v <= max_ms {
+        values.push(v);
+        let Some(next) = v.checked_add(step_ms) else {
+            break;
+        };
+        v = next;
+    }
+    Ok(values)
 }
 
 /// Where a tool anchors before it evaluates: `lead` before the earliest input
@@ -1381,15 +1412,7 @@ pub fn sweep_project_reproducer(
     max_ms: i64,
     step_ms: i64,
 ) -> Result<SweepReport, String> {
-    if step_ms <= 0 || max_ms < min_ms {
-        return Err("sweep requires step_ms > 0 and max_ms >= min_ms".into());
-    }
-    let mut values = Vec::new();
-    let mut v = min_ms;
-    while v <= max_ms {
-        values.push(v);
-        v = v.saturating_add(step_ms);
-    }
+    let values = sweep_grid(min_ms, max_ms, step_ms)?;
     sweep_project_values(base_inputs, repro_path, param, fault_idx, &values)
 }
 
@@ -1448,6 +1471,9 @@ pub fn bisect_project_reproducer(
     checkpoint_interval: Duration,
     max_steps: usize,
 ) -> Result<(BisectReport, Duration), String> {
+    if checkpoint_interval.is_zero() {
+        return Err("checkpoint_interval must be positive".into());
+    }
     let repro = Reproducer::read_json(repro_path)?;
     let mut inputs = base_inputs.clone();
     inputs.seed = repro.seed;
@@ -1632,6 +1658,9 @@ pub fn crash_sweep_project(
     config: &CrashSweepConfig,
     out_dir: Option<&Path>,
 ) -> Result<(CrashSweepReport, Vec<PathBuf>, Duration), String> {
+    if config.checkpoint_interval.is_zero() {
+        return Err("checkpoint_interval must be positive".into());
+    }
     let (mut session, _work, prepare_wall) = open_project(inputs)?;
     let services = session.service_names();
     let run = boot_run(&session)?;
@@ -1712,6 +1741,26 @@ mod tests {
         assert_eq!(offset_grid(100, 60, false), vec![0]);
         // A range inside one step is still the saved timing alone.
         assert_eq!(offset_grid(0, 60, true), vec![0]);
+        // Extreme i64 bounds neither panic on abs() nor spin at i64::MAX.
+        assert_eq!(
+            offset_grid(i64::MAX, i64::MAX, true),
+            vec![0, -i64::MAX, i64::MAX]
+        );
+        assert_eq!(
+            offset_grid(i64::MIN, i64::MAX, true),
+            vec![0, -i64::MAX, i64::MAX]
+        );
+    }
+
+    #[test]
+    fn sweep_grid_terminates_at_i64_max() {
+        assert_eq!(
+            sweep_grid(i64::MAX - 2, i64::MAX, 1).unwrap(),
+            vec![i64::MAX - 2, i64::MAX - 1, i64::MAX]
+        );
+        assert_eq!(sweep_grid(i64::MAX, i64::MAX, 5).unwrap(), vec![i64::MAX]);
+        assert!(sweep_grid(0, 10, 0).is_err());
+        assert!(sweep_grid(10, 0, 1).is_err());
     }
 
     #[test]

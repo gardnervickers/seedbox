@@ -121,7 +121,7 @@ fn recovery_detector(base: &Detector, after_ns: u64) -> Detector {
         "stream",
         "publishing",
     ] {
-        if !keywords.iter().any(|k| k == extra) {
+        if !keywords.iter().any(|k| k.eq_ignore_ascii_case(extra)) {
             keywords.push(extra.to_owned());
         }
     }
@@ -326,6 +326,11 @@ pub fn run_chain<M: World>(
                 promoted.truncate(config.max_stage1_roots);
             }
         }
+    }
+
+    for probe in &mut search.probes {
+        let kept = promoted.iter().any(|root| root.step == probe.step);
+        probe.verdict.kept &= probe.step == 0 || kept;
     }
 
     // Stage 2: Online UCB1 look-back into post-fault recovery events of healthy Stage-1 roots!

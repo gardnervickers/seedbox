@@ -118,7 +118,11 @@ impl Rng {
         if hi <= lo {
             return lo;
         }
-        lo + (self.next_u64() % (hi - lo + 1))
+        let span = hi - lo;
+        if span == u64::MAX {
+            return self.next_u64();
+        }
+        lo + (self.next_u64() % (span + 1))
     }
 
     pub fn chance(&mut self, num: u64, den: u64) -> bool {
@@ -1101,5 +1105,19 @@ mod tests {
                 property: "p".into()
             }
         ));
+    }
+
+    #[test]
+    fn rng_range_u64_handles_full_and_upper_u64_bounds() {
+        let mut rng = Rng::new(7);
+        for _ in 0..64 {
+            let _ = rng.range_u64(0, u64::MAX);
+            let v = rng.range_u64(1, u64::MAX);
+            assert!(v >= 1);
+            let top = rng.range_u64(u64::MAX - 5, u64::MAX);
+            assert!(top >= u64::MAX - 5);
+        }
+        assert_eq!(rng.range_u64(u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(rng.range_u64(10, 5), 10);
     }
 }

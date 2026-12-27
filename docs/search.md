@@ -88,7 +88,8 @@ threads, then deduplication. Its default arms are `reallocate`, `chain`,
   The representative is verified from a cold boot.
 - **What each attempt did.** With `--out-dir`, every task also writes
   `probes-ARM-sSEED.jsonl`, one line per attempt: the faults it added and to
-  which services, the attempt whose state it started from (`parent`; 0 is the
+  which services (`detail` says what a dropped connection or a split of the
+  whole cluster cut), the attempt whose state it started from (`parent`; 0 is the
   run without a fault), where it was judged, the signature of any failure, and
   how much was new by signal (`log_new`, `wire_new`, `link_new`, `code_new`),
   whether or not it guided the search. `report.json` sums these up for each task:

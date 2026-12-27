@@ -73,6 +73,18 @@ pub fn normalize_line(line: &str) -> String {
                 out.push(' ');
                 in_space = true;
             }
+        } else if !b.is_ascii() {
+            let Some(ch) = line[i..].chars().next() else {
+                break;
+            };
+            if out.len() + ch.len_utf8() > 160 {
+                break;
+            }
+            in_num = false;
+            in_space = false;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
         } else {
             in_num = false;
             in_space = false;
@@ -449,6 +461,11 @@ impl Detector {
     pub fn detect(&self, trace: &Trace, from: usize) -> Vec<InterestingEvent> {
         let mut events = Vec::new();
         let mut last_at: BTreeMap<Option<MachineId>, u64> = BTreeMap::new();
+        let lowered_keywords: Vec<(&str, String)> = self
+            .keywords
+            .iter()
+            .map(|kw| (kw.as_str(), kw.to_ascii_lowercase()))
+            .collect();
         for happening in happenings(trace, from) {
             let at_ns = happening.at.as_nanos();
             if at_ns < self.after_ns {
@@ -459,10 +476,10 @@ impl Detector {
                 What::Changed(change) => Some(format!("transition:{change:?}")),
                 What::Said(text) => {
                     let lower = text.to_ascii_lowercase();
-                    self.keywords
+                    lowered_keywords
                         .iter()
-                        .find(|kw| lower.contains(kw.as_str()))
-                        .map(|kw| format!("log:{kw}"))
+                        .find(|(_, kw_lower)| lower.contains(kw_lower.as_str()))
+                        .map(|(kw, _)| format!("log:{kw}"))
                 }
                 What::Exited(code) => Some(format!("exit:{code}")),
                 What::Ready => None,
@@ -525,6 +542,22 @@ mod tests {
     }
 
     #[test]
+    fn normalize_line_preserves_utf8_and_is_idempotent() {
+        let normalized = normalize_line("panicked at café.rs:42");
+        assert_eq!(normalized, "panicked at café.rs:#");
+        assert_eq!(normalize_line(&normalized), normalized);
+
+        // Multibyte characters straddling the 160-byte cap are never split and
+        // stay idempotent.
+        for pad in [157, 158, 159, 160] {
+            let line = format!("{}🦀café", "a".repeat(pad));
+            let truncated = normalize_line(&line);
+            assert!(truncated.len() <= 160, "pad={pad}: len={}", truncated.len());
+            assert_eq!(normalize_line(&truncated), truncated);
+        }
+    }
+
+    #[test]
     fn novelty_rewards_new_and_rare_features() {
         let mut novelty = Novelty::new();
         let a: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
@@ -534,5 +567,47 @@ mod tests {
         let second = novelty.observe(&a);
         assert_eq!(second.brand_new, 0);
         assert!(second.score < first.score);
+    }
+
+    #[test]
+    fn detector_matches_mixed_case_keywords_case_insensitively() {
+        use seedbox_driver::{
+            driver::{Event, EventKind, MachineResponse, Position},
+            pv::{Response, Stream},
+        };
+
+        let mut trace = Trace::default();
+        let line = |seq, ns, bytes: &[u8]| Event {
+            sequence: seq,
+            at: Timestamp::from_nanos(ns),
+            position: Position {
+                boundary_index: 0,
+                completed_quanta: 0,
+                at: Timestamp::from_nanos(ns),
+            },
+            kind: EventKind::Output(MachineResponse {
+                machine: MachineId::ORACLE,
+                boot: 0,
+                at: Timestamp::from_nanos(ns),
+                payload: Response::ApplicationOutput {
+                    stream: Stream::Stdout,
+                    bytes: bytes.to_vec(),
+                },
+            }),
+        };
+        trace.take([
+            line(1, 100_000_000, b"elected new leader in term 3\n"),
+            line(2, 400_000_000, b"SNAPSHOT COMPLETE\n"),
+        ]);
+
+        let detector = Detector {
+            keywords: vec!["Leader".into(), "SnapShot".into()],
+            cooldown_ns: 100_000_000,
+            after_ns: 0,
+        };
+        let events = detector.detect(&trace, 0);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].reason, "log:Leader");
+        assert_eq!(events[1].reason, "log:SnapShot");
     }
 }
