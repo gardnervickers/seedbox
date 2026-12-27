@@ -107,9 +107,10 @@ impl Trace {
                 && partial.boot == record.boot
                 && partial.stream == *stream
                 && partial.at == record.at
-                && text
-                    .as_bytes()
-                    .starts_with(partial.bytes.strip_suffix(b"\r").unwrap_or(&partial.bytes))
+                && lossy_begins(
+                    text,
+                    partial.bytes.strip_suffix(b"\r").unwrap_or(&partial.bytes),
+                )
         })
     }
 
@@ -332,12 +333,44 @@ impl Trace {
     }
 }
 
+/// Whether `String::from_utf8_lossy` of `prefix` followed by some suffix
+/// could produce `text`.
+fn lossy_begins(mut text: &str, mut prefix: &[u8]) -> bool {
+    loop {
+        match std::str::from_utf8(prefix) {
+            Ok(valid) => return text.starts_with(valid),
+            Err(error) => {
+                let (valid, rest) = prefix.split_at(error.valid_up_to());
+                if !text.as_bytes().starts_with(valid) {
+                    return false;
+                }
+                text = &text[valid.len()..];
+                match error.error_len() {
+                    Some(len) => {
+                        let Some(after_replacement) = text.strip_prefix('\u{FFFD}') else {
+                            return false;
+                        };
+                        text = after_replacement;
+                        prefix = &rest[len..];
+                    }
+                    None => {
+                        // `rest` is a valid incomplete UTF-8 scalar prefix at the end
+                        // of `prefix`: later bytes either complete that scalar (whose
+                        // UTF-8 encoding begins with `rest`) or turn it into U+FFFD.
+                        return text.as_bytes().starts_with(rest) || text.starts_with('\u{FFFD}');
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use seedbox_driver::driver::Position;
 
-    fn said(sequence: u64, at: u64, text: &str) -> Event {
+    fn said_bytes(sequence: u64, at: u64, bytes: &[u8]) -> Event {
         let at = Timestamp::from_nanos(at);
         Event {
             sequence,
@@ -353,10 +386,13 @@ mod tests {
                 at,
                 payload: Response::ApplicationOutput {
                     stream: Stream::Stdout,
-                    bytes: text.as_bytes().to_vec(),
+                    bytes: bytes.to_vec(),
                 },
             }),
         }
+    }
+    fn said(sequence: u64, at: u64, text: &str) -> Event {
+        said_bytes(sequence, at, text.as_bytes())
     }
     fn texts<'a>(records: impl Iterator<Item = &'a Record>) -> Vec<(u64, String)> {
         records
@@ -394,5 +430,94 @@ mod tests {
         deep.take([said(2, 9, "f\n")]);
         assert_eq!(texts(deep.since(1)).len(), 4);
         assert_eq!(texts(deep.since(4)), [(9, "f".to_owned())]);
+    }
+
+    #[test]
+    fn lossy_begins_handles_valid_invalid_and_split_utf8() {
+        // Pure ASCII and valid UTF-8.
+        assert!(lossy_begins("hello", b""));
+        assert!(lossy_begins("hello", b"hel"));
+        assert!(lossy_begins("hello", b"hello"));
+        assert!(!lossy_begins("hello", b"hex"));
+        assert!(!lossy_begins("hel", b"hello"));
+
+        // Invalid UTF-8 bytes become U+FFFD.
+        assert!(lossy_begins("\0\u{FFFD}", b"\x00\x80"));
+        assert!(lossy_begins("\u{FFFD}data", b"\xff"));
+        assert!(lossy_begins("a\u{FFFD}bc", b"a\x80b"));
+        assert!(lossy_begins("\u{FFFD}\u{FFFD}ok", b"\x80\x81"));
+        assert!(lossy_begins("\u{FFFD}\u{FFFD}ok", b"\xe0\x80"));
+        assert!(lossy_begins("\u{FFFD} hi", b"\xf0\x90\x20"));
+        assert!(!lossy_begins("\0\u{FFFD}b", b"\x00\x80a"));
+        assert!(!lossy_begins("a", b"\x80"));
+        assert!(!lossy_begins("\u{FFFD}ok", b"\x80\x81"));
+        assert!(!lossy_begins("\u{FFFD}ok", b"\xe0\x80"));
+
+        // Valid multi-byte UTF-8 split across chunks.
+        assert!(lossy_begins("caf\u{00e9}", b"caf\xc3"));
+        assert!(lossy_begins("hi \u{1f600}!", b"hi \xf0"));
+        assert!(lossy_begins("hi \u{1f600}!", b"hi \xf0\x9f"));
+        assert!(lossy_begins("hi \u{1f600}!", b"hi \xf0\x9f\x98"));
+        assert!(!lossy_begins("hi a", b"hi \xf0\x9f"));
+        assert!(!lossy_begins("hi \u{00e9}", b"hi \xf0\x9f"));
+
+        // Incomplete multi-byte UTF-8 followed by an invalid continuation or end of line.
+        assert!(lossy_begins("hi \u{FFFD}!", b"hi \xf0\x9f"));
+        assert!(lossy_begins("hi \u{FFFD}", b"hi \xf0\x9f"));
+        assert!(!lossy_begins("hi ", b"hi \xf0\x9f"));
+
+        // Every prefix of any raw line must match its lossy decoding.
+        let samples: &[&[u8]] = &[
+            b"\x00\x80tail",
+            b"\xff\xfe\x80abc",
+            b"hi \xf0\x9f\x98\x80!\xc3\xa9\xe2\x82\xac",
+            b"bad \xf0\x9f! and \xe0\x80 and \xf0\x90\x80x",
+        ];
+        for sample in samples {
+            let decoded = String::from_utf8_lossy(sample);
+            for split in 0..=sample.len() {
+                assert!(
+                    lossy_begins(&decoded, &sample[..split]),
+                    "split {split} of {sample:?} should begin {decoded:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trace_begins_matches_incomplete_non_utf8_split_utf8_and_crlf_lines() {
+        let mut history = Trace::default();
+        history.take([
+            said_bytes(0, 1, b"\x00"),
+            said_bytes(1, 2, b"\x80\n"),
+            said_bytes(2, 3, b"hi \xf0\x9f"),
+            said_bytes(3, 4, b"\x98\x80\n"),
+            said_bytes(4, 5, b"bad \xf0\x9f"),
+            said_bytes(5, 6, b"!\n"),
+            said_bytes(6, 7, b"\x80\r"),
+            said_bytes(7, 8, b"\n"),
+        ]);
+        let records: Vec<Record> = history.records().cloned().collect();
+        assert_eq!(records.len(), 4);
+
+        let mut partial = Trace::default();
+        partial.take([said_bytes(0, 1, b"\x00"), said_bytes(1, 2, b"\x80")]);
+        assert!(partial.begins(&records[0]));
+
+        let mut wrong = Trace::default();
+        wrong.take([said_bytes(0, 1, b"\x00\x81x")]);
+        assert!(!wrong.begins(&records[0]));
+
+        let mut split_valid = Trace::default();
+        split_valid.take([said_bytes(0, 3, b"hi \xf0\x9f")]);
+        assert!(split_valid.begins(&records[1]));
+
+        let mut split_invalid = Trace::default();
+        split_invalid.take([said_bytes(0, 5, b"bad \xf0\x9f")]);
+        assert!(split_invalid.begins(&records[2]));
+
+        let mut crlf = Trace::default();
+        crlf.take([said_bytes(0, 7, b"\x80\r")]);
+        assert!(crlf.begins(&records[3]));
     }
 }

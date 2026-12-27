@@ -21,11 +21,14 @@ fn at(nanos: u64) -> Timestamp {
 fn key(text: &str) -> InputKey {
     InputKey::new(text).unwrap()
 }
-fn says(text: &str) -> Response {
+fn says_bytes(bytes: &[u8]) -> Response {
     Response::ApplicationOutput {
         stream: Stream::Stdout,
-        bytes: text.as_bytes().to_vec(),
+        bytes: bytes.to_vec(),
     }
+}
+fn says(text: &str) -> Response {
+    says_bytes(text.as_bytes())
 }
 fn call(n: u32, fields: &str) -> Response {
     Response::SimulationControl {
@@ -498,6 +501,75 @@ fn rewind_refuses_a_replay_missing_a_line_the_history_wrote() {
     assert!(early
         .rewind(imposter.history(), at(75), &mut restore)
         .is_ok());
+}
+
+#[test]
+fn rewind_matches_incomplete_lines_with_non_utf8_and_split_utf8_bytes() {
+    let scripts = || {
+        vec![
+            vec![],
+            vec![
+                // Non-UTF-8 bytes split across the rewind frontier.
+                (5, says_bytes(b"\x00")),
+                (15, says_bytes(b"\x80")),
+                (35, says_bytes(b"done\n")),
+                // Valid 4-byte UTF-8 and CRLF split across rewind frontiers.
+                (45, says_bytes(b"hi \xf0\x9f")),
+                (65, says_bytes(b"\x98\x80\r")),
+                (75, says_bytes(b"\n")),
+                // Incomplete UTF-8 followed by an invalid continuation across a frontier.
+                (85, says_bytes(b"bad \xf0\x9f")),
+                (105, says_bytes(b"!\n")),
+            ],
+        ]
+    };
+    let mut scout = run(scripts(), vec![]);
+    let early = scout.save().unwrap();
+    scout.advance(at(120)).unwrap();
+    assert_eq!(
+        lines(&scout),
+        [
+            (5, "\0\u{FFFD}done".to_owned()),
+            (45, "hi \u{1f600}".to_owned()),
+            (85, "bad \u{FFFD}!".to_owned()),
+        ]
+    );
+
+    // Each frontier lands while one of the lines above is incomplete.
+    for until in [25, 55, 70, 95] {
+        let mut rewound = early
+            .rewind(scout.history(), at(until), &mut restore)
+            .unwrap();
+        assert_eq!(rewound.now(), at(until));
+        rewound.advance(at(120)).unwrap();
+        assert_eq!(occurrences(&rewound), occurrences(&scout));
+    }
+
+    // A history whose completed non-UTF-8 line disagrees with the partial bytes
+    // already written before the frontier is still rejected as diverged.
+    let mut diverged = scripts();
+    diverged[1][2] = (35, says_bytes(b"other\n"));
+    let mut imposter = run(diverged, vec![]);
+    imposter.advance(at(120)).unwrap();
+    let mut honest = run(
+        vec![
+            vec![],
+            vec![
+                (5, says_bytes(b"\x00")),
+                (15, says_bytes(b"\x80d")),
+                (35, says_bytes(b"one\n")),
+            ],
+        ],
+        vec![],
+    );
+    let honest_early = honest.save().unwrap();
+    assert!(matches!(
+        honest_early.rewind(imposter.history(), at(25), &mut restore),
+        Err(Error::Diverged {
+            expected: Some(_),
+            found: None,
+        })
+    ));
 }
 
 /// At nine tenths of simulation time, simulation nanoseconds 10 and 11
