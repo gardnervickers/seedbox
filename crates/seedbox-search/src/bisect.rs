@@ -146,7 +146,10 @@ where
     // this boot, so the mark is theirs too; without one a saved busy or storm
     // finding could not even be confirmed, because the run-wide detector has
     // nothing to measure from.
-    let (readiness, mark) = config.judging.anchor_ready_mark(&mut run, wanted_anchor)?;
+    let (readiness, mark) =
+        config
+            .judging
+            .anchor_ready_mark_before(&mut run, wanted_anchor, config.target.until)?;
     if config.judging.needs_ready_mark() && mark.is_none() {
         return Err(BranchError::Held(format!(
             "this world never reported every service ready ({readiness:?}), so the busy and \

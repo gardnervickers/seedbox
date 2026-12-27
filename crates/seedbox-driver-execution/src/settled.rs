@@ -108,12 +108,21 @@ fn record(
 /// [`admission::RUNTIME_INPUT_LIMIT`] bytes long, hashed again only when its
 /// identity has changed (see the module documentation).
 pub fn file_digest(path: &Path) -> Result<ContentDigest> {
-    file_digest_at(
-        path,
-        admission::RUNTIME_INPUT_LIMIT,
-        SystemTime::now(),
-        &mut |_| {},
-    )
+    file_digest_bounded(path, admission::RUNTIME_INPUT_LIMIT)
+}
+
+/// SHA-256 of the retained engine executable at `path`, without the
+/// [`admission::RUNTIME_INPUT_LIMIT`] guest-asset cap (mirroring
+/// [`admission::engine_digest`]), hashed again only when its identity has
+/// changed.
+pub fn engine_digest(path: &Path) -> Result<ContentDigest> {
+    file_digest_at(path, u64::MAX, SystemTime::now(), &mut |_| {})
+}
+
+/// SHA-256 of the file at `path`, at most `limit` bytes long, hashed again
+/// only when its identity has changed.
+pub(crate) fn file_digest_bounded(path: &Path, limit: u64) -> Result<ContentDigest> {
+    file_digest_at(path, limit, SystemTime::now(), &mut |_| {})
 }
 
 fn file_digest_at(

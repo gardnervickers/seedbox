@@ -184,3 +184,35 @@ fn a_session_evidence_copy_does_not_count_as_stored() {
     fs::remove_dir_all(&session).unwrap();
     ContentStore::new(&cache).verify(&digest).unwrap();
 }
+
+#[test]
+fn engine_digest_and_bounded_digest_accept_files_larger_than_guest_asset_limit() {
+    use sha2::{Digest, Sha256};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let mut large = tempfile::NamedTempFile::new().unwrap();
+    large
+        .as_file_mut()
+        .set_len(admission::RUNTIME_INPUT_LIMIT)
+        .unwrap();
+    large.seek(SeekFrom::End(0)).unwrap();
+    large.write_all(b"x").unwrap();
+
+    let mut expected = Sha256::new();
+    let zeros = [0; 65536];
+    for _ in 0..admission::RUNTIME_INPUT_LIMIT / zeros.len() as u64 {
+        expected.update(zeros);
+    }
+    expected.update(b"x");
+    let expected = ContentDigest::finish(expected);
+
+    assert_eq!(engine_digest(large.path()).unwrap(), expected);
+    assert_eq!(
+        file_digest_bounded(large.path(), crate::runtime_assets::COMPRESSED_LIMIT).unwrap(),
+        expected
+    );
+    assert!(file_digest(large.path())
+        .unwrap_err()
+        .to_string()
+        .contains("exceeds 256 MiB"));
+}

@@ -490,6 +490,7 @@ pub(crate) mod world {
         world: &mut W,
         plan: &EvaluationPlan<W::Machine>,
         program: &Program,
+        horizon: Timestamp,
     ) -> Result<(Run<W::Machine>, Judging), String>
     where
         W: BranchWorld,
@@ -515,10 +516,11 @@ pub(crate) mod world {
                     .map_err(|e| format!("set pending: {e}"))?;
                 // This run's own boundary, from its own boot, with its own inputs
                 // in place: the same routine, so the same window. Nothing waits for
-                // readiness when no check is measured against it.
+                // readiness when no check is measured against it, and waiting never
+                // overshoots the horizon this run has to be judged at.
                 let mark = if plan.judging.needs_ready_mark() {
                     plan.judging
-                        .acquire_ready(&mut run)
+                        .acquire_ready_before(&mut run, horizon)
                         .map_err(|e| format!("wait_ready: {e}"))?
                         .1
                 } else {
@@ -565,7 +567,7 @@ pub(crate) mod world {
         // inputs in place — the one way a mark is ever taken.
         if judging.needs_ready_mark() {
             let (_, mark) = judging
-                .acquire_ready(&mut run)
+                .acquire_ready_before(&mut run, until)
                 .map_err(|e| format!("cold wait_ready: {e}"))?;
             judging.ready = mark;
         }
@@ -680,7 +682,7 @@ pub(crate) mod world {
         for (val, m) in mutated {
             let pt_start = Instant::now();
             let prog = m.to_program(services)?;
-            let (mut run, judging) = start_evaluation(world, &plan, &prog)?;
+            let (mut run, judging) = start_evaluation(world, &plan, &prog, observation.until)?;
             let evaluation = judging
                 .observe_to_completion(&mut run, observation, allowance)
                 .map_err(|e| format!("sweep point {val}: {e}"))?;
@@ -1230,7 +1232,7 @@ pub fn shrink_project_reproducer(
     let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
     let mut run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
     let (readiness, mark) = judging
-        .anchor_ready_mark(&mut run, anchor_target)
+        .anchor_ready_mark_before(&mut run, anchor_target, observation.until)
         .map_err(|e| format!("advance to anchor: {e}"))?;
     // Shrinking restores one anchor hundreds of times; without a shared
     // boundary at or before it, each candidate would measure a different window.

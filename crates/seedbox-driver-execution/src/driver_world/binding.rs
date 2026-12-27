@@ -24,7 +24,10 @@ impl Binding {
         // Each file is hashed at most once here, and not at all while this
         // process has already hashed it unchanged (see `settled`).
         let archive_path = inputs.archive();
-        let archive_digest = crate::settled::file_digest(&archive_path)?;
+        let archive_digest = crate::settled::file_digest_bounded(
+            &archive_path,
+            crate::runtime_assets::COMPRESSED_LIMIT,
+        )?;
         let archive = artifact(&archive_path, &archive_digest)?;
         let mut files = BTreeMap::from([(archive_digest, archive_path)]);
         let mut paths = Vec::new();

@@ -19,7 +19,7 @@ use std::{
 
 include!(concat!(env!("OUT_DIR"), "/driver-runtime.rs"));
 mod archive;
-const COMPRESSED_LIMIT: u64 = 1 << 30;
+pub(crate) const COMPRESSED_LIMIT: u64 = 1 << 30;
 const UNPACKED_LIMIT: u64 = 4 << 30;
 const MEMBER_LIMIT: usize = 16_384;
 

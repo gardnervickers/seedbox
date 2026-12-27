@@ -959,3 +959,102 @@ fn named_volumes_match_regardless_of_their_retained_order() {
         assert!(error.starts_with("machines.db.volumes differs"), "{error}");
     }
 }
+
+fn minimal_pv_runtime_inputs(scratch: &Path) -> crate::runtime_assets::Inputs {
+    use std::io::Write;
+    let arch = std::env::consts::ARCH;
+    let system = format!(
+        "{arch}-{}",
+        if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        }
+    );
+    let mut elf = vec![0; 20];
+    elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    elf[18..20].copy_from_slice(
+        &(if cfg!(target_arch = "aarch64") {
+            183_u16
+        } else {
+            62_u16
+        })
+        .to_le_bytes(),
+    );
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    for (name, bytes, mode) in [
+        ("host-system".to_owned(), system.as_bytes(), 0o444),
+        (format!("pv/{arch}/kernel"), b"k".as_slice(), 0o444),
+        (format!("pv/{arch}/init"), elf.as_slice(), 0o555),
+        (format!("pv/{arch}/mke2fs"), elf.as_slice(), 0o555),
+        (format!("pv/{arch}/command-line"), b"".as_slice(), 0o444),
+        (format!("pv/{arch}/progress.tar"), b"p".as_slice(), 0o444),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(mode);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_cksum();
+        archive.append_data(&mut header, name, bytes).unwrap();
+    }
+    let mut gzip = archive.into_inner().unwrap();
+    gzip.flush().unwrap();
+    let bytes = gzip.finish().unwrap();
+    let runtime = crate::runtime_assets::Runtime::from_bytes(&bytes, scratch).unwrap();
+    let target_arch = if cfg!(target_arch = "aarch64") {
+        seedbox_spec::definition::Architecture::Aarch64
+    } else {
+        seedbox_spec::definition::Architecture::X86_64
+    };
+    runtime.select(CpuBackend::Pv, target_arch).unwrap()
+}
+
+#[test]
+fn oversized_manifest_is_rejected_before_reading() {
+    let root = tempfile::tempdir().unwrap();
+    let store_dir = root.path().join("store");
+    let store = ContentStore::new(&store_dir);
+    let (mut inputs, prepared, _) = fixture(root.path(), CpuBackend::Pv);
+    retain_prepared(&mut inputs, &prepared, &store).unwrap();
+
+    // Plant a sparse oversized object at the manifest digest path so the size
+    // check rejects it without reading or allocating >MAX_ENVELOPE_BYTES.
+    let huge_digest = ContentDigest::of(b"oversized-manifest-placeholder");
+    let huge_path = store_dir.join("sha256").join(huge_digest.hex());
+    fs::File::create(&huge_path)
+        .unwrap()
+        .set_len(wire::MAX_ENVELOPE_BYTES + 1)
+        .unwrap();
+    inputs.auxiliary.insert(MANIFEST.into(), huge_digest);
+
+    let err = runtime_digest(&inputs, &store).unwrap_err().to_string();
+    assert!(err.contains("exceeds metadata envelope limit"), "{err}");
+
+    let err = retain_spawned(&mut inputs.clone(), vec![], &store)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("exceeds metadata envelope limit"), "{err}");
+
+    let runtime_scratch = root.path().join("runtime");
+    fs::create_dir(&runtime_scratch).unwrap();
+    let runtime = minimal_pv_runtime_inputs(&runtime_scratch);
+    let engine = root.path().join("engine");
+    fs::write(&engine, b"engine").unwrap();
+    let err = materialize_prepared(
+        &inputs,
+        &store,
+        &runtime,
+        &engine,
+        1,
+        None,
+        &root.path().join("out"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("exceeds metadata envelope limit"), "{err}");
+}

@@ -315,3 +315,73 @@ fn kernel_needs_every_symbol_and_its_address_bits() {
     );
     assert!(Kernel::new(&[], "ffff800080000000 T\n", config).is_err());
 }
+
+#[test]
+fn kernel_rejects_inverted_notes_bounds() {
+    let map: String = [
+        (0u64, "T", "_text"),
+        (0x1_0000, "T", "_stext"),
+        (0x8_0000, "D", "kimage_voffset"),
+        (0x8_0008, "D", "memstart_addr"),
+        (0x9_0000, "R", "linux_banner"),
+        (0xa_0020, "R", "__start_notes"),
+        (0xa_0010, "R", "__stop_notes"),
+        (0xb_0000, "D", "init_uts_ns"),
+        (0xc_0000, "B", "swapper_pg_dir"),
+        (0x10_0000, "B", "_end"),
+    ]
+    .iter()
+    .map(|(offset, kind, name)| format!("{:016x} {kind} {name}\n", TEXT + offset))
+    .collect();
+    assert_eq!(
+        Kernel::new(&[], &map, "CONFIG_ARM64_VA_BITS=48\n").unwrap_err(),
+        "System.map has __stop_notes before __start_notes"
+    );
+}
+
+#[test]
+fn overflowing_text_offset_and_image_length_return_errors_without_panicking() {
+    // 1. Overflowing text_offset in kernel Image header.
+    let mut fixture = Fixture::booted();
+    fixture.kernel[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+    let err = fixture.write().unwrap_err();
+    assert_eq!(err, "kernel Image text_offset overflows physical address");
+
+    // 2. Overflowing kimage_pa + (_end - _text) when System.map has huge _end - _text.
+    let mut fixture = Fixture::booted();
+    let low_text = 0x1000u64;
+    let huge_end = u64::MAX;
+    let map: String = [
+        (low_text, "T", "_text"),
+        (low_text + 0x1_0000, "T", "_stext"),
+        (low_text + 0x8_0000, "D", "kimage_voffset"),
+        (low_text + 0x8_0008, "D", "memstart_addr"),
+        (low_text + 0x9_0000, "R", "linux_banner"),
+        (low_text + 0xb_0000, "D", "init_uts_ns"),
+        (low_text + 0xc_0000, "B", "swapper_pg_dir"),
+        (huge_end, "B", "_end"),
+    ]
+    .iter()
+    .map(|(addr, kind, name)| format!("{addr:016x} {kind} {name}\n"))
+    .collect();
+    fixture.kernel_word(0x8_0000, low_text.wrapping_sub(BASE + TEXT_OFFSET));
+    let guest = Guest {
+        kernel: &fixture.kernel,
+        ram: vec![(BASE, &fixture.ram[..])],
+        cpu: fixture.cpu.clone(),
+    };
+    let kernel = Kernel::new(&fixture.kernel, &map, &fixture.config).unwrap();
+    let err = write(&guest, &kernel, &mut Vec::new()).unwrap_err();
+    assert_eq!(err, "the kernel image is not inside one RAM segment");
+
+    // 3. Malformed ELF note lengths in guest RAM cleanly produce build_id = None.
+    let mut fixture = Fixture::booted();
+    let mut bad_note = Vec::new();
+    for field in [u32::MAX, u32::MAX, NT_GNU_BUILD_ID] {
+        bad_note.extend_from_slice(&field.to_le_bytes());
+    }
+    bad_note.resize(0x18, 0);
+    fixture.kernel_bytes(0xa_0000, &bad_note);
+    let (info, _) = fixture.write().unwrap();
+    assert_eq!(info.build_id, None);
+}

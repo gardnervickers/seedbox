@@ -123,6 +123,10 @@ enum BugMode {
     /// The repaired version of the busy world: `m1` parks after coming back
     /// from a crash instead of spinning, and the workload still concludes at 3s.
     ParkedAfterCrash,
+    /// Like `ParkedAfterCrash`, but `m2` only reports ready at 400ms: slower
+    /// than a 150ms finding horizon, yet well within the default 15s ready
+    /// timeout.
+    SlowReadyParked,
     /// Like `BusyAfterCrash`, but `m2` never reports ready at all, so no
     /// measurement boundary can be established.
     NeverReadyBusyAfterCrash,
@@ -277,6 +281,7 @@ impl Machine for BuggyNode {
             BugMode::StaggeredReadyBusyAfterCrash if matches!(self.role, Role::Service(2)) => {
                 900_000_000
             }
+            BugMode::SlowReadyParked if matches!(self.role, Role::Service(2)) => 400_000_000,
             // Never: past every horizon these worlds are run to.
             BugMode::NeverReadyBusyAfterCrash | BugMode::OracleFailsBeforeReady
                 if matches!(self.role, Role::Service(2)) =>
@@ -474,6 +479,7 @@ impl Machine for BuggyNode {
                 BugMode::BusyAfterCrash
                     | BugMode::StaggeredReadyBusyAfterCrash
                     | BugMode::ParkedAfterCrash
+                    | BugMode::SlowReadyParked
                     | BugMode::NeverReadyBusyAfterCrash
                     | BugMode::BusyFromBoot,
             ) if upto.as_nanos() >= 3_000_000_000 => {
@@ -584,6 +590,7 @@ impl Machine for BuggyNode {
             BugMode::BusyAfterCrash
                 | BugMode::StaggeredReadyBusyAfterCrash
                 | BugMode::ParkedAfterCrash
+                | BugMode::SlowReadyParked
                 | BugMode::NeverReadyBusyAfterCrash
                 | BugMode::BusyFromBoot
                 | BugMode::FailsOnCrashAndPanicsLate
@@ -3718,4 +3725,118 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
     assert!(!explored.failures.is_empty());
     assert_eq!(explored.first_hit, None);
     assert_eq!(explored.steps_run, explore_config.budget);
+}
+
+/// Waiting for readiness during `replay`, `verify-fix` or `bisect` must never
+/// overshoot the saved finding's `until` horizon when a candidate world boots
+/// slower than `until` (even though `ready_timeout` is much larger).
+#[test]
+fn readiness_wait_never_overshoots_observation_horizon_on_slow_candidate() {
+    use seedbox_search::{
+        bisect::{bisect_point_of_no_return, BisectConfig},
+        repro::Reproducer,
+        runner::FixVerdict,
+        test_support::{replay_in_world, verify_fix_in_worlds},
+    };
+
+    let (baseline, _) = busy_control();
+    let mut judging = Judging {
+        oracles: seedbox_search::general_oracles::GeneralOracleConfig {
+            idle_threshold: Some(0.5),
+            ..Default::default()
+        },
+        baseline: Some(baseline),
+        // Default 15s timeout: far larger than the 150ms finding horizon.
+        ready_timeout: Duration::from_secs(15),
+        ..Judging::default()
+    };
+    let program = Program::new(vec![
+        Input::action(
+            ms(60),
+            key("slow-start"),
+            Action::Crash(Target::Name("m1".into())),
+        ),
+        Input::action(
+            ms(80),
+            key("slow-end"),
+            Action::Reboot(Target::Name("m1".into())),
+        ),
+    ])
+    .unwrap();
+    let horizon = ms(150);
+    let mut run = Run::new(busy_driver_for(BugMode::FailsOnCrashAndPanicsLate), program).unwrap();
+    let (_, mark) = judging.acquire_ready_before(&mut run, horizon).unwrap();
+    assert!(mark.is_some(), "baseline world is ready well before 150ms");
+    judging.ready = mark;
+    let failure = judging
+        .observe(&mut run, Observation::at(horizon))
+        .unwrap()
+        .failure
+        .expect("crash+reboot violates property before 150ms");
+    let services = vec!["m1".to_owned(), "m2".to_owned()];
+    let repro = Reproducer::from_failure(1, false, &judging, &services, &failure)
+        .unwrap()
+        .round_trip()
+        .unwrap();
+    assert_eq!(repro.until(), horizon);
+
+    // 1. Cold replay against a candidate ready at 400ms (> 150ms) returns Ok
+    // without overshooting `until`.
+    let replayed = replay_in_world(
+        &mut ScriptedWorld::new(BugMode::SlowReadyParked),
+        &repro,
+        &services,
+        None,
+        None,
+    )
+    .expect("cold replay must cap readiness wait at `until`");
+    assert!(!replayed.reproduced);
+    assert!(
+        replayed.unmeasured.is_some(),
+        "readiness was not reached before 150ms: {replayed:?}"
+    );
+
+    // 2. `verify-fix` against the same slow-ready candidate returns Ok with an
+    // Indeterminate verdict instead of failing with a past-horizon error.
+    let verified = verify_fix_in_worlds(
+        &mut ScriptedWorld::new(BugMode::FailsOnCrashAndPanicsLate),
+        &mut ScriptedWorld::new(BugMode::SlowReadyParked),
+        &repro,
+        0,
+        0,
+        1,
+        false,
+    )
+    .expect("verify-fix must cap readiness wait at `until`");
+    assert!(verified.baseline_reproduced, "{verified:?}");
+    assert_eq!(verified.verdict, FixVerdict::Indeterminate, "{verified:?}");
+    assert!(!verified.unmeasured.is_empty(), "{verified:?}");
+
+    // 3. `bisect` caps its readiness wait at `config.target.until` as well,
+    // refusing the unready world rather than overshooting the horizon to 400ms.
+    let bisect_run = Run::new(
+        busy_driver_for(BugMode::SlowReadyParked),
+        repro.to_program(&services).unwrap(),
+    )
+    .unwrap();
+    let err = bisect_point_of_no_return(
+        bisect_run,
+        &mut restore_driver,
+        &services,
+        &BisectConfig {
+            target: repro.observation(),
+            checkpoint_interval: Duration::from_millis(50),
+            resolution: Duration::from_millis(25),
+            recover_settle: Duration::from_millis(10),
+            judging: repro.judging(),
+            expect_kind: repro.failure_kind.clone(),
+            ..BisectConfig::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("never reported every service ready (TimedOut)"),
+        "expected bounded readiness timeout, got: {err}"
+    );
 }
