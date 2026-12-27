@@ -284,8 +284,9 @@ impl Service {
             .err()
             .map(|e| e.message.clone())
             .unwrap_or_else(|| p.note.unwrap_or("confirmed effect").into());
-        // The record takes the outcome's own time; `at` is when the service
-        // acts on it, which times the reply.
+        // The record takes the outcome's own time; without controller reply
+        // latency, `at` times the reply, while a configured controller replies
+        // one latency after `observed`.
         let mut settlement = Self::settlement(fault, p, Some(observed), observed, status, detail);
         settlement.counts = counts;
         if let Some(handle) = p.handle.as_ref().filter(|_| handle_completion) {
@@ -312,7 +313,12 @@ impl Service {
                     .as_ref()
                     .is_err_and(|e| e.code == ErrorCode::TargetUnavailable))
             .then_some(observed);
-            match self.reply(call, at, effect, result.map(|_| p.result)) {
+            let reply_at = if self.reply_latency_ns == 0 {
+                at
+            } else {
+                observed
+            };
+            match self.reply(call, reply_at, effect, result.map(|_| p.result)) {
                 Ok(reply) => plans.push(reply),
                 Err(mut failure) => {
                     if let Plan::Settled(s) = plans.remove(0) {

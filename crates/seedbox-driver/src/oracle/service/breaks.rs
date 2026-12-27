@@ -284,7 +284,12 @@ impl Service {
         let plans = match waiter {
             Some(call) => {
                 hit.delivered = true;
-                vec![self.reply(call, now, Some(now), Ok(Breaks::json(id, &hit)))?]
+                let decision = if self.reply_latency_ns == 0 {
+                    now
+                } else {
+                    at.max(call.admitted)
+                };
+                vec![self.reply(call, decision, Some(decision), Ok(Breaks::json(id, &hit)))?]
             }
             None => vec![],
         };
