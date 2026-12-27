@@ -895,19 +895,62 @@ pub fn check_project_oracles(
 fn offset_grid(range_ms: i64, step_ms: i64, neighbourhood: bool) -> Vec<i64> {
     let mut values = vec![0i64];
     if neighbourhood {
-        let range = range_ms.abs();
+        let range = range_ms.saturating_abs();
         let step = step_ms.max(1);
         let mut value = -range;
         while value <= range {
             if value != 0 {
                 values.push(value);
             }
-            value = value.saturating_add(step);
+            let Some(next) = value.checked_add(step) else {
+                break;
+            };
+            value = next;
         }
         values[1..].sort_unstable();
         values.dedup();
     }
     values
+}
+
+/// Build the inclusive sweep value list `[min_ms..=max_ms]` stepping by
+/// `step_ms` without overflowing at `i64::MAX`.
+fn sweep_grid(min_ms: i64, max_ms: i64, step_ms: i64) -> Result<Vec<i64>, String> {
+    if step_ms <= 0 || max_ms < min_ms {
+        return Err("sweep requires step_ms > 0 and max_ms >= min_ms".into());
+    }
+    let mut values = Vec::new();
+    let mut v = min_ms;
+    while v <= max_ms {
+        values.push(v);
+        let Some(next) = v.checked_add(step_ms) else {
+            break;
+        };
+        v = next;
+    }
+    Ok(values)
+}
+
+/// Pick the arm's highest-priority failure for `--reproducer` and
+/// `--verify-cold`, preferring minimized non-EIO findings over expected
+/// fail-stops on injected disk EIO.
+fn select_best_failure<'a>(
+    failures: &'a [Failure],
+    shrunk: &'a [ShrinkReport],
+) -> Option<&'a Failure> {
+    shrunk
+        .iter()
+        .map(|s| &s.failure)
+        .filter(|f| triage_failure(f).class != FailureClass::ExpectedFailStopOnEio)
+        .min_by_key(|f| triage_failure(f).class)
+        .or_else(|| {
+            failures
+                .iter()
+                .filter(|f| triage_failure(f).class != FailureClass::ExpectedFailStopOnEio)
+                .min_by_key(|f| triage_failure(f).class)
+        })
+        .or_else(|| shrunk.first().map(|s| &s.failure))
+        .or_else(|| failures.first())
 }
 
 /// Where a tool anchors before it evaluates: `lead` before the earliest input
@@ -996,11 +1039,7 @@ pub fn run_project_plain(
     let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
     let mut restorer = SessionRestore(&mut session);
     let report = run_plain(run, &mut restorer, config).map_err(|e| format!("plain: {e}"))?;
-    let target_failure = report
-        .shrunk
-        .first()
-        .map(|s| &s.failure)
-        .or_else(|| report.failures.first());
+    let target_failure = select_best_failure(&report.failures, &report.shrunk);
     let cold = conclude_arm(
         &mut session,
         &services,
@@ -1021,6 +1060,9 @@ pub fn run_project_scout(
     verify_cold: bool,
     save_reproducer: Option<&Path>,
 ) -> Result<(ScoutReport, Option<ColdReplayResult>, Duration), String> {
+    if config.checkpoint_interval.is_zero() {
+        return Err("checkpoint_interval must be positive".into());
+    }
     let (mut session, _work, prepare_wall) = open_project(inputs)?;
     config.coverage.enable(&mut session)?;
     let services = session.service_names();
@@ -1028,11 +1070,7 @@ pub fn run_project_scout(
     let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
     let mut restorer = SessionRestore(&mut session);
     let report = run_scout(run, &mut restorer, config).map_err(|e| format!("scout: {e}"))?;
-    let target_failure = report
-        .shrunk
-        .first()
-        .map(|s| &s.failure)
-        .or_else(|| report.failures.first());
+    let target_failure = select_best_failure(&report.failures, &report.shrunk);
     let cold = conclude_arm(
         &mut session,
         &services,
@@ -1052,6 +1090,9 @@ pub fn run_project_chain(
     verify_cold: bool,
     save_reproducer: Option<&Path>,
 ) -> Result<(ChainReport, Option<ColdReplayResult>, Duration), String> {
+    if config.checkpoint_interval.is_zero() {
+        return Err("checkpoint_interval must be positive".into());
+    }
     let (mut session, _work, prepare_wall) = open_project(inputs)?;
     config.coverage.enable(&mut session)?;
     let services = session.service_names();
@@ -1059,11 +1100,7 @@ pub fn run_project_chain(
     let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
     let mut restorer = SessionRestore(&mut session);
     let report = run_chain(run, &mut restorer, config).map_err(|e| format!("chain: {e}"))?;
-    let target_failure = report
-        .shrunk
-        .first()
-        .map(|s| &s.failure)
-        .or_else(|| report.failures.first());
+    let target_failure = select_best_failure(&report.failures, &report.shrunk);
     let cold = conclude_arm(
         &mut session,
         &services,
@@ -1090,11 +1127,7 @@ pub fn run_project_explore(
     let run = Run::new(driver, Program::default()).map_err(|e| format!("run: {e}"))?;
     let mut restorer = SessionRestore(&mut session);
     let report = explore(run, &mut restorer, config).map_err(|e| format!("explore: {e}"))?;
-    let target_failure = report
-        .shrunk
-        .first()
-        .map(|s| &s.failure)
-        .or_else(|| report.failures.first());
+    let target_failure = select_best_failure(&report.failures, &report.shrunk);
     let cold = conclude_arm(
         &mut session,
         &services,
@@ -1360,15 +1393,7 @@ pub fn sweep_project_reproducer(
     max_ms: i64,
     step_ms: i64,
 ) -> Result<SweepReport, String> {
-    if step_ms <= 0 || max_ms < min_ms {
-        return Err("sweep requires step_ms > 0 and max_ms >= min_ms".into());
-    }
-    let mut values = Vec::new();
-    let mut v = min_ms;
-    while v <= max_ms {
-        values.push(v);
-        v = v.saturating_add(step_ms);
-    }
+    let values = sweep_grid(min_ms, max_ms, step_ms)?;
     sweep_project_values(base_inputs, repro_path, param, fault_idx, &values)
 }
 
@@ -1427,6 +1452,9 @@ pub fn bisect_project_reproducer(
     checkpoint_interval: Duration,
     max_steps: usize,
 ) -> Result<(BisectReport, Duration), String> {
+    if checkpoint_interval.is_zero() {
+        return Err("checkpoint_interval must be positive".into());
+    }
     let repro = Reproducer::read_json(repro_path)?;
     let mut inputs = base_inputs.clone();
     inputs.seed = repro.seed;
@@ -1606,6 +1634,9 @@ pub fn crash_sweep_project(
     config: &CrashSweepConfig,
     out_dir: Option<&Path>,
 ) -> Result<(CrashSweepReport, Vec<PathBuf>, Duration), String> {
+    if config.checkpoint_interval.is_zero() {
+        return Err("checkpoint_interval must be positive".into());
+    }
     let (mut session, _work, prepare_wall) = open_project(inputs)?;
     let services = session.service_names();
     let driver = session.boot().map_err(|e| format!("boot: {e}"))?;
@@ -1688,6 +1719,111 @@ mod tests {
         assert_eq!(offset_grid(100, 60, false), vec![0]);
         // A range inside one step is still the saved timing alone.
         assert_eq!(offset_grid(0, 60, true), vec![0]);
+        // Extreme i64 bounds neither panic on abs() nor spin at i64::MAX.
+        assert_eq!(
+            offset_grid(i64::MAX, i64::MAX, true),
+            vec![0, -i64::MAX, i64::MAX]
+        );
+        assert_eq!(
+            offset_grid(i64::MIN, i64::MAX, true),
+            vec![0, -i64::MAX, i64::MAX]
+        );
+    }
+
+    #[test]
+    fn sweep_grid_terminates_at_i64_max() {
+        assert_eq!(
+            sweep_grid(i64::MAX - 2, i64::MAX, 1).unwrap(),
+            vec![i64::MAX - 2, i64::MAX - 1, i64::MAX]
+        );
+        assert_eq!(sweep_grid(i64::MAX, i64::MAX, 5).unwrap(), vec![i64::MAX]);
+        assert!(sweep_grid(0, 10, 0).is_err());
+        assert!(sweep_grid(10, 0, 1).is_err());
+    }
+
+    #[test]
+    fn select_best_failure_prefers_genuine_bugs_over_expected_eio() {
+        use crate::FailureKind;
+        use seedbox_branch::Input;
+        use seedbox_driver::{
+            driver::{Action, InputKey, Target},
+            pv::DeviceFault,
+        };
+        use seedbox_engine_protocol::control::{DiskEffect, DiskOp, DiskScope};
+
+        let eio_program = Program::new(vec![Input::action(
+            Timestamp::from_nanos(10),
+            InputKey::new("eio").unwrap(),
+            Action::DeviceFault {
+                target: Target::Name("n1".into()),
+                fault: DeviceFault::DiskError {
+                    op: DiskOp::Write,
+                    ppm: 1_000_000,
+                    effect: DiskEffect::Eio,
+                    scope: DiskScope::Data,
+                },
+            },
+        )])
+        .unwrap();
+        let eio = Failure {
+            at: Timestamp::from_nanos(20),
+            kind: FailureKind::ServiceUnhealthy {
+                machine: "n1".into(),
+                reason: "fatal log: Input/output error".into(),
+            },
+            program: eio_program,
+            detail: "eio fail-stop".into(),
+            oracle_tail: Vec::new(),
+            service_alerts: vec!["[0.020s m1] fatal: Input/output error".into()],
+            oracle_class: None,
+            observed: Observation::at(Timestamp::from_nanos(20)),
+        };
+        assert_eq!(
+            triage_failure(&eio).class,
+            FailureClass::ExpectedFailStopOnEio
+        );
+
+        let data_loss = Failure {
+            at: Timestamp::from_nanos(30),
+            kind: FailureKind::OracleFailed { code: 1 },
+            program: Program::default(),
+            detail: "lost write".into(),
+            oracle_tail: vec!["RESULT fail LOST_WRITE key=k1".into()],
+            service_alerts: Vec::new(),
+            oracle_class: Some("LOST_WRITE".into()),
+            observed: Observation::at(Timestamp::from_nanos(30)),
+        };
+        assert_eq!(
+            triage_failure(&data_loss).class,
+            FailureClass::ConsistencyOrDataLoss
+        );
+
+        // An earlier expected EIO fail-stop must not steal selection from a
+        // later ConsistencyOrDataLoss finding.
+        let both = [eio.clone(), data_loss.clone()];
+        let picked = select_best_failure(&both, &[]).unwrap();
+        assert_eq!(picked.detail, "lost write");
+
+        // Minimized genuine failures beat raw failures, and rank by class.
+        let shrunk = [ShrinkReport {
+            original_inputs: 4,
+            minimized_inputs: 2,
+            evaluations: 5,
+            failure: Failure {
+                detail: "shrunk lost write".into(),
+                ..data_loss
+            },
+            elapsed: Duration::ZERO,
+            source_index: Some(1),
+        }];
+        let picked = select_best_failure(&both, &shrunk).unwrap();
+        assert_eq!(picked.detail, "shrunk lost write");
+
+        // When only expected EIO fail-stops were seen, still fall back to one.
+        let eio_only = [eio];
+        let picked = select_best_failure(&eio_only, &[]).unwrap();
+        assert_eq!(picked.detail, "eio fail-stop");
+        assert!(select_best_failure(&[], &[]).is_none());
     }
 
     #[test]

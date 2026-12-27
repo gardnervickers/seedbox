@@ -16,7 +16,7 @@ use crate::{
     repro::Judging,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
     signals::{extract_features, extract_metrics, Novelty, NoveltyScore},
-    Failure, Observation, Rng,
+    triage_failure, Failure, FailureClass, Observation, Rng,
 };
 use seedbox_branch::{Branch, Error as BranchError, Restore, Run};
 use seedbox_machine::machine::{Machine, Timestamp};
@@ -540,7 +540,9 @@ where
         if let Some(found) = failure {
             failed_steps += 1;
             hits.record(step + 1, &found);
-            if config.auto_shrink {
+            if config.auto_shrink
+                && triage_failure(&found).class != FailureClass::ExpectedFailStopOnEio
+            {
                 let shrink_cfg = ShrinkConfig {
                     observation: found.observed,
                     judging: judging.clone(),

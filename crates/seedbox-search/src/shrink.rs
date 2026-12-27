@@ -276,7 +276,9 @@ where
 
     // Phase 3: binary-search shorter durations for surviving 2-input units
     // (optionally dropping the recovery half only if `allow_drop_recovery`).
-    let min_ns = u64::try_from(config.min_duration.as_nanos()).unwrap_or(1);
+    let min_ns = u64::try_from(config.min_duration.as_nanos())
+        .unwrap_or(1)
+        .max(1);
     for idx in 0..units.len() {
         if evaluations >= config.max_evaluations {
             break;
@@ -393,5 +395,201 @@ mod tests {
         let kept = finding_inputs(&program);
         let keys: Vec<_> = kept.iter().map(|input| input.key.as_str()).collect();
         assert_eq!(keys, ["s1-start", "s1-end"]);
+    }
+
+    #[test]
+    fn shrink_with_zero_min_duration_terminates_and_tightens_every_unit() {
+        use seedbox_branch::Run;
+        use seedbox_driver::{
+            driver::{Checkpoint, Driver},
+            pv::{Output, Request, Response},
+            test_support::{definition, floor},
+        };
+        use seedbox_machine::machine::{ExitReason, RunContext, StopReason};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        #[derive(Clone, Default)]
+        struct SharedDown {
+            m1_enough: Arc<AtomicBool>,
+            m2_enough: Arc<AtomicBool>,
+        }
+
+        #[derive(Clone)]
+        struct TwoUnitGuest {
+            role: u8,
+            ready: bool,
+            crashed_at: Option<u64>,
+            enough_downtime: bool,
+            shared: SharedDown,
+        }
+
+        impl Machine for TwoUnitGuest {
+            type Context = ();
+            type Error = String;
+            type Snapshot = Self;
+
+            fn run(
+                &mut self,
+                context: &mut RunContext<'_, ()>,
+                upto: Timestamp,
+            ) -> Result<StopReason, Self::Error> {
+                let now = context.clock.now();
+                while let Some(input) = context.inbox.take() {
+                    match input.payload {
+                        Request::Crash => self.crashed_at = Some(now),
+                        Request::Reboot => {
+                            if let Some(down_at) = self.crashed_at.take() {
+                                if now.saturating_sub(down_at) >= 5 {
+                                    self.enough_downtime = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if self.crashed_at.is_some() {
+                    return Ok(StopReason::Exited {
+                        reached: Timestamp::from_nanos(now),
+                        reason: ExitReason::Crashed,
+                    });
+                }
+                if !self.ready {
+                    self.ready = true;
+                    context
+                        .outbox
+                        .emit(Output {
+                            at: Timestamp::from_nanos(now),
+                            payload: Response::Ready,
+                        })
+                        .unwrap();
+                }
+                if self.role == 1 && self.enough_downtime {
+                    self.shared.m1_enough.store(true, Ordering::SeqCst);
+                } else if self.role == 2 && self.enough_downtime {
+                    self.shared.m2_enough.store(true, Ordering::SeqCst);
+                } else if self.role == 0 && upto.as_nanos() >= 350 {
+                    let both = self.shared.m1_enough.load(Ordering::SeqCst)
+                        && self.shared.m2_enough.load(Ordering::SeqCst);
+                    return Ok(StopReason::Exited {
+                        reached: Timestamp::from_nanos(350u64.max(now)),
+                        reason: ExitReason::ProgramExit {
+                            code: i32::from(both),
+                        },
+                    });
+                }
+                Ok(StopReason::BoundaryReached)
+            }
+
+            fn snapshot(&mut self) -> Result<Self::Snapshot, Self::Error> {
+                Ok(self.clone())
+            }
+        }
+
+        let make_driver = || {
+            let step = Duration::from_nanos(1);
+            let shared = SharedDown::default();
+            let role_of = |name: &str| match name {
+                "oracle" => 0,
+                "m1" => 1,
+                _ => 2,
+            };
+            Driver::new_seeded(
+                Timestamp::from_nanos(0),
+                step,
+                1,
+                || Ok(()),
+                definition("oracle"),
+                vec![definition("m1"), definition("m2")],
+                vec![],
+                floor(step),
+                move |def| {
+                    Ok(TwoUnitGuest {
+                        role: role_of(def.name.as_str()),
+                        ready: false,
+                        crashed_at: None,
+                        enough_downtime: false,
+                        shared: shared.clone(),
+                    })
+                },
+            )
+            .unwrap()
+        };
+
+        let mut restore = |cp: &Checkpoint<TwoUnitGuest>| {
+            let shared = SharedDown::default();
+            Driver::from_checkpoint(
+                cp,
+                || Ok(()),
+                move |snap: &TwoUnitGuest| {
+                    let mut g = snap.clone();
+                    g.shared = shared.clone();
+                    Ok(g)
+                },
+                |_| unreachable!("no spawns"),
+            )
+        };
+
+        let at = Timestamp::from_nanos;
+        let key = |k: &str| InputKey::new(k).unwrap();
+        let mut run = Run::new(make_driver(), Program::default()).unwrap();
+        let _ = run.advance(at(20)).unwrap();
+        let anchor = run.save().unwrap();
+        drop(run);
+
+        let inputs = vec![
+            Input::action(
+                at(100),
+                key("u1-start"),
+                Action::Crash(Target::Name("m1".into())),
+            ),
+            Input::action(
+                at(180),
+                key("u1-end"),
+                Action::Reboot(Target::Name("m1".into())),
+            ),
+            Input::action(
+                at(200),
+                key("u2-start"),
+                Action::Crash(Target::Name("m2".into())),
+            ),
+            Input::action(
+                at(280),
+                key("u2-end"),
+                Action::Reboot(Target::Name("m2".into())),
+            ),
+        ];
+        let mut failing = anchor.restore(&mut restore).unwrap();
+        failing.replace_pending(inputs).unwrap();
+        let _ = failing.advance(at(400)).unwrap();
+        let failure = crate::detect_failure(&failing).expect("two-unit program fails");
+        drop(failing);
+
+        let report = shrink(
+            &anchor,
+            &failure,
+            &mut restore,
+            &ShrinkConfig {
+                observation: Observation::at(at(400)),
+                min_duration: Duration::ZERO,
+                max_evaluations: 64,
+                ..ShrinkConfig::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.minimized_inputs, 4);
+        assert!(
+            report.evaluations < 40,
+            "zero min_duration must not stall and burn max_evaluations; used {}",
+            report.evaluations
+        );
+        let delivered = report.failure.program.delivered();
+        let d1 = delivered[1].at.as_nanos() - delivered[0].at.as_nanos();
+        let d2 = delivered[3].at.as_nanos() - delivered[2].at.as_nanos();
+        assert!(d1 <= 6, "first unit should tighten from 80ns, got {d1}ns");
+        assert!(d2 <= 6, "second unit should tighten from 80ns, got {d2}ns");
     }
 }

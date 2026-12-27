@@ -153,6 +153,9 @@ enum BugMode {
     /// `m1` panics on an I/O error once a disk fault is installed, which is
     /// the right thing for it to do.
     StopsOnDiskError,
+    /// `m1` fail-stops on an injected disk EIO (expected), and also violates a
+    /// property if it is crashed and rebooted (a genuine bug).
+    StopsOnDiskErrorAndViolatesOnCrash,
 }
 
 impl BuggyNode {
@@ -337,7 +340,10 @@ impl Machine for BuggyNode {
                     );
                 }
             }
-            (Role::Service(1), BugMode::StopsOnDiskError) => {
+            (
+                Role::Service(1),
+                BugMode::StopsOnDiskError | BugMode::StopsOnDiskErrorAndViolatesOnCrash,
+            ) => {
                 let stdout = |line: &[u8]| Response::ApplicationOutput {
                     stream: Stream::Stdout,
                     bytes: line.to_vec(),
@@ -536,6 +542,24 @@ impl Machine for BuggyNode {
                         seq: 1,
                         payload:
                             br#"{"assert":{"id":"crash_disk_bug","kind":"never","condition":true}}"#
+                                .to_vec(),
+                    },
+                },
+            );
+        }
+
+        if self.role == Role::Service(1)
+            && mode == BugMode::StopsOnDiskErrorAndViolatesOnCrash
+            && self.boot >= 1
+        {
+            emit(
+                now,
+                Response::Property {
+                    frame: seedbox_engine_protocol::property::Frame {
+                        session: 1,
+                        seq: 1,
+                        payload:
+                            br#"{"assert":{"id":"crash_bug","kind":"never","condition":true}}"#
                                 .to_vec(),
                     },
                 },
@@ -3718,4 +3742,254 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
     assert!(!explored.failures.is_empty());
     assert_eq!(explored.first_hit, None);
     assert_eq!(explored.steps_run, explore_config.budget);
+}
+
+#[test]
+fn zero_checkpoint_interval_returns_error_in_all_library_entry_points() {
+    use seedbox_search::{
+        bisect::{bisect_point_of_no_return, BisectConfig},
+        chain::{run_chain, ChainConfig},
+        crash_sweep::{crash_sweep, CrashSweepConfig},
+    };
+
+    let fresh = || {
+        Run::new(
+            make_driver(BugMode::CrashDuringElection, None),
+            Program::default(),
+        )
+        .unwrap()
+    };
+
+    let err = run_scout(
+        fresh(),
+        &mut restore_driver,
+        &ScoutConfig {
+            checkpoint_interval: Duration::ZERO,
+            ..ScoutConfig::default()
+        },
+    )
+    .expect_err("run_scout must reject zero checkpoint_interval");
+    assert!(err.to_string().contains("checkpoint_interval"), "{err}");
+
+    let err = run_chain(
+        fresh(),
+        &mut restore_driver,
+        &ChainConfig {
+            checkpoint_interval: Duration::ZERO,
+            ..ChainConfig::default()
+        },
+    )
+    .expect_err("run_chain must reject zero checkpoint_interval");
+    assert!(err.to_string().contains("checkpoint_interval"), "{err}");
+
+    let err = crash_sweep(
+        fresh(),
+        &mut restore_driver,
+        &CrashSweepConfig {
+            checkpoint_interval: Duration::ZERO,
+            ..CrashSweepConfig::default()
+        },
+    )
+    .expect_err("crash_sweep must reject zero checkpoint_interval");
+    assert!(err.to_string().contains("checkpoint_interval"), "{err}");
+
+    let err = bisect_point_of_no_return(
+        fresh(),
+        &mut restore_driver,
+        &["m1".into(), "m2".into()],
+        &BisectConfig {
+            checkpoint_interval: Duration::ZERO,
+            ..BisectConfig::default()
+        },
+    )
+    .expect_err("bisect must reject zero checkpoint_interval");
+    assert!(err.to_string().contains("checkpoint_interval"), "{err}");
+}
+
+#[test]
+fn expected_eio_fail_stop_does_not_consume_auto_shrink_slot() {
+    use seedbox_search::{
+        chain::{run_chain, ChainConfig},
+        general_oracles::GeneralOracleConfig,
+        scout::run_plain,
+        triage_failure, FailureClass,
+    };
+
+    let fresh_eio_only = || {
+        Run::new(
+            make_driver(BugMode::StopsOnDiskError, None),
+            Program::default(),
+        )
+        .unwrap()
+    };
+    let fresh_mixed = || {
+        Run::new(
+            make_driver(BugMode::StopsOnDiskErrorAndViolatesOnCrash, None),
+            Program::default(),
+        )
+        .unwrap()
+    };
+    let oracles = GeneralOracleConfig {
+        check_service_health: true,
+        ..GeneralOracleConfig::default()
+    };
+    let detector = Detector {
+        keywords: vec!["elect".into()],
+        cooldown_ns: 50,
+        after_ns: 0,
+    };
+
+    // Pure EIO fail-stop must never be auto-shrunk in any arm.
+    let eio_scout = ScoutConfig {
+        seed: 1,
+        ready_timeout: Duration::from_nanos(50),
+        horizon: Duration::from_nanos(400),
+        checkpoint_interval: Duration::from_nanos(100),
+        lead_time: Duration::from_nanos(20),
+        fault_duration: Duration::from_nanos(40),
+        probe_window: Duration::from_nanos(120),
+        max_probes: 8,
+        faults: vec![FaultKind::DiskEio],
+        detector: detector.clone(),
+        stop_on_first_failure: true,
+        auto_shrink: true,
+        reallocate: false,
+        finish_break: None,
+        general_oracles: oracles.clone(),
+        ..ScoutConfig::default()
+    };
+    let plain_eio = run_plain(fresh_eio_only(), &mut restore_driver, &eio_scout).unwrap();
+    assert!(!plain_eio.failures.is_empty());
+    assert!(plain_eio.shrunk.is_empty());
+
+    let scout_eio = run_scout(fresh_eio_only(), &mut restore_driver, &eio_scout).unwrap();
+    assert!(!scout_eio.failures.is_empty());
+    assert!(scout_eio.shrunk.is_empty());
+
+    let chain_eio = run_chain(
+        fresh_eio_only(),
+        &mut restore_driver,
+        &ChainConfig {
+            seed: 1,
+            ready_timeout: Duration::from_nanos(50),
+            horizon: Duration::from_nanos(400),
+            checkpoint_interval: Duration::from_nanos(100),
+            lead_time: Duration::from_nanos(20),
+            fault_duration: Duration::from_nanos(40),
+            probe_window: Duration::from_nanos(120),
+            stage1_candidates: 4,
+            stage2_probes: 4,
+            faults: vec![FaultKind::DiskEio],
+            detector: detector.clone(),
+            stop_on_first_failure: true,
+            auto_shrink: true,
+            finish_break: None,
+            general_oracles: oracles.clone(),
+            ..ChainConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(!chain_eio.failures.is_empty());
+    assert!(chain_eio.shrunk.is_empty());
+
+    let explore_eio = explore(
+        fresh_eio_only(),
+        &mut restore_driver,
+        &ExploreConfig {
+            seed: 1,
+            ready_timeout: Duration::from_nanos(50),
+            budget: 6,
+            step_window: Duration::from_nanos(100),
+            fault_duration_min: Duration::from_nanos(20),
+            fault_duration_max: Duration::from_nanos(40),
+            faults: vec![FaultKind::DiskEio],
+            stop_on_first_failure: true,
+            auto_shrink: true,
+            finish_break: None,
+            general_oracles: oracles.clone(),
+            ..ExploreConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(!explore_eio.failures.is_empty());
+    assert!(explore_eio.shrunk.is_empty());
+
+    // When an ExpectedFailStopOnEio happens before a genuine PropertyViolation,
+    // the genuine bug still gets auto-shrunk.
+    let mixed_faults = vec![FaultKind::DiskEio, FaultKind::Crash];
+    let mut saw_eio_before_genuine_in_scout = false;
+    for seed in 1..=20 {
+        let cfg = ScoutConfig {
+            seed,
+            faults: mixed_faults.clone(),
+            max_probes: 8,
+            ..eio_scout.clone()
+        };
+        let rep = run_scout(fresh_mixed(), &mut restore_driver, &cfg).unwrap();
+        let classes: Vec<_> = rep
+            .failures
+            .iter()
+            .map(|f| triage_failure(f).class)
+            .collect();
+        if classes.len() >= 2
+            && classes[0] == FailureClass::ExpectedFailStopOnEio
+            && classes.contains(&FailureClass::PropertyViolation)
+        {
+            assert_eq!(rep.shrunk.len(), 1);
+            assert_eq!(
+                triage_failure(&rep.shrunk[0].failure).class,
+                FailureClass::PropertyViolation
+            );
+            saw_eio_before_genuine_in_scout = true;
+            break;
+        }
+    }
+    assert!(
+        saw_eio_before_genuine_in_scout,
+        "expected a seed where EIO fail-stop precedes the genuine bug in scout"
+    );
+
+    let mut saw_eio_before_genuine_in_chain = false;
+    for seed in 1..=20 {
+        let cfg = ChainConfig {
+            seed,
+            ready_timeout: Duration::from_nanos(50),
+            horizon: Duration::from_nanos(400),
+            checkpoint_interval: Duration::from_nanos(100),
+            lead_time: Duration::from_nanos(20),
+            fault_duration: Duration::from_nanos(40),
+            probe_window: Duration::from_nanos(120),
+            stage1_candidates: 8,
+            stage2_probes: 4,
+            faults: mixed_faults.clone(),
+            detector: detector.clone(),
+            stop_on_first_failure: true,
+            auto_shrink: true,
+            finish_break: None,
+            general_oracles: oracles.clone(),
+            ..ChainConfig::default()
+        };
+        let rep = run_chain(fresh_mixed(), &mut restore_driver, &cfg).unwrap();
+        let classes: Vec<_> = rep
+            .failures
+            .iter()
+            .map(|f| triage_failure(f).class)
+            .collect();
+        if classes.len() >= 2
+            && classes[0] == FailureClass::ExpectedFailStopOnEio
+            && classes.contains(&FailureClass::PropertyViolation)
+        {
+            assert_eq!(rep.shrunk.len(), 1);
+            assert_eq!(
+                triage_failure(&rep.shrunk[0].failure).class,
+                FailureClass::PropertyViolation
+            );
+            saw_eio_before_genuine_in_chain = true;
+            break;
+        }
+    }
+    assert!(
+        saw_eio_before_genuine_in_chain,
+        "expected a seed where EIO fail-stop precedes the genuine bug in chain"
+    );
 }

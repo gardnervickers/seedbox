@@ -127,6 +127,11 @@ where
     M::Context: 'static,
     M::Error: Send + 'static,
 {
+    if config.checkpoint_interval.is_zero() {
+        return Err(BranchError::Held(
+            "checkpoint_interval must be positive".into(),
+        ));
+    }
     let started = Instant::now();
     let mut checkpoints: Vec<Branch<M::Snapshot>> = Vec::new();
     let first_input_ns = run
