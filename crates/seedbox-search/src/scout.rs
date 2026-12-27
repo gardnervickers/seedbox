@@ -24,7 +24,7 @@ use crate::{
     repro::Judging,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
     signals::{extract_features, extract_metrics, Detector, InterestingEvent, Novelty},
-    sub_duration, triage_failure, Failure, Observation, Rng,
+    sub_duration, triage_failure, Failure, FailureClass, Observation, Rng,
 };
 use seedbox_branch::{Branch, Error as BranchError, Restore, Run, Stop};
 use seedbox_driver::driver::MachineId;
@@ -387,7 +387,10 @@ where
 
         if let Some(f) = failure {
             hits.record(probes.len(), &f);
-            if config.auto_shrink && shrunk.is_empty() {
+            if config.auto_shrink
+                && shrunk.is_empty()
+                && triage_failure(&f).class != FailureClass::ExpectedFailStopOnEio
+            {
                 let shrink_cfg = ShrinkConfig {
                     observation: f.observed,
                     judging: judging.clone(),
@@ -452,6 +455,11 @@ where
     M::Context: 'static,
     M::Error: Send + 'static,
 {
+    if config.checkpoint_interval.is_zero() {
+        return Err(BranchError::Held(
+            "checkpoint_interval must be positive".into(),
+        ));
+    }
     let scout_start = Instant::now();
     let mut hits = FirstHitClock::new(scout_start);
     let (judging, unmeasurable) = judging_at_ready(&mut run, config)?;
@@ -694,7 +702,10 @@ where
 
         if let Some(f) = failure {
             hits.record(probes.len(), &f);
-            if config.auto_shrink && shrunk.is_empty() {
+            if config.auto_shrink
+                && shrunk.is_empty()
+                && triage_failure(&f).class != FailureClass::ExpectedFailStopOnEio
+            {
                 if let Some(root_anchor) = checkpoints.first() {
                     let shrink_cfg = ShrinkConfig {
                         observation: f.observed,

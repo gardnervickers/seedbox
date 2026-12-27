@@ -522,6 +522,9 @@ pub fn validate_hunt_coverage(arms: &[HuntArm], coverage: &CoverageConfig) -> Re
 /// auto-triage, cold-boot verification, and structured report output.
 pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<HuntReport, String> {
     let total_start = Instant::now();
+    if config.checkpoint_interval.is_zero() {
+        return Err("checkpoint_interval must be positive".into());
+    }
     validate_hunt_coverage(&config.arms, &config.coverage)?;
     let prepared = PreparedProject::prepare(base_inputs)?;
     let prepare_wall_ms = prepared.prepare_wall.as_secs_f64() * 1e3;

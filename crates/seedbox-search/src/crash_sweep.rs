@@ -186,6 +186,11 @@ where
     M::Context: 'static,
     M::Error: Send + 'static,
 {
+    if config.checkpoint_interval.is_zero() {
+        return Err(BranchError::Held(
+            "checkpoint_interval must be positive".into(),
+        ));
+    }
     let total_started = Instant::now();
     let scout_started = Instant::now();
     // Every forked world rewinds into this boot, so its own `ready` mark is the

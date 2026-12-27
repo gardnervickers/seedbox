@@ -70,6 +70,18 @@ pub fn normalize_line(line: &str) -> String {
                 out.push(' ');
                 in_space = true;
             }
+        } else if !b.is_ascii() {
+            let Some(ch) = line[i..].chars().next() else {
+                break;
+            };
+            if out.len() + ch.len_utf8() > 160 {
+                break;
+            }
+            in_num = false;
+            in_space = false;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
         } else {
             in_num = false;
             in_space = false;
@@ -545,6 +557,22 @@ mod tests {
         // Words and names that merely contain hex digits stay.
         assert_eq!(normalize_line("dead node1 added"), "dead node# added");
         assert_ne!(normalize_line("feed failed"), normalize_line("face failed"));
+    }
+
+    #[test]
+    fn normalize_line_preserves_utf8_and_is_idempotent() {
+        let normalized = normalize_line("panicked at café.rs:42");
+        assert_eq!(normalized, "panicked at café.rs:#");
+        assert_eq!(normalize_line(&normalized), normalized);
+
+        // Multibyte characters straddling the 160-byte cap are never split and
+        // stay idempotent.
+        for pad in [157, 158, 159, 160] {
+            let line = format!("{}🦀café", "a".repeat(pad));
+            let truncated = normalize_line(&line);
+            assert!(truncated.len() <= 160, "pad={pad}: len={}", truncated.len());
+            assert_eq!(normalize_line(&truncated), truncated);
+        }
     }
 
     #[test]
