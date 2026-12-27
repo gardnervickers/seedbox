@@ -31,7 +31,7 @@ pub struct TimeBar<'a> {
 pub fn window(activity: &Activity, now: u64, zoom: u32) -> (u64, u64) {
     let latest = activity
         .rows()
-        .map(|item| item.end_ns.unwrap_or(item.start_ns))
+        .map(|item| item.end_ns.unwrap_or(item.start_ns).max(item.start_ns))
         .chain(std::iter::once(now))
         .max()
         .unwrap_or(0);
@@ -40,7 +40,7 @@ pub fn window(activity: &Activity, now: u64, zoom: u32) -> (u64, u64) {
         return (0, full);
     }
     let span = (full >> zoom.min(40)).max(1_000_000);
-    let end = (now + span / 4).min(full).max(span);
+    let end = now.saturating_add(span / 4).min(full).max(span);
     (end.saturating_sub(span), end)
 }
 
@@ -137,23 +137,21 @@ impl TimeBar<'_> {
 
         // Ruler.
         let mut ruler: Vec<(char, Style)> = vec![(' ', Style::new()); track];
-        let step = tick(window.1 - window.0, track);
-        let mut at = window.0.div_ceil(step) * step;
-        while at <= window.1 {
+        let step = tick(window.1.saturating_sub(window.0), track);
+        let mut current = window.0.div_ceil(step).checked_mul(step);
+        while let Some(at) = current.filter(|&at| at <= window.1) {
             if let Some(x) = column(at, window, track) {
                 let label = short_time(at);
                 // Leave the playhead readable: skip a label that would cover it.
-                if playhead.is_some_and(|p| p >= x && p < x + label.chars().count() + 1) {
-                    at += step;
-                    continue;
-                }
-                for (i, c) in label.chars().enumerate() {
-                    if let Some(cell) = ruler.get_mut(x + i) {
-                        *cell = (c, Style::new().fg(p::FAINT_TEXT));
+                if !playhead.is_some_and(|p| p >= x && p < x + label.chars().count() + 1) {
+                    for (i, c) in label.chars().enumerate() {
+                        if let Some(cell) = ruler.get_mut(x + i) {
+                            *cell = (c, Style::new().fg(p::FAINT_TEXT));
+                        }
                     }
                 }
             }
-            at += step;
+            current = at.checked_add(step);
         }
         if let Some(x) = playhead {
             ruler[x] = ('▼', Style::new().fg(p::ICE).add_modifier(Modifier::BOLD));
@@ -209,7 +207,7 @@ impl TimeBar<'_> {
                 let selected = self.selected == Some(&item.key);
                 let (from, to) = match item.state {
                     State::Active | State::Closed | State::Down => {
-                        let end = item.end_ns.unwrap_or(self.now);
+                        let end = item.end_ns.unwrap_or(self.now).max(item.start_ns);
                         if end < window.0 || item.start_ns > window.1 {
                             continue;
                         }
@@ -270,7 +268,7 @@ impl TimeBar<'_> {
                     Rect::new(
                         inner.x + label_width + from as u16,
                         y,
-                        (to - from + 1) as u16,
+                        (to.saturating_sub(from) + 1) as u16,
                         1,
                     ),
                     HitTarget::Fault(row_index),
@@ -567,5 +565,123 @@ mod tests {
         assert!(start > 0 && start < 100_000_000_000 && end > 100_000_000_000);
         assert_eq!(column(50, (0, 100), 11), Some(5));
         assert_eq!(column(150, (0, 100), 11), None);
+    }
+
+    #[test]
+    fn spans_ahead_of_now_or_inverted_draw_without_underflow() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let lane = Lane::Machine("n1".into());
+        let activity = Activity {
+            active: vec![
+                Item {
+                    key: Key::Transition(0),
+                    lane: lane.clone(),
+                    action: "crashed".into(),
+                    target: "n1".into(),
+                    handle: None,
+                    start_ns: 5_000_000_000,
+                    end_ns: None,
+                    closed_by: None,
+                    state: State::Down,
+                },
+                Item {
+                    key: Key::Fault(1),
+                    lane: lane.clone(),
+                    action: "pause".into(),
+                    target: "n1".into(),
+                    handle: Some("h1".into()),
+                    start_ns: 6_000_000_000,
+                    end_ns: None,
+                    closed_by: None,
+                    state: State::Active,
+                },
+            ],
+            upcoming: Vec::new(),
+            history: vec![Item {
+                key: Key::Fault(2),
+                lane: lane.clone(),
+                action: "partition".into(),
+                target: "n1".into(),
+                handle: Some("h2".into()),
+                start_ns: 4_000_000_000,
+                end_ns: Some(2_000_000_000),
+                closed_by: Some("heal".into()),
+                state: State::Closed,
+            }],
+        };
+        let lanes = [lane];
+        let present = ["n1".to_string()];
+        let traffic = std::collections::BTreeMap::new();
+        let bar = TimeBar {
+            activity: &activity,
+            lanes: &lanes,
+            present: &present,
+            checkpoints: &[],
+            traffic: &traffic,
+            selected: None,
+            selected_machine: None,
+            now: 1_000_000_000,
+            zoom: 0,
+            focused: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let hitboxes = RefCell::new(Vec::new());
+        terminal
+            .draw(|frame| bar.draw(frame, frame.area(), &hitboxes))
+            .unwrap();
+        let hits = hitboxes.borrow();
+        assert_eq!(hits.len(), 3);
+        for (rect, target) in hits.iter() {
+            assert!(rect.width >= 1, "empty hitbox: {rect:?}");
+            assert!(matches!(target, HitTarget::Fault(_)));
+        }
+    }
+
+    #[test]
+    fn extreme_timestamps_near_u64_max_draw_without_overflow() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let lane = Lane::Machine("n1".into());
+        let activity = Activity {
+            active: vec![Item {
+                key: Key::Fault(1),
+                lane: lane.clone(),
+                action: "pause".into(),
+                target: "n1".into(),
+                handle: None,
+                start_ns: u64::MAX - 500,
+                end_ns: None,
+                closed_by: None,
+                state: State::Active,
+            }],
+            upcoming: Vec::new(),
+            history: Vec::new(),
+        };
+        let lanes = [lane];
+        let present = ["n1".to_string()];
+        let traffic = std::collections::BTreeMap::new();
+        for (now, zoom) in [
+            (u64::MAX, 0),
+            (u64::MAX, 1),
+            (u64::MAX, 40),
+            (u64::MAX - 100, 40),
+        ] {
+            let bar = TimeBar {
+                activity: &activity,
+                lanes: &lanes,
+                present: &present,
+                checkpoints: &[],
+                traffic: &traffic,
+                selected: None,
+                selected_machine: None,
+                now,
+                zoom,
+                focused: false,
+            };
+            let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+            let hitboxes = RefCell::new(Vec::new());
+            terminal
+                .draw(|frame| bar.draw(frame, frame.area(), &hitboxes))
+                .unwrap();
+        }
     }
 }
