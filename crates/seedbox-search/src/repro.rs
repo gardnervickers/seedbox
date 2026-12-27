@@ -602,6 +602,23 @@ impl Judging {
         self.acquire_ready_within(run, self.ready_timeout)
     }
 
+    /// Wait for this run's services and take its `ready` mark without advancing
+    /// past `horizon`.
+    ///
+    /// A saved finding has to be judged at `horizon`: waiting past it for a
+    /// slower or stuck world would leave [`Self::observe`] unable to judge the
+    /// run at all. Whenever readiness arrives before `horizon`, the wait uses
+    /// the same [`crate::READY_STRIDE`] schedule as [`Self::acquire_ready`].
+    pub fn acquire_ready_before<M: World>(
+        &self,
+        run: &mut seedbox_branch::Run<M>,
+        horizon: Timestamp,
+    ) -> Result<(Readiness, Option<ReadyMark>), seedbox_branch::Error<M::Error>> {
+        let remaining =
+            Duration::from_nanos(horizon.as_nanos().saturating_sub(run.now().as_nanos()));
+        self.acquire_ready_within(run, self.ready_timeout.min(remaining))
+    }
+
     fn acquire_ready_within<M: World>(
         &self,
         run: &mut seedbox_branch::Run<M>,
@@ -631,6 +648,32 @@ impl Judging {
         run: &mut seedbox_branch::Run<M>,
         anchor_at: Timestamp,
     ) -> Result<(Readiness, Option<ReadyMark>), seedbox_branch::Error<M::Error>> {
+        self.anchor_ready_mark_within(run, anchor_at, self.ready_timeout)
+    }
+
+    /// Like [`Self::anchor_ready_mark`], capping the readiness wait at
+    /// `horizon` without clipping it to `anchor_at` when `anchor_at < horizon`.
+    pub fn anchor_ready_mark_before<M: World>(
+        &self,
+        run: &mut seedbox_branch::Run<M>,
+        anchor_at: Timestamp,
+        horizon: Timestamp,
+    ) -> Result<(Readiness, Option<ReadyMark>), seedbox_branch::Error<M::Error>> {
+        let remaining =
+            Duration::from_nanos(horizon.as_nanos().saturating_sub(run.now().as_nanos()));
+        self.anchor_ready_mark_within(
+            run,
+            anchor_at.min(horizon),
+            self.ready_timeout.min(remaining),
+        )
+    }
+
+    fn anchor_ready_mark_within<M: World>(
+        &self,
+        run: &mut seedbox_branch::Run<M>,
+        anchor_at: Timestamp,
+        timeout: Duration,
+    ) -> Result<(Readiness, Option<ReadyMark>), seedbox_branch::Error<M::Error>> {
         if !self.needs_ready_mark() {
             // Nothing here is measured against readiness, so nothing waits for
             // it: the run goes straight to the anchor, and the readiness
@@ -640,7 +683,7 @@ impl Judging {
             }
             return Ok((self.readiness_so_far(run), None));
         }
-        let (readiness, mark) = self.acquire_ready(run)?;
+        let (readiness, mark) = self.acquire_ready_within(run, timeout)?;
         if run.finished().is_none() && run.now() < anchor_at {
             let _ = run.advance(anchor_at)?;
         }

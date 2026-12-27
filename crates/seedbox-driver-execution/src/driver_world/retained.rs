@@ -125,7 +125,7 @@ pub fn retain_spawned(
 ) -> Result<()> {
     let closure = Closure::from_inputs(inputs)?
         .ok_or_else(|| bad("spawned machines need a retained Driver manifest"))?;
-    let mut prepared: Prepared = serde_json::from_slice(&store.read(&closure.manifest)?)?;
+    let mut prepared = read_manifest(store, &closure.manifest)?;
     let mut objects: BTreeSet<_> = closure.objects.into_iter().collect();
     for (mut machine, mut environment) in spawned {
         let name = machine.machine.name.clone();
@@ -245,6 +245,17 @@ impl Closure {
     }
 }
 
+fn read_manifest(store: &ContentStore, manifest: &ContentDigest) -> Result<Prepared> {
+    if store.size(manifest)? > wire::MAX_ENVELOPE_BYTES {
+        return Err(bad(
+            "Driver preparation manifest exceeds metadata envelope limit",
+        ));
+    }
+    let bytes = store.read(manifest)?;
+    super::checkpoint::validate_metadata(&bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 /// Return the archive content identity declared by this retained Driver world.
 /// This reads only bounded retained metadata and verifies closure membership and
 /// length. It never searches startup/default assets, builds inputs or executes
@@ -255,14 +266,7 @@ pub fn runtime_digest(inputs: &PreparedInputs, store: &ContentStore) -> Result<C
     validate_contract(&inputs.profile)?;
     let closure = Closure::from_inputs(inputs)?
         .ok_or_else(|| bad("Driver preparation manifest is missing"))?;
-    if store.size(&closure.manifest)? > wire::MAX_ENVELOPE_BYTES {
-        return Err(bad(
-            "Driver preparation manifest exceeds metadata envelope limit",
-        ));
-    }
-    let bytes = store.read(&closure.manifest)?;
-    super::checkpoint::validate_metadata(&bytes)?;
-    let prepared: Prepared = serde_json::from_slice(&bytes)?;
+    let prepared = read_manifest(store, &closure.manifest)?;
     prepared.inventory.validate().map_err(bad)?;
     validate_inventory(&inputs.profile, &prepared.inventory)?;
     let runtime = match &prepared.inventory {
@@ -294,9 +298,7 @@ pub fn materialize_prepared(
     validate_contract(&inputs.profile)?;
     let closure = Closure::from_inputs(inputs)?
         .ok_or_else(|| bad("Driver preparation manifest is missing"))?;
-    let bytes = store.read(&closure.manifest)?;
-    super::checkpoint::validate_metadata(&bytes)?;
-    let mut prepared: Prepared = serde_json::from_slice(&bytes)?;
+    let mut prepared = read_manifest(store, &closure.manifest)?;
     validate_inventory(&inputs.profile, &prepared.inventory)?;
     let binding = super::binding::Binding::new(runtime.clone())?;
     // As `request` does for a server run: the bound runtime must be the
@@ -305,7 +307,7 @@ pub fn materialize_prepared(
         wire::Inventory::Pv { runtime, .. } | wire::Inventory::Tcg { runtime, .. } => runtime,
     };
     binding.wire.validate_archive(archive).map_err(bad)?;
-    let engine_digest = crate::settled::file_digest(engine_executable)?;
+    let engine_digest = crate::settled::engine_digest(engine_executable)?;
     {
         let policy = match &mut prepared.inventory {
             wire::Inventory::Pv { policy, .. } | wire::Inventory::Tcg { policy, .. } => policy,
