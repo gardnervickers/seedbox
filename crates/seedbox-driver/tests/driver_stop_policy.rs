@@ -889,6 +889,39 @@ fn pause_crash_and_reboot_do_not_depend_on_stops() {
     );
 }
 
+/// The last thing to happen is the acknowledgement of a guest command. The
+/// world goes idle when that settles, not where the round that took it ended.
+#[test]
+fn going_idle_after_a_guest_command_does_not_depend_on_stops() {
+    let own = holds(
+        Scenario {
+            machines: vec![
+                Spec::idle().emit(0, Response::Ready),
+                Spec::idle().acks().emit(0, Response::Ready),
+            ],
+            network: NetworkConfig::new(Duration::from_millis(2), Duration::ZERO, 0)
+                .unwrap()
+                .into(),
+            inputs: vec![(
+                9 * MS + 5,
+                "stop",
+                Action::Stop {
+                    target: Target::Name("m1".into()),
+                    deadline: Duration::from_secs(5),
+                },
+            )],
+            end: 40 * MS,
+            breaks: false,
+        },
+        3,
+    );
+    // Acknowledged a nanosecond after it was sent, and settled 2 ms later.
+    assert_eq!(
+        own.outcome,
+        format!("Blocked {{ at: Timestamp({}) }}", 11 * MS + 6)
+    );
+}
+
 /// A busy machine with a fast clock takes its frames and emits its output at
 /// exact machine times inside its runs, and a blocked machine with a slow
 /// clock wakes at the one simulation time whose machine time is its deadline.

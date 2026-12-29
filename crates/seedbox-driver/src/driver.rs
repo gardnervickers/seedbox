@@ -1696,10 +1696,29 @@ where
         use crate::oracle::service::Plan;
         for plan in plans {
             if let Plan::Settled(settlement) = plan {
+                let fault = settlement.fault;
+                let mut waited = false;
                 for events in self.execution.events.values_mut() {
-                    events.retain(|event| !matches!(event, Scheduled::Control(control::Event::Plan(Plan::Deadline { fault, .. })) if *fault == settlement.fault));
+                    events.retain(|event| {
+                        let deadline = matches!(event, Scheduled::Control(control::Event::Plan(Plan::Deadline { fault: other, .. })) if *other == fault);
+                        waited |= deadline;
+                        !deadline
+                    });
                 }
                 self.execution.events.retain(|_, events| !events.is_empty());
+                if waited {
+                    // An acknowledgement is committed wherever its round
+                    // ends, and what follows from it is due one floor after
+                    // it. Until then the world is not idle, or the time it
+                    // went idle would depend on where that round ended.
+                    let outcome = Timestamp::from_nanos(settlement.committed_at);
+                    let at = self.consequence_of(outcome)?.max(self.now());
+                    let settles = Plan::Deadline {
+                        fault,
+                        at: at.as_nanos(),
+                    };
+                    self.enqueue(at, Scheduled::Control(control::Event::Plan(settles)))?;
+                }
                 // Immutable receipt ownership transferred in invoke_plans.
                 continue;
             }
