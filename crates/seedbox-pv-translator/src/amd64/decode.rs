@@ -167,6 +167,8 @@ fn immediate(map: u8, op: u8, m: u8, operand: u8, address32: bool, mandatory: u8
             _ => 0,
         },
         3 => 1,
+        // AVX-512 FP16 VCMPPH / VCMPSH.
+        5 if op == 0xc2 => 1,
         _ => 0,
     }
 }

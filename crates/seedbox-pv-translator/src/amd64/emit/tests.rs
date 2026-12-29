@@ -142,3 +142,30 @@ fn mov_cr_dr_with_modrm_rm5_copies_without_rip_relocation() {
         assert_eq!(&s.code[..3], &bytes);
     }
 }
+
+#[test]
+fn evex_map5_vcmpsh_rip_relocation_preserves_immediate() {
+    // vcmpsh k0, xmm0, word ptr [rip + 0x04030201], 7
+    let vcmpsh = [
+        0x62, 0xf5, 0x7e, 0x08, 0xc2, 0x05, 0x01, 0x02, 0x03, 0x04, 0x07,
+    ];
+
+    // Out-of-range RIP-relative rewrite spills a scratch register and keeps imm8.
+    let s = compile(&vcmpsh, 7);
+    assert_eq!(s.source_len, 11);
+    assert_eq!(&s.source[..11], &vcmpsh);
+    assert_eq!(&s.code[7..9], &[0x48, 0xbe]);
+    assert_eq!(&s.code[9..17], &(PC + 11 + 0x0403_0201).to_le_bytes());
+    assert_eq!(&s.code[17..24], &[0x62, 0xf5, 0x7e, 0x08, 0xc2, 0x06, 0x07]);
+
+    // In-range RIP-relative rewrite adjusts disp32 and keeps imm8.
+    let near_pc = ADDRESS - 0x1000;
+    let mut near = Slot::EMPTY;
+    near.compile(near_pc, 7, ADDRESS, BASE, &vcmpsh).unwrap();
+    assert_eq!(near.source_len, 11);
+    assert_eq!(&near.code[..6], &vcmpsh[..6]);
+    let disp = i32::from_le_bytes(near.code[6..10].try_into().unwrap());
+    let actual_target = (ADDRESS + ENTRY as u64 + 11).wrapping_add_signed(i64::from(disp));
+    assert_eq!(actual_target, near_pc + 11 + 0x0403_0201);
+    assert_eq!(near.code[10], 0x07);
+}

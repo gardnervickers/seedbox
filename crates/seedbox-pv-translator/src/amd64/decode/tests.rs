@@ -224,3 +224,25 @@ fn distinguish_entropy_timestamp_and_string_forms() {
     );
     check(&[0xf3, 0x90], Op::Copy);
 }
+
+#[test]
+fn evex_map5_fp16_compare_takes_an_immediate() {
+    // vcmpph k0, zmm0, zmm1, 0
+    let vcmpph = [0x62, 0xf5, 0x7c, 0x48, 0xc2, 0xc1, 0x00];
+    check(&vcmpph, Op::Copy);
+    assert!(!decode(&vcmpph).unwrap().relative());
+
+    // vcmpsh k0, xmm0, word ptr [rip + 0x04030201], 7
+    let vcmpsh = [
+        0x62, 0xf5, 0x7e, 0x08, 0xc2, 0x05, 0x01, 0x02, 0x03, 0x04, 0x07,
+    ];
+    check(&vcmpsh, Op::Copy);
+    let inst = decode(&vcmpsh).unwrap();
+    assert_eq!(inst.bytes.len(), 11);
+    assert!(inst.relative());
+
+    // Other EVEX map 5 opcodes (e.g. vaddph zmm0, zmm0, zmm1) have no immediate.
+    let vaddph = [0x62, 0xf5, 0x7c, 0x48, 0x58, 0xc1];
+    check(&vaddph, Op::Copy);
+    assert!(!decode(&vaddph).unwrap().relative());
+}
