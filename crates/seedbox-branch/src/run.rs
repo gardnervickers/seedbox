@@ -10,6 +10,10 @@ use std::time::Duration;
 /// the Driver settles work due then, but not indefinitely.
 const STALL_LIMIT: u32 = 2;
 
+type TraceWatch<'a> = (u64, &'a mut dyn FnMut(&Trace, usize) -> bool);
+/// Rewound [`Run`] together with an opportunistically cached intermediate [`Branch`].
+pub type RewoundWithCache<M, S> = (Run<M>, Option<Branch<S>>);
+
 /// Why [`Run::advance`] returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -220,7 +224,7 @@ where
     fn advance_loop(
         &mut self,
         until: Timestamp,
-        mut watch: Option<(u64, &mut dyn FnMut(&Trace, usize) -> bool)>,
+        mut watch: Option<TraceWatch<'_>>,
     ) -> Result<Stop, Error<M::Error>> {
         let mut look = watch
             .as_ref()
@@ -493,7 +497,7 @@ impl<S> Branch<S> {
         cache_at: Timestamp,
         until: Timestamp,
         world: &mut impl Restore<M>,
-    ) -> Result<(Run<M>, Option<Branch<S>>), Error<M::Error>>
+    ) -> Result<RewoundWithCache<M, S>, Error<M::Error>>
     where
         M: Machine<Snapshot = S> + Send + 'static,
         M::Context: 'static,
