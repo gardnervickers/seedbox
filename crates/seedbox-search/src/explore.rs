@@ -361,8 +361,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
     // prime novelty with ordinary workload logs/wire/links/PCs AND seed sparse
     // clean-spine checkpoints so depth-1 steps can branch directly into late
     // clean phases.
-    let prewalk_records_baseline = guidance.uses_pc() || config.coverage.bandit;
-    if !config.faults.is_empty() || prewalk_records_baseline {
+    if !config.faults.is_empty() || guidance.uses_pc() || config.coverage.bandit {
         let steps = u32::try_from(config.max_depth.max(1)).unwrap_or(1);
         let mut horizon = config.step_window.saturating_mul(steps);
         if config.judging.finish_break.is_none() {
@@ -419,13 +418,10 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         search.clean_code(&mut run)?;
         let seen_pcs: Vec<_> = search.coverage.seen().iter().copied().collect();
         let _ = search.prime_clean(&mut run, trace_start, &seen_pcs)?;
-        // For PC/bandit-guided runs, a failure found during the unfaulted
-        // baseline walk is recorded as its own attempt and finding.
-        if prewalk_records_baseline {
-            if let Some(failure) = search.judging.detect(&mut run)?.0 {
-                search.baseline_failure(failure);
-                search.baseline(run.now(), true);
-            }
+        // A failure that needed no fault is its own attempt and finding.
+        if let Some(failure) = search.judging.detect(&mut run)?.0 {
+            search.baseline_failure(failure);
+            search.baseline(run.now(), true);
         }
         // Everything the clean run can show is already primed, so expand
         // faulted children and late clean-spine phases on equal footing.

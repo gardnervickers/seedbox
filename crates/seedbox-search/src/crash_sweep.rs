@@ -9,7 +9,10 @@ use crate::{
     add_duration,
     faults::{build_crash_disk_span, build_crash_recovery_disk_span, running_targets},
     repro::Judging,
-    search::{checkpoint_before_index, finished_cleanly, is_store_full, judging_at_ready},
+    search::{
+        checkpoint_before_index, finished_cleanly, is_store_full, is_transient_invalid_checkpoint,
+        judging_at_ready,
+    },
     sub_duration, triage_failure, Failure, FailureClass, FailureTriage, Observation, World,
 };
 use seedbox_branch::{Branch, Entry, Error as BranchError, Program, Restore, Run, Stop, Trace};
@@ -666,7 +669,10 @@ pub fn crash_sweep<M: World>(
                 } else {
                     build_crash_disk_span(target, mode, crash_at, config.crash_duration, &id)
                 };
-                if let Some(span) = span {
+                if let Some(mut span) = span {
+                    // Crash points favour breakpoint hits, and a machine held
+                    // there takes a crash but refuses the disk mode.
+                    span.start.at = rewind_to;
                     tasks.push((mode, is_double, span));
                 }
             }
@@ -692,14 +698,15 @@ pub fn crash_sweep<M: World>(
                     Some(first_run.save()?)
                 }
                 Err(err) if is_store_full(&err) => None,
+                // A machine is held at a breakpoint; each mode replays instead.
+                Err(err) if is_transient_invalid_checkpoint(&err) => None,
                 Err(err) => return Err(err),
             }
         } else {
             None
         };
         let mut initial_run = Some(first_run);
-        let mut seen_single_digests: BTreeSet<String> = BTreeSet::new();
-        let mut seen_double_digests: BTreeSet<String> = BTreeSet::new();
+        let mut seen_disks: BTreeSet<(bool, Vec<Option<String>>)> = BTreeSet::new();
         let mut stateless_single_done = false;
         let mut stateless_double_done = false;
 
@@ -709,11 +716,19 @@ pub fn crash_sweep<M: World>(
             {
                 continue;
             }
-            let post_crash_probe_at = span
+            // `[crash, reboot]`, twice over for a double crash.
+            let crashes: Vec<(Timestamp, Timestamp)> = span
                 .middle
-                .first()
-                .map(|c| add_duration(c.at, Duration::from_nanos(1)));
-            let first_reboot_at = span.middle.get(1).map(|r| r.at);
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    (
+                        add_duration(pair[0].at, Duration::from_nanos(1)),
+                        pair[1].at,
+                    )
+                })
+                .collect();
             let until = add_duration(crash_at, config.probe_window);
 
             let t0 = Instant::now();
@@ -726,47 +741,43 @@ pub fn crash_sweep<M: World>(
             };
             branch.extend_pending(span.into_inputs())?;
 
-            // Advance just past `t_crash` (strictly before `t_reboot`) to read
-            // authoritative post-loss disk evidence when the backend reports it.
-            // Modes producing an identical surviving disk SHA-256 (or sector-slice
-            // modes on diskless/stateless machines) skip the full recovery window.
-            let mut skipped_duplicate = false;
-            if let (Some(after_crash), Some(t_reboot)) = (post_crash_probe_at, first_reboot_at) {
-                if after_crash < t_reboot && after_crash < until {
-                    let _ = branch.advance(after_crash)?;
-                    if branch.finished().is_none() {
-                        if let Some(ev) = branch.execution_evidence(target)? {
-                            if ev.disposition != EvidenceDisposition::Live {
-                                match ev.disk {
-                                    None => {
-                                        target_is_stateless = true;
-                                        stateless_targets.insert(target);
-                                        let done = if is_double {
-                                            &mut stateless_double_done
-                                        } else {
-                                            &mut stateless_single_done
-                                        };
-                                        if *done {
-                                            skipped_duplicate = true;
-                                        } else {
-                                            *done = true;
-                                        }
-                                    }
-                                    Some(digest) => {
-                                        let seen = if is_double {
-                                            &mut seen_double_digests
-                                        } else {
-                                            &mut seen_single_digests
-                                        };
-                                        if !seen.insert(digest) {
-                                            skipped_duplicate = true;
-                                        }
-                                    }
-                                }
-                            }
+            // Look at the disk just past each crash, before its reboot, when the
+            // backend reports it. The mode also decides what the second crash of
+            // a double leaves, so only a mode that left the same disk after every
+            // crash (or any other mode, for a service without a disk) repeats a
+            // run, and it skips the rest of its recovery window.
+            let mut disks: Vec<Option<String>> = Vec::with_capacity(crashes.len());
+            for &(after_crash, reboot_at) in &crashes {
+                if after_crash >= reboot_at || after_crash >= until {
+                    break;
+                }
+                let _ = branch.advance(after_crash)?;
+                if branch.finished().is_some() {
+                    break;
+                }
+                match branch.execution_evidence(target)? {
+                    Some(ev) if ev.disposition != EvidenceDisposition::Live => {
+                        let stateless = ev.disk.is_none();
+                        disks.push(ev.disk);
+                        if stateless {
+                            break;
                         }
                     }
+                    _ => break,
                 }
+            }
+            let mut skipped_duplicate = false;
+            if disks.last().is_some_and(Option::is_none) {
+                target_is_stateless = true;
+                stateless_targets.insert(target);
+                let done = if is_double {
+                    &mut stateless_double_done
+                } else {
+                    &mut stateless_single_done
+                };
+                skipped_duplicate = std::mem::replace(done, true);
+            } else if disks.len() == crashes.len() {
+                skipped_duplicate = !seen_disks.insert((is_double, disks));
             }
             if skipped_duplicate {
                 drop(branch);

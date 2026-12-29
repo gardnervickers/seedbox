@@ -1825,8 +1825,9 @@ fn every_explore_step_injects_a_fault() {
             ..ExploreConfig::default()
         };
         let report = explore(run, &mut restore_driver, &cfg).unwrap();
-        assert_eq!(report.outcome.failures.len(), 12);
-        for failure in &report.outcome.failures {
+        // The first is the run without a fault.
+        assert_eq!(report.outcome.failures.len(), 13);
+        for failure in &report.outcome.failures[1..] {
             assert!(!failure.program.delivered().is_empty(), "seed {seed}");
         }
     }
@@ -3971,13 +3972,15 @@ fn explore_records_only_the_faults_a_step_got_to() {
     let failed: Vec<_> = (outcome.probes.iter())
         .filter(|probe| probe.step > 0 && probe.failed())
         .collect();
-    assert_eq!(failed.len(), outcome.failures.len());
+    // The first is the run without a fault.
+    let failures = &outcome.failures[1..];
+    assert_eq!(failed.len(), failures.len());
     let starts = |inputs: &[Input]| {
         let starts = inputs.iter().filter(|i| i.key.as_str().ends_with("-start"));
         starts.count()
     };
     let mut never_reached = 0;
-    for (probe, failure) in failed.iter().zip(&outcome.failures) {
+    for (probe, failure) in failed.iter().zip(failures) {
         let made = starts(failure.program.delivered());
         assert_eq!(probe.faults.len(), made, "step {}", probe.step);
         let labels = probe.fault_label.split(" + ").filter(|l| !l.is_empty());
@@ -5588,8 +5591,9 @@ fn chain_stage2_rewinds_before_early_recovery_when_fault_shorter_than_checkpoint
         .collect();
     assert!(!stage2_probes.is_empty(), "expected Stage-2 probes to run");
     for probe in &stage2_probes {
+        // A freeze lands up to 4/3 of the lead time into its event.
         assert!(
-            probe.rewind_to < probe.event.at,
+            probe.rewind_to <= Timestamp::from_nanos(probe.event.at.as_nanos() + 40_000_000),
             "Stage-2 rewind {:?} must not forward-clamp past early recovery event {:?}",
             probe.rewind_to,
             probe.event.at
@@ -6266,4 +6270,516 @@ fn crash_sweep_calibrates_double_crash_to_post_ready_wal_recovery() {
         "125ms boot must calibrate double-crash to 165ms post-reboot WAL replay: {:?}",
         report.unique_hits
     );
+}
+
+/// Where a fault lands when its machine is held at a breakpoint, crashes twice
+/// or fails without one.
+mod fault_aiming {
+    use super::*;
+    use seedbox_driver::pv::{
+        ApplicationCommand, CommandResult, CrashDiskMode, DeviceFault, SimulationControlId,
+    };
+    use seedbox_search::crash_sweep::{crash_sweep, CrashSweepConfig};
+    use std::{collections::VecDeque, num::NonZeroU32};
+
+    const MS: u64 = 1_000_000;
+
+    fn call(n: u32, fields: &str) -> Response {
+        Response::SimulationControl {
+            id: SimulationControlId {
+                session: NonZeroU32::new(1).unwrap(),
+                request: NonZeroU32::new(n).unwrap(),
+            },
+            payload: format!("{{\"version\":1,\"id\":{n},{fields}}}").into_bytes(),
+        }
+    }
+
+    fn line(text: &str) -> Response {
+        Response::ApplicationOutput {
+            stream: Stream::Stdout,
+            bytes: format!("{text}\n").into_bytes(),
+        }
+    }
+
+    fn property(id: &str) -> Response {
+        Response::Property {
+            frame: seedbox_engine_protocol::property::Frame {
+                session: 1,
+                seq: 1,
+                payload: format!(r#"{{"assert":{{"id":"{id}","kind":"never","condition":true}}}}"#)
+                    .into_bytes(),
+            },
+        }
+    }
+
+    /// Emits a script; holds at a declared breakpoint as PV does; violates
+    /// `frozen` when its process is frozen. With `disk`, nothing is unflushed
+    /// until it is rebooted; recovery then leaves writes unflushed, so only a
+    /// second crash can tear them, and a kept suffix of them is corruption.
+    #[derive(Clone, Default)]
+    struct Guest {
+        script: VecDeque<(u64, Response)>,
+        declared: Vec<String>,
+        held: bool,
+        crashed: bool,
+        disk: bool,
+        boot: u64,
+        ready_due: Option<u64>,
+        mode: Option<CrashDiskMode>,
+        digest: char,
+        corrupt: bool,
+        bug: Option<&'static str>,
+    }
+
+    impl Machine for Guest {
+        type Context = ();
+        type Error = String;
+        type Snapshot = Self;
+
+        fn execution_evidence(
+            &mut self,
+        ) -> Result<Option<seedbox_machine::machine::ExecutionEvidence>, String> {
+            use seedbox_machine::machine::{EvidenceDisposition, ExecutionEvidence};
+            Ok(self.disk.then(|| ExecutionEvidence {
+                boot: self.boot,
+                disposition: if self.crashed {
+                    EvidenceDisposition::Crashed
+                } else {
+                    EvidenceDisposition::Live
+                },
+                witness: "a".repeat(64),
+                disk: Some(self.digest.to_string().repeat(64)),
+            }))
+        }
+
+        fn run(
+            &mut self,
+            c: &mut RunContext<'_, ()>,
+            upto: Timestamp,
+        ) -> Result<StopReason, String> {
+            let now = c.clock.now();
+            let mut acks = Vec::new();
+            while let Some(input) = c.inbox.take() {
+                match input.payload {
+                    Request::Crash => {
+                        self.crashed = true;
+                        self.held = false;
+                        // The first crash finds everything flushed.
+                        if self.boot >= 1
+                            && matches!(self.mode, Some(CrashDiskMode::SuffixPermille { .. }))
+                        {
+                            self.digest = '2';
+                            self.corrupt = true;
+                        }
+                    }
+                    Request::Reboot => {
+                        self.crashed = false;
+                        self.boot += 1;
+                        self.ready_due = Some(now + 10 * MS);
+                        if self.corrupt {
+                            self.bug = Some("torn_recovery");
+                        }
+                    }
+                    Request::InstallFault {
+                        fault: DeviceFault::CrashDisk { mode },
+                        ..
+                    } => self.mode = Some(mode),
+                    Request::HealFault { .. } => self.mode = None,
+                    Request::DeclareBreaks { names } => self.declared = names,
+                    Request::ResumeBreak => self.held = false,
+                    Request::Application { id, command } => {
+                        acks.push(id);
+                        if matches!(command, ApplicationCommand::Pause) {
+                            self.bug = Some("frozen");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if self.crashed {
+                return Ok(StopReason::Exited {
+                    reached: at(now),
+                    reason: ExitReason::Crashed,
+                });
+            }
+            let mut emit = |t: u64, payload| c.outbox.emit(Output { at: at(t), payload }).unwrap();
+            for id in acks {
+                emit(
+                    now,
+                    Response::CommandAcknowledged {
+                        id,
+                        result: CommandResult::Completed,
+                    },
+                );
+            }
+            if self.held {
+                return Ok(StopReason::Blocked {
+                    reached: at(now),
+                    deadline: None,
+                });
+            }
+            if let Some(due) = self.ready_due.filter(|&due| due <= upto.as_nanos()) {
+                self.ready_due = None;
+                emit(due.max(now), Response::Ready);
+            }
+            if let Some(bug) = self.bug.take() {
+                emit(now.max(upto.as_nanos()), property(bug));
+                return Ok(StopReason::BoundaryReached);
+            }
+            while self
+                .script
+                .front()
+                .is_some_and(|(t, _)| *t <= upto.as_nanos())
+            {
+                let (t, payload) = self.script.pop_front().unwrap();
+                let t = t.max(now);
+                if let Response::Break { name } = &payload {
+                    if !self.declared.contains(name) {
+                        continue;
+                    }
+                    self.held = true;
+                    emit(t, payload);
+                    return Ok(StopReason::Blocked {
+                        reached: at(t),
+                        deadline: None,
+                    });
+                }
+                emit(t, payload);
+            }
+            Ok(StopReason::BoundaryReached)
+        }
+
+        fn snapshot(&mut self) -> Result<Self, String> {
+            Ok(self.clone())
+        }
+    }
+
+    fn driver(
+        oracle: Vec<(u64, Response)>,
+        worker: Vec<(u64, Response)>,
+        disk: bool,
+    ) -> Driver<Guest> {
+        let slice = Duration::from_millis(1);
+        let guest = |script: Vec<(u64, Response)>, disk| Guest {
+            script: script.into_iter().map(|(t, r)| (t * MS, r)).collect(),
+            ready_due: Some(10 * MS),
+            digest: '1',
+            disk,
+            ..Guest::default()
+        };
+        let mut nodes = vec![guest(oracle, false), guest(worker, disk)].into_iter();
+        let mut driver = Driver::new_seeded(
+            at(0),
+            slice,
+            7,
+            || Ok(()),
+            definition("oracle"),
+            vec![definition("m1")],
+            vec![],
+            seedbox_driver::test_support::floor(slice),
+            move |_| Ok(nodes.next().unwrap()),
+        )
+        .unwrap();
+        driver.set_engine(engine());
+        driver
+    }
+
+    fn restore(
+        cp: &Checkpoint<Guest>,
+    ) -> Result<Driver<Guest>, seedbox_driver::driver::Error<String>> {
+        let mut driver = Driver::from_checkpoint(
+            cp,
+            || Ok(()),
+            |saved: &Guest| Ok(saved.clone()),
+            |_| unreachable!("no spawns"),
+        )?;
+        driver.set_engine(engine());
+        Ok(driver)
+    }
+
+    /// `m1` hits a breakpoint at 300ms, and the oracle resumes it at 330ms.
+    fn breakpoint_world() -> Driver<Guest> {
+        driver(
+            vec![
+                (20, call(1, r#""op":"declare_breaks","names":["apply"]"#)),
+                (330, call(2, r#""op":"resume_break","break_id":1"#)),
+                (900, Response::ApplicationOutcome { code: 0 }),
+            ],
+            vec![
+                (
+                    300,
+                    Response::Break {
+                        name: "apply".into(),
+                    },
+                ),
+                (331, line("wal flush")),
+            ],
+            true,
+        )
+    }
+
+    /// Freezing `m1` always fails, so a probe aimed at its breakpoint must fail.
+    fn freeze_at_the_breakpoint(reallocate: bool) {
+        let run = Run::new(breakpoint_world(), Program::default()).unwrap();
+        let report = run_scout(
+            run,
+            &mut restore,
+            &ScoutConfig {
+                seed: 1,
+                horizon: Duration::from_millis(600),
+                checkpoint_interval: Duration::from_millis(100),
+                lead_time: Duration::from_millis(50),
+                fault_duration: Duration::from_millis(40),
+                probe_window: Duration::from_millis(300),
+                max_probes: 6,
+                faults: vec![FaultKind::FreezeProcess],
+                detector: Detector {
+                    keywords: vec![],
+                    ..Detector::default()
+                },
+                stop_on_first_failure: false,
+                auto_shrink: false,
+                reallocate,
+                judging: ready_within(Duration::from_millis(100)),
+                ..ScoutConfig::default()
+            },
+        )
+        .unwrap();
+        let probes = report.outcome.probes.iter().filter(|p| p.step > 0);
+        let missed = probes.clone().filter(|p| !p.failed()).count();
+        assert_eq!(
+            missed,
+            0,
+            "{missed} of {} probes injected nothing",
+            probes.count()
+        );
+    }
+
+    #[test]
+    fn scout_faults_a_machine_at_its_breakpoint() {
+        freeze_at_the_breakpoint(false);
+    }
+
+    #[test]
+    fn reallocate_faults_a_machine_at_its_breakpoint() {
+        freeze_at_the_breakpoint(true);
+    }
+
+    #[test]
+    fn crash_sweep_survives_a_breakpoint_held_at_its_anchor() {
+        let run = Run::new(breakpoint_world(), Program::default()).unwrap();
+        let report = crash_sweep(
+            run,
+            &mut restore,
+            &CrashSweepConfig {
+                horizon: Duration::from_millis(600),
+                probe_window: Duration::from_millis(200),
+                checkpoint_interval: Duration::from_millis(100),
+                crash_points: 2,
+                crash_duration: Duration::from_millis(20),
+                double_crash: false,
+                modes: vec![
+                    CrashDiskMode::AllLost,
+                    CrashDiskMode::Tear4k { keep_upper: true },
+                ],
+                judging: ready_within(Duration::from_millis(100)),
+            },
+        );
+        let report = report.expect("a held breakpoint must not abort the sweep");
+        assert!(report.probes_run > 0);
+    }
+
+    #[test]
+    fn crash_sweep_double_crash_modes_differ_in_the_second_crash() {
+        let run = Run::new(
+            driver(
+                vec![(2_000, Response::ApplicationOutcome { code: 0 })],
+                vec![(300, line("wal flush"))],
+                true,
+            ),
+            Program::default(),
+        )
+        .unwrap();
+        let report = crash_sweep(
+            run,
+            &mut restore,
+            &CrashSweepConfig {
+                horizon: Duration::from_millis(600),
+                probe_window: Duration::from_millis(400),
+                checkpoint_interval: Duration::from_millis(100),
+                crash_points: 1,
+                crash_duration: Duration::from_millis(20),
+                double_crash: true,
+                modes: vec![
+                    CrashDiskMode::AllLost,
+                    CrashDiskMode::SuffixPermille { permille: 500 },
+                    CrashDiskMode::Tear4k { keep_upper: false },
+                ],
+                judging: ready_within(Duration::from_millis(100)),
+            },
+        )
+        .unwrap();
+        assert!(
+            report.unique_hits.iter().any(|h| h.double_crash),
+            "the suffix double crash corrupts the disk"
+        );
+        // Every single crash leaves the same disk, and tearing leaves what
+        // losing everything does after both crashes of a double.
+        let ran: Vec<_> = report
+            .probes
+            .iter()
+            .map(|p| (p.mode, p.double_crash))
+            .collect();
+        assert_eq!(
+            ran,
+            [
+                (CrashDiskMode::AllLost, false),
+                (CrashDiskMode::AllLost, true),
+                (CrashDiskMode::SuffixPermille { permille: 500 }, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn crash_sweep_arms_the_disk_mode_before_a_breakpoint() {
+        let run = Run::new(breakpoint_world(), Program::default()).unwrap();
+        let report = crash_sweep(
+            run,
+            &mut restore,
+            &CrashSweepConfig {
+                horizon: Duration::from_millis(600),
+                probe_window: Duration::from_millis(400),
+                checkpoint_interval: Duration::from_millis(100),
+                crash_points: 1,
+                crash_duration: Duration::from_millis(20),
+                double_crash: true,
+                modes: vec![CrashDiskMode::SuffixPermille { permille: 500 }],
+                judging: ready_within(Duration::from_millis(100)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.probes[0].at,
+            at(300 * MS),
+            "the point is the breakpoint"
+        );
+        assert!(
+            report.unique_hits.iter().any(|h| h.double_crash),
+            "a machine held at its breakpoint refused the disk mode"
+        );
+    }
+
+    #[test]
+    fn explore_records_a_failure_that_needed_no_fault() {
+        for bandit in [true, false] {
+            // `m1` breaks a property at 450ms whatever is done to it.
+            let run = Run::new(
+                driver(
+                    vec![(2_000, Response::ApplicationOutcome { code: 0 })],
+                    vec![(450, property("always"))],
+                    false,
+                ),
+                Program::default(),
+            )
+            .unwrap();
+            let report = explore(
+                run,
+                &mut restore,
+                &ExploreConfig {
+                    seed: 1,
+                    budget: 2,
+                    max_depth: 5,
+                    max_frontier: 2,
+                    step_window: Duration::from_millis(100),
+                    fault_duration_min: Duration::from_millis(10),
+                    fault_duration_max: Duration::from_millis(20),
+                    faults: vec![FaultKind::ClockSkew],
+                    auto_shrink: false,
+                    no_break_window: Duration::ZERO,
+                    coverage: CoverageConfig {
+                        bandit,
+                        ..CoverageConfig::default()
+                    },
+                    judging: ready_within(Duration::from_millis(100)),
+                    ..ExploreConfig::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                !report.outcome.failures.is_empty(),
+                "bandit={bandit}: the clean run failed and nothing was reported"
+            );
+        }
+    }
+
+    #[test]
+    fn chain_stage2_point_faults_reach_past_their_event() {
+        use seedbox_search::chain::{run_chain, ChainConfig};
+        let run = Run::new(
+            make_tree_search_driver(
+                TreeSearchScenario::EarlyRecoveryShortFault,
+                ["n1", "n2"],
+                None,
+            ),
+            Program::default(),
+        )
+        .unwrap();
+        let report = run_chain(
+            run,
+            &mut restore_tree_search_driver,
+            &ChainConfig {
+                seed: 3,
+                horizon: Duration::from_millis(400),
+                checkpoint_interval: Duration::from_millis(100),
+                lead_time: Duration::from_millis(30),
+                fault_duration: Duration::from_millis(80),
+                recovery_window: Duration::from_millis(500),
+                probe_window: Duration::from_millis(400),
+                stage1_candidates: 1,
+                max_stage1_roots: 1,
+                stage2_probes: 24,
+                faults: vec![FaultKind::FreezeProcess, FaultKind::Crash],
+                stop_on_first_failure: false,
+                auto_shrink: false,
+                judging: ready_within(Duration::from_millis(100)),
+                ..ChainConfig::default()
+            },
+        )
+        .unwrap();
+        let offsets: Vec<i64> = (report.outcome.probes.iter())
+            .filter(|p| p.depth == 2)
+            .map(|p| p.rewind_to.as_nanos() as i64 - p.event.at.as_nanos() as i64)
+            .collect();
+        assert!(
+            offsets.iter().any(|&o| o > 0),
+            "no in-phase offset in {offsets:?}"
+        );
+    }
+
+    #[test]
+    fn a_branch_ten_times_as_lopsided_as_clean_traffic_scores() {
+        use seedbox_driver::driver::WorldFootprint;
+        use seedbox_search::signals::Novelty;
+        let sent = |a, b| WorldFootprint {
+            per_machine_sent: vec![0, a, b],
+            ..WorldFootprint::default()
+        };
+        // A clean 12 s run in which a leader sends a little more than a follower.
+        let mut novelty = Novelty::new();
+        novelty.prime_wire_footprint(&sent(12_000, 10_800));
+        // From 6 s, 1 s of faulted run: the clean share is 1000 to 900.
+        let parent = sent(6_000, 5_400);
+        let scored = novelty.observe_guided_with_parent(
+            Guidance::LogAndWire,
+            &Default::default(),
+            &Default::default(),
+            Some(&sent(7_000, 5_400)),
+            Some(&parent),
+            &[],
+        );
+        assert!(
+            scored.wire_new > 0,
+            "a silent follower scored nothing: {scored:?}"
+        );
+    }
 }

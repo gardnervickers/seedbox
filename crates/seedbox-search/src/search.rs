@@ -330,7 +330,7 @@ impl<S> Walk<S> {
         let mut keep = vec![false; self.checkpoints.len()];
         keep[0] = true;
         for event in &self.events {
-            let earliest = if event.exact {
+            let earliest = if event.exact && !event.is_break() {
                 event.at
             } else {
                 sub_duration(event.at, max_lead)
@@ -349,7 +349,7 @@ impl<S> Walk<S> {
     }
 
     /// Go back to `lead_ns` before `event`, or to `event` itself if that is
-    /// where the fault belongs, but not to before the first checkpoint.
+    /// where `kind` belongs, but not to before the first checkpoint.
     ///
     /// When the nearest checkpoint is far behind the event's rewind window,
     /// opportunistically caches one intermediate checkpoint at the start of the
@@ -358,11 +358,12 @@ impl<S> Walk<S> {
     pub fn rewind_for_event<M: World<Snapshot = S>>(
         &mut self,
         event: &InterestingEvent,
+        kind: FaultKind,
         lead_ns: u64,
         max_lead_ns: u64,
         world: &mut impl Restore<M>,
     ) -> Result<Rewound<M>, BranchError<M::Error>> {
-        let offset_ns = if event.exact {
+        let offset_ns = if event.exact_for(kind) {
             0
         } else {
             -(lead_ns.min(i64::MAX as u64) as i64)
@@ -404,7 +405,11 @@ impl<S> Walk<S> {
         };
         let cp_idx = checkpoint_before_index(&self.checkpoints, at);
         let cp_at = self.checkpoints[cp_idx].at();
-        let cache_lead = Duration::from_nanos(if event.exact { 0 } else { max_lead_ns });
+        let cache_lead = Duration::from_nanos(if event.exact && !event.is_break() {
+            0
+        } else {
+            max_lead_ns
+        });
         let cache_at = sub_duration(event.at, cache_lead).max(root_at).min(at);
         let gap_ns = cache_at.as_nanos().saturating_sub(cp_at.as_nanos());
         let visits = self.cache_visits.entry(cache_at.as_nanos()).or_insert(0);
