@@ -4532,3 +4532,428 @@ fn scout_walk_handles_snapshot_store_full_by_thinning_checkpoints() {
     assert!(!report.outcome.failures.is_empty());
     assert!(report.checkpoints_taken >= 1);
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum F123Scenario {
+    /// Clean walk emits `METRIC baseline_depth=42` and clean logs; no faults
+    /// fail. Used to verify clean-baseline signals do not leak into Probe #1.
+    CleanMetricBaseline,
+    /// `m1` logs `"starting compact"` at 500ms; only crashing `m1` *inside* the
+    /// active compaction window `[510ms, 560ms]` (after the log line!) triggers
+    /// `compact_mid_kill`. Aiming 45ms before `500ms` misses completely.
+    InPhaseCompactCrash,
+    /// Only leader `m1` logs transitions (`"electing leader"` / `"commit"`),
+    /// while quiet follower `m2` logs nothing; crashing or pausing `m2`
+    /// triggers `quiet_follower_bug`.
+    QuietFollowerBug,
+    /// `m1` triggers two distinct bugs: `bug_crash` when crashed and
+    /// `bug_pause` when paused, to verify signature-deduplicated shrinking
+    /// under `--keep-going`.
+    TwoDistinctBugs,
+}
+
+#[derive(Clone)]
+struct F123Node {
+    role: Role,
+    scenario: F123Scenario,
+    crashed: bool,
+    boot: u64,
+    last_now: u64,
+    emitted_ready: bool,
+    emitted_clean: bool,
+    next_commit_ns: u64,
+    hit_compact_crash: bool,
+    paused_at_some_point: bool,
+    emitted_bug: bool,
+}
+
+impl F123Node {
+    fn new(role: Role, scenario: F123Scenario) -> Self {
+        Self {
+            role,
+            scenario,
+            crashed: false,
+            boot: 0,
+            last_now: 0,
+            emitted_ready: false,
+            emitted_clean: false,
+            next_commit_ns: 100_000_000,
+            hit_compact_crash: false,
+            paused_at_some_point: false,
+            emitted_bug: false,
+        }
+    }
+}
+
+impl Machine for F123Node {
+    type Context = ();
+    type Error = String;
+    type Snapshot = Self;
+
+    fn run(
+        &mut self,
+        context: &mut RunContext<'_, ()>,
+        upto: Timestamp,
+    ) -> Result<StopReason, Self::Error> {
+        let now = context.clock.now();
+        let mut just_rebooted = false;
+        while let Some(input) = context.inbox.take() {
+            match input.payload {
+                Request::Crash => {
+                    self.crashed = true;
+                    if self.scenario == F123Scenario::InPhaseCompactCrash
+                        && self.role == Role::Service(1)
+                        && (505_000_000..=565_000_000).contains(&now)
+                    {
+                        self.hit_compact_crash = true;
+                    }
+                }
+                Request::Reboot => {
+                    self.crashed = false;
+                    self.boot += 1;
+                    self.emitted_ready = false;
+                    just_rebooted = true;
+                }
+                _ => {}
+            }
+        }
+        if !self.crashed
+            && !just_rebooted
+            && self.last_now > 0
+            && now.saturating_sub(self.last_now) >= 15_000_000
+        {
+            self.paused_at_some_point = true;
+        }
+        self.last_now = upto.as_nanos();
+        if self.crashed {
+            return Ok(StopReason::Exited {
+                reached: at(now),
+                reason: ExitReason::Crashed,
+            });
+        }
+        let mut emit = |time: u64, payload| {
+            context
+                .outbox
+                .emit(Output {
+                    at: at(time),
+                    payload,
+                })
+                .unwrap();
+        };
+        if !self.emitted_ready && upto.as_nanos() >= 10_000_000 {
+            self.emitted_ready = true;
+            emit(10_000_000u64.max(now), Response::Ready);
+        }
+        let stdout = |s: &[u8]| Response::ApplicationOutput {
+            stream: Stream::Stdout,
+            bytes: s.to_vec(),
+        };
+        let prop = |id: &str| Response::Property {
+            frame: seedbox_engine_protocol::property::Frame {
+                session: 1,
+                seq: 1,
+                payload: format!(r#"{{"assert":{{"id":"{id}","kind":"never","condition":true}}}}"#)
+                    .into_bytes(),
+            },
+        };
+
+        match (self.role, self.scenario) {
+            (Role::Service(1), F123Scenario::CleanMetricBaseline) => {
+                if !self.emitted_clean && upto.as_nanos() >= 100_000_000 {
+                    self.emitted_clean = true;
+                    emit(
+                        100_000_000u64.max(now),
+                        stdout(b"electing leader term=1\nMETRIC baseline_depth=42\n"),
+                    );
+                }
+            }
+            (Role::Service(1), F123Scenario::InPhaseCompactCrash) => {
+                while self.next_commit_ns <= upto.as_nanos() && self.next_commit_ns < 900_000_000 {
+                    let t = self.next_commit_ns;
+                    self.next_commit_ns += 100_000_000;
+                    if t == 500_000_000 {
+                        emit(t.max(now), stdout(b"starting compact wal\n"));
+                    } else {
+                        emit(t.max(now), stdout(b"commit applied\n"));
+                    }
+                }
+                if self.hit_compact_crash && self.boot >= 1 && !self.emitted_bug {
+                    self.emitted_bug = true;
+                    emit(now, prop("compact_mid_kill"));
+                }
+            }
+            (Role::Service(1), F123Scenario::QuietFollowerBug) => {
+                if !self.emitted_clean && upto.as_nanos() >= 200_000_000 {
+                    self.emitted_clean = true;
+                    emit(200_000_000u64.max(now), stdout(b"electing leader term=1\n"));
+                }
+            }
+            (Role::Service(2), F123Scenario::QuietFollowerBug) => {
+                if (self.boot >= 1 || self.paused_at_some_point) && !self.emitted_bug {
+                    self.emitted_bug = true;
+                    emit(now, prop("quiet_follower_bug"));
+                }
+            }
+            (Role::Service(1), F123Scenario::TwoDistinctBugs) => {
+                if !self.emitted_clean && upto.as_nanos() >= 150_000_000 {
+                    self.emitted_clean = true;
+                    emit(150_000_000u64.max(now), stdout(b"electing leader term=1\n"));
+                }
+                if self.boot >= 1 && !self.emitted_bug {
+                    self.emitted_bug = true;
+                    emit(now, prop("bug_crash"));
+                } else if self.paused_at_some_point && !self.emitted_bug {
+                    self.emitted_bug = true;
+                    emit(now, prop("bug_pause"));
+                }
+            }
+            (Role::Oracle, _) if upto.as_nanos() >= 1_200_000_000 => {
+                emit(
+                    1_200_000_000u64.max(now),
+                    Response::ApplicationOutcome { code: 0 },
+                );
+            }
+            _ => {}
+        }
+        Ok(StopReason::BoundaryReached)
+    }
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, Self::Error> {
+        Ok(self.clone())
+    }
+}
+
+fn make_f123_driver(scenario: F123Scenario) -> Driver<F123Node> {
+    let slice = Duration::from_millis(5);
+    let mut nodes = vec![
+        F123Node::new(Role::Oracle, scenario),
+        F123Node::new(Role::Service(1), scenario),
+        F123Node::new(Role::Service(2), scenario),
+    ]
+    .into_iter();
+    let mut driver = Driver::new_seeded(
+        at(0),
+        slice,
+        77,
+        || Ok(()),
+        definition("oracle"),
+        vec![definition("m1"), definition("m2")],
+        vec![],
+        seedbox_driver::test_support::floor(slice),
+        move |_| Ok(nodes.next().unwrap()),
+    )
+    .unwrap();
+    driver.set_engine(engine());
+    driver
+}
+
+fn restore_f123_driver(
+    cp: &Checkpoint<F123Node>,
+) -> Result<Driver<F123Node>, seedbox_driver::driver::Error<String>> {
+    let mut driver = Driver::from_checkpoint(
+        cp,
+        || Ok(()),
+        |saved: &F123Node| Ok(saved.clone()),
+        |_| unreachable!("no spawns"),
+    )?;
+    driver.set_engine(engine());
+    Ok(driver)
+}
+
+#[test]
+fn f1_clean_baseline_metrics_do_not_leak_into_first_probe() {
+    let run = Run::new(
+        make_f123_driver(F123Scenario::CleanMetricBaseline),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ScoutConfig {
+        seed: 3,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(100),
+        lead_time: Duration::from_millis(20),
+        fault_duration: Duration::from_millis(30),
+        probe_window: Duration::from_millis(300),
+        max_probes: 2,
+        // ClockSkew on an idle service emits no new log/transition/metric beyond clean run.
+        faults: vec![FaultKind::ClockSkew],
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        reallocate: false,
+        judging: ready_within(Duration::from_millis(100)),
+        ..ScoutConfig::default()
+    };
+    let report = run_scout(run, &mut restore_f123_driver, &cfg).unwrap();
+    assert!(report.outcome.probes.len() >= 2);
+    // Probe #1 must NOT absorb the clean-run `METRIC baseline_depth=42` watermark
+    // (which awards +6.0 / log_new += 1 if unprimed) or baseline WorldView.
+    let probe1 = &report.outcome.probes[1];
+    assert_eq!(
+        probe1.verdict.log_new, 0,
+        "clean-baseline metrics and view must be primed before Probe #1: {probe1:?}"
+    );
+    assert_eq!(probe1.verdict.wire_new, 0);
+}
+
+#[test]
+fn f1_signature_deduplicated_shrinking_shrinks_each_distinct_bug_once() {
+    // 1. Under `--keep-going` (`stop_on_first_failure: false`), `run_scout`
+    // shrinks both distinct bug signatures (`bug_crash` and `bug_pause`) once
+    // each instead of skipping the 2nd bug or re-shrinking duplicates.
+    let run = Run::new(
+        make_f123_driver(F123Scenario::TwoDistinctBugs),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ScoutConfig {
+        seed: 5,
+        horizon: Duration::from_millis(300),
+        checkpoint_interval: Duration::from_millis(100),
+        lead_time: Duration::from_millis(20),
+        fault_duration: Duration::from_millis(30),
+        probe_window: Duration::from_millis(200),
+        max_probes: 8,
+        faults: vec![FaultKind::Crash, FaultKind::Pause],
+        stop_on_first_failure: false,
+        auto_shrink: true,
+        reallocate: true,
+        judging: ready_within(Duration::from_millis(100)),
+        ..ScoutConfig::default()
+    };
+    let report = run_scout(run, &mut restore_f123_driver, &cfg).unwrap();
+    let shrunk_kinds: std::collections::BTreeSet<_> = report
+        .outcome
+        .shrunk
+        .iter()
+        .map(|s| format!("{:?}", s.failure.kind))
+        .collect();
+    assert_eq!(
+        report.outcome.shrunk.len(),
+        2,
+        "expected both distinct bugs shrunk once each, got {:?}",
+        report
+            .outcome
+            .shrunk
+            .iter()
+            .map(|s| &s.failure.kind)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(shrunk_kinds.len(), 2);
+
+    // 2. In `explore` (`Shrink::Every`), multiple hits of the SAME signature
+    // only shrink that signature ONCE instead of re-shrinking every duplicate.
+    let exp_run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
+    let exp_cfg = ExploreConfig {
+        seed: 13,
+        budget: 40,
+        max_depth: 4,
+        max_frontier: 4,
+        step_window: Duration::from_nanos(100),
+        fault_duration_min: Duration::from_nanos(20),
+        fault_duration_max: Duration::from_nanos(40),
+        max_faults_per_step: 1,
+        faults: vec![FaultKind::Crash],
+        stop_on_first_failure: false,
+        auto_shrink: true,
+        judging: ready_within(Duration::from_nanos(50)),
+        ..ExploreConfig::default()
+    };
+    let exp_report = explore(exp_run, &mut restore_driver, &exp_cfg).unwrap();
+    assert!(
+        exp_report.outcome.failures.len() > 1,
+        "expected multiple hits of the same signature"
+    );
+    assert_eq!(
+        exp_report.outcome.shrunk.len(),
+        1,
+        "Shrink::Every must not waste evaluations re-shrinking duplicate signatures"
+    );
+}
+
+#[test]
+fn f2_f3_reallocate_catches_in_phase_point_crash_and_quiet_follower_bugs() {
+    // 1. In-phase point-crash bug (`[505ms, 565ms]` AFTER `"starting compact"`
+    // at 500ms) buried among 7 noisy `log:commit` events across 5 fault kinds
+    // (40 cells > 16 probes): rarity-weighted factorized bandit + positive
+    // point-fault offsets find `compact_mid_kill` within 16 probes!
+    let run = Run::new(
+        make_f123_driver(F123Scenario::InPhaseCompactCrash),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ScoutConfig {
+        seed: 7,
+        horizon: Duration::from_millis(900),
+        checkpoint_interval: Duration::from_millis(200),
+        lead_time: Duration::from_millis(45),
+        fault_duration: Duration::from_millis(50),
+        probe_window: Duration::from_millis(250),
+        max_probes: 16,
+        faults: vec![
+            FaultKind::Crash,
+            FaultKind::Pause,
+            FaultKind::Partition,
+            FaultKind::ClockSkew,
+            FaultKind::Throttle,
+        ],
+        detector: Detector {
+            cooldown_ns: 50_000_000,
+            ..Detector::default()
+        },
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        reallocate: true,
+        judging: ready_within(Duration::from_millis(100)),
+        ..ScoutConfig::default()
+    };
+    let compact = run_scout(run, &mut restore_f123_driver, &cfg).unwrap();
+    assert!(
+        compact.events_detected >= 6,
+        "expected noisy commits + rare compact, got {}",
+        compact.events_detected
+    );
+    assert!(
+        compact.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "compact_mid_kill".into(),
+                }
+        }),
+        "reallocate must catch the in-phase point-crash bug even when budget < events*faults (probes={})",
+        compact.outcome.probes.len()
+    );
+
+    // 2. Quiet-follower bug: only `m1` emits logs, `m2` is silent. Peer-replica
+    // role mixing in `reallocate` faults `m2` and catches `quiet_follower_bug`.
+    let q_run = Run::new(
+        make_f123_driver(F123Scenario::QuietFollowerBug),
+        Program::default(),
+    )
+    .unwrap();
+    let q_cfg = ScoutConfig {
+        seed: 11,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(100),
+        lead_time: Duration::from_millis(30),
+        fault_duration: Duration::from_millis(40),
+        probe_window: Duration::from_millis(200),
+        max_probes: 8,
+        faults: vec![FaultKind::Crash, FaultKind::Pause],
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        reallocate: true,
+        judging: ready_within(Duration::from_millis(100)),
+        ..ScoutConfig::default()
+    };
+    let follower = run_scout(q_run, &mut restore_f123_driver, &q_cfg).unwrap();
+    assert_eq!(follower.events_detected, 1);
+    assert!(
+        follower.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "quiet_follower_bug".into(),
+                }
+        }),
+        "reallocate peer-replica mixing must catch quiet-follower bugs"
+    );
+}

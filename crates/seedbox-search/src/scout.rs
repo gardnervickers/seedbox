@@ -14,13 +14,13 @@
 //!    novel features while narrowing the look-back offset.
 use crate::{
     add_duration,
-    bandit::Cells,
+    bandit::{CellMeta, Cells, TargetRole},
     coverage::CoverageConfig,
     faults::FaultKind,
     outcome::Outcome,
     repro::Judging,
     search::{finished_cleanly, Aim, Scene, Search, Shrink},
-    signals::{extract_features, Detector, InterestingEvent},
+    signals::{Detector, InterestingEvent},
     triage_failure, Rng, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Restore, Run};
@@ -124,12 +124,7 @@ pub fn run_plain<M: World>(
         Shrink::first(config.auto_shrink),
     )?;
     let ready_at = search.ready_at;
-    let root_view = run.barrier(|b| b.view())?;
-    let _ = search
-        .novelty
-        .observe(&extract_features(run.trace(), 0, Some(&root_view)));
-    search.novelty.prime_pcs(booted.pcs);
-    search.clean_links(&mut run);
+    let _ = search.prime_clean(&mut run, 0, &booted.pcs)?;
     if search.boot_failed(&mut run)? {
         let scout_wall = search.started.elapsed();
         return Ok(ScoutReport::new(search, run.now(), scout_wall));
@@ -207,6 +202,7 @@ pub fn run_plain<M: World>(
                 .map(|f| triage_failure(f).signature)
                 .or(baseline.failure.take());
             search.clean_code(&mut branch_run)?;
+            let _ = search.prime_clean(&mut branch_run, trace_base, &[])?;
             let ran_for = branch_run.now().as_nanos() - ready_at.as_nanos();
             drop(branch_run);
             if let Some(failure) = failure {
@@ -233,11 +229,12 @@ pub fn run_plain<M: World>(
         let fault_label = span.label.clone();
         branch_run.extend_pending(span.into_inputs())?;
         let _ = branch_run.advance(add_duration(fault_at, config.probe_window))?;
-        let judged = search.judge_with_prefix_frames(
+        let judged = search.judge_with_context(
             &mut branch_run,
             trace_base,
             BTreeSet::new(),
             prefix_frames,
+            Some(&scene.footprint),
         )?;
         drop(branch_run);
 
@@ -300,25 +297,55 @@ pub fn run_scout<M: World>(
     } else {
         lead_ns
     };
-    walk.prune_for_events(Duration::from_nanos(max_lead_ns));
+    if config.reallocate {
+        walk.prune_for_window(
+            Duration::from_nanos(max_lead_ns),
+            Duration::from_nanos(lead_ns.saturating_mul(2)),
+        );
+    } else {
+        walk.prune_for_events(Duration::from_nanos(max_lead_ns));
+    }
     let scout_wall = search.started.elapsed();
 
     let mut rng = Rng::new(config.seed);
-    let mut pairs = Vec::new();
-    for event in 0..walk.events.len() {
-        pairs.extend(config.faults.iter().map(|&kind| (event, kind)));
-    }
-    let mut cells = Cells::new(pairs, lead_ns, config.max_probes, &mut rng);
+    let mut cells = if config.reallocate {
+        let mut items = Vec::with_capacity(walk.events.len() * config.faults.len());
+        for (event_idx, event) in walk.events.iter().enumerate() {
+            for &kind in &config.faults {
+                items.push((
+                    (event_idx, kind),
+                    CellMeta {
+                        event_id: event_idx,
+                        template: event.reason.clone(),
+                        fault: Some(kind),
+                        exact: event.exact,
+                        has_machine: event.machine.is_some(),
+                    },
+                ));
+            }
+        }
+        Cells::with_meta(items, lead_ns, walk.max_peers >= 2, &mut rng)
+    } else {
+        let mut pairs = Vec::new();
+        for event in 0..walk.events.len() {
+            pairs.extend(config.faults.iter().map(|&kind| (event, kind)));
+        }
+        Cells::new(pairs, lead_ns, config.max_probes, &mut rng)
+    };
 
     let mut probe_id = 0;
     while probe_id < config.max_probes && !search.done() {
         let chosen = if config.reallocate {
-            cells.choose(probe_id, &mut rng)
+            cells.choose_factorized(&mut rng)
         } else {
-            Some((probe_id, lead_ns))
+            Some((
+                probe_id,
+                -(lead_ns.min(i64::MAX as u64) as i64),
+                TargetRole::EventSelf,
+            ))
         };
-        let Some((cell, lead_ns, (event_idx, kind))) =
-            chosen.and_then(|(cell, lead_ns)| Some((cell, lead_ns, cells.get(cell)?)))
+        let Some((cell, offset_ns, role, (event_idx, kind))) =
+            chosen.and_then(|(c, off, role)| Some((c, off, role, cells.get(c)?)))
         else {
             break;
         };
@@ -327,10 +354,18 @@ pub fn run_scout<M: World>(
             continue;
         }
         let event = walk.events[event_idx].clone();
-        let mut back = walk.rewind_for_event(&event, lead_ns, max_lead_ns, world)?;
+        let mut back = if config.reallocate {
+            walk.rewind_for_event_offset(&event, offset_ns, max_lead_ns, world)?
+        } else {
+            walk.rewind_for_event(&event, lead_ns, max_lead_ns, world)?
+        };
+        if back.run.finished().is_some() {
+            cells.remove(cell);
+            continue;
+        }
         let made = back
             .scene
-            .target(event.machine, &mut rng)
+            .target_for_role(event.machine, role, &mut rng)
             .and_then(|target| {
                 let (id, duration) = (format!("s{probe_id}"), config.fault_duration);
                 let span = back
@@ -349,18 +384,34 @@ pub fn run_scout<M: World>(
         let _ = back
             .run
             .advance(add_duration(back.at, config.probe_window))?;
-        let judged = search.judge(&mut back.run, back.trace_base, BTreeSet::new())?;
+        let judged = search.judge_with_parent(
+            &mut back.run,
+            back.trace_base,
+            BTreeSet::new(),
+            Some(&back.scene.footprint),
+        )?;
         let aim = back.aim(0, 1, &event, (target, kind), fault_label);
         // The branch has to go before shrinking or the next rewind, so workers park.
         drop(back);
 
-        cells.credit(
-            cell,
-            &judged.scored.guided.score,
-            judged.failure.as_ref(),
-            &mut search.seen_signatures,
-            lead_ns,
-        );
+        if config.reallocate {
+            cells.credit_factorized(
+                cell,
+                role,
+                offset_ns,
+                &judged.scored.guided.score,
+                judged.failure.as_ref(),
+                &mut search.seen_signatures,
+            );
+        } else {
+            cells.credit(
+                cell,
+                &judged.scored.guided.score,
+                judged.failure.as_ref(),
+                &mut search.seen_signatures,
+                lead_ns,
+            );
+        }
         search.record(aim, judged, &walk.checkpoints[0], world);
     }
 
