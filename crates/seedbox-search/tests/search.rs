@@ -5855,3 +5855,415 @@ fn explore_judges_unkept_interior_steps_at_finish_break() {
         report.outcome.probes
     );
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CrashSweepScenario {
+    /// `m1` has a disk where several `CrashDiskMode`s collapse to identical
+    /// surviving digests while `Tear4k { keep_upper: true }` produces a unique
+    /// torn digest that fails on reboot; `m2` is stateless (`disk: None`).
+    DigestDedupAndStateless,
+    /// Workload spans 5s, but `m2` performs a single WAL write burst in
+    /// `[200ms, 400ms]` followed by 4.6s of idle tail; crashing `m2` inside
+    /// that burst triggers a property violation.
+    ActivityWriteBurst,
+    /// `m1` takes 125ms to boot on every start/reboot and performs non-idempotent
+    /// WAL recovery in `[135ms, 280ms]` after reboot; a second crash in that
+    /// post-boot recovery window (missed by a hardcoded 40ms window) triggers
+    /// a property violation.
+    PostReadyWalDoubleCrash,
+}
+
+#[derive(Clone)]
+struct CrashSweepTestNode {
+    role: Role,
+    scenario: CrashSweepScenario,
+    boot: u64,
+    boot_started_ns: u64,
+    crashed: bool,
+    emitted_ready: bool,
+    emitted_burst_steps: u64,
+    emitted_bug: bool,
+    active_crash_mode: Option<seedbox_driver::pv::CrashDiskMode>,
+    surviving_disk_digest: Option<String>,
+    bug_latched: bool,
+    reboots_counter: Arc<AtomicUsize>,
+}
+
+impl CrashSweepTestNode {
+    fn new(role: Role, scenario: CrashSweepScenario, reboots_counter: Arc<AtomicUsize>) -> Self {
+        let has_disk = match (scenario, role) {
+            (CrashSweepScenario::DigestDedupAndStateless, Role::Service(1)) => true,
+            (CrashSweepScenario::DigestDedupAndStateless, Role::Service(2)) => false,
+            (_, Role::Service(_)) => true,
+            (_, Role::Oracle) => false,
+        };
+        Self {
+            role,
+            scenario,
+            boot: 0,
+            boot_started_ns: 0,
+            crashed: false,
+            emitted_ready: false,
+            emitted_burst_steps: 0,
+            emitted_bug: false,
+            active_crash_mode: None,
+            surviving_disk_digest: has_disk.then(|| "0".repeat(64)),
+            bug_latched: false,
+            reboots_counter,
+        }
+    }
+
+    fn hex_digest(tag: char) -> String {
+        std::iter::repeat_n(tag, 64).collect()
+    }
+}
+
+impl Machine for CrashSweepTestNode {
+    type Context = ();
+    type Error = String;
+    type Snapshot = Self;
+
+    fn execution_evidence(
+        &mut self,
+    ) -> Result<Option<seedbox_machine::machine::ExecutionEvidence>, Self::Error> {
+        use seedbox_machine::machine::{EvidenceDisposition, ExecutionEvidence};
+        let disposition = if self.crashed {
+            EvidenceDisposition::Crashed
+        } else {
+            EvidenceDisposition::Live
+        };
+        Ok(Some(ExecutionEvidence {
+            boot: self.boot,
+            disposition,
+            witness: Self::hex_digest('a'),
+            disk: self.surviving_disk_digest.clone(),
+        }))
+    }
+
+    fn run(
+        &mut self,
+        context: &mut RunContext<'_, ()>,
+        upto: Timestamp,
+    ) -> Result<StopReason, Self::Error> {
+        use seedbox_driver::pv::{CrashDiskMode, DeviceFault};
+
+        let now = context.clock.now();
+        while let Some(input) = context.inbox.take() {
+            match input.payload {
+                Request::InstallFault {
+                    fault: DeviceFault::CrashDisk { mode },
+                    ..
+                } => {
+                    self.active_crash_mode = Some(mode);
+                }
+                Request::HealFault { .. } => {
+                    self.active_crash_mode = None;
+                }
+                Request::Crash => {
+                    self.crashed = true;
+                    match self.scenario {
+                        CrashSweepScenario::DigestDedupAndStateless => {
+                            if self.role == Role::Service(1) {
+                                // Only 3 distinct post-crash surviving disks across all 8 modes:
+                                // - AllLost / Prefix(250) / DropWindow -> '1' * 64
+                                // - Prefix(500) / Prefix(750) / Suffix(500) / Tear4k(false) -> '2' * 64
+                                // - Tear4k(true) -> '3' * 64 (and latches torn-page bug)
+                                let tag = match self.active_crash_mode {
+                                    Some(CrashDiskMode::AllLost)
+                                    | Some(CrashDiskMode::PrefixPermille { permille: 250 })
+                                    | Some(CrashDiskMode::DropWindowPermille { .. })
+                                    | None => '1',
+                                    Some(CrashDiskMode::Tear4k { keep_upper: true }) => {
+                                        self.bug_latched = true;
+                                        '3'
+                                    }
+                                    Some(_) => '2',
+                                };
+                                self.surviving_disk_digest = Some(Self::hex_digest(tag));
+                            }
+                        }
+                        CrashSweepScenario::ActivityWriteBurst => {
+                            if self.role == Role::Service(2)
+                                && (200_000_000..=400_000_000).contains(&now)
+                            {
+                                self.bug_latched = true;
+                            }
+                        }
+                        CrashSweepScenario::PostReadyWalDoubleCrash => {
+                            if self.role == Role::Service(1) && self.boot >= 1 {
+                                let since_reboot = now.saturating_sub(self.boot_started_ns);
+                                // Bug only manifests when the second crash strikes during
+                                // post-boot WAL recovery [135ms, 280ms], after 125ms startup.
+                                if (135_000_000..=280_000_000).contains(&since_reboot) {
+                                    self.bug_latched = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Request::Reboot => {
+                    self.crashed = false;
+                    self.boot += 1;
+                    self.boot_started_ns = now;
+                    self.emitted_ready = false;
+                    if matches!(self.role, Role::Service(_)) {
+                        self.reboots_counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if self.crashed {
+            return Ok(StopReason::Exited {
+                reached: at(now),
+                reason: ExitReason::Crashed,
+            });
+        }
+
+        let mut emit = |time: u64, payload| {
+            context
+                .outbox
+                .emit(Output {
+                    at: at(time),
+                    payload,
+                })
+                .unwrap();
+        };
+
+        let boot_delay = match self.scenario {
+            CrashSweepScenario::PostReadyWalDoubleCrash => 125_000_000,
+            _ => 10_000_000,
+        };
+        let ready_at = self.boot_started_ns.saturating_add(boot_delay);
+        if !self.emitted_ready && upto.as_nanos() >= ready_at {
+            self.emitted_ready = true;
+            emit(ready_at.max(now), Response::Ready);
+        }
+
+        if self.scenario == CrashSweepScenario::ActivityWriteBurst && self.role == Role::Service(2)
+        {
+            while self.emitted_burst_steps < 8 {
+                let step = self.emitted_burst_steps;
+                let ts = (200 + step * 25) * 1_000_000;
+                if ts > upto.as_nanos() {
+                    break;
+                }
+                self.emitted_burst_steps += 1;
+                emit(
+                    ts.max(now),
+                    Response::ApplicationOutput {
+                        stream: Stream::Stdout,
+                        bytes: format!("wal flush batch={step}\n").into_bytes(),
+                    },
+                );
+            }
+        }
+
+        if self.bug_latched && self.emitted_ready && !self.emitted_bug {
+            self.emitted_bug = true;
+            let prop = match self.scenario {
+                CrashSweepScenario::DigestDedupAndStateless => "torn_4k_upper_bug",
+                CrashSweepScenario::ActivityWriteBurst => "burst_crash_bug",
+                CrashSweepScenario::PostReadyWalDoubleCrash => "wal_recovery_double_crash",
+            };
+            let payload =
+                format!(r#"{{"assert":{{"id":"{prop}","kind":"never","condition":true}}}}"#)
+                    .into_bytes();
+            emit(
+                now,
+                Response::Property {
+                    frame: seedbox_engine_protocol::property::Frame {
+                        session: 1,
+                        seq: 1,
+                        payload,
+                    },
+                },
+            );
+        }
+
+        if self.role == Role::Oracle && upto.as_nanos() >= 8_000_000_000 {
+            emit(
+                8_000_000_000u64.max(now),
+                Response::ApplicationOutcome { code: 0 },
+            );
+        }
+
+        Ok(StopReason::BoundaryReached)
+    }
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, Self::Error> {
+        Ok(self.clone())
+    }
+}
+
+fn make_crash_sweep_test_driver(
+    scenario: CrashSweepScenario,
+    reboots: Arc<AtomicUsize>,
+) -> Driver<CrashSweepTestNode> {
+    let slice = Duration::from_millis(5);
+    let mut nodes = vec![
+        CrashSweepTestNode::new(Role::Oracle, scenario, reboots.clone()),
+        CrashSweepTestNode::new(Role::Service(1), scenario, reboots.clone()),
+        CrashSweepTestNode::new(Role::Service(2), scenario, reboots),
+    ]
+    .into_iter();
+    let mut driver = Driver::new_seeded(
+        at(0),
+        slice,
+        7,
+        || Ok(()),
+        definition("oracle"),
+        vec![definition("m1"), definition("m2")],
+        vec![],
+        seedbox_driver::test_support::floor(slice),
+        move |_| Ok(nodes.next().unwrap()),
+    )
+    .unwrap();
+    driver.set_engine(engine());
+    driver
+}
+
+fn restore_crash_sweep_test_driver(
+    cp: &Checkpoint<CrashSweepTestNode>,
+) -> Result<Driver<CrashSweepTestNode>, seedbox_driver::driver::Error<String>> {
+    let mut driver = Driver::from_checkpoint(
+        cp,
+        || Ok(()),
+        |saved: &CrashSweepTestNode| Ok(saved.clone()),
+        |_| unreachable!("no spawns"),
+    )?;
+    driver.set_engine(engine());
+    Ok(driver)
+}
+
+#[test]
+fn crash_sweep_deduplicates_identical_surviving_disk_digests_and_skips_stateless_tears() {
+    use seedbox_driver::pv::CrashDiskMode;
+    use seedbox_search::crash_sweep::{crash_sweep, default_crash_modes, CrashSweepConfig};
+
+    let reboots = Arc::new(AtomicUsize::new(0));
+    let run = Run::new(
+        make_crash_sweep_test_driver(CrashSweepScenario::DigestDedupAndStateless, reboots.clone()),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = CrashSweepConfig {
+        horizon: Duration::from_millis(600),
+        probe_window: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(150),
+        crash_points: 2,
+        crash_duration: Duration::from_millis(20),
+        double_crash: false,
+        modes: default_crash_modes(), // 8 modes
+        judging: ready_within(Duration::from_millis(100)),
+    };
+
+    let report = crash_sweep(run, &mut restore_crash_sweep_test_driver, &cfg).unwrap();
+    // Point 0 targets stateful `m1` (8 modes collapse to 3 distinct surviving
+    // digests -> 3 probes); point 1 targets stateless `m2` (disk == None -> 1
+    // single crash, 7 sector-slice modes skipped). Total = 4 probes instead of 16!
+    assert_eq!(
+        report.probes_run, 4,
+        "expected 3 distinct stateful digests on m1 + 1 stateless crash on m2, got {:?}",
+        report.probes
+    );
+    assert_eq!(
+        reboots.load(Ordering::SeqCst),
+        4,
+        "skipped duplicate modes must never reboot and run the full recovery window"
+    );
+    assert!(
+        report.unique_hits.iter().any(|h| {
+            h.mode == CrashDiskMode::Tear4k { keep_upper: true }
+                && h.failure.kind
+                    == FailureKind::PropertyViolated {
+                        property: "torn_4k_upper_bug".into(),
+                    }
+        }),
+        "distinct Tear4k(true) digest must still run and trigger the torn-page bug: {:?}",
+        report.unique_hits
+    );
+}
+
+#[test]
+fn crash_sweep_targets_active_write_burst_over_idle_tail() {
+    use seedbox_driver::pv::CrashDiskMode;
+    use seedbox_search::crash_sweep::{crash_sweep, CrashSweepConfig};
+
+    let reboots = Arc::new(AtomicUsize::new(0));
+    let run = Run::new(
+        make_crash_sweep_test_driver(CrashSweepScenario::ActivityWriteBurst, reboots),
+        Program::default(),
+    )
+    .unwrap();
+    // Over a 5s horizon, blind uniform sampling for 2 points lands at ~850ms
+    // and ~4.15s — completely missing the [200ms, 400ms] WAL burst on m2.
+    let cfg = CrashSweepConfig {
+        horizon: Duration::from_secs(5),
+        probe_window: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(500),
+        crash_points: 2,
+        crash_duration: Duration::from_millis(20),
+        double_crash: false,
+        modes: vec![CrashDiskMode::AllLost],
+        judging: ready_within(Duration::from_millis(100)),
+    };
+
+    let report = crash_sweep(run, &mut restore_crash_sweep_test_driver, &cfg).unwrap();
+    assert!(
+        report
+            .probes
+            .iter()
+            .all(|p| (200_000_000..=400_000_000).contains(&p.at.as_nanos())),
+        "activity-aware crash points must land inside the [200ms, 400ms] write burst: {:?}",
+        report.probes
+    );
+    assert!(
+        report.unique_hits.iter().any(|h| {
+            h.target.index() == 2
+                && h.failure.kind
+                    == FailureKind::PropertyViolated {
+                        property: "burst_crash_bug".into(),
+                    }
+        }),
+        "target de-aliasing must crash active writer m2 inside its burst: {:?}",
+        report.unique_hits
+    );
+}
+
+#[test]
+fn crash_sweep_calibrates_double_crash_to_post_ready_wal_recovery() {
+    use seedbox_driver::pv::CrashDiskMode;
+    use seedbox_search::crash_sweep::{crash_sweep, CrashSweepConfig};
+
+    let reboots = Arc::new(AtomicUsize::new(0));
+    let run = Run::new(
+        make_crash_sweep_test_driver(CrashSweepScenario::PostReadyWalDoubleCrash, reboots),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = CrashSweepConfig {
+        horizon: Duration::from_millis(600),
+        probe_window: Duration::from_millis(600),
+        checkpoint_interval: Duration::from_millis(200),
+        crash_points: 1,
+        crash_duration: Duration::from_millis(20),
+        double_crash: true,
+        modes: vec![CrashDiskMode::AllLost],
+        judging: ready_within(Duration::from_millis(300)),
+    };
+
+    let report = crash_sweep(run, &mut restore_crash_sweep_test_driver, &cfg).unwrap();
+    assert!(
+        report.unique_hits.iter().any(|h| {
+            h.double_crash
+                && h.failure.kind
+                    == FailureKind::PropertyViolated {
+                        property: "wal_recovery_double_crash".into(),
+                    }
+        }),
+        "125ms boot must calibrate double-crash to 165ms post-reboot WAL replay: {:?}",
+        report.unique_hits
+    );
+}
