@@ -338,6 +338,12 @@ pub struct Store {
     capacity: u64,
     durable: Overlay,
     unflushed: Overlay,
+    /// Monotonic write-request counter within the current unflushed epoch
+    /// (1-based; reset to 0 on flush/discard/crash).
+    next_write_seq: u64,
+    /// Write-arrival sequence per currently unflushed sector. Wrapped in `Arc`
+    /// so `Store::clone()` stays O(1) and `durable` leaves pay zero overhead.
+    unflushed_seqs: Arc<BTreeMap<u64, u64>>,
 }
 
 impl Store {
@@ -369,6 +375,8 @@ impl Store {
             capacity,
             durable: Overlay::new(),
             unflushed: Overlay::new(),
+            next_write_seq: 0,
+            unflushed_seqs: Arc::new(BTreeMap::new()),
         }
     }
 
@@ -376,6 +384,16 @@ impl Store {
     /// allocates beyond its shared base.
     pub fn overlay_sectors(&self) -> usize {
         self.durable.len() + self.unflushed.len()
+    }
+
+    /// Number of currently dirty (unflushed) 512-byte sectors.
+    pub fn unflushed_len(&self) -> usize {
+        self.unflushed.len()
+    }
+
+    /// Write-arrival sequence of an unflushed sector, or `0` if absent/untagged.
+    pub fn unflushed_write_seq(&self, sector: u64) -> u64 {
+        self.unflushed_seqs.get(&sector).copied().unwrap_or(0)
     }
 
     pub fn capacity(&self) -> u64 {
@@ -424,8 +442,15 @@ impl Store {
     /// Complete a write of whole sectors. It stays unflushed until a flush.
     pub fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
         self.check(sector, data.len())?;
-        for (offset, chunk) in data.as_chunks::<SECTOR>().0.iter().enumerate() {
-            self.unflushed.insert(sector + offset as u64, shared(chunk));
+        if !data.is_empty() {
+            self.next_write_seq = self.next_write_seq.saturating_add(1);
+            let seq = self.next_write_seq;
+            let seqs = Arc::make_mut(&mut self.unflushed_seqs);
+            for (offset, chunk) in data.as_chunks::<SECTOR>().0.iter().enumerate() {
+                let idx = sector + offset as u64;
+                self.unflushed.insert(idx, shared(chunk));
+                seqs.insert(idx, seq);
+            }
         }
         Ok(())
     }
@@ -433,6 +458,10 @@ impl Store {
     /// Complete a flush: every earlier completed write becomes durable.
     pub fn flush(&mut self) {
         self.durable.merge_from(&mut self.unflushed);
+        self.next_write_seq = 0;
+        if !self.unflushed_seqs.is_empty() {
+            self.unflushed_seqs = Arc::new(BTreeMap::new());
+        }
     }
 
     /// Capture the surviving disk after selecting the latest unflushed sectors.
@@ -458,6 +487,10 @@ impl Store {
     pub fn crash_keeping(&mut self, mut survives: impl FnMut(u64, &[u8]) -> bool) -> u64 {
         let mut lost = 0;
         let unflushed = std::mem::take(&mut self.unflushed);
+        self.next_write_seq = 0;
+        if !self.unflushed_seqs.is_empty() {
+            self.unflushed_seqs = Arc::new(BTreeMap::new());
+        }
         for (sector, bytes) in unflushed.iter() {
             if survives(sector, &bytes[..]) {
                 self.durable.insert(sector, bytes.clone());
@@ -471,6 +504,10 @@ impl Store {
     /// Drop every unflushed write; durable data and the base are kept.
     pub fn discard_unflushed(&mut self) {
         self.unflushed.clear();
+        self.next_write_seq = 0;
+        if !self.unflushed_seqs.is_empty() {
+            self.unflushed_seqs = Arc::new(BTreeMap::new());
+        }
     }
 }
 

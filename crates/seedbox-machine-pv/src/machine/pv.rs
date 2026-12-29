@@ -1858,6 +1858,69 @@ impl Machine for PVMachine {
         self.collect_coverage().map_err(std::io::Error::other)?;
         Ok(self.coverage.as_mut().map(std::mem::take))
     }
+    fn disk_telemetry(
+        &mut self,
+    ) -> Result<Option<seedbox_machine::machine::DiskTelemetry>, Self::Error> {
+        if self.state == State::Invalid {
+            return Err(std::io::Error::other("PV machine is invalid"));
+        }
+        if self.disk.is_none() {
+            return Ok(None);
+        }
+        if self.worker.is_some() {
+            let reply = self
+                .worker()
+                .map_err(std::io::Error::other)?
+                .call(protocol::Request::InspectDisk)
+                .map_err(std::io::Error::other)?;
+            return match reply {
+                protocol::Response::DiskTelemetry(t) => Ok(t),
+                _ => Err(std::io::Error::other("unexpected reply to InspectDisk")),
+            };
+        }
+        if let Some(disk) = self.disk.as_mut() {
+            if let Some(store) = disk.stopped().map_err(std::io::Error::other)? {
+                return Ok(Some(seedbox_machine::machine::DiskTelemetry {
+                    current_unflushed_sectors: store.unflushed_len() as u64,
+                    durable_digest: Some(store.durable_digest()),
+                    ..Default::default()
+                }));
+            }
+        }
+        Ok(None)
+    }
+    fn preview_crash_modes(
+        &mut self,
+        modes: &[seedbox_machine::pv::CrashDiskMode],
+    ) -> Result<Option<Vec<(seedbox_machine::pv::CrashDiskMode, u64, String)>>, Self::Error> {
+        if self.state == State::Invalid {
+            return Err(std::io::Error::other("PV machine is invalid"));
+        }
+        let Some(disk) = self.disk.as_ref() else {
+            return Ok(None);
+        };
+        // Right after Action::Crash retires a boot, `disk.handoff.export` still
+        // contains the pre-loss SBXSTOR3 overlays (including unflushed writes
+        // and write_seq stamps) before AllLost wiped them.
+        if let Some(handoff) = &disk.handoff {
+            let bytes = fs::read(&handoff.export)?;
+            let mut store = disk.empty.clone();
+            store
+                .replace_overlays(&bytes)
+                .map_err(|e| std::io::Error::other(format!("PV disk preview decode: {e:?}")))?;
+            let preview = store
+                .preview_crash_modes(modes, false)
+                .map_err(|e| std::io::Error::other(format!("PV disk preview: {e:?}")))?;
+            return Ok(Some(preview));
+        }
+        let Some(store) = self.stopped_store().map_err(std::io::Error::other)? else {
+            return Ok(None);
+        };
+        let preview = store
+            .preview_crash_modes(modes, false)
+            .map_err(|e| std::io::Error::other(format!("PV disk preview: {e:?}")))?;
+        Ok(Some(preview))
+    }
 }
 impl SplitRun<(), std::io::Error> for PVMachine {
     fn watch_reply(&mut self, ticket: u64) -> Option<std::os::fd::RawFd> {

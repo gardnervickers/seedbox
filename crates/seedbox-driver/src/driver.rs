@@ -2693,6 +2693,63 @@ where
         Ok(self.driver.execution.network.latency_ns())
     }
 
+    /// Raw per-edge wire-coverage hit counts at this barrier, for computing
+    /// exact per-step wire-edge deltas. Strictly observational.
+    pub fn wire_edge_counts(&self) -> Result<BTreeMap<u16, u8>, Error<M::Error>> {
+        self.driver.check_valid()?;
+        Ok(self.driver.execution.network.wire_edge_counts())
+    }
+
+    /// Per-handle frame match counts for active network shaping layers.
+    /// Strictly observational.
+    pub fn layer_match_counts(&self) -> Result<BTreeMap<String, u64>, Error<M::Error>> {
+        self.driver.check_valid()?;
+        Ok(self.driver.execution.network.layer_match_counts())
+    }
+
+    /// Read-only disk epoch telemetry for `id` at this stopped barrier.
+    pub fn disk_telemetry(
+        &mut self,
+        id: MachineId,
+    ) -> Result<Option<seedbox_machine::machine::DiskTelemetry>, Error<M::Error>> {
+        self.driver.check_valid()?;
+        let entry = self
+            .driver
+            .execution
+            .machines
+            .get_mut(id.0)
+            .ok_or(Error::UnknownMachine(id))?;
+        let Some(machine) = entry.machine.as_mut() else {
+            return Ok(None);
+        };
+        machine
+            .disk_telemetry()
+            .map_err(|source| Error::Machine { id, source })
+    }
+
+    /// Preview `(mode, lost_sectors, surviving_state_digest)` for each crash
+    /// mode against `id`'s stopped or just-crashed disk store.
+    #[allow(clippy::type_complexity)]
+    pub fn preview_crash_modes(
+        &mut self,
+        id: MachineId,
+        modes: &[crate::pv::CrashDiskMode],
+    ) -> Result<Option<Vec<(crate::pv::CrashDiskMode, u64, String)>>, Error<M::Error>> {
+        self.driver.check_valid()?;
+        let entry = self
+            .driver
+            .execution
+            .machines
+            .get_mut(id.0)
+            .ok_or(Error::UnknownMachine(id))?;
+        let Some(machine) = entry.machine.as_mut() else {
+            return Ok(None);
+        };
+        machine
+            .preview_crash_modes(modes)
+            .map_err(|source| Error::Machine { id, source })
+    }
+
     /// How far committed output reaches at this barrier, exclusively: every
     /// output and exit stamped before the returned time has been committed
     /// and published ([`Driver::drain_observations`] returns it), and no
@@ -2751,6 +2808,80 @@ where
                 Ok(true)
             }
             None => Ok(false),
+        }
+    }
+
+    /// Arm a one-shot block-request breakpoint on `target` from the host.
+    /// Returns `false` when the engine does not support breakpoints or `nth == 0`.
+    pub fn break_on_block_request(
+        &mut self,
+        target: &Target,
+        op: crate::pv::DiskOp,
+        nth: u64,
+    ) -> Result<bool, Error<M::Error>> {
+        self.check_mutation()?;
+        let driver = &mut *self.driver;
+        driver.check_valid()?;
+        if nth == 0 {
+            return Ok(false);
+        }
+        let held = driver.need_barrier();
+        driver.finish_execution(held)?;
+        let view = driver
+            .execution
+            .control
+            .world_view(&driver.execution.machines)
+            .map_err(Error::Control)?;
+        let machine = match target {
+            Target::Machine(id) => view
+                .machines
+                .iter()
+                .find(|m| m.id == *id)
+                .ok_or(Error::UnknownMachine(*id))?
+                .name
+                .clone()
+                .ok_or(Error::UnknownMachine(*id))?,
+            Target::Name(name) => {
+                if !view
+                    .machines
+                    .iter()
+                    .any(|m| m.name.as_deref() == Some(name.as_str()))
+                {
+                    return Err(Error::UnknownName(name.clone()));
+                }
+                name.clone()
+            }
+        };
+        let now = driver.now().as_nanos();
+        let plans = driver
+            .execution
+            .control
+            .service
+            .host_break_on_block_request(machine, op, nth, now)
+            .map_err(|failure| Error::Control(failure.message))?;
+        match plans {
+            Some(plans) => {
+                driver.control_plans(plans)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Release a suspended machine/block breakpoint hit from the host.
+    pub fn resume_break(&mut self, break_id: u32) -> Result<bool, Error<M::Error>> {
+        self.check_mutation()?;
+        let driver = &mut *self.driver;
+        driver.check_valid()?;
+        let held = driver.need_barrier();
+        driver.finish_execution(held)?;
+        let now = driver.now().as_nanos();
+        match driver.execution.control.service.resume_break(break_id, now) {
+            Ok((_, plans)) => {
+                driver.control_plans(plans)?;
+                Ok(true)
+            }
+            Err(_) => Ok(false),
         }
     }
 

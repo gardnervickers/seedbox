@@ -211,6 +211,16 @@ pub enum CrashDiskMode {
     /// 4 sectors (`sector % 8 < 4`) when `keep_upper == false`, or the upper
     /// 4 sectors (`sector % 8 >= 4`) when `keep_upper == true`.
     Tear4k { keep_upper: bool },
+    /// Keep sectors whose write-arrival sequence falls in the earliest
+    /// `permille` (0..=1000) of distinct unflushed write requests.
+    WriteOrderPrefixPermille { permille: u16 },
+    /// Keep sectors whose write-arrival sequence falls in the latest
+    /// `permille` (0..=1000) of distinct unflushed write requests (out-of-order
+    /// persistence where later writes survive while earlier ones are lost).
+    WriteOrderSuffixPermille { permille: u16 },
+    /// Keep only sectors belonging to the single highest write-arrival
+    /// sequence (commit header/pointer persisted before preceding data writes).
+    KeepLastWriteRequest,
 }
 
 /// A fault a machine carries out in its own devices or guest kernel.

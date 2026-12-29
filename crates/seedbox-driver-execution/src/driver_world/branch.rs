@@ -131,6 +131,20 @@ impl MachineTrait for Machine {
     ) -> std::result::Result<Option<seedbox_machine::machine::BlockCoverage>, String> {
         self.0.take_coverage()
     }
+
+    fn disk_telemetry(
+        &mut self,
+    ) -> std::result::Result<Option<seedbox_machine::machine::DiskTelemetry>, String> {
+        self.0.disk_telemetry()
+    }
+
+    fn preview_crash_modes(
+        &mut self,
+        modes: &[seedbox_machine::pv::CrashDiskMode],
+    ) -> std::result::Result<Option<Vec<(seedbox_machine::pv::CrashDiskMode, u64, String)>>, String>
+    {
+        self.0.preview_crash_modes(modes)
+    }
 }
 
 /// Summary of how the machines in the most recent [`Session::restore`] restored.

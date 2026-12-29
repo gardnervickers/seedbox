@@ -133,6 +133,31 @@ where
             .with_barrier(|barrier| barrier.take_coverage())?)
     }
 
+    /// Read-only disk epoch telemetry for `id` at the current barrier.
+    pub fn disk_telemetry(
+        &mut self,
+        id: seedbox_driver::driver::MachineId,
+    ) -> Result<Option<seedbox_machine::machine::DiskTelemetry>, Error<M::Error>> {
+        Ok(self
+            .driver
+            .with_barrier(|barrier| barrier.disk_telemetry(id))?)
+    }
+
+    /// Preview `(mode, lost_sectors, surviving_state_digest)` for each crash
+    /// mode against `id`'s stopped or just-crashed disk store without mutating
+    /// execution or durability.
+    #[allow(clippy::type_complexity)]
+    pub fn preview_crash_modes(
+        &mut self,
+        id: seedbox_driver::driver::MachineId,
+        modes: &[seedbox_driver::pv::CrashDiskMode],
+    ) -> Result<Option<Vec<(seedbox_driver::pv::CrashDiskMode, u64, String)>>, Error<M::Error>>
+    {
+        Ok(self
+            .driver
+            .with_barrier(|barrier| barrier.preview_crash_modes(id, modes))?)
+    }
+
     /// Record every frame sent from here on, also in runs restored from
     /// branches saved later. It is only watched: the run is the same.
     pub fn record_frames(&mut self) {
@@ -294,6 +319,10 @@ where
                 handle: None,
             } => barrier.schedule(now, input.key, action).map(|_| true),
             What::Break(name) => barrier.host_break(&name),
+            What::BlockRequest { target, op, nth } => {
+                barrier.break_on_block_request(&target, op, nth)
+            }
+            What::ResumeBreak { break_id } => barrier.resume_break(break_id),
         })?;
         if !heard {
             self.missed.push(key);

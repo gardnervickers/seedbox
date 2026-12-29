@@ -103,6 +103,9 @@ pub(super) enum Request {
     DiskDigest {
         torn: bool,
     },
+    /// Read strictly observational disk telemetry from the stopped worker.
+    /// Answered with [`Response::DiskTelemetry`]. Never flushes or executes.
+    InspectDisk,
     /// Change the stopped boot's device faults; answered with [`Response::Faults`].
     Fault(FaultChange),
     /// Keep the stopped machine in the worker's memory as a retained
@@ -229,6 +232,7 @@ pub(super) enum Response {
     Captured,
     Exported,
     DiskDigest(String),
+    DiskTelemetry(Option<seedbox_machine::machine::DiskTelemetry>),
     Evidence(NativeEvidence),
     Faults(FaultReport),
     /// Retained snapshot `id` copied `pages` RAM pages; the worker's

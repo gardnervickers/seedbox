@@ -63,7 +63,7 @@ fn patch64(out: &mut [u8], at: usize, n: u64) {
     out[at..at + 8].copy_from_slice(&n.to_le_bytes());
 }
 fn overlays(sectors: u64, filled: bool) -> Vec<u8> {
-    let mut out = b"SBXSTOR2".to_vec();
+    let mut out = b"SBXSTOR3".to_vec();
     word(&mut out, sectors);
     for value in [0x31, 0x72] {
         word(&mut out, u64::from(filled));
@@ -72,6 +72,10 @@ fn overlays(sectors: u64, filled: bool) -> Vec<u8> {
             word(&mut out, 1);
             out.extend_from_slice(&[value; 512]);
         }
+    }
+    word(&mut out, u64::from(filled));
+    if filled {
+        word(&mut out, 1);
     }
     out
 }

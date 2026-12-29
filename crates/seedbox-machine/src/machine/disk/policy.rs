@@ -117,6 +117,64 @@ impl Store {
             .map(|(next, lost, _)| (next, lost))
     }
 
+    /// Digest of the durable sectors and base only, ignoring any unflushed
+    /// writes. Used by search state abstraction to detect replica durable-disk
+    /// equality partitions without conflating volatile writeback buffers.
+    pub fn durable_digest(&self) -> String {
+        let mut all = Sha256::new();
+        all.update(b"seedbox-disk-durable-v1");
+        all.update(self.capacity().to_le_bytes());
+        let mut next = 0;
+        let mut durable = self.durable.iter().peekable();
+        while let Some(&(first, _)) = durable.peek() {
+            let chunk = first / CHUNK;
+            self.base_chunks(&mut all, next, chunk);
+            let start = chunk * CHUNK;
+            let end = start + CHUNK.min(self.capacity() - start);
+            if matches!(self.base, Base::Zero)
+                && self
+                    .durable
+                    .range(start, end)
+                    .all(|(_, bytes)| super::shared_zero(bytes))
+            {
+                while durable.next_if(|&(index, _)| index < end).is_some() {}
+                self.base_chunks(&mut all, chunk, chunk + 1);
+                next = chunk + 1;
+                continue;
+            }
+            let mut digest = Sha256::new();
+            let mut at = start;
+            while let Some((index, bytes)) = durable.next_if(|&(index, _)| index < end) {
+                self.digest_base(&mut digest, at, index);
+                digest.update(&bytes[..]);
+                at = index + 1;
+            }
+            self.digest_base(&mut digest, at, end);
+            all.update(digest.finalize());
+            next = chunk + 1;
+        }
+        self.base_chunks(&mut all, next, self.capacity().div_ceil(CHUNK));
+        crate::machine::hex(&all.finalize())
+    }
+
+    /// Preview `(mode, lost_sectors, surviving_state_digest)` for each crash
+    /// mode without mutating `self` or drawing randomness.
+    pub fn preview_crash_modes(
+        &self,
+        modes: &[crate::pv::CrashDiskMode],
+        torn_flag: bool,
+    ) -> Result<Vec<(crate::pv::CrashDiskMode, u64, String)>, Error> {
+        let mut out = Vec::with_capacity(modes.len());
+        for &mode in modes {
+            let (next, lost, _) = self
+                .crash_survivors_with_mode(None, Some(mode), 0)
+                .expect("mode preview never draws randomness");
+            let digest = next.state_digest(torn_flag)?;
+            out.push((mode, lost, digest));
+        }
+        Ok(out)
+    }
+
     /// [`Store::crash_survivors`], with an optional structured [`CrashDiskMode`]
     /// override. When `mode` is `None`, delegates identically to
     /// [`Store::crash_survivors`]. When `Some`, deterministically selects
@@ -132,6 +190,24 @@ impl Store {
         };
         use crate::pv::CrashDiskMode;
         let total = self.unflushed.len() as u64;
+        // Precompute distinct write-arrival sequences in chronological order
+        // when a write-order mode is requested.
+        let ordered_seqs: Vec<u64> = match mode {
+            CrashDiskMode::WriteOrderPrefixPermille { .. }
+            | CrashDiskMode::WriteOrderSuffixPermille { .. }
+            | CrashDiskMode::KeepLastWriteRequest => {
+                let mut seqs: Vec<u64> = self
+                    .unflushed
+                    .iter()
+                    .map(|(sector, _)| self.unflushed_write_seq(sector))
+                    .collect();
+                seqs.sort_unstable();
+                seqs.dedup();
+                seqs
+            }
+            _ => Vec::new(),
+        };
+        let has_seqs = ordered_seqs.iter().any(|&s| s > 0);
         let mut idx = 0u64;
         let mut survivors = Vec::new();
         let (next, lost) = self.crashed_keeping(|sector, _| {
@@ -157,6 +233,40 @@ impl Store {
                     !(cur >= s && cur < e)
                 }
                 CrashDiskMode::Tear4k { keep_upper } => ((sector % 8) >= 4) == keep_upper,
+                CrashDiskMode::WriteOrderPrefixPermille { permille } => {
+                    if !has_seqs {
+                        let cut = (total.saturating_mul(u64::from(permille.min(1000)))) / 1000;
+                        cur < cut
+                    } else {
+                        let n_seqs = ordered_seqs.len() as u64;
+                        let keep_n = (n_seqs.saturating_mul(u64::from(permille.min(1000)))) / 1000;
+                        let seq = self.unflushed_write_seq(sector);
+                        ordered_seqs
+                            .binary_search(&seq)
+                            .is_ok_and(|pos| (pos as u64) < keep_n)
+                    }
+                }
+                CrashDiskMode::WriteOrderSuffixPermille { permille } => {
+                    if !has_seqs {
+                        let keep_n = (total.saturating_mul(u64::from(permille.min(1000)))) / 1000;
+                        cur >= total.saturating_sub(keep_n)
+                    } else {
+                        let n_seqs = ordered_seqs.len() as u64;
+                        let keep_n = (n_seqs.saturating_mul(u64::from(permille.min(1000)))) / 1000;
+                        let seq = self.unflushed_write_seq(sector);
+                        ordered_seqs
+                            .binary_search(&seq)
+                            .is_ok_and(|pos| (pos as u64) >= n_seqs.saturating_sub(keep_n))
+                    }
+                }
+                CrashDiskMode::KeepLastWriteRequest => {
+                    if !has_seqs {
+                        cur + 1 == total
+                    } else {
+                        let last = ordered_seqs.last().copied().unwrap_or(0);
+                        self.unflushed_write_seq(sector) == last
+                    }
+                }
             };
             if keep {
                 survivors.push(sector);

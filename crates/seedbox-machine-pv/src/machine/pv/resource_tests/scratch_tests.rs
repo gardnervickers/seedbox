@@ -95,7 +95,8 @@ fn restore_overlay_error_removes_partial_target_but_not_caller_root() {
     let mut m = rooted(source.path());
     let snapshot = m.capture().unwrap();
     let mut bytes = Arc::unwrap_or_clone(snapshot.bytes());
-    *bytes.last_mut().unwrap() = 255; // invalid last overlay-map count; framing unchanged
+    let len = bytes.len();
+    bytes[len - 9] = 255; // invalid last overlay-map count (before trailing next_write_seq); framing unchanged
     let snapshot = Snapshot {
         body: Body::Image(Arc::new(bytes)),
         ..snapshot

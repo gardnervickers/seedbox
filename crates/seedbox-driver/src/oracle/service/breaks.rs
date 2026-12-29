@@ -196,7 +196,7 @@ impl Service {
         })
     }
     /// End a live hit and let its machine run again.
-    pub(super) fn resume_break(
+    pub(crate) fn resume_break(
         &mut self,
         break_id: u32,
         now: u64,
@@ -237,6 +237,27 @@ impl Service {
             }],
         ))
     }
+    /// Plan a one-shot block-request breakpoint from the host. Returns `None`
+    /// when the engine does not support breakpoints.
+    pub(crate) fn host_break_on_block_request(
+        &mut self,
+        machine: String,
+        op: crate::pv::DiskOp,
+        nth: u64,
+        now: u64,
+    ) -> Result<Option<Vec<Plan>>, Failure> {
+        self.valid()?;
+        if !self.breaks.supported {
+            return Ok(None);
+        }
+        Ok(Some(vec![Plan::BreakOnBlockRequest {
+            machine,
+            op,
+            nth,
+            at: now,
+        }]))
+    }
+
     /// Record a committed hit. The oldest parked waiter, if any, returns it.
     pub(crate) fn break_hit(
         &mut self,
