@@ -378,7 +378,25 @@ pub(crate) fn execute_crash_slot<M: World>(
             let anchor =
                 checkpoint_before(checkpoints, Timestamp::from_nanos(work.checkpoint_at_ns));
             let mut run = anchor.restore(world)?;
+            let arm_at = run.now();
+            let mode_handle = FaultHandle::named(format!("cs-mode-r{round}-s{slot_id}")).unwrap();
+            // Arm `CrashDisk` before the block-request hold or crash timestamp
+            // so the mode is already installed in the worker when `Crash` fires
+            // (a `DeviceFault` scheduled at the same timestamp as `Crash` while
+            // suspended at `BreakHit` cannot settle before the crash runs).
+            let mut pre_inputs = vec![Input {
+                at: arm_at,
+                key: InputKey::new(format!("cs-dm-r{round}-s{slot_id}")).unwrap(),
+                what: seedbox_branch::What::Action {
+                    action: Action::DeviceFault {
+                        target: Target::Machine(work.target),
+                        fault: DeviceFault::CrashDisk { mode: work.mode },
+                    },
+                    handle: Some(mode_handle.clone()),
+                },
+            }];
             if let Some(t_ns) = work.crash_at_ns {
+                run.extend_pending(pre_inputs)?;
                 let target_at = Timestamp::from_nanos(t_ns).max(run.now());
                 let _ = run.advance(target_at)?;
             } else {
@@ -387,14 +405,14 @@ pub(crate) fn execute_crash_slot<M: World>(
                 } else {
                     DiskOp::Flush
                 };
-                let arm_at = run.now();
-                run.extend_pending(vec![Input::block_request(
+                pre_inputs.push(Input::block_request(
                     arm_at,
                     InputKey::new(format!("cs-arm-r{round}-s{slot_id}")).unwrap(),
                     Target::Machine(work.target),
                     op,
                     work.flush_ordinal_from_checkpoint.max(1),
-                )])?;
+                ));
+                run.extend_pending(pre_inputs)?;
                 let deadline = add_duration(arm_at, Duration::from_secs(4));
                 let _ = run.advance_watching(
                     deadline,
@@ -416,25 +434,11 @@ pub(crate) fn execute_crash_slot<M: World>(
             }
             let hold_at = run.now();
             let reboot_at = add_duration(hold_at, crash_duration);
-            let mode_handle = FaultHandle::named(format!("cs-mode-r{round}-s{slot_id}")).unwrap();
-            let mut inputs = vec![
-                Input {
-                    at: hold_at,
-                    key: InputKey::new(format!("cs-dm-r{round}-s{slot_id}")).unwrap(),
-                    what: seedbox_branch::What::Action {
-                        action: Action::DeviceFault {
-                            target: Target::Machine(work.target),
-                            fault: DeviceFault::CrashDisk { mode: work.mode },
-                        },
-                        handle: Some(mode_handle.clone()),
-                    },
-                },
-                Input::action(
-                    hold_at,
-                    InputKey::new(format!("cs-c1-r{round}-s{slot_id}")).unwrap(),
-                    Action::Crash(Target::Machine(work.target)),
-                ),
-            ];
+            let mut inputs = vec![Input::action(
+                hold_at,
+                InputKey::new(format!("cs-c1-r{round}-s{slot_id}")).unwrap(),
+                Action::Crash(Target::Machine(work.target)),
+            )];
             if let Some(peer) = work.peer_for_pace {
                 inputs.push(Input::action(
                     hold_at,
