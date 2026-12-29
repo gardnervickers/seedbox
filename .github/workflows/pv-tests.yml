@@ -46,24 +46,22 @@ jobs:
               summary.write('PV tests required.\n' if run_tests else 'Markdown-only changes; PV tests skipped.\n')
           PYTHON
 
-  test:
+  # The portable checks, and the native fixtures that need KVM but no image
+  # engine.
+  portable:
     needs: changes
-    # A skipped job satisfies the required check; a skipped workflow never does.
     # Run conservatively if change detection fails rather than skipping tests.
-    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true')
+    # Not always(), which would keep a cancelled run going to its end while the
+    # run that replaced it waits.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true') }}
     runs-on: ubuntu-24.04
-    # This job also runs the AMD64 translator guest fixtures, which share its
-    # rooted guest assets and release artifacts. The longest run observed
-    # without them was about 75 minutes.
-    timeout-minutes: 115
+    timeout-minutes: 75
     env:
-      # Use the Docker engine checked below, even when Podman's socket exists.
-      DOCKER_HOST: unix:///var/run/docker.sock
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
-      SUITE: pv
+      SUITE: portable
     steps: &steps
       - uses: actions/checkout@v7
         with:
@@ -83,7 +81,7 @@ jobs:
           fi
           df -h /
       - name: Verify usable KVM before building
-        if: env.SUITE == 'pv'
+        if: env.SUITE != 'tcg'
         run: |
           grep -m1 '^vendor_id' /proc/cpuinfo
           grep -m1 '^model name' /proc/cpuinfo
@@ -111,6 +109,15 @@ jobs:
               os.close(vm)
           print('KVM VM creation succeeded')
           PYTHON
+      # Docker Hub limits anonymous pulls by address, which hosted runners
+      # share. Docker falls back to Docker Hub for what the mirror lacks.
+      - name: Pull Docker Hub images through a mirror
+        if: env.SUITE == 'apps'
+        run: |
+          config=/etc/docker/daemon.json
+          current=$(sudo cat "$config" 2>/dev/null || echo '{}')
+          jq '."registry-mirrors" = ["https://mirror.gcr.io"]' <<<"$current" | sudo tee "$config"
+          sudo systemctl restart docker
           docker info
       - uses: cachix/install-nix-action@v31
         with:
@@ -118,17 +125,13 @@ jobs:
       - uses: nix-community/cache-nix-action/restore@v7
         id: nix-cache
         with:
-          primary-key: ${{ env.SUITE }}-nix-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.sources.outputs.nix-inputs }}-${{ github.run_id }}-${{ github.run_attempt }}
-          # Each run saves newly realized derivations, including after an exact
-          # input match. The immutable cache can only be written once per key.
-          # Both suites realize the same guest assets, so either cache will do.
+          # Every suite realizes the same derivations, which the key's hash
+          # determines, so the suites share one cache.
+          primary-key: nix-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.sources.outputs.nix-inputs }}
           restore-prefixes-first-match: |
-            ${{ env.SUITE }}-nix-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.sources.outputs.nix-inputs }}-
-            ${{ env.SUITE }}-nix-v3-${{ runner.os }}-${{ runner.arch }}-
+            nix-v4-${{ runner.os }}-${{ runner.arch }}-
             pv-nix-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.sources.outputs.nix-inputs }}-
             pv-nix-v3-${{ runner.os }}-${{ runner.arch }}-
-            pv-nix-v2-${{ runner.os }}-${{ runner.arch }}-
-            pv-nix-${{ runner.os }}-${{ runner.arch }}-
       - name: Prepare and root the Nix development environment
         run: nix develop --profile "$RUNNER_TEMP/pv-dev" --command true
       - uses: Swatinem/rust-cache@v2
@@ -146,13 +149,16 @@ jobs:
           nix build "$seedbox_flake#machinePvAssets" "$seedbox_flake#machineTcgAssets" "$seedbox_flake#machineGuestFormatter" "$seedbox_flake#machineGuestFormatterX86" "$seedbox_flake#machineTcgTestFixtures" "$seedbox_flake#machinePvTestFixtures" "$seedbox_flake#machinePvBoundary" --out-link "$RUNNER_TEMP/pv-assets"
       # Save expensive dependencies before tests, so a test failure does not
       # force the next run to rebuild the kernel or download the toolchain.
+      # Saving only new inputs keeps the repository's caches within GitHub's
+      # 10 GB, beyond which it evicts them.
       - uses: nix-community/cache-nix-action/save@v7
+        if: env.SUITE == 'portable' && steps.nix-cache.outputs.hit-primary-key != 'true'
         with:
           primary-key: ${{ steps.nix-cache.outputs.primary-key }}
           gc-max-store-size: 5G
       - name: Record cache results
         env:
-          NIX_HIT: ${{ steps.nix-cache.outputs.hit }}
+          NIX_HIT: ${{ steps.nix-cache.outputs.restored-key }}
           CARGO_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: |
           {
@@ -160,13 +166,16 @@ jobs:
             echo "Cargo exact cache hit: $CARGO_HIT"
             du -sh /nix/store
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Portable prerequisites and PV application acceptance
-        if: env.SUITE == 'pv'
-        run: nix develop --command bash harness/check.sh linux-apps
+      - name: Portable checks
+        if: env.SUITE == 'portable'
+        run: nix develop --command bash harness/check.sh
+      - name: PV application acceptance
+        if: env.SUITE == 'apps'
+        run: nix develop --command bash harness/check.sh --skip-portable --shard "$SHARD" linux-apps
       # linux-apps runs no ignored native driver tests, so run the x86_64 KVM
       # disk fault, block request breakpoint and out-of-memory cases here.
       - name: Native PV disk faults, block request breakpoints and memory exhaustion
-        if: env.SUITE == 'pv'
+        if: env.SUITE == 'portable'
         run: |
           seedbox_flake="$(bash tools/dev-flake.sh)"
           inputs=$(nix build --impure --no-link --print-out-paths \
@@ -189,7 +198,7 @@ jobs:
       # nowhere else. The runner prepares its inputs from the assets rooted
       # above and reuses this job's release artifacts for the native worker.
       - name: Native AMD64 translator guest fixtures
-        if: env.SUITE == 'pv'
+        if: env.SUITE == 'portable'
         run: nix develop --command bash harness/check-amd64-boundary.sh
       - name: Native TCG machine and public-service acceptance
         if: env.SUITE == 'tcg'
@@ -201,7 +210,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ${{ env.SUITE }}-results-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ env.SUITE }}${{ strategy.job-index }}-results-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/pv-artifacts/
           retention-days: 7
       - name: Exclude test state from the Cargo cache
@@ -210,17 +219,55 @@ jobs:
         # so remove root-owned VM state and per-run reports before its post step.
         run: sudo rm -rf -- target/check-reports target/pv-artifacts
 
-  # The TCG suite alone needs most of the time limit, so it runs beside the
-  # PV job on its own runner. It needs neither KVM nor an image engine.
+  # The application tests take longest, so three runners divide them.
+  apps:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/3', '2/3', '3/3']
+    env:
+      # Use the Docker engine checked below, even when Podman's socket exists.
+      DOCKER_HOST: unix:///var/run/docker.sock
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SUITE: apps
+      SHARD: ${{ matrix.shard }}
+    steps: *steps
+
+  # Needs neither KVM nor an image engine.
   tcg:
     needs: changes
-    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true')
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 75
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
+      # Each TCG machine emulates its guest on one thread; use every CPU.
+      RUST_TEST_THREADS: '4'
       SUITE: tcg
     steps: *steps
+
+  # The branch rules require this check by name.
+  test:
+    needs: [portable, apps]
+    # A skipped job satisfies the required check, so always report: the jobs
+    # above are skipped only when the change needs no tests.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the portable and application jobs
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          [[ ! $RESULTS =~ failure|cancelled ]]

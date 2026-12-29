@@ -215,6 +215,43 @@ fn a_restart_requested_before_its_stop_lands_follows_it() {
     );
 }
 
+/// Commands held for readiness are sent one floor after it. One requested in
+/// between is not sent before them: a start would be refused, which fails the
+/// run, and a thaw would do nothing and leave the application frozen.
+#[test]
+fn a_command_requested_as_held_ones_are_released_follows_them() {
+    use crate::pv::ApplicationCommand::{Pause, Resume, Start, Stop};
+    let freeze = Action::PauseProcess {
+        target: target(),
+        deadline: deadline(400),
+    };
+    let thaw = Action::ResumeProcess {
+        target: target(),
+        deadline: deadline(400),
+    };
+    let pairs = [
+        (stop(400), restart(400), [Stop, Start]),
+        (freeze, thaw, [Pause, Resume]),
+    ];
+    for (first, second, order) in pairs {
+        let mut d = build(
+            vec![
+                spec(0, true, vec![(0, Response::Ready)]),
+                spec(1, true, vec![(100, Response::Ready)]),
+            ],
+            vec![],
+            true,
+        );
+        input(&mut d, 20, "first", first);
+        // The floor is 10 ns.
+        input(&mut d, 105, "second", second);
+        let events = advance(&mut d, 400);
+        assert_eq!(settlement(&events, "first").0, SettlementStatus::Applied);
+        assert_eq!(settlement(&events, "second").0, SettlementStatus::Applied);
+        assert_eq!(application(&d), order);
+    }
+}
+
 /// A restart queued behind a stop that never reaches a rebooted machine is
 /// never sent alone: it is unavailable with the stop, and readiness
 /// afterwards sends nothing.
@@ -238,6 +275,64 @@ fn a_restart_behind_an_undelivered_stop_is_unavailable_with_it() {
         )
     );
     assert!(commands(&d).is_empty());
+}
+
+/// A command never jumps ahead of an earlier unsent command for the same boot,
+/// whether that earlier command missed the readiness release (`dispatch_waiting`)
+/// or could not be sent after a dispatched one by its own deadline (`install`).
+#[test]
+fn a_command_never_overtakes_an_earlier_unsent_command() {
+    use crate::pv::ApplicationCommand::Stop;
+    // 1. `first` is dispatched for 110 (Ready at 100 + floor 10). `second`
+    //    cannot be sent by its deadline 108, so `third` waits behind `second`
+    //    and expires with it instead of sending a second Stop.
+    let mut d = driver(vec![(100, Response::Ready)]);
+    reboot(&mut d);
+    input(&mut d, 30, "first", stop(400));
+    input(&mut d, 105, "second", restart(3));
+    input(&mut d, 106, "third", stop(400));
+    let events = advance(&mut d, 400);
+    let second_fault = admitted(&events, "second");
+    assert_eq!(settlement(&events, "first").0, SettlementStatus::Applied);
+    assert_eq!(
+        settlement(&events, "second").0,
+        SettlementStatus::Unavailable
+    );
+    assert_eq!(
+        settlement(&events, "third"),
+        (
+            SettlementStatus::Unavailable,
+            format!(
+                "sequenced behind fault {}, which was not delivered",
+                second_fault.0
+            )
+        )
+    );
+    assert_eq!(application(&d), [Stop]);
+
+    // 2. `stop` misses Ready + floor (deadline 105 < 110). A `restart`
+    //    admitted either before Ready (50) or between Ready and the deadline
+    //    (104) is not dispatched without it and settles unavailable with it.
+    for second_at in [50, 104] {
+        let mut d = driver(vec![(100, Response::Ready)]);
+        reboot(&mut d);
+        input(&mut d, 30, "stop", stop(75));
+        input(&mut d, second_at, "restart", restart(400));
+        let events = advance(&mut d, 400);
+        let stop_fault = admitted(&events, "stop");
+        assert_eq!(settlement(&events, "stop").0, SettlementStatus::Unavailable);
+        assert_eq!(
+            settlement(&events, "restart"),
+            (
+                SettlementStatus::Unavailable,
+                format!(
+                    "sequenced behind fault {}, which was not delivered",
+                    stop_fault.0
+                )
+            )
+        );
+        assert!(commands(&d).is_empty());
+    }
 }
 
 fn skew(nanos: i64) -> Action {

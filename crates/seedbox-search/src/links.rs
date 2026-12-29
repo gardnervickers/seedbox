@@ -326,12 +326,14 @@ pub fn extract_links(trace: &Trace, from: usize, frames: &[FrameFact]) -> Vec<Li
                     sent: at,
                 };
                 match due {
+                    // An earlier one told it, or is about to.
+                    _ if doing.told.contains(&to) => {}
                     // One that is lost has told nobody: a retry still can.
                     None => links.push(told.link(to, None)),
-                    Some(due) if doing.told.insert(to) => {
+                    Some(due) => {
+                        doing.told.insert(to);
                         steps.add(due, Step::Arrived { to, told });
                     }
-                    Some(_) => {}
                 }
             }
             Step::Arrived { to, told } => {
@@ -554,6 +556,16 @@ mod tests {
         assert_eq!(
             links(log(), &[cut, frame(4 * MS, 1, 2)]),
             BTreeSet::from([lost.clone(), expect("a", Some("b"))])
+        );
+        // Losing the rest of what was said does not take back what arrived.
+        let rest = FrameFact {
+            due: None,
+            fate: FrameFate::LossDropped,
+            ..frame(3 * MS, 1, 2)
+        };
+        assert_eq!(
+            links(log(), &[frame(2 * MS, 1, 2), rest]),
+            BTreeSet::from([expect("a", Some("b"))])
         );
         // One that reached a machine that was off arrived nowhere either.
         let sent = frame(2 * MS, 1, 2);

@@ -104,9 +104,7 @@ fn execution(barrier: usize) -> ExecutionConfig {
     }
 }
 
-#[test]
-#[ignore = "requires patched QEMU (SEEDBOX_TCG_QEMU), SEEDBOX_TCG_LINUX and SEEDBOX_TCG_FIRMWARE"]
-fn native_stops_that_deliver_nothing_leave_no_trace() {
+fn stops_leave_no_trace(seed: u64) {
     stop_scenario::stops_leave_no_trace(
         &stop_scenario::Backend {
             name: "TCG",
@@ -116,6 +114,26 @@ fn native_stops_that_deliver_nothing_leave_no_trace() {
             state_every: STATE,
             execution: &execution,
         },
-        &[1, 2, 0x5eed],
+        &[seed],
     );
+}
+
+// One seed takes minutes, so each is a test of its own and they run in parallel.
+macro_rules! native_stops_that_deliver_nothing_leave_no_trace {
+    ($($case:ident => $seed:literal),+ $(,)?) => {
+        mod native_stops_that_deliver_nothing_leave_no_trace {
+            $(
+                #[test]
+                #[ignore = "requires patched QEMU (SEEDBOX_TCG_QEMU), SEEDBOX_TCG_LINUX and SEEDBOX_TCG_FIRMWARE"]
+                fn $case() {
+                    super::stops_leave_no_trace($seed);
+                }
+            )+
+        }
+    };
+}
+native_stops_that_deliver_nothing_leave_no_trace! {
+    seed_1 => 1,
+    seed_2 => 2,
+    seed_5eed => 0x5eed,
 }

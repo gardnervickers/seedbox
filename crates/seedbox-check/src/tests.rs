@@ -783,6 +783,7 @@ fn native_tests_own_short_scratch_through_privileged_and_direct_execution() {
             &strings(&["application-tests"]),
             prefix.as_deref(),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(c.commands.scratch.len(), 2);
@@ -1124,7 +1125,8 @@ fn empty_native_selection_and_empty_artifacts_are_errors() {
         strings(&["cargo", "test"]),
         &[],
         None,
-        false
+        false,
+        None
     )
     .unwrap_err()
     .contains("no test executables"));
@@ -1756,6 +1758,7 @@ fn oci_artifacts_follow_actual_package_feature_and_socket_permissions() {
                 &strings(&["oci-tests"]),
                 h.root_prefix.as_deref(),
                 requires_root,
+                None,
             )
             .unwrap();
             assert_eq!(c.commands.jobs.len(), 2);
@@ -1805,6 +1808,7 @@ fn oci_artifacts_follow_actual_package_feature_and_socket_permissions() {
         &strings(&["unrelated-feature"]),
         Some(&strings(&["sudo", "-n", "env"])),
         true,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -2144,6 +2148,7 @@ fn application_suites_stream_and_have_no_target_timeout() {
         &[],
         None,
         false,
+        None,
     )
     .unwrap();
     for job in &c.commands.jobs[1..] {
@@ -2224,4 +2229,53 @@ fn skip_portable_runs_only_selected_target_without_portable_jobs() {
         ]
     );
     assert!(c.commands.jobs[1].args.contains(&"oci-tests".into()));
+}
+
+#[test]
+fn shards_divide_every_listed_test_once() {
+    let list = "a: test\nb: test\nc: benchmark\nd: test\n\n3 tests, 1 benchmark\n";
+    let t = fixture();
+    let binary = t.0.join("applications");
+    let mut ran = Vec::new();
+    for shard in ["1/2", "2/2", "4/4"] {
+        let mut c = checks(&t.0);
+        for stdout in [artifact(&binary, "applications", true), list.into()] {
+            c.commands.replies.push_back(Outcome { code: 0, stdout });
+        }
+        cargo_tests(
+            &mut c,
+            "seedbox",
+            strings(&["cargo", "test"]),
+            &[],
+            None,
+            false,
+            Some(shard.parse().unwrap()),
+        )
+        .unwrap();
+        let run = c.commands.jobs.iter().find_map(|job| {
+            let exact = job.args.iter().position(|arg| arg == "--exact")?;
+            Some(job.args[exact + 1..].to_vec())
+        });
+        ran.push(run);
+    }
+    assert_eq!(
+        ran,
+        [Some(strings(&["a", "d"])), Some(strings(&["b"])), None]
+    );
+}
+#[test]
+fn shards_need_a_part_that_exists_and_only_application_suites() {
+    for value in ["0/2", "3/2", "1", "a/b", "1/0"] {
+        assert!(value.parse::<Shard>().is_err(), "{value}");
+    }
+    let parse = |args: &[&str]| options(strings(args));
+    let selected = parse(&["--skip-portable", "--shard", "2/2", "linux-apps"]).unwrap();
+    assert_eq!(selected.shard, Some(Shard { index: 2, count: 2 }));
+    for args in [
+        &["--shard", "1/2", "linux-apps"][..],
+        &["--skip-portable", "--shard", "1/2", "machine-tcg"],
+        &["linux-apps", "--shard"],
+    ] {
+        assert!(parse(args).is_err(), "{args:?}");
+    }
 }
