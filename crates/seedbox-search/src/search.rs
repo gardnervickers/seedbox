@@ -549,6 +549,24 @@ pub(crate) struct Search {
     shrink: Shrink,
 }
 
+/// Observational baseline returned by [`Search::prime_clean`].
+pub(crate) struct CleanPrimed {
+    pub view: WorldView,
+    pub links: Vec<Link>,
+    pub features: BTreeSet<u64>,
+}
+
+/// Pre-judge observational state captured right before [`Search::judge_with_pre_obs`]
+/// so callers that inspect pre-judge state (such as `Atlas`) avoid repeating the
+/// Driver barrier, feature extraction, and TCP/HTTP link extraction when judging
+/// produces no additional execution or frames.
+pub(crate) struct PreJudgeObs<'a> {
+    pub footprint: &'a WorldFootprint,
+    pub features: &'a BTreeSet<u64>,
+    pub prefix_frames: Vec<FrameFact>,
+    pub prefix_links: Option<&'a [Link]>,
+}
+
 impl Search {
     /// Wait for the world to come up. Also returns the code its boot ran.
     pub fn boot<M: World>(
@@ -686,11 +704,12 @@ impl Search {
         run: &mut Run<M>,
         from: usize,
         extra_pcs: &[Pc],
-    ) -> Result<(WorldView, WorldFootprint, Vec<Link>), BranchError<M::Error>> {
+    ) -> Result<CleanPrimed, BranchError<M::Error>> {
         let (view, footprint) = run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+        let features = extract_features(run.trace(), from, Some(&view));
         let _ = self.novelty.observe_guided(
             Guidance::All,
-            &extract_features(run.trace(), from, Some(&view)),
+            &features,
             &extract_metrics(run.trace(), from),
             Some(&footprint),
             extra_pcs,
@@ -698,7 +717,11 @@ impl Search {
         self.novelty.prime_wire_footprint(&footprint);
         let links = self.clean_links(run);
         self.known_code = self.coverage.blocks();
-        Ok((view, footprint, links))
+        Ok(CleanPrimed {
+            view,
+            links,
+            features,
+        })
     }
 
     /// Run the world on for `horizon` without a fault, with a checkpoint every
@@ -769,8 +792,8 @@ impl Search {
         self.baseline(run.now(), decided);
 
         let seen_pcs: Vec<Pc> = self.coverage.seen().iter().copied().collect();
-        let (view, _footprint, messages) = self.prime_clean(&mut run, 0, &seen_pcs)?;
-        let max_peers = all_service_targets(&view).len();
+        let primed = self.prime_clean(&mut run, 0, &seen_pcs)?;
+        let max_peers = all_service_targets(&primed.view).len();
         let mut detector = detector.clone();
         detector.after_ns = detector.after_ns.max(self.ready_at.as_nanos());
         let mut events = detector.detect(run.trace(), 0);
@@ -778,7 +801,7 @@ impl Search {
         if self.coverage_config.links {
             add_events(
                 &mut events,
-                message_events(&messages, &self.names, self.ready_at),
+                message_events(&primed.links, &self.names, self.ready_at),
             );
         }
         let end = run.now();
@@ -866,6 +889,79 @@ impl Search {
         let judged = self.judging.judge_unfinished(run)?;
         let scored =
             self.score_with_context(run, trace_base, recovered, prefix_frames, parent_footprint)?;
+        let failure = self
+            .judging
+            .detect_at(run, Observation { until, judged })?
+            .0;
+        Ok(Judged {
+            scored,
+            until,
+            decided: failure.is_some() || finished_cleanly(run),
+            failure,
+            kept: false,
+        })
+    }
+
+    /// Like [`Self::judge_with_context`], reusing pre-judge `WorldFootprint`,
+    /// features, and extracted links whenever judging does not advance the run
+    /// or emit additional frames.
+    pub(crate) fn judge_with_pre_obs<M: World>(
+        &mut self,
+        run: &mut Run<M>,
+        trace_base: usize,
+        mut recovered: BTreeSet<Pc>,
+        mut pre: PreJudgeObs<'_>,
+        parent_footprint: Option<&WorldFootprint>,
+    ) -> Result<Judged, BranchError<M::Error>> {
+        let until = run.now();
+        let judged = self.judging.judge_unfinished(run)?;
+        let fresh_obs = if judged {
+            let (view, fp) = run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+            let feats = extract_features(run.trace(), trace_base, Some(&view));
+            Some((fp, feats))
+        } else {
+            None
+        };
+        let (footprint, features) = match &fresh_obs {
+            Some((fp, feats)) => (fp, feats),
+            None => (pre.footprint, pre.features),
+        };
+        recovered.extend(self.coverage.observe(run.take_coverage()?).pcs);
+        let pcs: Vec<Pc> = recovered.into_iter().collect();
+        let mut guided = self.novelty.observe_guided_with_parent(
+            self.coverage_config.guidance,
+            features,
+            &extract_metrics(run.trace(), trace_base),
+            Some(footprint),
+            parent_footprint,
+            &pcs,
+        );
+        let post_frames = run.take_frames();
+        let fresh_links;
+        let links: &[Link] = if post_frames.is_empty() {
+            if let Some(pre_links) = pre.prefix_links {
+                pre_links
+            } else {
+                fresh_links = extract_links(run.trace(), trace_base, &pre.prefix_frames);
+                &fresh_links
+            }
+        } else {
+            pre.prefix_frames.extend(post_frames);
+            fresh_links = extract_links(run.trace(), trace_base, &pre.prefix_frames);
+            &fresh_links
+        };
+        let linked = self.links.observe(links, &self.names);
+        if self.coverage_config.links {
+            for _ in 0..linked.new {
+                guided.score.add(LINK_BONUS);
+            }
+        }
+        let known = std::mem::replace(&mut self.known_code, self.coverage.blocks());
+        let scored = Scored {
+            guided,
+            linked,
+            code_new: self.known_code - known,
+        };
         let failure = self
             .judging
             .detect_at(run, Observation { until, judged })?

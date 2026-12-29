@@ -45,7 +45,7 @@ use crate::{
     repro::Judging,
     search::{
         checkpoint_before_index, finished_cleanly, is_store_full, is_transient_invalid_checkpoint,
-        thin_checkpoints, Aim, Scene, Search, Shrink,
+        thin_checkpoints, Aim, PreJudgeObs, Scene, Search, Shrink,
     },
     signals::{extract_features, Detector, InterestingEvent},
     sub_duration, triage_failure, Failure, FailureClass, Rng, World,
@@ -330,6 +330,49 @@ impl FactorizedPosterior {
         self.total_pulls = self.total_pulls.saturating_add(delta.pulls);
     }
 
+    /// Consume `delta` by value, moving owned `String` keys into this posterior
+    /// without cloning (used under the [`SharedCampaignMemory`] mutex).
+    fn merge_delta_owned(&mut self, delta: EpochDelta) {
+        for (tmpl, stats) in delta.by_template {
+            if let Some(existing) = self.by_template.get_mut(&tmpl) {
+                existing.add(stats);
+            } else {
+                self.by_template.insert(tmpl, stats);
+            }
+        }
+        for (fault, stats) in delta.by_fault {
+            self.by_fault.entry(fault).or_default().add(stats);
+        }
+        for (role, stats) in delta.by_role {
+            self.by_role.entry(role).or_default().add(stats);
+        }
+        for (key, (reward, offset_ns)) in delta.best_offset_ns {
+            match self.best_offset_ns.get_mut(&key) {
+                Some(existing) => {
+                    if reward > existing.0 {
+                        *existing = (reward, offset_ns);
+                    }
+                }
+                None => {
+                    self.best_offset_ns.insert(key, (reward, offset_ns));
+                }
+            }
+        }
+        for (sig, count) in delta.bug_hits {
+            if let Some(entry) = self.seen_bug_counts.get_mut(&sig) {
+                *entry = entry.saturating_add(count);
+            } else {
+                self.seen_bug_counts.insert(sig, count);
+            }
+        }
+        self.shrunk_signatures.extend(delta.shrunk_signatures);
+        for (abs_state, visits) in delta.abstract_state_visits {
+            let entry = self.abstract_state_visits.entry(abs_state).or_insert(0);
+            *entry = entry.saturating_add(visits);
+        }
+        self.total_pulls = self.total_pulls.saturating_add(delta.pulls);
+    }
+
     /// Record one probe outcome directly in place (used by single-lane `Atlas`
     /// to avoid allocating and merging a transient `EpochDelta` every probe).
     #[allow(clippy::too_many_arguments)]
@@ -541,7 +584,7 @@ fn commit_epoch(state: &mut SyncState) {
     let submitted = std::mem::take(&mut state.submitted);
     // `BTreeMap` iterates in strictly ascending `lane_slot` order!
     for (slot, (delta, will_depart)) in submitted {
-        next.merge_delta(&delta);
+        next.merge_delta_owned(delta);
         if will_depart {
             state.departed.insert(slot);
         }
@@ -674,6 +717,9 @@ impl<'a> PosteriorView<'a> {
     }
 
     fn best_offset_ns(&self, tmpl: &str, kind: FaultKind) -> Option<(f64, i64)> {
+        if self.base.best_offset_ns.is_empty() && self.local.best_offset_ns.is_empty() {
+            return None;
+        }
         let key = (tmpl.to_owned(), kind);
         match (
             self.base.best_offset_ns.get(&key).copied(),
@@ -812,10 +858,10 @@ fn compute_delta_wire(fp: &WorldFootprint, parent: &WorldFootprint) -> Vec<(u16,
     out
 }
 
-/// Deterministic per-slot tie-spread in `[0.0, 0.24)` for completely untried
+/// Deterministic per-slot tie-spread in `[0.0, scale)` for untried
 /// `(template, fault)` pairs in multi-lane `Atlas-Shared`, preventing concurrent
 /// lanes from duplicating the exact same Epoch-0 probes before their first barrier.
-fn shared_slot_spread(lane_slot: usize, template: &str, kind: FaultKind) -> f64 {
+fn shared_slot_spread(lane_slot: usize, template: &str, kind: FaultKind, scale: f64) -> f64 {
     let mut x = (lane_slot as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (kind as u64);
     for &b in template.as_bytes() {
         x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ u64::from(b);
@@ -823,7 +869,7 @@ fn shared_slot_spread(lane_slot: usize, template: &str, kind: FaultKind) -> f64 
     x ^= x >> 30;
     x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^= x >> 31;
-    ((x & 0xffff) as f64 / 65536.0) * 0.24
+    ((x & 0xffff) as f64 / 65536.0) * scale
 }
 
 /// Precomputed per-probe PUCT invariants hoisted out of the inner
@@ -842,14 +888,15 @@ struct ProbeScorer {
     u_cell_zero: f64,
     role_q: [f64; 2],
     faults: Vec<PrecomputedFaultScore>,
-    shared_slot: Option<usize>,
+    has_structured_crash: bool,
+    shared_slot: Option<(usize, f64)>,
 }
 
 impl ProbeScorer {
     fn new(
         posterior: &PosteriorView<'_>,
         faults: &[FaultKind],
-        shared_slot: Option<usize>,
+        shared_slot: Option<(usize, f64)>,
     ) -> Self {
         let ln_n = ((posterior.total_pulls() + 2) as f64).ln();
         let u_cell_zero = 0.35 * ln_n.sqrt();
@@ -866,6 +913,7 @@ impl ProbeScorer {
         .into_iter()
         .map(|k| posterior.fault(k).pulls)
         .sum();
+        let has_structured_crash = faults.iter().any(|&k| is_structured_crash_disk(k));
         let pre_faults = faults
             .iter()
             .map(|&kind| {
@@ -893,6 +941,7 @@ impl ProbeScorer {
             u_cell_zero,
             role_q,
             faults: pre_faults,
+            has_structured_crash,
             shared_slot,
         }
     }
@@ -939,7 +988,12 @@ impl ProbeScorer {
 
                 for f in &self.faults {
                     if trig.dirty_disk {
-                        if !(f.structured_crash || f.kind == FaultKind::CrashRecovery) {
+                        let allowed = if self.has_structured_crash {
+                            f.structured_crash
+                        } else {
+                            f.kind == FaultKind::CrashRecovery
+                        };
+                        if !allowed {
                             continue;
                         }
                     } else if f.structured_crash {
@@ -949,8 +1003,8 @@ impl ProbeScorer {
                         continue;
                     }
                     let slot_bonus = match self.shared_slot {
-                        Some(slot) if tmpl_untried || f.untried => {
-                            shared_slot_spread(slot, &trig.template, f.kind)
+                        Some((slot, scale)) if tmpl_untried || f.untried => {
+                            shared_slot_spread(slot, &trig.template, f.kind, scale)
                         }
                         _ => 0.0,
                     };
@@ -1111,11 +1165,13 @@ fn record_probe_credit(
     bug_sig: Option<String>,
     is_expected_eio: bool,
 ) {
-    delta
-        .by_template
-        .entry(template.to_owned())
-        .or_default()
-        .record(reward);
+    if let Some(stats) = delta.by_template.get_mut(template) {
+        stats.record(reward);
+    } else {
+        let mut stats = ArmStats::default();
+        stats.record(reward);
+        delta.by_template.insert(template.to_owned(), stats);
+    }
     delta.by_fault.entry(kind).or_default().record(reward);
     delta.by_role.entry(role).or_default().record(reward);
     delta.pulls = delta.pulls.saturating_add(1);
@@ -1596,24 +1652,28 @@ fn extract_causal_triggers(
     triggers
 }
 
-/// Select up to 2 representative mid-workload dirty-disk epochs per stateful
-/// machine, preferring write-active log/link moments (`trig.at + 1ms`, while
-/// unflushed WAL/journal pages are in flight before `fsync`) and falling back
-/// to checkpoint-diff timestamps or `mid` when a stateful machine has no
-/// write/link triggers.
+/// Select one representative mid-workload dirty-disk epoch per stateful
+/// service kind (preferring write-active log milestones like `commit`/`wal`
+/// where unflushed sectors are in flight, falling back to write HTTP links,
+/// checkpoint-diff timestamps, or `mid`), keeping `dirty_flush` undiluted by
+/// cluster replica count.
 fn select_representative_dirty_epochs(
     write_candidates: &[CausalTrigger],
     raw_dirty: &[(Timestamp, MachineId)],
     stateful_with_disk: &BTreeSet<MachineId>,
     saw_any_evidence: bool,
     service_ids: &[MachineId],
-    ready_at: Timestamp,
-    spine_end: Timestamp,
+    names: &[String],
+    window: (Timestamp, Timestamp),
 ) -> Vec<(Timestamp, MachineId)> {
+    let (ready_at, spine_end) = window;
     if spine_end <= ready_at {
         return Vec::new();
     }
-    let mut active_by_machine: BTreeMap<MachineId, Vec<Timestamp>> = BTreeMap::new();
+    // Prefer direct write-log milestones over HTTP links so we land inside the
+    // replica's actual WAL/flush window.
+    let mut log_writes: BTreeMap<MachineId, Vec<Timestamp>> = BTreeMap::new();
+    let mut link_writes: BTreeMap<MachineId, Vec<Timestamp>> = BTreeMap::new();
     for trig in write_candidates {
         let Some(m) = trig.machine else {
             continue;
@@ -1621,31 +1681,45 @@ fn select_representative_dirty_epochs(
         if m == MachineId::ORACLE || (saw_any_evidence && !stateful_with_disk.contains(&m)) {
             continue;
         }
-        let is_write_like = match &trig.source {
-            TriggerSource::LogMilestone { keyword } => matches!(
-                keyword.as_str(),
-                "commit" | "wal" | "compact" | "snapshot" | "sync" | "apply" | "flush"
-            ),
+        let at = add_duration(trig.at, Duration::from_millis(1));
+        if at < ready_at || at >= spine_end {
+            continue;
+        }
+        match &trig.source {
+            TriggerSource::LogMilestone { keyword }
+                if matches!(
+                    keyword.as_str(),
+                    "commit" | "wal" | "compact" | "snapshot" | "sync" | "apply" | "flush"
+                ) =>
+            {
+                log_writes.entry(m).or_default().push(at);
+            }
             TriggerSource::ServiceLink { kind, .. } => {
                 let lower = kind.to_ascii_lowercase();
-                lower.contains("`put ") || lower.contains("`post ")
+                if lower.contains("`put ") || lower.contains("`post ") {
+                    link_writes.entry(m).or_default().push(at);
+                }
             }
-            _ => false,
-        };
-        if is_write_like {
-            let at = add_duration(trig.at, Duration::from_millis(1));
-            if at >= ready_at && at < spine_end {
-                active_by_machine.entry(m).or_default().push(at);
-            }
+            _ => {}
         }
     }
 
-    let mut by_machine: BTreeMap<MachineId, Vec<Timestamp>> = BTreeMap::new();
-    for (m, mut times) in active_by_machine {
+    let mut by_machine: BTreeMap<MachineId, (u8, Vec<Timestamp>)> = BTreeMap::new();
+    for (m, mut times) in log_writes {
         times.sort();
         times.dedup();
         if !times.is_empty() {
-            by_machine.insert(m, times);
+            by_machine.insert(m, (2, times));
+        }
+    }
+    for (m, mut times) in link_writes {
+        if by_machine.contains_key(&m) {
+            continue;
+        }
+        times.sort();
+        times.dedup();
+        if !times.is_empty() {
+            by_machine.insert(m, (1, times));
         }
     }
     for &(at, m) in raw_dirty {
@@ -1654,25 +1728,37 @@ fn select_representative_dirty_epochs(
             && at < spine_end
             && !by_machine.contains_key(&m)
         {
-            by_machine.entry(m).or_default().push(at);
+            by_machine
+                .entry(m)
+                .or_insert_with(|| (0, Vec::new()))
+                .1
+                .push(at);
         }
     }
 
-    let mut out = Vec::new();
-    for (idx, (m, times)) in by_machine.iter().enumerate() {
+    // Keep one representative dirty anchor per stateful service kind (preferring
+    // the highest-priority write source, e.g. leader WAL commit over raw diff)
+    // so `dirty_flush:{kind}` keeps `rarity_weight = 0.95` regardless of replica count.
+    let mut best_by_kind: BTreeMap<&str, (u8, Timestamp, MachineId)> = BTreeMap::new();
+    for (m, (prio, times)) in &by_machine {
         if times.is_empty() {
             continue;
         }
-        // Pick one representative mid-workload write instant per stateful replica
-        // (staggering across 1/3 and 2/3 quantiles across replicas so peers sample
-        // distinct write batches without flooding the trigger table).
-        let pick = if idx % 2 == 0 {
-            times[times.len() / 2]
-        } else {
-            times[(times.len() * 2) / 3]
-        };
-        out.push((pick, *m));
+        let kind = names
+            .get(m.index())
+            .map(|n| service_kind(n.as_str()))
+            .unwrap_or("svc");
+        let pick = times[times.len() / 2];
+        match best_by_kind.get(kind) {
+            Some(&(prev_prio, _, _)) if prev_prio >= *prio => {}
+            _ => {
+                best_by_kind.insert(kind, (*prio, pick, *m));
+            }
+        }
     }
+
+    let mut out: Vec<(Timestamp, MachineId)> =
+        best_by_kind.values().map(|&(_, at, m)| (at, m)).collect();
 
     let mid = Timestamp::from_nanos(
         ready_at
@@ -1680,23 +1766,59 @@ fn select_representative_dirty_epochs(
             .saturating_add(spine_end.as_nanos().saturating_sub(ready_at.as_nanos()) / 2),
     );
     if saw_any_evidence {
-        // Any machine reporting `ev.disk == Some(_)` whose live digest stayed
-        // constant (e.g. unflushed writes only split on crash) still gets one
-        // representative anchor, while stateless (`ev.disk == None`) machines
-        // remain strictly excluded.
         for &m in stateful_with_disk {
-            if !by_machine.contains_key(&m) && m != MachineId::ORACLE {
+            if m == MachineId::ORACLE {
+                continue;
+            }
+            let kind = names
+                .get(m.index())
+                .map(|n| service_kind(n.as_str()))
+                .unwrap_or("svc");
+            if !best_by_kind.contains_key(kind) {
+                best_by_kind.insert(kind, (0, mid, m));
                 out.push((mid, m));
             }
         }
     } else if out.is_empty() {
-        // Scripted fake without `execution_evidence`: provide one fallback
-        // post-ready anchor on the first service so configured crash modes can run.
         if let Some(&first_svc) = service_ids.iter().find(|&&m| m != MachineId::ORACLE) {
             out.push((mid, first_svc));
         }
     }
     out
+}
+
+/// Drop intermediate clean-spine CoW checkpoints that no trigger's rewind window
+/// can ever use, always keeping `checkpoints[0]` pinned at `ready_at`.
+fn prune_checkpoints_for_triggers<S>(
+    checkpoints: &mut Vec<Branch<S>>,
+    triggers: &[CausalTrigger],
+    max_before: Duration,
+    max_after: Duration,
+    end: Timestamp,
+) {
+    if checkpoints.len() <= 2 || triggers.is_empty() {
+        return;
+    }
+    let root_at = checkpoints[0].at();
+    let mut keep = vec![false; checkpoints.len()];
+    keep[0] = true;
+    for trig in triggers {
+        let earliest = if trig.exact_point {
+            trig.at
+        } else {
+            sub_duration(trig.at, max_before)
+        }
+        .max(root_at);
+        let latest = add_duration(trig.at, max_after).min(end).max(root_at);
+        keep[checkpoint_before_index(checkpoints, earliest)] = true;
+        keep[checkpoint_before_index(checkpoints, latest)] = true;
+    }
+    let mut idx = 0usize;
+    checkpoints.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
 }
 
 /// Append `dirty_epochs` triggers to an already-extracted trigger list and
@@ -2022,8 +2144,10 @@ pub fn run_atlas<M: World>(
     search.baseline(run.now(), decided);
 
     let seen_pcs: Vec<Pc> = search.coverage.seen().iter().copied().collect();
-    let (spine_view, _spine_fp, spine_links) = search.prime_clean(&mut run, 0, &seen_pcs)?;
-    let clean_features = extract_features(run.trace(), 0, Some(&spine_view));
+    let primed = search.prime_clean(&mut run, 0, &seen_pcs)?;
+    let spine_view = primed.view;
+    let spine_links = primed.links;
+    let clean_features = primed.features;
     let clean_pcs = search.coverage.seen().clone();
     let spine_end = run.now();
     let spine_max_peers = all_service_targets(&spine_view).len();
@@ -2059,11 +2183,19 @@ pub fn run_atlas<M: World>(
             &lane_local.stateful_machines,
             saw_any_evidence,
             &service_ids,
-            search.ready_at,
-            spine_end,
+            &names,
+            (search.ready_at, spine_end),
         );
         append_dirty_epoch_triggers(&mut spine_triggers, &dirty_epochs, &names, after_ns);
     }
+    let cache_lead = config.lead_time.max(Duration::from_millis(20));
+    prune_checkpoints_for_triggers(
+        &mut spine_cps,
+        &spine_triggers,
+        cache_lead,
+        Duration::from_millis(65).max(config.lead_time.saturating_mul(2)),
+        spine_end,
+    );
     if spine_triggers.is_empty() && spine_end > search.ready_at && !service_ids.is_empty() {
         let mid = Timestamp::from_nanos(search.ready_at.as_nanos().saturating_add(horizon_ns / 2));
         spine_triggers.push(CausalTrigger {
@@ -2124,7 +2256,6 @@ pub fn run_atlas<M: World>(
     let child_cp_cap = config.max_checkpoints_per_trajectory.clamp(2, 4);
 
     let shared_slot = config.shared.as_ref().map(|_| config.lane_slot);
-    let cache_lead = config.lead_time.max(Duration::from_millis(20));
 
     while probes_done < config.max_probes && !search.done() && !config.faults.is_empty() {
         let base_posterior: &FactorizedPosterior = match &shared_snapshot {
@@ -2138,7 +2269,8 @@ pub fn run_atlas<M: World>(
 
         // Select the highest-scoring unblocked `(traj_idx, trig_idx, fault_kind, role)`
         // with per-probe, per-trajectory, and per-trigger invariants hoisted out.
-        let scorer = ProbeScorer::new(&posterior_view, &config.faults, shared_slot);
+        let slot_spec = shared_slot.map(|slot| (slot, if epoch == 0 { 0.38 } else { 0.16 }));
+        let scorer = ProbeScorer::new(&posterior_view, &config.faults, slot_spec);
         let Some((traj_idx, trig_idx, kind, role)) = scorer.select(
             &trajectories,
             max_depth,
@@ -2320,17 +2452,20 @@ pub fn run_atlas<M: World>(
             format!("{traj_prefix_label} -> {}", span.label)
         };
 
-        // Build child `pending_tail` before consuming `span`.
+        let can_promote = traj_depth + 1 < max_depth;
+        // Build child `pending_tail` only when this probe can promote a child.
         let mut child_pending_tail: Vec<Input> = Vec::new();
-        let mut seen_tail_keys: BTreeSet<String> = BTreeSet::new();
-        for inp in span
-            .middle
-            .iter()
-            .chain(span.end.iter())
-            .chain(ancestor_tail.iter())
-        {
-            if inp.at > inject_at && seen_tail_keys.insert(inp.key.as_str().to_owned()) {
-                child_pending_tail.push(inp.clone());
+        if can_promote {
+            let mut seen_tail_keys: BTreeSet<&str> = BTreeSet::new();
+            for inp in span
+                .middle
+                .iter()
+                .chain(span.end.iter())
+                .chain(ancestor_tail.iter())
+            {
+                if inp.at > inject_at && seen_tail_keys.insert(inp.key.as_str()) {
+                    child_pending_tail.push(inp.clone());
+                }
             }
         }
 
@@ -2388,7 +2523,6 @@ pub fn run_atlas<M: World>(
         probes_done += 1;
 
         let probe_end = add_duration(inject_at, config.probe_window);
-        let can_promote = traj_depth + 1 < max_depth;
         let mut child_cps: Vec<Branch<M::Snapshot>> = Vec::new();
         let mut recovery_pcs: BTreeSet<Pc> = BTreeSet::new();
         let mut recovery_bursts: Vec<InterestingEvent> = Vec::new();
@@ -2494,12 +2628,19 @@ pub fn run_atlas<M: World>(
             (None, None)
         };
 
-        // Always-judge in-place before dropping `branch_run`.
-        let mut judged = search.judge_with_context(
+        // Always-judge in-place before dropping `branch_run`, reusing pre-judge
+        // footprint, features, and links with zero cloning whenever judging does
+        // not advance the run or emit additional frames.
+        let mut judged = search.judge_with_pre_obs(
             &mut branch_run,
             trace_base,
             recovery_pcs,
-            prefix_frames,
+            PreJudgeObs {
+                footprint: &pre_fp,
+                features: &slice_features,
+                prefix_frames,
+                prefix_links: will_extract_child.then_some(child_links.as_slice()),
+            },
             Some(&parent_fp),
         )?;
 
@@ -2687,7 +2828,9 @@ pub fn run_atlas<M: World>(
             if will_exit || epoch_probes >= sync_width {
                 let delta = std::mem::take(&mut local_delta);
                 let next_snap = shared.sync_epoch(config.lane_slot, epoch, delta, will_exit);
-                search.seed_shrunk_signatures(&next_snap.shrunk_signatures);
+                if next_snap.shrunk_signatures.len() > search.shrunk_signatures().len() {
+                    search.seed_shrunk_signatures(&next_snap.shrunk_signatures);
+                }
                 shared_snapshot = Some(next_snap);
                 epoch += 1;
                 epoch_probes = 0;
