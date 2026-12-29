@@ -20,7 +20,15 @@ use seedbox_search::{
     test_support::{replay_in_world, BranchWorld},
     wave::EmitterKind,
 };
-use std::{collections::BTreeMap, fs, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 fn at(ns: u64) -> Timestamp {
     Timestamp::from_nanos(ns)
@@ -53,6 +61,15 @@ enum Scenario {
     /// Fails if recovery sees header committed without payload (`KeepLastWriteRequest` /
     /// `WriteOrderSuffixPermille` — invisible to LBA-ordered `PrefixPermille`).
     WriteOrderCommitBeforeData,
+    /// Harder 3-node scenario for Pass 2 search-quality benchmarking:
+    /// 1. `recovery_race_bug`: requires a depth-1 Crash on m1 (rebooting into
+    ///    boot 1), which emits a `"recovering"` milestone during the post-step
+    ///    recovery window (`t_reboot + 80..120ns`), followed by a depth-2 fault
+    ///    hitting that narrow recovery window `[t_reboot + 60, t_reboot + 160]`.
+    /// 2. `cross_family_compound_bug`: requires BOTH a `DiskClock` fault
+    ///    (`ClockSkew`/`Drift`) AND a `Topology`/`SuspendCpu` fault within the
+    ///    same compound step on m1/m2/m3 under `FaultMenuSpec::Auto`.
+    DeepCompoundAndRecovery,
 }
 
 #[derive(Clone)]
@@ -66,6 +83,13 @@ struct ContractNode {
     crashed_in_election: bool,
     saw_clock_fault: bool,
     saw_partition_or_pause: bool,
+    last_clock_fault_ns: Option<u64>,
+    last_non_clock_fault_ns: Option<u64>,
+    hit_simultaneous_compound: bool,
+    rebooted_at_ns: Option<u64>,
+    last_run_at_ns: u64,
+    emitted_recovery_milestone: bool,
+    hit_recovery_race: bool,
     crash_disk_mode: Option<CrashDiskMode>,
     store: Option<Store>,
     flushes: u64,
@@ -93,6 +117,13 @@ impl ContractNode {
             crashed_in_election: false,
             saw_clock_fault: false,
             saw_partition_or_pause: false,
+            last_clock_fault_ns: None,
+            last_non_clock_fault_ns: None,
+            hit_simultaneous_compound: false,
+            rebooted_at_ns: None,
+            last_run_at_ns: 0,
+            emitted_recovery_milestone: false,
+            hit_recovery_race: false,
             crash_disk_mode: None,
             store,
             flushes: 0,
@@ -181,6 +212,18 @@ impl Machine for ContractNode {
                     if (140..=260).contains(&now) {
                         self.crashed_in_election = true;
                     }
+                    self.last_non_clock_fault_ns = Some(now);
+                    if self
+                        .last_clock_fault_ns
+                        .is_some_and(|t| now.abs_diff(t) <= 35)
+                    {
+                        self.hit_simultaneous_compound = true;
+                    }
+                    if let Some(rb) = self.rebooted_at_ns {
+                        if now >= rb.saturating_add(160) && now <= rb.saturating_add(200) {
+                            self.hit_recovery_race = true;
+                        }
+                    }
                     if let Some(ref mut store) = self.store {
                         let mode = self.crash_disk_mode.unwrap_or(CrashDiskMode::AllLost);
                         if let Ok((next, _, _)) =
@@ -193,6 +236,7 @@ impl Machine for ContractNode {
                 Request::Reboot => {
                     self.crashed = false;
                     self.boot += 1;
+                    self.rebooted_at_ns = Some(now);
                     self.emitted_ready = false;
                     if let Some(ref store) = self.store {
                         // Check write-order invariant: header at LBA 0 (magic 0xAA)
@@ -208,9 +252,28 @@ impl Machine for ContractNode {
                 }
                 Request::StepRealtime { .. } => {
                     self.saw_clock_fault = true;
+                    self.last_clock_fault_ns = Some(now);
+                    if self
+                        .last_non_clock_fault_ns
+                        .is_some_and(|t| now.abs_diff(t) <= 35)
+                    {
+                        self.hit_simultaneous_compound = true;
+                    }
                 }
                 Request::Application { .. } => {
                     self.saw_partition_or_pause = true;
+                    self.last_non_clock_fault_ns = Some(now);
+                    if self
+                        .last_clock_fault_ns
+                        .is_some_and(|t| now.abs_diff(t) <= 35)
+                    {
+                        self.hit_simultaneous_compound = true;
+                    }
+                    if let Some(rb) = self.rebooted_at_ns {
+                        if now >= rb.saturating_add(160) && now <= rb.saturating_add(200) {
+                            self.hit_recovery_race = true;
+                        }
+                    }
                 }
                 Request::InstallFault {
                     fault: seedbox_driver::pv::DeviceFault::CrashDisk { mode },
@@ -218,12 +281,46 @@ impl Machine for ContractNode {
                 } => {
                     self.crash_disk_mode = Some(mode);
                 }
+                Request::InstallFault { .. } => {
+                    self.saw_partition_or_pause = true;
+                    self.last_non_clock_fault_ns = Some(now);
+                    if self
+                        .last_clock_fault_ns
+                        .is_some_and(|t| now.abs_diff(t) <= 35)
+                    {
+                        self.hit_simultaneous_compound = true;
+                    }
+                    if let Some(rb) = self.rebooted_at_ns {
+                        if now >= rb.saturating_add(160) && now <= rb.saturating_add(200) {
+                            self.hit_recovery_race = true;
+                        }
+                    }
+                }
                 Request::HealFault { .. } => {
                     self.crash_disk_mode = None;
                 }
                 _ => {}
             }
         }
+        if self.last_run_at_ns > 0 && now.saturating_sub(self.last_run_at_ns) >= 20 {
+            // A Pause/Stop suspended this node across multiple slices.
+            self.saw_partition_or_pause = true;
+            self.last_non_clock_fault_ns = Some(self.last_run_at_ns);
+            if self
+                .last_clock_fault_ns
+                .is_some_and(|t| self.last_run_at_ns.abs_diff(t) <= 35)
+            {
+                self.hit_simultaneous_compound = true;
+            }
+            if let Some(rb) = self.rebooted_at_ns {
+                if self.last_run_at_ns >= rb.saturating_add(160)
+                    && self.last_run_at_ns <= rb.saturating_add(200)
+                {
+                    self.hit_recovery_race = true;
+                }
+            }
+        }
+        self.last_run_at_ns = upto.as_nanos();
         if self.crashed {
             return Ok(StopReason::Exited {
                 reached: at(now),
@@ -293,6 +390,43 @@ impl Machine for ContractNode {
                     Self::emit_property(context, now, "write_order_commit_before_data");
                 }
             }
+            (Scenario::DeepCompoundAndRecovery, Role::Service(1)) => {
+                if !self.emitted_milestone && upto.as_nanos() >= 200 {
+                    self.emitted_milestone = true;
+                    context
+                        .outbox
+                        .emit(Output {
+                            at: at(200u64.max(now)),
+                            payload: Response::ApplicationOutput {
+                                stream: Stream::Stdout,
+                                bytes: b"electing leader term=1\n".to_vec(),
+                            },
+                        })
+                        .unwrap();
+                }
+                if let Some(rb) = self.rebooted_at_ns {
+                    let rec_at = rb.saturating_add(180);
+                    if !self.emitted_recovery_milestone && upto.as_nanos() >= rec_at {
+                        self.emitted_recovery_milestone = true;
+                        context
+                            .outbox
+                            .emit(Output {
+                                at: at(rec_at.max(now)),
+                                payload: Response::ApplicationOutput {
+                                    stream: Stream::Stdout,
+                                    bytes: b"recovering leader log term=2\n".to_vec(),
+                                },
+                            })
+                            .unwrap();
+                    }
+                }
+                if self.hit_recovery_race {
+                    Self::emit_property(context, now, "recovery_race_bug");
+                }
+                if self.hit_simultaneous_compound {
+                    Self::emit_property(context, now, "cross_family_compound_bug");
+                }
+            }
             (_, Role::Oracle) if upto.as_nanos() >= 1_500 => {
                 context
                     .outbox
@@ -313,10 +447,18 @@ impl Machine for ContractNode {
     }
 }
 
+#[derive(Default)]
+struct FactoryMetrics {
+    open_world_calls: AtomicUsize,
+    boot_calls: AtomicUsize,
+    restore_calls: AtomicUsize,
+}
+
 struct ContractWorld {
     scenario: Scenario,
     seed: u64,
     services: Vec<String>,
+    metrics: Option<Arc<FactoryMetrics>>,
 }
 
 impl ContractWorld {
@@ -350,6 +492,9 @@ impl Restore<ContractNode> for ContractWorld {
         &mut self,
         checkpoint: &Checkpoint<ContractNode>,
     ) -> Result<Driver<ContractNode>, seedbox_driver::driver::Error<String>> {
+        if let Some(ref m) = self.metrics {
+            m.restore_calls.fetch_add(1, Ordering::Relaxed);
+        }
         let mut driver = Driver::from_checkpoint(
             checkpoint,
             || Ok(()),
@@ -365,6 +510,9 @@ impl BranchWorld for ContractWorld {
     type Machine = ContractNode;
 
     fn boot(&mut self) -> Result<Run<ContractNode>, String> {
+        if let Some(ref m) = self.metrics {
+            m.boot_calls.fetch_add(1, Ordering::Relaxed);
+        }
         Run::new(self.make_driver(), Program::default()).map_err(|e| e.to_string())
     }
 
@@ -380,6 +528,29 @@ impl BranchWorld for ContractWorld {
 struct ContractFactory {
     scenario: Scenario,
     services: Vec<String>,
+    metrics: Option<Arc<FactoryMetrics>>,
+}
+
+impl ContractFactory {
+    fn new(scenario: Scenario, services: Vec<String>) -> Self {
+        Self {
+            scenario,
+            services,
+            metrics: None,
+        }
+    }
+
+    fn with_metrics(scenario: Scenario, services: Vec<String>) -> (Self, Arc<FactoryMetrics>) {
+        let metrics = Arc::new(FactoryMetrics::default());
+        (
+            Self {
+                scenario,
+                services,
+                metrics: Some(metrics.clone()),
+            },
+            metrics,
+        )
+    }
 }
 
 impl HuntWorldFactory for ContractFactory {
@@ -387,10 +558,14 @@ impl HuntWorldFactory for ContractFactory {
     type WorldHandle = ContractWorld;
 
     fn open_world(&self, seed: u64) -> Result<ContractWorld, String> {
+        if let Some(ref m) = self.metrics {
+            m.open_world_calls.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(ContractWorld {
             scenario: self.scenario,
             seed,
             services: self.services.clone(),
+            metrics: self.metrics.clone(),
         })
     }
 
@@ -461,10 +636,7 @@ fn base_config(lanes: usize) -> HuntConfig {
 
 #[test]
 fn exact_prefix_inclusion_between_low_and_medium_effort() {
-    let factory = ContractFactory {
-        scenario: Scenario::EscalatingCluster,
-        services: vec!["m1".into(), "m2".into()],
-    };
+    let factory = ContractFactory::new(Scenario::EscalatingCluster, vec!["m1".into(), "m2".into()]);
     let low_cfg = base_config(1);
     let mut med_cfg = base_config(1);
     med_cfg.effort = Some(EffortLevel::Medium);
@@ -517,10 +689,7 @@ fn exact_prefix_inclusion_between_low_and_medium_effort() {
 
 #[test]
 fn exact_lane_invariance_between_1_and_4_lanes() {
-    let factory = ContractFactory {
-        scenario: Scenario::EscalatingCluster,
-        services: vec!["m1".into(), "m2".into()],
-    };
+    let factory = ContractFactory::new(Scenario::EscalatingCluster, vec!["m1".into(), "m2".into()]);
     let dir1 = tempfile::tempdir().unwrap();
     let dir4 = tempfile::tempdir().unwrap();
 
@@ -592,10 +761,7 @@ fn exact_lane_invariance_between_1_and_4_lanes() {
 
 #[test]
 fn time_budget_wave_boundary_stop_replays_bit_for_bit_with_explicit_waves() {
-    let factory = ContractFactory {
-        scenario: Scenario::EscalatingCluster,
-        services: vec!["m1".into(), "m2".into()],
-    };
+    let factory = ContractFactory::new(Scenario::EscalatingCluster, vec!["m1".into(), "m2".into()]);
     let dir_budget = tempfile::tempdir().unwrap();
     let dir_replay = tempfile::tempdir().unwrap();
 
@@ -725,10 +891,7 @@ fn write_order_preview_distinguishes_commit_before_data_and_deduplicates_identic
 
 #[test]
 fn escalating_effort_unlocks_compound_and_deeper_bugs_beyond_low() {
-    let factory = ContractFactory {
-        scenario: Scenario::EscalatingCluster,
-        services: vec!["m1".into(), "m2".into()],
-    };
+    let factory = ContractFactory::new(Scenario::EscalatingCluster, vec!["m1".into(), "m2".into()]);
     let mut low_cfg = base_config(1);
     low_cfg.faults = FaultMenuSpec::Auto;
     low_cfg.effort = Some(EffortLevel::Low);
@@ -777,4 +940,311 @@ fn escalating_effort_unlocks_compound_and_deeper_bugs_beyond_low() {
             .any(|s| s.contains("double_reboot_bug") || s.contains("compound_clock_bug")),
         "escalating past Stage I must uncover deeper/compound bugs: {high_sigs:?}"
     );
+}
+
+#[test]
+fn persistent_lanes_bound_world_opens_and_preserve_lane_invariance() {
+    let (factory1, metrics1) =
+        ContractFactory::with_metrics(Scenario::EscalatingCluster, vec!["m1".into(), "m2".into()]);
+    let (factory4, metrics4) =
+        ContractFactory::with_metrics(Scenario::EscalatingCluster, vec!["m1".into(), "m2".into()]);
+
+    let mut cfg1 = base_config(1);
+    cfg1.effort = Some(EffortLevel::Medium);
+    cfg1.seeds = SeedPoolSpec::Auto { base_seed: 1 };
+    cfg1.faults = FaultMenuSpec::Auto;
+
+    let mut cfg4 = cfg1.clone();
+    cfg4.lanes = 4;
+
+    let rep1 = run_hunt_in_world(
+        &factory1,
+        &cfg1,
+        Duration::from_nanos(500),
+        Duration::from_nanos(400),
+        &cfg1.judging,
+        None,
+        0.0,
+        |_| false,
+    )
+    .unwrap();
+    let rep4 = run_hunt_in_world(
+        &factory4,
+        &cfg4,
+        Duration::from_nanos(500),
+        Duration::from_nanos(400),
+        &cfg4.judging,
+        None,
+        0.0,
+        |_| false,
+    )
+    .unwrap();
+
+    // Persistent lanes reuse worlds across all 13 waves instead of re-booting per wave.
+    let opens1 = metrics1.open_world_calls.load(Ordering::Relaxed);
+    let boots1 = metrics1.boot_calls.load(Ordering::Relaxed);
+    let opens4 = metrics4.open_world_calls.load(Ordering::Relaxed);
+    assert!(
+        opens1 <= 2,
+        "lanes=1 Medium (2 seeds) should open at most 2 worlds, got {opens1}"
+    );
+    assert!(
+        boots1 <= 2 + rep1.buckets.len(),
+        "lanes=1 Medium should boot only once per seed + once per cold-verify bucket, got {boots1}"
+    );
+    assert!(
+        opens4 <= 8,
+        "lanes=4 Medium (2 seeds) should open at most 8 worlds across all 13 waves, got {opens4}"
+    );
+    assert!(
+        rep1.emitters
+            .values()
+            .map(|e| e.cells_contributed)
+            .sum::<usize>()
+            > 0,
+        "EmitterSummary::cells_contributed must track admitted cells"
+    );
+    assert_eq!(
+        canonicalize_report(&rep1),
+        canonicalize_report(&rep4),
+        "persistent cross-wave lane caches must preserve exact lanes=1 vs lanes=4 invariance"
+    );
+}
+
+#[test]
+#[ignore]
+fn benchmark_perf_and_search_quality() {
+    // 1. Execution-side perf: Medium (13 waves, Auto seeds = 2 seeds) at lanes=1 and lanes=4.
+    for lanes in [1usize, 4usize] {
+        let (factory, metrics) = ContractFactory::with_metrics(
+            Scenario::EscalatingCluster,
+            vec!["m1".into(), "m2".into()],
+        );
+        let mut cfg = base_config(lanes);
+        cfg.effort = Some(EffortLevel::Medium);
+        cfg.seeds = SeedPoolSpec::Auto { base_seed: 1 };
+        cfg.faults = FaultMenuSpec::Auto;
+        let t0 = Instant::now();
+        let rep = run_hunt_in_world(
+            &factory,
+            &cfg,
+            Duration::from_nanos(500),
+            Duration::from_nanos(400),
+            &cfg.judging,
+            None,
+            0.0,
+            |_| false,
+        )
+        .unwrap();
+        let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "PERF medium lanes={lanes}: open_world={} boot={} restore={} waves={} probes={} cells={} buckets={} wall_ms={:.2}",
+            metrics.open_world_calls.load(Ordering::Relaxed),
+            metrics.boot_calls.load(Ordering::Relaxed),
+            metrics.restore_calls.load(Ordering::Relaxed),
+            rep.waves_completed,
+            rep.total_probes,
+            rep.residual_cells_discovered,
+            rep.buckets.len(),
+            dt_ms,
+        );
+    }
+
+    // 2. High effort (25 waves, lanes=4).
+    {
+        let (factory, metrics) = ContractFactory::with_metrics(
+            Scenario::EscalatingCluster,
+            vec!["m1".into(), "m2".into()],
+        );
+        let mut cfg = base_config(4);
+        cfg.effort = Some(EffortLevel::High);
+        cfg.seeds = SeedPoolSpec::Auto { base_seed: 1 };
+        cfg.faults = FaultMenuSpec::Auto;
+        let t0 = Instant::now();
+        let rep = run_hunt_in_world(
+            &factory,
+            &cfg,
+            Duration::from_nanos(500),
+            Duration::from_nanos(400),
+            &cfg.judging,
+            None,
+            0.0,
+            |_| false,
+        )
+        .unwrap();
+        let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "PERF high   lanes=4: open_world={} boot={} restore={} waves={} probes={} cells={} buckets={} wall_ms={:.2}",
+            metrics.open_world_calls.load(Ordering::Relaxed),
+            metrics.boot_calls.load(Ordering::Relaxed),
+            metrics.restore_calls.load(Ordering::Relaxed),
+            rep.waves_completed,
+            rep.total_probes,
+            rep.residual_cells_discovered,
+            rep.buckets.len(),
+            dt_ms,
+        );
+    }
+
+    // 3. TimingGpPool microbenchmark: 1000 GP-TS draws at n=32 with 4 in-flight points.
+    {
+        let mut gp = seedbox_search::timing_gp::TimingGpPool::default();
+        let mut rng = seedbox_search::Rng::new(42);
+        for i in 0..32 {
+            let z = seedbox_search::timing_gp::r2_quasirandom(i);
+            gp.observe(FaultKind::Crash, z, if i % 5 == 0 { 0.9 } else { 0.2 });
+        }
+        let in_flight = [[0.1, 0.2], [0.5, 0.5], [0.8, 0.3], [0.2, 0.9]];
+        let t0 = Instant::now();
+        let mut checksum = 0.0f64;
+        for _ in 0..1_000 {
+            let z = gp.suggest(FaultKind::Crash, true, &in_flight, &[], &mut rng);
+            checksum += z[0] + z[1];
+        }
+        let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "PERF gp_ts 1000x(n=32): wall_ms={:.2} ({:.2} us/draw) checksum={:.4}",
+            dt_ms,
+            dt_ms * 1000.0 / 1000.0,
+            checksum,
+        );
+    }
+
+    // 4. Search quality: 10-seed sweep on EscalatingCluster (waves=20, FaultMenuSpec::Auto).
+    {
+        let factory =
+            ContractFactory::new(Scenario::EscalatingCluster, vec!["m1".into(), "m2".into()]);
+        let mut sum_buckets = 0usize;
+        let mut hits_split = 0usize;
+        let mut hits_double = 0usize;
+        let mut hits_compound = 0usize;
+        let mut sum_first_probe = 0usize;
+        let mut first_probe_n = 0usize;
+        let mut sum_cells = 0usize;
+        let mut sum_emitter_cells = 0usize;
+        for seed in 1u64..=10 {
+            let mut cfg = base_config(1);
+            cfg.effort = None;
+            cfg.waves = Some(20);
+            cfg.seeds = SeedPoolSpec::Explicit(vec![seed]);
+            cfg.faults = FaultMenuSpec::Auto;
+            cfg.auto_shrink = false;
+            cfg.verify_cold = false;
+            let rep = run_hunt_in_world(
+                &factory,
+                &cfg,
+                Duration::from_nanos(500),
+                Duration::from_nanos(400),
+                &cfg.judging,
+                None,
+                0.0,
+                |_| false,
+            )
+            .unwrap();
+            sum_buckets += rep.buckets.len();
+            sum_cells += rep.residual_cells_discovered;
+            sum_emitter_cells += rep
+                .emitters
+                .values()
+                .map(|e| e.cells_contributed)
+                .sum::<usize>();
+            if rep
+                .buckets
+                .iter()
+                .any(|b| b.signature.contains("split_brain"))
+            {
+                hits_split += 1;
+            }
+            if rep
+                .buckets
+                .iter()
+                .any(|b| b.signature.contains("double_reboot_bug"))
+            {
+                hits_double += 1;
+            }
+            if rep
+                .buckets
+                .iter()
+                .any(|b| b.signature.contains("compound_clock_bug"))
+            {
+                hits_compound += 1;
+            }
+            if let Some(p) = rep
+                .emitters
+                .values()
+                .filter_map(|e| e.first_hit_probe)
+                .min()
+            {
+                sum_first_probe += p;
+                first_probe_n += 1;
+            }
+        }
+        eprintln!(
+            "SEARCH escalating (10 seeds, 20w): mean_buckets={:.2} split={}/10 double={}/10 compound={}/10 mean_first_probe={:.1} mean_cells={:.1} emitter_cells_reported={}",
+            sum_buckets as f64 / 10.0,
+            hits_split,
+            hits_double,
+            hits_compound,
+            if first_probe_n > 0 {
+                sum_first_probe as f64 / first_probe_n as f64
+            } else {
+                0.0
+            },
+            sum_cells as f64 / 10.0,
+            sum_emitter_cells,
+        );
+    }
+
+    // 5. Search quality: 10-seed sweep on DeepCompoundAndRecovery (3 nodes, waves=20, Auto menu).
+    {
+        let factory = ContractFactory::new(
+            Scenario::DeepCompoundAndRecovery,
+            vec!["m1".into(), "m2".into(), "m3".into()],
+        );
+        let mut hits_rec = 0usize;
+        let mut hits_comp = 0usize;
+        let mut sum_buckets = 0usize;
+        for seed in 1u64..=10 {
+            let mut cfg = base_config(1);
+            cfg.effort = None;
+            cfg.waves = Some(20);
+            cfg.seeds = SeedPoolSpec::Explicit(vec![seed]);
+            cfg.faults = FaultMenuSpec::Auto;
+            cfg.keywords = Some(vec!["elect".into(), "recover".into()]);
+            cfg.auto_shrink = false;
+            cfg.verify_cold = false;
+            let rep = run_hunt_in_world(
+                &factory,
+                &cfg,
+                Duration::from_nanos(500),
+                Duration::from_nanos(400),
+                &cfg.judging,
+                None,
+                0.0,
+                |_| false,
+            )
+            .unwrap();
+            sum_buckets += rep.buckets.len();
+            if rep
+                .buckets
+                .iter()
+                .any(|b| b.signature.contains("recovery_race_bug"))
+            {
+                hits_rec += 1;
+            }
+            if rep
+                .buckets
+                .iter()
+                .any(|b| b.signature.contains("cross_family_compound_bug"))
+            {
+                hits_comp += 1;
+            }
+        }
+        eprintln!(
+            "SEARCH deep_compound_recovery (10 seeds, 20w): mean_buckets={:.2} recovery_race={}/10 cross_family_compound={}/10",
+            sum_buckets as f64 / 10.0,
+            hits_rec,
+            hits_comp,
+        );
+    }
 }

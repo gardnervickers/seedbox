@@ -333,6 +333,74 @@ impl SharedHierTS {
         best_idx.or(Some(0))
     }
 
+    /// Sample the secondary (`k_idx > 0`) fault in a compound step via exact
+    /// ancestral HierTS + Bayesian Ridge pairwise family synergy + a mild
+    /// cross-family diversity bonus, avoiding deterministic argmax collapse.
+    pub fn sample_compound_second(
+        &self,
+        first_kind: FaultKind,
+        candidates: &[DiscreteActionKey],
+        tabu_multipliers: &[f64],
+        rng: &mut Rng,
+    ) -> Option<usize> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let first_fam = FaultFamily::of(first_kind);
+        let (root_prec, root_eta, fam_stats, kind_stats, leaf_stats) = self.bottom_up(candidates);
+        let root_tau = 1.0 / ROOT_VAR;
+        let root_var = 1.0 / (root_tau + root_prec);
+        let root_mean = (root_tau * ROOT_MEAN + root_eta) * root_var;
+        let mu_root = root_mean + root_var.sqrt() * normal_draw(rng);
+
+        let mut mu_fam = [mu_root; 5];
+        for fam in FaultFamily::ALL {
+            let fi = fam.index();
+            let (fp, fe) = fam_stats[fi];
+            let tau = 1.0 / FAMILY_VAR;
+            let var = 1.0 / (tau + fp);
+            let mean = (tau * mu_root + fe) * var;
+            mu_fam[fi] = mean + var.sqrt() * normal_draw(rng);
+        }
+
+        let mut mu_kind: BTreeMap<FaultKind, f64> = BTreeMap::new();
+        for cand in candidates {
+            if mu_kind.contains_key(&cand.kind) {
+                continue;
+            }
+            let fi = FaultFamily::of(cand.kind).index();
+            let (kp, ke) = kind_stats.get(&cand.kind).copied().unwrap_or((0.0, 0.0));
+            let tau = 1.0 / KIND_VAR;
+            let var = 1.0 / (tau + kp);
+            let mean = (tau * mu_fam[fi] + ke) * var;
+            mu_kind.insert(cand.kind, mean + var.sqrt() * normal_draw(rng));
+        }
+
+        let mut best_idx = None;
+        let mut best_val = f64::NEG_INFINITY;
+        for (idx, cand) in candidates.iter().enumerate() {
+            let k_sample = mu_kind[&cand.kind];
+            let (lp, le) = leaf_stats.get(cand).copied().unwrap_or((0.0, 0.0));
+            let tau = 1.0 / LEAF_VAR;
+            let var = 1.0 / (tau + lp);
+            let mean = (tau * k_sample + le) * var;
+            let draw = mean + var.sqrt() * normal_draw(rng);
+            let syn = self.family_pair_synergy(first_kind, cand.kind);
+            let cross_fam_bonus = if FaultFamily::of(cand.kind) != first_fam {
+                0.08
+            } else {
+                0.0
+            };
+            let mult = tabu_multipliers.get(idx).copied().unwrap_or(1.0);
+            let scored = (draw + syn + cross_fam_bonus) * mult;
+            if scored > best_val {
+                best_val = scored;
+                best_idx = Some(idx);
+            }
+        }
+        best_idx.or(Some(0))
+    }
+
     #[allow(clippy::type_complexity)]
     fn bottom_up(
         &self,
@@ -498,5 +566,31 @@ mod tests {
         ts.apply_shrink_counterfactual(std::slice::from_ref(&bystander), 0.8);
         let after = ts.posterior_means(std::slice::from_ref(&bystander))[0];
         assert!(after < before);
+    }
+
+    #[test]
+    fn compound_second_samples_diverse_cross_family_partners() {
+        let mut ts = SharedHierTS::default();
+        let cands = vec![
+            DiscreteActionKey::new(FaultKind::Crash, OrbitRole::Primary, "scene:orbit"),
+            DiscreteActionKey::new(FaultKind::Partition, OrbitRole::Primary, "scene:orbit"),
+            DiscreteActionKey::new(FaultKind::ClockSkew, OrbitRole::Primary, "scene:orbit"),
+            DiscreteActionKey::new(FaultKind::Pause, OrbitRole::Primary, "scene:orbit"),
+        ];
+        // Even after Crash receives one high reward, sample_compound_second
+        // must still explore cross-family partners instead of collapsing to 0.
+        ts.update_leaf(&cands[0], 1.0, 1.0);
+        let mut rng = Rng::new(7);
+        let mut picked = std::collections::BTreeSet::new();
+        for _ in 0..40 {
+            let idx = ts
+                .sample_compound_second(FaultKind::Crash, &cands, &[1.0; 4], &mut rng)
+                .unwrap();
+            picked.insert(idx);
+        }
+        assert!(
+            picked.len() >= 3,
+            "expected compound sampling to explore >=3 distinct partners, got {picked:?}"
+        );
     }
 }

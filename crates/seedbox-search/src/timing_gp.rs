@@ -8,7 +8,7 @@
 //!   Thompson Sampling via Cholesky factorization (`< 0.05 ms`, zero external
 //!   crates) with González batch local repulsion against in-flight wave slots.
 use crate::{faults::FaultKind, hier_ts::FaultFamily, Rng};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 /// Maximum retained GP observations per pool (keeps Cholesky <= 32x32).
 const MAX_GP_POINTS: usize = 32;
@@ -27,10 +27,20 @@ struct TimingObs {
     y: f64,
 }
 
+#[derive(Clone, Debug)]
+struct CachedGridPosterior {
+    means: [f64; CANDIDATE_GRID],
+    /// Lower-triangular Cholesky factor `L_post` (`CANDIDATE_GRID x CANDIDATE_GRID`)
+    /// when positive-definite, or `None` if diagonal fallback is needed.
+    l_post: Option<Vec<f64>>,
+    diag_std: [f64; CANDIDATE_GRID],
+}
+
 #[derive(Clone, Debug, Default)]
 struct TimingPool {
     obs: Vec<TimingObs>,
     qmc_cursor: usize,
+    cached: Option<CachedGridPosterior>,
 }
 
 /// Pooled 2D timing optimizer keyed by `FaultKind` with `FaultFamily` fallback.
@@ -76,8 +86,24 @@ impl TimingGpPool {
             return z;
         }
 
-        let obs = if pool.obs.len() >= 4 {
-            &pool.obs
+        let use_kind_pool = pool.obs.len() >= 4;
+        if near_miss_centers.is_empty() {
+            let target_pool = if use_kind_pool {
+                self.by_kind.get_mut(&kind).expect("inserted above")
+            } else {
+                self.by_family.get_mut(&family).expect("checked >= 4")
+            };
+            if target_pool.cached.is_none() {
+                target_pool.cached = build_cached_grid_posterior(&target_pool.obs);
+            }
+            if let Some(ref post) = target_pool.cached {
+                return sample_from_cached_posterior(post, in_flight, rng);
+            }
+            return r2_quasirandom(target_pool.obs.len());
+        }
+
+        let obs = if use_kind_pool {
+            &self.by_kind[&kind].obs
         } else {
             &self.by_family.get(&family).expect("checked >= 4").obs
         };
@@ -89,15 +115,13 @@ impl TimingGpPool {
     pub fn observe(&mut self, kind: FaultKind, z: [f64; 2], reward: f64) {
         let z = [z[0].clamp(0.0, 1.0), z[1].clamp(0.0, 1.0)];
         let y = reward.clamp(0.0, 1.0);
-        push_bounded(
-            &mut self.by_kind.entry(kind).or_default().obs,
-            TimingObs { z, y },
-        );
+        let kp = self.by_kind.entry(kind).or_default();
+        push_bounded(&mut kp.obs, TimingObs { z, y });
+        kp.cached = None;
         let family = FaultFamily::of(kind);
-        push_bounded(
-            &mut self.by_family.entry(family).or_default().obs,
-            TimingObs { z, y },
-        );
+        let fp = self.by_family.entry(family).or_default();
+        push_bounded(&mut fp.obs, TimingObs { z, y });
+        fp.cached = None;
     }
 }
 
@@ -242,6 +266,134 @@ fn solve_upper_t(l: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
     x
 }
 
+struct HaltonPriorCache {
+    points: [[f64; 2]; CANDIDATE_GRID],
+    /// Precomputed `CANDIDATE_GRID x CANDIDATE_GRID` prior kernel matrix `K_{**}`.
+    k_grid: [f64; CANDIDATE_GRID * CANDIDATE_GRID],
+}
+
+fn halton_prior_cache() -> &'static HaltonPriorCache {
+    static CACHE: OnceLock<HaltonPriorCache> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut points = [[0.0; 2]; CANDIDATE_GRID];
+        for (i, slot) in points.iter_mut().enumerate() {
+            *slot = [halton(i + 1, 2), halton(i + 1, 3)];
+        }
+        let mut k_grid = [0.0; CANDIDATE_GRID * CANDIDATE_GRID];
+        for a in 0..CANDIDATE_GRID {
+            k_grid[a * CANDIDATE_GRID + a] = SIGNAL_VAR;
+            for b in 0..a {
+                let k = matern52(points[a], points[b]);
+                k_grid[a * CANDIDATE_GRID + b] = k;
+                k_grid[b * CANDIDATE_GRID + a] = k;
+            }
+        }
+        HaltonPriorCache { points, k_grid }
+    })
+}
+
+fn solve_lower_into(l: &[f64], n: usize, b: &[f64], out: &mut [f64]) {
+    for i in 0..n {
+        let mut sum = b[i];
+        let row = i * n;
+        for k in 0..i {
+            sum -= l[row + k] * out[k];
+        }
+        out[i] = sum / l[row + i];
+    }
+}
+
+fn build_cached_grid_posterior(obs: &[TimingObs]) -> Option<CachedGridPosterior> {
+    let n = obs.len();
+    let mut k_mat = vec![0.0; n * n];
+    for i in 0..n {
+        k_mat[i * n + i] = SIGNAL_VAR + NOISE_VAR + 1e-6;
+        for j in 0..i {
+            let k = matern52(obs[i].z, obs[j].z);
+            k_mat[i * n + j] = k;
+            k_mat[j * n + i] = k;
+        }
+    }
+    let l = cholesky(&k_mat, n)?;
+    let y_centered: Vec<f64> = obs.iter().map(|o| o.y - PRIOR_MEAN).collect();
+    let tmp = solve_lower(&l, n, &y_centered);
+    let alpha = solve_upper_t(&l, n, &tmp);
+
+    let cache = halton_prior_cache();
+    let m = CANDIDATE_GRID;
+    let mut means = [0.0; CANDIDATE_GRID];
+    let mut v_mat = vec![0.0; m * n];
+    let mut k_star = vec![0.0; n];
+    for (idx, &cand) in cache.points.iter().enumerate() {
+        for (i, o) in obs.iter().enumerate() {
+            k_star[i] = matern52(cand, o.z);
+        }
+        means[idx] = PRIOR_MEAN + k_star.iter().zip(&alpha).map(|(k, a)| k * a).sum::<f64>();
+        solve_lower_into(&l, n, &k_star, &mut v_mat[idx * n..(idx + 1) * n]);
+    }
+
+    let mut post_cov = vec![0.0; m * m];
+    let mut diag_std = [0.0; CANDIDATE_GRID];
+    for a in 0..m {
+        let va = &v_mat[a * n..(a + 1) * n];
+        for b in 0..=a {
+            let vb = &v_mat[b * n..(b + 1) * n];
+            let dot: f64 = va.iter().zip(vb).map(|(x, y)| x * y).sum();
+            let c = cache.k_grid[a * m + b] - dot;
+            post_cov[a * m + b] = c;
+            post_cov[b * m + a] = c;
+        }
+        let diag = post_cov[a * m + a].max(0.0) + 1e-5;
+        post_cov[a * m + a] = diag;
+        diag_std[a] = diag.sqrt();
+    }
+    let l_post = cholesky(&post_cov, m);
+    Some(CachedGridPosterior {
+        means,
+        l_post,
+        diag_std,
+    })
+}
+
+fn sample_from_cached_posterior(
+    post: &CachedGridPosterior,
+    in_flight: &[[f64; 2]],
+    rng: &mut Rng,
+) -> [f64; 2] {
+    let cache = halton_prior_cache();
+    let m = CANDIDATE_GRID;
+    let mut eps = [0.0; CANDIDATE_GRID];
+    for e in &mut eps {
+        *e = normal_draw(rng);
+    }
+    let mut best_z = cache.points[0];
+    let mut best_score = f64::NEG_INFINITY;
+    for a in 0..m {
+        let sample = if let Some(ref l_post) = post.l_post {
+            let mut draw = post.means[a];
+            let row = a * m;
+            for b in 0..=a {
+                draw += l_post[row + b] * eps[b];
+            }
+            draw.max(0.0)
+        } else {
+            (post.means[a] + post.diag_std[a] * eps[a]).max(0.0)
+        };
+        let cand = cache.points[a];
+        let rep = if in_flight.is_empty() {
+            1.0
+        } else {
+            batch_repulsion(cand, in_flight).max(0.05)
+        };
+        let score = sample * rep;
+        if score > best_score {
+            best_score = score;
+            best_z = cand;
+        }
+    }
+    best_z
+}
+
 fn gp_thompson_select(
     obs: &[TimingObs],
     in_flight: &[[f64; 2]],
@@ -251,10 +403,12 @@ fn gp_thompson_select(
     let n = obs.len();
     let mut k_mat = vec![0.0; n * n];
     for i in 0..n {
-        for j in 0..n {
-            k_mat[i * n + j] = matern52(obs[i].z, obs[j].z);
+        k_mat[i * n + i] = SIGNAL_VAR + NOISE_VAR + 1e-6;
+        for j in 0..i {
+            let k = matern52(obs[i].z, obs[j].z);
+            k_mat[i * n + j] = k;
+            k_mat[j * n + i] = k;
         }
-        k_mat[i * n + i] += NOISE_VAR + 1e-6;
     }
     let Some(l) = cholesky(&k_mat, n) else {
         return r2_quasirandom(n);
@@ -263,12 +417,12 @@ fn gp_thompson_select(
     let tmp = solve_lower(&l, n, &y_centered);
     let alpha = solve_upper_t(&l, n, &tmp);
 
-    // Build deterministic candidate set: 32 Halton points + local perturbations
-    // around near-miss watermark centers (Stage IV).
-    let mut candidates = Vec::with_capacity(CANDIDATE_GRID + near_miss_centers.len() * 2);
-    for i in 1..=CANDIDATE_GRID {
-        candidates.push([halton(i, 2), halton(i, 3)]);
-    }
+    // Build deterministic candidate set: 32 cached Halton points + local
+    // perturbations around near-miss watermark centers (Stage IV).
+    let cache = halton_prior_cache();
+    let extra = near_miss_centers.len().min(4);
+    let mut candidates = Vec::with_capacity(CANDIDATE_GRID + extra);
+    candidates.extend_from_slice(&cache.points);
     for &center in near_miss_centers.iter().take(4) {
         let j1 = normal_draw(rng) * 0.08;
         let j2 = normal_draw(rng) * 0.08;
@@ -280,24 +434,31 @@ fn gp_thompson_select(
 
     let m = candidates.len();
     let mut means = Vec::with_capacity(m);
-    let mut v_list: Vec<Vec<f64>> = Vec::with_capacity(m);
+    let mut v_mat = vec![0.0; m * n];
     let mut k_star = vec![0.0; n];
-    for &cand in &candidates {
+    for (idx, &cand) in candidates.iter().enumerate() {
         for (i, o) in obs.iter().enumerate() {
             k_star[i] = matern52(cand, o.z);
         }
         let mean = PRIOR_MEAN + k_star.iter().zip(&alpha).map(|(k, a)| k * a).sum::<f64>();
         means.push(mean);
-        v_list.push(solve_lower(&l, n, &k_star));
+        solve_lower_into(&l, n, &k_star, &mut v_mat[idx * n..(idx + 1) * n]);
     }
 
     // Exact joint posterior covariance `Sigma_* = K_{**} - V^T V` so correlated
     // candidates do not get independent extreme-value lottery tickets.
     let mut post_cov = vec![0.0; m * m];
     for a in 0..m {
+        let va = &v_mat[a * n..(a + 1) * n];
         for b in 0..=a {
-            let dot: f64 = v_list[a].iter().zip(&v_list[b]).map(|(x, y)| x * y).sum();
-            let c = matern52(candidates[a], candidates[b]) - dot;
+            let vb = &v_mat[b * n..(b + 1) * n];
+            let dot: f64 = va.iter().zip(vb).map(|(x, y)| x * y).sum();
+            let k_ab = if a < CANDIDATE_GRID && b < CANDIDATE_GRID {
+                cache.k_grid[a * CANDIDATE_GRID + b]
+            } else {
+                matern52(candidates[a], candidates[b])
+            };
+            let c = k_ab - dot;
             post_cov[a * m + b] = c;
             post_cov[b * m + a] = c;
         }

@@ -76,6 +76,85 @@ pub enum CausalPhase {
     EventMilestone,
 }
 
+impl CausalPhase {
+    /// Whether `kind` is causally meaningful at this phase (prevents wasting
+    /// probes on mismatched pairs such as `ClockSkew` at a 2ms `ReplyCut`).
+    pub fn matches_kind(self, kind: FaultKind) -> bool {
+        match self {
+            Self::RequestCut | Self::ReplyCut => matches!(
+                kind,
+                FaultKind::Partition
+                    | FaultKind::QuorumSplit
+                    | FaultKind::BridgePartition
+                    | FaultKind::ClientMinority
+                    | FaultKind::AsymPartition
+                    | FaultKind::NetShape
+                    | FaultKind::PeerDelay
+                    | FaultKind::TcpReset
+                    | FaultKind::DropConn
+                    | FaultKind::Pause
+                    | FaultKind::Stop
+                    | FaultKind::FreezeProcess
+                    | FaultKind::Throttle
+            ),
+            Self::MidHandler => matches!(
+                kind,
+                FaultKind::Crash
+                    | FaultKind::CrashRecovery
+                    | FaultKind::CrashPrefix
+                    | FaultKind::CrashSuffix
+                    | FaultKind::CrashDropWindow
+                    | FaultKind::CrashTear4k
+                    | FaultKind::Pause
+                    | FaultKind::Stop
+                    | FaultKind::FreezeProcess
+                    | FaultKind::Throttle
+                    | FaultKind::Preempt
+                    | FaultKind::PctPreempt
+                    | FaultKind::DiskLatency
+                    | FaultKind::DiskEio
+                    | FaultKind::DiskCorrupt
+                    | FaultKind::DiskFlushEio
+                    | FaultKind::Drift
+                    | FaultKind::ClockSkew
+            ),
+            Self::MidFanout => matches!(
+                kind,
+                FaultKind::Crash
+                    | FaultKind::CrashRecovery
+                    | FaultKind::Pause
+                    | FaultKind::Stop
+                    | FaultKind::FreezeProcess
+                    | FaultKind::Preempt
+                    | FaultKind::PctPreempt
+                    | FaultKind::Partition
+                    | FaultKind::QuorumSplit
+                    | FaultKind::BridgePartition
+                    | FaultKind::ClientMinority
+                    | FaultKind::AsymPartition
+                    | FaultKind::NetShape
+                    | FaultKind::PeerDelay
+                    | FaultKind::TcpReset
+                    | FaultKind::DropConn
+            ),
+            Self::ConcurrentInbound => matches!(
+                kind,
+                FaultKind::Preempt
+                    | FaultKind::PctPreempt
+                    | FaultKind::Pause
+                    | FaultKind::Stop
+                    | FaultKind::FreezeProcess
+                    | FaultKind::Throttle
+                    | FaultKind::Crash
+                    | FaultKind::CrashRecovery
+                    | FaultKind::PeerDelay
+                    | FaultKind::NetShape
+            ),
+            Self::EventMilestone => true,
+        }
+    }
+}
+
 /// A causally anchored fault-injection site extracted from the HB graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CausalAnchor {
@@ -750,5 +829,20 @@ mod tests {
             )
             .expect("snaps to 500ms burst");
         assert!(snapped.as_nanos() >= 499_000_000 && snapped.as_nanos() <= 500_000_000);
+    }
+
+    #[test]
+    fn causal_phase_filters_mismatched_fault_kinds() {
+        assert!(CausalPhase::ReplyCut.matches_kind(FaultKind::Partition));
+        assert!(CausalPhase::ReplyCut.matches_kind(FaultKind::DropConn));
+        assert!(!CausalPhase::ReplyCut.matches_kind(FaultKind::ClockSkew));
+        assert!(!CausalPhase::ReplyCut.matches_kind(FaultKind::Crash));
+
+        assert!(CausalPhase::ConcurrentInbound.matches_kind(FaultKind::PctPreempt));
+        assert!(!CausalPhase::ConcurrentInbound.matches_kind(FaultKind::DiskLatency));
+
+        assert!(CausalPhase::MidHandler.matches_kind(FaultKind::Crash));
+        assert!(CausalPhase::MidHandler.matches_kind(FaultKind::ClockSkew));
+        assert!(CausalPhase::EventMilestone.matches_kind(FaultKind::ClockSkew));
     }
 }

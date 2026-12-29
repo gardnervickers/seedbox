@@ -7,7 +7,6 @@ use crate::{
     coverage::Pc,
     hier_ts::{DiscreteActionKey, SharedHierTS},
     signals::{extract_features, extract_metrics},
-    symmetry::OrbitRole,
     timing_gp::TimingGpPool,
     FailureClass, FailureKind, FailureTriage,
 };
@@ -242,6 +241,129 @@ impl CounterfactualNovelty {
     }
 
     /// Score step `depth` (child depth >= 1) relative to `baseline` and
+    /// `ancestor_lineage` **without mutating `self`**, enabling zero-clone
+    /// shared reads across parallel worker lanes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn score_step_readonly(
+        &self,
+        child_depth: usize,
+        baseline: Option<&CleanSpineBaseline>,
+        ancestor_lineage: &BTreeSet<u64>,
+        step_features: &BTreeSet<u64>,
+        wire_delta_edges: &[(u16, u8)],
+        new_link_hashes: &[u64],
+        metrics: &BTreeMap<String, i64>,
+        footprint: Option<&WorldFootprint>,
+        pcs: &[Pc],
+    ) -> (CounterfactualScore, BTreeSet<u64>) {
+        let mut all_step = step_features.clone();
+        for &(edge_id, bucket) in wire_delta_edges {
+            all_step.insert(hash_wire_delta(edge_id, bucket));
+        }
+        for &lh in new_link_hashes {
+            all_step.insert(lh);
+        }
+
+        let clean_union = baseline.map(|b| &b.union_features);
+        let mut raw = 0.0f64;
+        let mut unseen_div = 0usize;
+        let mut newly_divergent = BTreeSet::new();
+
+        for &f in &all_step {
+            if clean_union.is_some_and(|u| u.contains(&f)) || ancestor_lineage.contains(&f) {
+                continue;
+            }
+            newly_divergent.insert(f);
+            let g_cnt = self.global_counts.get(&f).copied().unwrap_or(0);
+            let d_cnt = self
+                .depth_counts
+                .get(&(child_depth, f))
+                .copied()
+                .unwrap_or(0);
+            if g_cnt == 0 {
+                unseen_div += 1;
+            }
+            let depth_bonus = if d_cnt == 0 { 2.0 } else { 1.0 };
+            raw += depth_bonus / (1.0 + f64::from(g_cnt)).sqrt();
+        }
+
+        let missing_ratio = baseline
+            .and_then(|b| b.depth_baseline(child_depth.saturating_sub(1)))
+            .map_or(0.0, |b_d| {
+                if b_d.is_empty() {
+                    0.0
+                } else {
+                    let missing = b_d.iter().filter(|f| !all_step.contains(f)).count();
+                    missing as f64 / b_d.len() as f64
+                }
+            });
+        raw += 1.5 * missing_ratio;
+
+        let mut watermark_anomaly = false;
+        let mut check_wm = |name: &str, val: i64| {
+            let clean_ceil = baseline
+                .and_then(|b| b.clean_watermarks.get(name).copied())
+                .unwrap_or(0);
+            let seen_ceil = self.watermarks.get(name).copied().unwrap_or(clean_ceil);
+            if val > clean_ceil && val > seen_ceil {
+                watermark_anomaly = true;
+                raw += 4.0;
+                unseen_div += 1;
+            }
+        };
+        for (name, &val) in metrics {
+            check_wm(name, val);
+        }
+        if let Some(fp) = footprint {
+            if fp.open_connections > 0 {
+                check_wm("fp:open_conns", fp.open_connections as i64);
+            }
+            if fp.in_flight_frames > 0 {
+                check_wm("fp:in_flight", fp.in_flight_frames as i64);
+            }
+        }
+
+        let mut new_by_mod: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut step_seen_pcs: BTreeSet<Pc> = BTreeSet::new();
+        let mut new_pcs = 0usize;
+        for &pc in pcs {
+            if baseline.is_some_and(|b| b.union_pcs.contains(&pc)) {
+                continue;
+            }
+            if !self.seen_pcs.contains(&pc) && step_seen_pcs.insert(pc) {
+                *new_by_mod.entry(pc.0).or_default() += 1;
+                new_pcs += 1;
+                unseen_div += 1;
+            }
+        }
+        for count in new_by_mod.into_values() {
+            raw += 10.0 * (1.0 + count as f64).ln();
+        }
+
+        let mut scale = self
+            .ema_max_by_depth
+            .get(&child_depth)
+            .copied()
+            .unwrap_or(4.0);
+        if raw > scale {
+            scale = 0.7 * scale + 0.3 * raw;
+        }
+        let norm = (1.0 + raw / scale.max(1.0)).ln();
+
+        (
+            CounterfactualScore {
+                raw_divergence: raw,
+                normalized_divergence: norm,
+                unseen_div_features: unseen_div,
+                missing_baseline_ratio: missing_ratio,
+                watermark_anomaly,
+                new_pcs,
+            },
+            newly_divergent,
+        )
+    }
+
+    /// Score step `depth` (child depth >= 1) relative to `baseline` and
     /// `ancestor_lineage`, updating global and depth-local rarity counts.
     #[allow(clippy::too_many_arguments)]
     pub fn score_step(
@@ -398,8 +520,8 @@ fn hash_wire_delta(edge_id: u16, bucket: u8) -> u64 {
 pub struct GlobalBugTabu {
     /// Campaign-wide hit count per normalized triage signature.
     sig_hits: BTreeMap<String, usize>,
-    /// Repeat hit counts per `(cell, fault_kind, role)` region: `(count, is_specific)`.
-    region_hits: BTreeMap<(ResidualCellKey, crate::faults::FaultKind, OrbitRole), (u32, bool)>,
+    /// Repeat hit counts per exact `(cell, action)` region: `(count, is_specific)`.
+    region_hits: BTreeMap<(ResidualCellKey, DiscreteActionKey), (u32, bool)>,
 }
 
 /// Outcome of recording a failure against `GlobalBugTabu`.
@@ -431,12 +553,12 @@ impl GlobalBugTabu {
             )
     }
 
-    /// Record a failure signature and optional triggering region.
+    /// Record a failure signature and optional triggering `(cell, action)` region.
     pub fn record(
         &mut self,
         kind: &FailureKind,
         triage: &FailureTriage,
-        region: Option<(ResidualCellKey, crate::faults::FaultKind, OrbitRole)>,
+        region: Option<(ResidualCellKey, DiscreteActionKey)>,
         found_new_non_bug_features: bool,
     ) -> BugNovelty {
         if triage.class == FailureClass::ExpectedFailStopOnEio {
@@ -465,8 +587,7 @@ impl GlobalBugTabu {
 
     /// Soft deflation multiplier in `[0.01, 1.0]` for `(cell, action)`.
     pub fn region_multiplier(&self, cell: ResidualCellKey, action: &DiscreteActionKey) -> f64 {
-        let Some(&(m, is_specific)) = self.region_hits.get(&(cell, action.kind, action.role))
-        else {
+        let Some(&(m, is_specific)) = self.region_hits.get(&(cell, action.clone())) else {
             return 1.0;
         };
         if is_specific {
@@ -552,7 +673,7 @@ pub fn compute_step_reward(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::faults::FaultKind;
+    use crate::{faults::FaultKind, symmetry::OrbitRole};
 
     #[test]
     fn counterfactual_novelty_subtracts_clean_spine_and_decays_gently() {
@@ -605,6 +726,36 @@ mod tests {
             &[],
         );
         assert_eq!(s_loop.unseen_div_features, 0);
+
+        let nov_ro = nov.clone();
+        let (s_mut, div_mut) = nov.score_step(
+            1,
+            Some(&base),
+            &BTreeSet::new(),
+            &BTreeSet::from([100, 200]),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            None,
+            &[],
+        );
+        let (s_ro, div_ro) = nov_ro.score_step_readonly(
+            1,
+            Some(&base),
+            &BTreeSet::new(),
+            &BTreeSet::from([100, 200]),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            None,
+            &[],
+        );
+        assert_eq!(div_mut, div_ro);
+        assert!((s_mut.raw_divergence - s_ro.raw_divergence).abs() < 1e-12);
+        assert!((s_mut.normalized_divergence - s_ro.normalized_divergence).abs() < 1e-12);
+        assert_eq!(s_mut.unseen_div_features, s_ro.unseen_div_features);
+        assert_eq!(s_mut.watermark_anomaly, s_ro.watermark_anomaly);
+        assert_eq!(s_mut.new_pcs, s_ro.new_pcs);
     }
 
     #[test]
@@ -624,11 +775,14 @@ mod tests {
             tabu.record(
                 &coarse_kind,
                 &coarse_triage,
-                Some((cell, FaultKind::Crash, OrbitRole::Primary)),
+                Some((cell, action.clone())),
                 false,
             );
         }
         assert!((tabu.region_multiplier(cell, &action) - 0.15).abs() < 1e-6);
+        // A different event_class on the same (cell, kind, role) is not crushed.
+        let other_ev = DiscreteActionKey::new(FaultKind::Crash, OrbitRole::Primary, "scene:orbit");
+        assert!((tabu.region_multiplier(cell, &other_ev) - 1.0).abs() < 1e-6);
 
         let specific_triage = FailureTriage {
             class: FailureClass::ConsistencyOrDataLoss,
@@ -642,7 +796,7 @@ mod tests {
             tabu.record(
                 &coarse_kind,
                 &specific_triage,
-                Some((cell2, FaultKind::Crash, OrbitRole::Primary)),
+                Some((cell2, action.clone())),
                 false,
             );
         }

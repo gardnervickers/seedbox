@@ -235,6 +235,8 @@ pub struct WaveSummary {
     pub wave_width: usize,
     pub slots_executed: usize,
     pub emitter_slots: BTreeMap<EmitterKind, usize>,
+    #[serde(default)]
+    pub emitter_new_cells: BTreeMap<EmitterKind, usize>,
     pub new_cells: usize,
     pub new_divergent_features: usize,
     pub new_buckets: usize,
@@ -547,7 +549,7 @@ impl CampaignPlanner {
                 let region = out
                     .parent_cell
                     .zip(out.action_keys.first())
-                    .map(|(c, a)| (c, a.kind, a.role));
+                    .map(|(c, a)| (c, a.clone()));
                 let bn = self.kb.bug_tabu.record(
                     &failure.kind,
                     &triage,
@@ -661,6 +663,7 @@ impl CampaignPlanner {
             wave_width: stage.wave_width,
             slots_executed: emitter_slots.values().sum(),
             emitter_slots,
+            emitter_new_cells,
             new_cells,
             new_divergent_features,
             new_buckets,
@@ -925,8 +928,11 @@ impl CampaignPlanner {
             .wrapping_add(round)
             .wrapping_add(slot_id);
 
-        // Build candidate discrete actions across canonical orbit roles & causal anchors.
-        let mut candidates: Vec<(DiscreteActionKey, MachineId, Option<CausalAnchor>)> = Vec::new();
+        // Build deduplicated candidate discrete actions across canonical orbit
+        // roles & phase-compatible causal anchors so each DiscreteActionKey
+        // receives exactly one Thompson-sampling draw.
+        let mut by_key: BTreeMap<DiscreteActionKey, Vec<(MachineId, Option<CausalAnchor>)>> =
+            BTreeMap::new();
         let reps = parent
             .scene
             .orbits
@@ -940,24 +946,34 @@ impl CampaignPlanner {
         };
 
         for &kind in fault_menu {
-            if !anchors.is_empty() && !rng.chance(15, 100) {
-                for anchor in anchors.iter().take(6) {
-                    if !parent.scene.running.contains(&anchor.target) {
+            if !anchors.is_empty() {
+                for anchor in anchors.iter().take(8) {
+                    if !parent.scene.running.contains(&anchor.target)
+                        || !anchor.phase.matches_kind(kind)
+                    {
                         continue;
                     }
                     let role = parent.scene.orbits.role_of(anchor.target);
-                    candidates.push((
-                        DiscreteActionKey::new(kind, role, anchor.event_class.clone()),
-                        anchor.target,
-                        Some(anchor.clone()),
-                    ));
+                    let key = DiscreteActionKey::new(kind, role, anchor.event_class.clone());
+                    by_key
+                        .entry(key)
+                        .or_default()
+                        .push((anchor.target, Some(anchor.clone())));
                 }
             }
             for &rep in &reps {
                 let role = parent.scene.orbits.role_of(rep);
-                candidates.push((DiscreteActionKey::new(kind, role, "scene:orbit"), rep, None));
+                let key = DiscreteActionKey::new(kind, role, "scene:orbit");
+                by_key.entry(key).or_default().push((rep, None));
             }
         }
+        let candidates: Vec<(DiscreteActionKey, MachineId, Option<CausalAnchor>)> = by_key
+            .into_iter()
+            .map(|(key, group)| {
+                let pick = &group[rotation % group.len()];
+                (key, pick.0, pick.1.clone())
+            })
+            .collect();
         if candidates.is_empty() {
             return None;
         }
@@ -967,10 +983,10 @@ impl CampaignPlanner {
         let pw_limit = (stage.pw_k * f64::from(parent_n).powf(stage.pw_alpha)).ceil() as usize;
         let should_widen = parent.children.len() < pw_limit.max(1);
 
-        let arity = if stage.max_arity <= 1 || parent.scene.running.len() < 2 {
+        let arity = if stage.max_arity <= 1 || parent.scene.running.is_empty() {
             1
         } else {
-            1 + rng.range_usize(stage.max_arity.min(parent.scene.running.len()))
+            1 + rng.range_usize(stage.max_arity)
         };
 
         let mut chosen_actions = Vec::new();
@@ -978,14 +994,20 @@ impl CampaignPlanner {
         let mut chosen_spans = Vec::new();
         let mut chosen_kinds = Vec::new();
         let mut span_actions = Vec::new();
-        let mut used_targets: BTreeSet<MachineId> = BTreeSet::new();
+        // Prevent duplicate `(FaultFamily, MachineId)` within one compound step
+        // while allowing cross-family combinations on the same target (e.g.
+        // ClockSkew + Partition on the leader).
+        let mut used_family_targets: BTreeSet<(crate::hier_ts::FaultFamily, MachineId)> =
+            BTreeSet::new();
         let mut snapped_any = false;
         let mut earliest_fault_at: Option<Timestamp> = None;
 
         for k_idx in 0..arity {
             let filt: Vec<(DiscreteActionKey, MachineId, Option<CausalAnchor>)> = candidates
                 .iter()
-                .filter(|(_, m, _)| !used_targets.contains(m))
+                .filter(|(k, m, _)| {
+                    !used_family_targets.contains(&(crate::hier_ts::FaultFamily::of(k.kind), *m))
+                })
                 .cloned()
                 .collect();
             if filt.is_empty() {
@@ -998,21 +1020,13 @@ impl CampaignPlanner {
                 .collect();
 
             let picked_idx = if should_widen || k_idx > 0 || parent.children.is_empty() {
-                // For compound arity >= 2, include pairwise family synergy bias from ridge.
+                // For compound arity >= 2, use Thompson-sampled cross-family
+                // synergy instead of deterministic argmax collapse.
                 if k_idx > 0 && !chosen_kinds.is_empty() {
-                    let first_k = chosen_kinds[0];
-                    let means = self.kb.hierts.posterior_means(&keys);
-                    let mut best_i = 0;
-                    let mut best_v = f64::NEG_INFINITY;
-                    for (i, k) in keys.iter().enumerate() {
-                        let syn = self.kb.hierts.family_pair_synergy(first_k, k.kind);
-                        let v = (means[i] + syn) * tabu_mults[i];
-                        if v > best_v {
-                            best_v = v;
-                            best_i = i;
-                        }
-                    }
-                    best_i
+                    self.kb
+                        .hierts
+                        .sample_compound_second(chosen_kinds[0], &keys, &tabu_mults, rng)
+                        .unwrap_or(0)
                 } else {
                     self.kb
                         .hierts
@@ -1020,20 +1034,26 @@ impl CampaignPlanner {
                         .unwrap_or(0)
                 }
             } else {
-                // PUCT over existing expanded children.
+                // PUCT over existing expanded children (falling back to HierTS
+                // sampling if none of the current filtered keys are expanded).
                 let priors = self.kb.hierts.posterior_means(&keys);
-                let mut best_i = 0;
+                let mut best_i = None;
                 let mut best_v = f64::NEG_INFINITY;
                 for (i, k) in keys.iter().enumerate() {
                     if let Some(edge) = parent.children.get(k) {
                         let v = edge.puct_score(parent_n, priors[i], 1.0) * tabu_mults[i];
                         if v > best_v {
                             best_v = v;
-                            best_i = i;
+                            best_i = Some(i);
                         }
                     }
                 }
-                best_i
+                best_i.unwrap_or_else(|| {
+                    self.kb
+                        .hierts
+                        .sample_action(&keys, &tabu_mults, seq, rng)
+                        .unwrap_or(0)
+                })
             };
 
             let (action_key, target, anchor) = filt[picked_idx].clone();
@@ -1058,6 +1078,17 @@ impl CampaignPlanner {
             let step_ns = self.step_window.as_nanos() as u64;
             let mut fault_at = if let Some(ref anc) = anchor {
                 CausalGraph::place_fault(action_key.kind, anc, z[0], base_at, step_ns)
+            } else if let Some(t0) = earliest_fault_at {
+                // Align unanchored compound partner around `t0` (`+/- step_ns / 8`)
+                // so simultaneous compound faults overlap in time.
+                let half = (step_ns / 8).max(1);
+                let delta = ((z[0] - 0.5) * 2.0 * half as f64).round() as i64;
+                let ns = if delta >= 0 {
+                    t0.as_nanos().saturating_add(delta as u64)
+                } else {
+                    t0.as_nanos().saturating_sub(delta.unsigned_abs())
+                };
+                Timestamp::from_nanos(ns.max(base_at.as_nanos()))
             } else {
                 let off = decode_log_offset_ns(z[0], 0, step_ns / 2);
                 Timestamp::from_nanos(base_at.as_nanos().saturating_add(off))
@@ -1094,7 +1125,8 @@ impl CampaignPlanner {
                 &id,
                 rng,
             ) {
-                used_targets.insert(target);
+                used_family_targets
+                    .insert((crate::hier_ts::FaultFamily::of(action_key.kind), target));
                 self.kb.hierts.mark_in_flight(&action_key);
                 if let Some(p_mut) = self.kb.archive.get_mut(sim_seed, parent_key) {
                     p_mut
@@ -1122,7 +1154,7 @@ impl CampaignPlanner {
         let next_depth = parent.depth + 1;
         let run_recovery_screen =
             stage.stage >= EscalationStage::Stage2Medium && next_depth < stage.max_depth;
-        let judge_at_end = next_depth >= stage.max_depth || (seq + 1).is_multiple_of(3);
+        let judge_at_end = next_depth >= stage.max_depth || (seq + 1).is_multiple_of(2);
 
         Some(SlotSpec {
             round,

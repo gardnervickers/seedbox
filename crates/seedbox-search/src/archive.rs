@@ -126,6 +126,9 @@ pub struct ResidualHashInput<'a> {
     pub footprint: Option<&'a WorldFootprint>,
     pub prev_footprint: Option<&'a WorldFootprint>,
     pub trace: &'a Trace,
+    /// Lower-bound trace record index guaranteed <= every record with
+    /// `at >= tail_since_ns`, allowing `Trace::since` to skip earlier blocks.
+    pub trace_scan_from: usize,
     pub tail_since_ns: u64,
     pub clean_baseline_features: &'a BTreeSet<u64>,
     pub missing_baseline_ratio: f64,
@@ -239,7 +242,7 @@ pub fn compute_residual_cell_key(input: &ResidualHashInput<'_>) -> (ResidualCell
     // 4. TailBehavior(s) — final 250ms non-baseline templates + J_miss + metrics sign
     h.update(b"tail\0");
     let mut tail_templates: BTreeSet<(String, u8, String)> = BTreeSet::new();
-    for rec in input.trace.records() {
+    for rec in input.trace.since(input.trace_scan_from) {
         if rec.at.as_nanos() < input.tail_since_ns {
             continue;
         }
@@ -578,7 +581,15 @@ impl SharedCellArchive {
                 continue;
             }
             let n_d = (*depth_counts.get(&c.depth).unwrap_or(&1)).max(1) as f64;
-            let num = 1.0 + 2.0 * c.ema_yield + if c.has_watermark_anomaly { 0.75 } else { 0.0 };
+            let recovery_bonus = if c.depth > 0 && !c.scene.causal_anchors.is_empty() {
+                0.35
+            } else {
+                0.0
+            };
+            let num = 1.0
+                + 2.0 * c.ema_yield
+                + if c.has_watermark_anomaly { 0.75 } else { 0.0 }
+                + recovery_bonus;
             let denom = (1.0 + f64::from(c.times_seen)).sqrt()
                 * (1.0 + f64::from(c.times_chosen) + f64::from(c.in_flight)).sqrt()
                 * (1.0 + f64::from(c.times_chosen_since_new)).powf(1.5)

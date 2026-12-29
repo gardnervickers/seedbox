@@ -133,13 +133,19 @@ pub(crate) fn run_clean_spine<M: World>(
     cov_tracker.mark_boot_complete();
 
     let root_branch = run.save()?;
-    let root_view = run.barrier(|b| b.view())?;
-    let root_pairs = run.barrier(|b| b.network_pair_counts())?;
-    let root_cuts = run.barrier(|b| b.active_partition_cuts())?;
-    let root_conns = run.barrier(|b| b.all_connections())?;
-    let root_fp = run.barrier(|b| b.world_footprint()).ok();
-    let root_min_lat = run.barrier(|b| b.network_latency_ns())?;
+    let (root_view, root_pairs, root_cuts, root_conns, root_fp, root_min_lat) =
+        run.barrier(|b| {
+            Ok((
+                b.view()?,
+                b.network_pair_counts()?,
+                b.active_partition_cuts()?,
+                b.all_connections()?.to_vec(),
+                b.world_footprint().ok(),
+                b.network_latency_ns()?,
+            ))
+        })?;
     let root_disks = collect_disk_telemetry(&mut run, &root_view);
+    let has_disks = !root_disks.is_empty();
     let root_orbits = OrbitPartition::compute(
         &root_view,
         root_fp.as_ref(),
@@ -176,11 +182,10 @@ pub(crate) fn run_clean_spine<M: World>(
             let trace_from = run.trace().len();
             let next = add_duration(run.now(), step).min(horizon_end);
             let stop = run.advance(next)?;
-            let cur_view = run.barrier(|b| b.view())?;
-            let cur_wire = run.barrier(|b| b.wire_edge_counts())?;
+            let (cur_view, cur_wire, cur_fp) =
+                run.barrier(|b| Ok((b.view()?, b.wire_edge_counts()?, b.world_footprint().ok())))?;
             let wire_delta = diff_wire_edges(&prev_wire, &cur_wire);
             prev_wire = cur_wire;
-            let cur_fp = run.barrier(|b| b.world_footprint()).ok();
             let pcs: Vec<Pc> = cov_tracker.observe(run.take_coverage()?).pcs;
             all_frames.extend(run.take_frames());
 
@@ -192,9 +197,14 @@ pub(crate) fn run_clean_spine<M: World>(
                 &pcs,
                 cur_fp.as_ref(),
             );
-            for (m, dt) in collect_disk_telemetry(&mut run, &cur_view) {
-                let prev_f = flushes_at_cp.get(&m).copied().unwrap_or(0);
-                baseline.record_disk_epochs(m, &dt, last_cp_at, prev_f);
+            let cur_disks = if has_disks {
+                collect_disk_telemetry(&mut run, &cur_view)
+            } else {
+                BTreeMap::new()
+            };
+            for (m, dt) in &cur_disks {
+                let prev_f = flushes_at_cp.get(m).copied().unwrap_or(0);
+                baseline.record_disk_epochs(*m, dt, last_cp_at, prev_f);
             }
 
             if let Some(fail) = judging.detect(&mut run)?.0 {
@@ -207,8 +217,8 @@ pub(crate) fn run_clean_spine<M: World>(
             if let Ok(cp) = run.save() {
                 last_cp_at = cp.at();
                 baseline.checkpoint_times.push(last_cp_at);
-                for (m, dt) in collect_disk_telemetry(&mut run, &cur_view) {
-                    flushes_at_cp.insert(m, dt.total_flushes);
+                for (m, dt) in &cur_disks {
+                    flushes_at_cp.insert(*m, dt.total_flushes);
                 }
                 checkpoints.push(cp);
             }
@@ -232,6 +242,7 @@ pub(crate) fn run_clean_spine<M: World>(
         footprint: root_fp.as_ref(),
         prev_footprint: None,
         trace: run.trace(),
+        trace_scan_from: 0,
         tail_since_ns: ready_at.as_nanos().saturating_sub(250_000_000),
         clean_baseline_features: &baseline.union_features,
         missing_baseline_ratio: 0.0,
@@ -317,7 +328,7 @@ pub(crate) fn execute_tree_slot<M: World>(
     root_branch: &Branch<M::Snapshot>,
     world: &mut impl Restore<M>,
     baseline: Option<&CleanSpineBaseline>,
-    novelty: &mut CounterfactualNovelty,
+    novelty: &CounterfactualNovelty,
     judging: &Judging,
     coverage: &CoverageConfig,
     detector: &Detector,
@@ -363,10 +374,14 @@ pub(crate) fn execute_tree_slot<M: World>(
 
     let now = run.now();
     let trace_before = run.trace().len();
-    let before_pairs = run.barrier(|b| b.network_pair_counts())?;
-    let before_layers = run.barrier(|b| b.layer_match_counts())?;
-    let before_wire = run.barrier(|b| b.wire_edge_counts())?;
-    let before_fp = run.barrier(|b| b.world_footprint()).ok();
+    let (before_pairs, before_layers, before_wire, before_fp) = run.barrier(|b| {
+        Ok((
+            b.network_pair_counts()?,
+            b.layer_match_counts()?,
+            b.wire_edge_counts()?,
+            b.world_footprint().ok(),
+        ))
+    })?;
     let metrics_before = extract_metrics(run.trace(), 0);
     let _ = run.take_frames();
     let _ = run.take_coverage()?;
@@ -386,18 +401,35 @@ pub(crate) fn execute_tree_slot<M: World>(
     let until = add_duration(now, step_window).max(add_duration(last_fault_end, settle_pad));
     let _ = run.advance(until)?;
 
-    let after_view = run.barrier(|b| b.view())?;
-    let after_pairs = run.barrier(|b| b.network_pair_counts())?;
-    let after_layers = run.barrier(|b| b.layer_match_counts())?;
-    let after_wire = run.barrier(|b| b.wire_edge_counts())?;
-    let after_cuts = run.barrier(|b| b.active_partition_cuts())?;
-    let after_conns = run.barrier(|b| b.all_connections())?;
-    let after_fp = run.barrier(|b| b.world_footprint()).ok();
-    let min_lat = run.barrier(|b| b.network_latency_ns())?;
-    let frames = run.take_frames();
+    let (
+        after_view,
+        after_pairs,
+        after_layers,
+        after_wire,
+        after_cuts,
+        after_conns,
+        after_fp,
+        min_lat,
+    ) = run.barrier(|b| {
+        Ok((
+            b.view()?,
+            b.network_pair_counts()?,
+            b.layer_match_counts()?,
+            b.wire_edge_counts()?,
+            b.active_partition_cuts()?,
+            b.all_connections()?.to_vec(),
+            b.world_footprint().ok(),
+            b.network_latency_ns()?,
+        ))
+    })?;
+    let _frames = run.take_frames();
     let mut cov_tracker = CoverageTracker::new(coverage);
     let pcs: Vec<Pc> = cov_tracker.observe(run.take_coverage()?).pcs;
-    let disks = collect_disk_telemetry(&mut run, &after_view);
+    let disks = if baseline.is_none_or(|b| !b.disk_totals.is_empty()) {
+        collect_disk_telemetry(&mut run, &after_view)
+    } else {
+        BTreeMap::new()
+    };
 
     let interaction = FaultInteraction::evaluate(
         &fault_kinds,
@@ -414,7 +446,7 @@ pub(crate) fn execute_tree_slot<M: World>(
     let wire_delta = diff_wire_edges(&before_wire, &after_wire);
     let step_features = extract_features(run.trace(), trace_before, Some(&after_view));
     let metrics_after = extract_metrics(run.trace(), trace_before);
-    let (score, newly_div) = novelty.score_step(
+    let (score, newly_div) = novelty.score_step_readonly(
         parent_depth + 1,
         baseline,
         parent_lineage,
@@ -457,6 +489,11 @@ pub(crate) fn execute_tree_slot<M: World>(
             footprint: after_fp.as_ref(),
             prev_footprint: before_fp.as_ref(),
             trace: run.trace(),
+            trace_scan_from: if now.as_nanos() <= tail_since_ns {
+                trace_before
+            } else {
+                0
+            },
             tail_since_ns,
             clean_baseline_features: baseline
                 .map(|b| &b.union_features)
@@ -469,15 +506,22 @@ pub(crate) fn execute_tree_slot<M: World>(
         });
 
         let saved_branch = run.save().ok();
+        let saved_at = saved_branch.as_ref().map_or(until, Branch::at);
+        let trace_at_save = run.trace().len();
         let child_program = run.program().clone();
 
         // Integrated empty-suffix recovery screen (subsumes `chain`!):
-        // verify the child is not already doomed before admitting it for deeper
-        // recovery targeting.
+        // verify the child is not already doomed AND harvest future-only
+        // recovery frames & milestones in `[saved_at, screen_until]` for
+        // depth-2/3 causal targeting at zero extra VM cost.
         let mut screen_failed = false;
+        let mut screen_frames = Vec::new();
+        let mut ran_screen = false;
         if run_recovery_screen && saved_branch.is_some() {
+            ran_screen = true;
             let screen_until = add_duration(run.now(), probe_window.min(Duration::from_secs(4)));
             let _ = run.advance(screen_until)?;
+            screen_frames = run.take_frames();
             let screen_obs = Observation {
                 until: run.now(),
                 judged: judging.judge_unfinished(&mut run)?,
@@ -489,11 +533,20 @@ pub(crate) fn execute_tree_slot<M: World>(
         }
 
         if !screen_failed {
-            let child_events = detector.detect(run.trace(), trace_before);
-            let child_graph = CausalGraph::build(&frames, min_lat);
-            let child_anchors = child_graph.extract_anchors(&child_events, now, 16);
+            // Only populate `child_anchors` from strictly future observations
+            // beyond `saved_at`; past events from `[parent_at, saved_at]` would
+            // all clamp to `saved_at` and collapse depth-2 timing diversity.
+            let child_anchors = if ran_screen {
+                let child_events = detector.detect(run.trace(), trace_at_save);
+                let child_graph = CausalGraph::build(&screen_frames, min_lat);
+                child_graph.extract_anchors(&child_events, saved_at, 16)
+            } else {
+                Vec::new()
+            };
             let mut lineage = parent_lineage.clone();
             lineage.extend(newly_div);
+            let initial_ema_yield =
+                (0.35 + 0.45 * (score.normalized_divergence.min(2.0) / 2.0)).clamp(0.35, 0.85);
             let rec = CellRecord {
                 key: cell_key,
                 sim_seed,
@@ -502,7 +555,7 @@ pub(crate) fn execute_tree_slot<M: World>(
                 program_prefix: child_program,
                 lineage_features: lineage,
                 scene: SceneSummary {
-                    at: saved_branch.as_ref().map_or(until, Branch::at),
+                    at: saved_at,
                     running: running_targets(&after_view),
                     peers: all_service_targets(&after_view),
                     connections: after_conns,
@@ -513,7 +566,7 @@ pub(crate) fn execute_tree_slot<M: World>(
                 depth: parent_depth + 1,
                 fault_spans: parent_fault_spans + added_spans,
                 arrival_div: score.normalized_divergence,
-                ema_yield: 0.5,
+                ema_yield: initial_ema_yield,
                 has_watermark_anomaly: score.watermark_anomaly,
                 near_miss_timing: score
                     .watermark_anomaly
@@ -742,7 +795,7 @@ pub fn run_causal_tree<M: World>(
                 &root_branch,
                 world,
                 baseline.as_ref(),
-                &mut planner.kb.novelty,
+                &planner.kb.novelty,
                 &judging,
                 &config.coverage,
                 &config.detector,
