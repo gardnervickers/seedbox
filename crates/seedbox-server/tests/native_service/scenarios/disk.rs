@@ -140,6 +140,14 @@ pub async fn disk_checkpoint_continuation(backend: CpuBackend) {
         Box::pin(async move {
             let session = owner.session(backend);
             let request = request(session);
+            // An unmarked run only locates the unflushed write in simulated time.
+            let plain = session.submit(request.clone()).await;
+            session.worker(&plain).await;
+            session.complete(&plain, false, SEED).await.unwrap();
+            let timed = session.stdout_timed(&plain, ORACLE, false).await;
+            let target = marker_time(&timed, SUBMITTED_FIRST) + 1_000_000;
+            assert!(target < marker_time(&timed, SYNCED_FIRST));
+            let request = with_capture_marker(request, ORACLE, target);
             let baseline = session.submit(request.clone()).await;
             session.worker(&baseline).await;
             let uninterrupted = session.complete(&baseline, false, SEED).await.unwrap();
@@ -159,45 +167,10 @@ pub async fn disk_checkpoint_continuation(backend: CpuBackend) {
                     },
                 )
                 .await;
-            let mut step = 0u64;
-            let before = loop {
-                let rounds = session
-                    .client
-                    .playback(&source)
-                    .await
-                    .unwrap()
-                    .state
-                    .position
-                    .completed_rounds;
-                session
-                    .control(&source, &format!("step-{step}"), ControlCommand::Step)
-                    .await;
-                step += 1;
-                loop {
-                    let status = session.client.playback(&source).await.unwrap().state;
-                    assert!(!status.terminal, "probe ended before capture");
-                    check_bound(
-                        &session.client,
-                        &source,
-                        backend,
-                        status.position.simulated_time_ns,
-                        "its unflushed-write capture point",
-                    )
-                    .await;
-                    if !status.stepping && status.position.completed_rounds > rounds {
-                        break;
-                    }
-                    playback_changed(session, &source, status).await;
-                }
-                let output = text(&session.output(&source).await);
-                assert!(
-                    !output.contains(SYNCED_FIRST),
-                    "capture point passed: {output:?}"
-                );
-                if output.contains(SUBMITTED_FIRST) {
-                    break output;
-                }
-            };
+            step_past_marker(session, &source).await;
+            let before = text(&session.output(&source).await);
+            assert!(before.contains(SUBMITTED_FIRST), "too early: {before:?}");
+            assert!(!before.contains(SYNCED_FIRST), "too late: {before:?}");
             let captured = session
                 .control(&source, "saved", ControlCommand::Checkpoint)
                 .await;

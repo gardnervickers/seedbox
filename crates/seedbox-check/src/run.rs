@@ -90,7 +90,7 @@ pub fn options(args: Vec<String>) -> Result<Options, String> {
     })
 }
 fn help() {
-    println!("Run explicitly named test suites; Cargo discovers tests.\n\nUsage: seedbox-check [--list] [SUITE ...]\n\n  --list             Check requirements without building or running tests.\n  --skip-portable    Run native suites without the portable checks.\n  --shard INDEX/COUNT Run one part of the application suites' tests.\n  --test-time-policy Scan test code for host sleeps without running other checks.\n  --help             Show this help.\n\nsuites:");
+    println!("Run explicitly named test suites; Cargo discovers tests.\n\nUsage: seedbox-check [OPTIONS] [SUITE ...]\n\n  --list             Check requirements without building or running tests.\n  --skip-portable    Run native suites without the portable checks.\n  --shard I/N        Run part I of N of the application suites' tests.\n  --test-time-policy Scan test code for host sleeps without running other checks.\n  --help             Show this help.\n\nsuites:");
     for s in SUITES {
         println!("  {:16} {}", s.name(), s.description());
     }
