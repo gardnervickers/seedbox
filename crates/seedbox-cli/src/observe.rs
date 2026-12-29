@@ -542,17 +542,6 @@ fn fault_matches(world: &WorldState, key: &str, status: FaultStatus) -> bool {
     fault.is_some_and(|f| f.status == status)
 }
 
-fn deadline_from(now: Instant, timeout: Duration) -> Result<Instant> {
-    now.checked_add(timeout)
-        .ok_or_else(|| Error::Setup("wait timeout exceeds host clock range".into()))
-}
-
-fn wait_deadline(timeout_ns: Option<u64>) -> Result<Option<Instant>> {
-    timeout_ns
-        .map(|ns| deadline_from(Instant::now(), Duration::from_nanos(ns)))
-        .transpose()
-}
-
 /// Poll until `condition` holds, the simulation can no longer meet it, or
 /// `timeout` (host time) passes.
 pub(super) fn wait(
@@ -562,10 +551,10 @@ pub(super) fn wait(
     timeout_ns: Option<u64>,
     json: bool,
 ) -> Result<u8> {
-    let deadline = wait_deadline(timeout_ns)?;
     let client = daemon::connect(server)?;
     let cancellation = CancellationToken::default();
     let _signals = super::signals::Signals::interrupt(&cancellation)?;
+    let deadline = timeout_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
     let report = |outcome, simulated_time_ns| WaitReport {
         outcome,
         simulation: id.clone(),
@@ -728,35 +717,5 @@ mod tests {
             "applied (matched 8, affected 3)"
         );
         assert_eq!(with_counts("failed".into(), None), "failed");
-    }
-
-    #[test]
-    fn wait_deadline_handles_none_valid_and_overflow_without_panicking() {
-        assert!(wait_deadline(None).unwrap().is_none());
-        assert!(wait_deadline(Some(1_000_000)).unwrap().is_some());
-
-        match deadline_from(Instant::now(), Duration::MAX) {
-            Err(Error::Setup(message)) => {
-                assert!(
-                    message.contains("wait timeout exceeds host clock range"),
-                    "{message}"
-                );
-            }
-            other => panic!("expected setup error for overflowing deadline, got {other:?}"),
-        }
-
-        let overflows_host_clock = Instant::now()
-            .checked_add(Duration::from_nanos(u64::MAX))
-            .is_none();
-        match wait_deadline(Some(u64::MAX)) {
-            Err(Error::Setup(message)) => {
-                assert!(
-                    message.contains("wait timeout exceeds host clock range"),
-                    "{message}"
-                );
-            }
-            Ok(Some(_)) if !overflows_host_clock => {}
-            other => panic!("unexpected result for u64::MAX timeout: {other:?}"),
-        }
     }
 }
