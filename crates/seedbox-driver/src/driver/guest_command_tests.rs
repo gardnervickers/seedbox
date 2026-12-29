@@ -277,6 +277,64 @@ fn a_restart_behind_an_undelivered_stop_is_unavailable_with_it() {
     assert!(commands(&d).is_empty());
 }
 
+/// A command never jumps ahead of an earlier unsent command for the same boot,
+/// whether that earlier command missed the readiness release (`dispatch_waiting`)
+/// or could not be sent after a dispatched one by its own deadline (`install`).
+#[test]
+fn a_command_never_overtakes_an_earlier_unsent_command() {
+    use crate::pv::ApplicationCommand::Stop;
+    // 1. `first` is dispatched for 110 (Ready at 100 + floor 10). `second`
+    //    cannot be sent by its deadline 108, so `third` waits behind `second`
+    //    and expires with it instead of sending a second Stop.
+    let mut d = driver(vec![(100, Response::Ready)]);
+    reboot(&mut d);
+    input(&mut d, 30, "first", stop(400));
+    input(&mut d, 105, "second", restart(3));
+    input(&mut d, 106, "third", stop(400));
+    let events = advance(&mut d, 400);
+    let second_fault = admitted(&events, "second");
+    assert_eq!(settlement(&events, "first").0, SettlementStatus::Applied);
+    assert_eq!(
+        settlement(&events, "second").0,
+        SettlementStatus::Unavailable
+    );
+    assert_eq!(
+        settlement(&events, "third"),
+        (
+            SettlementStatus::Unavailable,
+            format!(
+                "sequenced behind fault {}, which was not delivered",
+                second_fault.0
+            )
+        )
+    );
+    assert_eq!(application(&d), [Stop]);
+
+    // 2. `stop` misses Ready + floor (deadline 105 < 110). A `restart`
+    //    admitted either before Ready (50) or between Ready and the deadline
+    //    (104) is not dispatched without it and settles unavailable with it.
+    for second_at in [50, 104] {
+        let mut d = driver(vec![(100, Response::Ready)]);
+        reboot(&mut d);
+        input(&mut d, 30, "stop", stop(75));
+        input(&mut d, second_at, "restart", restart(400));
+        let events = advance(&mut d, 400);
+        let stop_fault = admitted(&events, "stop");
+        assert_eq!(settlement(&events, "stop").0, SettlementStatus::Unavailable);
+        assert_eq!(
+            settlement(&events, "restart"),
+            (
+                SettlementStatus::Unavailable,
+                format!(
+                    "sequenced behind fault {}, which was not delivered",
+                    stop_fault.0
+                )
+            )
+        );
+        assert!(commands(&d).is_empty());
+    }
+}
+
 fn skew(nanos: i64) -> Action {
     Action::StepRealtime {
         target: target(),

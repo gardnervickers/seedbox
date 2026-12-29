@@ -75,17 +75,18 @@ impl Service {
         }
         let mut plans = vec![];
         // A heal queued behind its unacknowledged step is sent once it lands.
-        let queued = (self.pending[&fault].handle.as_ref())
-            .is_some_and(|h| h.healing() && self.handles.awaiting_start(h.record_id));
+        let queued = self.awaiting_step(&self.pending[&fault]);
         let command = self.pending[&fault].effect.guest_command();
         // The commands that waited for readiness are sent one floor after it,
-        // so one admitted in between follows them.
+        // so one admitted in between follows them, and never jumps ahead of an
+        // earlier unsent one.
         let at = if command {
             self.last_sent(&facts).map_or(now, |sent| sent.max(now))
         } else {
             now
         };
-        if !unavailable && !queued && (!command || (facts.ready && at <= deadline)) {
+        let blocked = command && self.unsent_before(&facts, fault);
+        if !unavailable && !queued && !blocked && (!command || (facts.ready && at <= deadline)) {
             match Self::dispatch(adapter, fault, self.pending.get_mut(&fault).unwrap(), at) {
                 Ok(plan) => plans.push(plan),
                 Err(e) => return Err(self.fatal(Some(fault), Some(now), now, e.message).into()),
@@ -134,6 +135,22 @@ impl Service {
     fn commanded(&self, facts: &Facts) -> bool {
         (self.pending.values())
             .any(|p| p.effect.guest_command() && p.scope.is_machine(&facts.name, facts.boot))
+    }
+    /// Whether `p` is a heal waiting for its step to be acknowledged.
+    fn awaiting_step(&self, p: &Pending) -> bool {
+        p.handle
+            .as_ref()
+            .is_some_and(|h| h.healing() && self.handles.awaiting_start(h.record_id))
+    }
+    /// Whether an earlier guest command for this boot is still unsent (not a
+    /// heal waiting for its step to be acknowledged).
+    fn unsent_before(&self, facts: &Facts, fault: u32) -> bool {
+        (self.pending.range(..fault)).any(|(_, p)| {
+            p.scope.is_machine(&facts.name, facts.boot)
+                && p.effect.guest_command()
+                && p.command.is_none()
+                && !self.awaiting_step(p)
+        })
     }
     /// When the last of this boot's unacknowledged guest commands is sent,
     /// which can still be to come.
@@ -373,19 +390,25 @@ impl Service {
         self.valid()?;
         let mut plans = vec![];
         for (&fault, p) in &mut self.pending {
-            if p.scope.is_machine(target, boot)
-                && p.effect.guest_command()
-                && p.command.is_none()
-                && at <= p.deadline
+            if !p.scope.is_machine(target, boot)
+                || !p.effect.guest_command()
+                || p.command.is_some()
                 // Only the heal waits; its step goes first.
-                && !(p.handle.as_ref())
+                || (p.handle.as_ref())
                     .is_some_and(|h| h.healing() && self.handles.awaiting_start(h.record_id))
             {
-                match Self::dispatch(adapter, fault, p, at) {
-                    Ok(plan) => plans.push(plan),
-                    Err(e) => {
-                        return Err(self.fatal(Some(fault), Some(at), at, e.message));
-                    }
+                continue;
+            }
+            // A command whose deadline passed before `at` cannot be sent, so
+            // later ones for this boot wait to expire with it instead of
+            // jumping ahead of it.
+            if at > p.deadline {
+                break;
+            }
+            match Self::dispatch(adapter, fault, p, at) {
+                Ok(plan) => plans.push(plan),
+                Err(e) => {
+                    return Err(self.fatal(Some(fault), Some(at), at, e.message));
                 }
             }
         }
