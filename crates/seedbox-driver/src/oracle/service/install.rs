@@ -77,14 +77,21 @@ impl Service {
         // A heal queued behind its unacknowledged step is sent once it lands.
         let queued = (self.pending[&fault].handle.as_ref())
             .is_some_and(|h| h.healing() && self.handles.awaiting_start(h.record_id));
-        if !unavailable && !queued && (!self.pending[&fault].effect.guest_command() || facts.ready)
-        {
-            match Self::dispatch(adapter, fault, self.pending.get_mut(&fault).unwrap(), now) {
+        let command = self.pending[&fault].effect.guest_command();
+        // The commands that waited for readiness are sent one floor after it,
+        // so one admitted in between follows them.
+        let at = if command {
+            self.last_sent(&facts).map_or(now, |sent| sent.max(now))
+        } else {
+            now
+        };
+        if !unavailable && !queued && (!command || (facts.ready && at <= deadline)) {
+            match Self::dispatch(adapter, fault, self.pending.get_mut(&fault).unwrap(), at) {
                 Ok(plan) => plans.push(plan),
                 Err(e) => return Err(self.fatal(Some(fault), Some(now), now, e.message).into()),
             }
         }
-        if self.pending[&fault].effect.guest_command() {
+        if command {
             plans.push(Plan::Deadline {
                 fault,
                 at: deadline,
@@ -127,6 +134,14 @@ impl Service {
     fn commanded(&self, facts: &Facts) -> bool {
         (self.pending.values())
             .any(|p| p.effect.guest_command() && p.scope.is_machine(&facts.name, facts.boot))
+    }
+    /// When the last of this boot's unacknowledged guest commands is sent,
+    /// which can still be to come.
+    fn last_sent(&self, facts: &Facts) -> Option<u64> {
+        (self.pending.values())
+            .filter(|p| p.effect.guest_command() && p.scope.is_machine(&facts.name, facts.boot))
+            .filter_map(|p| p.dispatched)
+            .max()
     }
     /// Machine-effect admission checks, in order: the availability preflight,
     /// then target state policy.

@@ -215,6 +215,43 @@ fn a_restart_requested_before_its_stop_lands_follows_it() {
     );
 }
 
+/// Commands held for readiness are sent one floor after it. One requested in
+/// between is not sent before them: a start would be refused, which fails the
+/// run, and a thaw would do nothing and leave the application frozen.
+#[test]
+fn a_command_requested_as_held_ones_are_released_follows_them() {
+    use crate::pv::ApplicationCommand::{Pause, Resume, Start, Stop};
+    let freeze = Action::PauseProcess {
+        target: target(),
+        deadline: deadline(400),
+    };
+    let thaw = Action::ResumeProcess {
+        target: target(),
+        deadline: deadline(400),
+    };
+    let pairs = [
+        (stop(400), restart(400), [Stop, Start]),
+        (freeze, thaw, [Pause, Resume]),
+    ];
+    for (first, second, order) in pairs {
+        let mut d = build(
+            vec![
+                spec(0, true, vec![(0, Response::Ready)]),
+                spec(1, true, vec![(100, Response::Ready)]),
+            ],
+            vec![],
+            true,
+        );
+        input(&mut d, 20, "first", first);
+        // The floor is 10 ns.
+        input(&mut d, 105, "second", second);
+        let events = advance(&mut d, 400);
+        assert_eq!(settlement(&events, "first").0, SettlementStatus::Applied);
+        assert_eq!(settlement(&events, "second").0, SettlementStatus::Applied);
+        assert_eq!(application(&d), order);
+    }
+}
+
 /// A restart queued behind a stop that never reaches a rebooted machine is
 /// never sent alone: it is unavailable with the stop, and readiness
 /// afterwards sends nothing.
