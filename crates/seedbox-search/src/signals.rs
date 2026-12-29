@@ -13,9 +13,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The length of the bare hex identifier starting at `start`, if one does: a
-/// whole word of at least four hex digits, one of them decimal. That covers
-/// member and transaction ids, hashes and each group of a UUID, but not words
-/// such as `dead` or names such as `node1`.
+/// whole word of hex digits, one of them decimal, that has at least four or
+/// begins with a decimal one. That covers member and transaction ids, hashes
+/// and each group of a UUID, but not words such as `dead` or names such as
+/// `node1`. A number and its unit can look the same, as in `512B` or `120d`,
+/// so `64B` and `9d` have to count too.
 fn bare_hex_len(bytes: &[u8], start: usize) -> Option<usize> {
     if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
         return None;
@@ -25,7 +27,7 @@ fn bare_hex_len(bytes: &[u8], start: usize) -> Option<usize> {
         .take_while(|b| b.is_ascii_alphanumeric())
         .count();
     let word_bytes = &bytes[start..start + word];
-    (word >= 4
+    ((word >= 4 || bytes[start].is_ascii_digit())
         && word_bytes.iter().all(u8::is_ascii_hexdigit)
         && word_bytes.iter().any(u8::is_ascii_digit))
     .then_some(word)
@@ -42,7 +44,10 @@ pub fn normalize_line(line: &str) -> String {
     let mut i = 0;
     while i < bytes.len() && out.len() < 160 {
         let b = bytes[i];
-        if b == b'0' && i + 1 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+        // Not the end of a number, as in `10x` or `1920x1080`.
+        let hex_prefix = matches!(bytes[i..], [b'0', b'x' | b'X', digit, ..] if digit.is_ascii_hexdigit())
+            && !(i > 0 && bytes[i - 1].is_ascii_digit());
+        if hex_prefix {
             if !in_num {
                 out.push('#');
                 in_num = true;
@@ -539,6 +544,23 @@ mod tests {
         // Words and names that merely contain hex digits stay.
         assert_eq!(normalize_line("dead node1 added"), "dead node# added");
         assert_ne!(normalize_line("feed failed"), normalize_line("face failed"));
+    }
+
+    /// A panic is one finding however much it was writing at the time.
+    #[test]
+    fn a_number_is_collapsed_with_its_unit_whatever_its_length() {
+        for (lines, template) in [
+            (["wrote 64B", "wrote 512B", "wrote 4096B"], "wrote #"),
+            (["9d ago", "21d ago", "120d ago"], "# ago"),
+            (["grew 2x", "grew 10x", "grew 100x"], "grew #x"),
+            (["9x9", "1920x1080", "1921x0"], "#x#"),
+            (["took 5ms", "took 10ms", "took 1500ms"], "took #ms"),
+            (["at 0x0", "at 0xbeef", "at 0xdeadbeef"], "at #"),
+        ] {
+            for line in lines {
+                assert_eq!(normalize_line(line), template, "{line}");
+            }
+        }
     }
 
     #[test]
