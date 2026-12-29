@@ -44,9 +44,10 @@ pub fn normalize_line(line: &str) -> String {
     let mut i = 0;
     while i < bytes.len() && out.len() < 160 {
         let b = bytes[i];
-        // Not the end of a number, as in `10x` or `1920x1080`.
+        // Not inside a word or the end of a number, as in `10x`, `1920x1080`
+        // or `r0x1`.
         let hex_prefix = matches!(bytes[i..], [b'0', b'x' | b'X', digit, ..] if digit.is_ascii_hexdigit())
-            && !(i > 0 && bytes[i - 1].is_ascii_digit());
+            && !(i > 0 && bytes[i - 1].is_ascii_alphanumeric());
         if hex_prefix {
             if !in_num {
                 out.push('#');
@@ -554,6 +555,7 @@ mod tests {
             (["9d ago", "21d ago", "120d ago"], "# ago"),
             (["grew 2x", "grew 10x", "grew 100x"], "grew #x"),
             (["9x9", "1920x1080", "1921x0"], "#x#"),
+            (["r0x1", "r1x1", "r10x10"], "r#x#"),
             (["took 5ms", "took 10ms", "took 1500ms"], "took #ms"),
             (["at 0x0", "at 0xbeef", "at 0xdeadbeef"], "at #"),
         ] {
