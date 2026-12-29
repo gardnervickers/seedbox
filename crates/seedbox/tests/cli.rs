@@ -620,6 +620,33 @@ fn observation_flags_are_validated_before_connecting() {
             stderr(&output)
         );
     }
+    if std::time::Instant::now()
+        .checked_add(std::time::Duration::from_nanos(u64::MAX))
+        .is_none()
+    {
+        let output = seedbox(
+            &[
+                "wait",
+                "k7m2p9qx",
+                "--for",
+                "paused",
+                "--timeout",
+                "18446744073709551615ns",
+            ],
+            directory.path(),
+        );
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(
+            stderr(&output).contains("wait timeout exceeds host clock range"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(!directory
+            .path()
+            .join(".local/state/seedbox/server.sock")
+            .exists());
+    }
 }
 
 #[test]
