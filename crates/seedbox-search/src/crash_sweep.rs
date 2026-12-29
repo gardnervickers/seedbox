@@ -531,20 +531,23 @@ pub fn crash_sweep<M: World>(
         let next = add_duration(scout.now(), config.checkpoint_interval).min(horizon_at);
         let stop = scout.advance(next)?;
         let cur_t = scout.now();
-        let cur_tx = scout.barrier(|b| b.world_footprint())?.per_machine_sent;
+        let (view, fp) = scout.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
+        let cur_tx = fp.per_machine_sent;
         if cur_t > prev_t {
             let mid = Timestamp::from_nanos(
                 prev_t.as_nanos() + cur_t.as_nanos().saturating_sub(prev_t.as_nanos()) / 2,
             );
-            for (idx, &tx) in cur_tx.iter().enumerate() {
-                if idx == MachineId::ORACLE.index() {
+            for m in &view.machines {
+                if m.id == MachineId::ORACLE {
                     continue;
                 }
+                let idx = m.id.index();
+                let cur = cur_tx.get(idx).copied().unwrap_or(0);
                 let prev = prev_tx.get(idx).copied().unwrap_or(0);
-                if tx > prev {
+                if cur > prev {
                     tx_activity.push(ActivityEvent {
                         at: mid,
-                        machine: MachineId::at(idx),
+                        machine: m.id,
                         weight: 1,
                     });
                 }
