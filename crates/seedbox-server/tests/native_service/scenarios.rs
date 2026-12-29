@@ -1889,12 +1889,13 @@ fn network_world_submission(
     request
 }
 /// `request` with one input at `at_ns` that no application observes: a one
-/// second realtime step of the server, whose probe reads no clock. It gives
-/// the public pre-fault pause a deterministic boundary at that time; runs that
-/// compare carry it alike. It is not the oracle's: the run ends one latency
-/// after the oracle's exit, and the guest work of a step moves that exit (on
-/// TCG, 27 to 28 us sooner, whether the step comes at 1.9 s, 6 s or 14 s).
-fn with_capture_marker(mut request: SubmitRequest, at_ns: u64) -> SubmitRequest {
+/// second realtime step of `machine`, whose program must read no clock. It
+/// gives the public pre-fault pause a deterministic boundary at that time; runs
+/// that compare carry it alike. Prefer a machine other than the oracle: the run
+/// ends one latency after the oracle's exit, and the guest work of a step moves
+/// that exit (on TCG, 27 to 28 us sooner, whether the step comes at 1.9 s, 6 s
+/// or 14 s).
+fn with_capture_marker(mut request: SubmitRequest, machine: &str, at_ns: u64) -> SubmitRequest {
     let seedbox_api::InputSource::Resolved { definition } = &request.spec.inputs else {
         panic!("resolved submission required")
     };
@@ -1903,7 +1904,7 @@ fn with_capture_marker(mut request: SubmitRequest, at_ns: u64) -> SubmitRequest 
         id: "capture-marker".into(),
         at_ns,
         action: serde_json::json!({
-            "action": "clock_skew", "handle": "capture-marker", "machine": "server", "offset_ns": 1_000_000_000u64
+            "action": "clock_skew", "handle": "capture-marker", "machine": machine, "offset_ns": 1_000_000_000u64
         }),
         timeout_ns: seedbox_spec::definition::default_timeout_ns(),
     });
@@ -1911,6 +1912,39 @@ fn with_capture_marker(mut request: SubmitRequest, at_ns: u64) -> SubmitRequest 
     request.spec = SimulationSpec::resolved(definition).unwrap();
     assert_eq!(request.spec.program.len(), 1);
     request
+}
+/// Run the paused `id` to its capture marker, then apply the marker and commit
+/// one round, which leaves an ordinary paused boundary to capture. Capture at
+/// the held pre-fault stop itself is covered by native_held_checkpoint.
+async fn step_past_marker(session: &NativeSession, id: &seedbox_api::SimulationId) {
+    use seedbox_api::{ControlCommand, PlaybackRate};
+    let rate = PlaybackRate::Unlimited;
+    session
+        .control(
+            id,
+            "run-to-marker",
+            ControlCommand::PauseBeforeNextFault { rate },
+        )
+        .await;
+    let before = loop {
+        let status = session.client.playback(id).await.unwrap().state;
+        assert!(!status.terminal, "fixture ended before its capture marker");
+        if status.rate == PlaybackRate::Paused && !status.stepping {
+            break status.position.completed_rounds;
+        }
+        tokio::task::yield_now().await;
+    };
+    session
+        .control(id, "apply-marker", ControlCommand::Step)
+        .await;
+    loop {
+        let status = session.client.playback(id).await.unwrap().state;
+        assert!(!status.terminal, "fixture ended before the capture");
+        if !status.stepping && status.position.completed_rounds > before {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
 }
 /// Every frame a simulation publishes after this subscription, until its
 /// stream closes, and the number of batch sequence numbers reported missing.
@@ -1981,7 +2015,7 @@ pub async fn checkpoint_in_flight_continuation(backend: CpuBackend) {
         let target_ns = tcp_begin_ns + (tcp_end_ns - tcp_begin_ns) / 2;
         eprintln!("uninterrupted transfer: arp_ok_ns={tcp_begin_ns} tcp_ok_ns={tcp_end_ns} target_ns={target_ns}");
         assert!(tcp_begin_ns < target_ns && target_ns < tcp_end_ns && tcp_end_ns < IDLE_SLEEP_NS);
-        let request = with_capture_marker(request, target_ns);
+        let request = with_capture_marker(request, "server", target_ns);
         let baseline = session.submit(request.clone()).await;
         session.worker(&baseline).await;
         let uninterrupted = session.complete(&baseline, false, seed).await.unwrap();
@@ -2014,31 +2048,7 @@ pub async fn checkpoint_in_flight_continuation(backend: CpuBackend) {
             .await;
         // Every frame the source routes, subscribed before it first runs.
         let source_frames = collect_frames(&session.client, &source).await;
-        // Run to the boundary before the marker takes effect; it pauses there.
-        session
-            .control(&source, "run-to-marker", ControlCommand::PauseBeforeNextFault { rate: PlaybackRate::Unlimited })
-            .await;
-        loop {
-            let status = session.client.playback(&source).await.unwrap().state;
-            assert!(!status.terminal, "fixture ended before the in-flight capture");
-            if status.rate == PlaybackRate::Paused && !status.stepping {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        // Capture at an ordinary paused boundary: one public step applies the
-        // marker and commits one round, still inside the transfer. Capture at
-        // the held pre-fault stop itself is covered by native_held_checkpoint.
-        let before = session.client.playback(&source).await.unwrap().state.position.completed_rounds;
-        session.control(&source, "apply-marker", ControlCommand::Step).await;
-        loop {
-            let status = session.client.playback(&source).await.unwrap().state;
-            assert!(!status.terminal, "fixture ended before the in-flight capture");
-            if !status.stepping && status.position.completed_rounds > before {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        step_past_marker(session, &source).await;
         let captured = session.control(&source, "saved", ControlCommand::Checkpoint).await;
         let (captured_rounds, captured_ns) = match &captured.state {
             ControlState::Acknowledged { checkpoint: Some(checkpoint), error: None, .. }
@@ -2176,7 +2186,7 @@ pub async fn pv_network_frames_are_observation_only() {
         let tcp_begin_ns = marker_time(&client_timed, PROBE_CLIENT_MID);
         let tcp_end_ns = marker_time(&client_timed, PROBE_TCP_DONE);
         let request =
-            with_capture_marker(request, tcp_begin_ns + (tcp_end_ns - tcp_begin_ns) / 2);
+            with_capture_marker(request, "server", tcp_begin_ns + (tcp_end_ns - tcp_begin_ns) / 2);
 
         // Fresh runs: subscribe while paused at start, so every frame is seen.
         let mut witnesses = Vec::new();
@@ -2234,27 +2244,7 @@ pub async fn pv_network_frames_are_observation_only() {
             .control(&source, "verify-paused-source", ControlCommand::SetRate { rate: PlaybackRate::Paused })
             .await;
         let source_frames = collect_frames(&session.client, &source).await;
-        session
-            .control(&source, "run-to-marker", ControlCommand::PauseBeforeNextFault { rate: PlaybackRate::Unlimited })
-            .await;
-        loop {
-            let status = session.client.playback(&source).await.unwrap().state;
-            assert!(!status.terminal, "fixture ended before the in-flight capture");
-            if status.rate == PlaybackRate::Paused && !status.stepping {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        let before = session.client.playback(&source).await.unwrap().state.position.completed_rounds;
-        session.control(&source, "apply-marker", ControlCommand::Step).await;
-        loop {
-            let status = session.client.playback(&source).await.unwrap().state;
-            assert!(!status.terminal);
-            if !status.stepping && status.position.completed_rounds > before {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        step_past_marker(session, &source).await;
         let captured = session.control(&source, "saved", ControlCommand::Checkpoint).await;
         let captured_ns = match &captured.state {
             ControlState::Acknowledged { checkpoint: Some(checkpoint), error: None, .. }
