@@ -217,7 +217,7 @@ jobs:
         # so remove root-owned VM state and per-run reports before its post step.
         run: sudo rm -rf -- target/check-reports target/pv-artifacts
 
-  # The application tests take longest, so each runner takes half of them.
+  # The application tests take longest, so three runners divide them.
   apps:
     needs: changes
     if: always() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true')
@@ -226,7 +226,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ['1/2', '2/2']
+        shard: ['1/3', '2/3', '3/3']
     env:
       # Use the Docker engine checked below, even when Podman's socket exists.
       DOCKER_HOST: unix:///var/run/docker.sock
