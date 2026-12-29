@@ -149,50 +149,34 @@ pub async fn controller_checkpoint(backend: CpuBackend) {
     native_case(|owner| Box::pin(async move {
         let session = owner.session(backend);
         let request = request(session);
+        // An unmarked run only locates the sleep in simulated time.
+        let plain = session.submit(request.clone()).await;
+        session.worker(&plain).await;
+        session.complete(&plain, false, SEED).await.unwrap();
+        let admitted = number(&replies(&output(session, &plain).await)[1], "admitted_at_ns");
+        let target = admitted + SLEEP_NS / 2;
+        let wake = admitted + SLEEP_NS;
+        let request = with_capture_marker(request, ORACLE, target);
         let baseline = session.submit(request.clone()).await;
         session.worker(&baseline).await;
         let uninterrupted = session.complete(&baseline, false, SEED).await.unwrap();
         let baseline_output = output(session, &baseline).await;
         let baseline_replies = replies(&baseline_output);
         verify_replies(&baseline_replies, &[1,2,3], &session.launch_request(&baseline));
-        let admitted = number(&baseline_replies[1], "admitted_at_ns");
-        let target = admitted + SLEEP_NS / 2;
-        let wake = admitted + SLEEP_NS;
+        assert_eq!(number(&baseline_replies[1], "admitted_at_ns"), admitted);
         let mut capture_request = request;
         capture_request.options.start_paused = true;
         let source = session.submit(capture_request).await;
         session.worker(&source).await;
         session.control(&source, "source-paused", ControlCommand::SetRate { rate: PlaybackRate::Paused }).await;
-        let partial = loop {
-            let before = session.client.playback(&source).await.unwrap().state.position.completed_rounds;
-            session.control(&source, &format!("step-{before}"), ControlCommand::Step).await;
-            let position = loop {
-                let state = session.client.playback(&source).await.unwrap().state;
-                assert!(!state.terminal, "source ended before pending-call capture");
-                check_bound(
-                    &session.client,
-                    &source,
-                    backend,
-                    state.position.simulated_time_ns,
-                    "its pending-call capture point",
-                )
-                .await;
-                if !state.stepping && state.position.completed_rounds > before { break state; }
-                playback_changed(session, &source, state).await;
-            };
-            let bytes = output(session, &source).await;
-            let partial = replies(&bytes);
-            assert!(partial.len() <= 1, "sleep already replied before capture");
-            assert_eq!(occurrences(&bytes, b"ORACLE_CONTROL_DONE"), 0);
-            if position.position.simulated_time_ns >= target {
-                assert!(position.application_ready);
-                assert!(position.position.simulated_time_ns < wake);
-                assert_eq!(occurrences(&bytes, b"ORACLE_SLEEP_SENT"), 1);
-                assert_eq!(partial, baseline_replies[..1]);
-                break partial;
-            }
-        };
-        assert_eq!(partial.len(), 1);
+        step_past_marker(session, &source).await;
+        let state = session.client.playback(&source).await.unwrap().state;
+        assert!(state.application_ready);
+        let bytes = output(session, &source).await;
+        let partial = replies(&bytes);
+        assert_eq!(occurrences(&bytes, b"ORACLE_SLEEP_SENT"), 1);
+        assert_eq!(occurrences(&bytes, b"ORACLE_CONTROL_DONE"), 0);
+        assert_eq!(partial, baseline_replies[..1], "sleep already replied before capture");
         let captured = session.control(&source, "saved", ControlCommand::Checkpoint).await;
         let position = match &captured.state {
             ControlState::Acknowledged { checkpoint: Some(c), error: None, .. } => {

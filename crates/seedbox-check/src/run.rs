@@ -8,9 +8,39 @@ use std::{
     time::Duration,
 };
 
+/// One of `count` equal parts of a suite's native tests, numbered from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shard {
+    pub index: usize,
+    pub count: usize,
+}
+impl std::str::FromStr for Shard {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, String> {
+        value
+            .split_once('/')
+            .and_then(|(index, count)| Some((index.parse().ok()?, count.parse().ok()?)))
+            .filter(|(index, count)| (1..=*count).contains(index))
+            .map(|(index, count)| Self { index, count })
+            .ok_or_else(|| format!("invalid shard: {value}; use INDEX/COUNT, such as 1/2"))
+    }
+}
+impl Shard {
+    /// This part's tests of one libtest `--list` output. Every test belongs to
+    /// exactly one part.
+    fn select(self, list: &str) -> Vec<String> {
+        list.lines()
+            .filter_map(|line| line.strip_suffix(": test"))
+            .skip(self.index - 1)
+            .step_by(self.count)
+            .map(String::from)
+            .collect()
+    }
+}
 #[derive(Debug)]
 pub struct Options {
     pub suites: Vec<Suite>,
+    pub shard: Option<Shard>,
     pub list: bool,
     pub test_time_policy: bool,
     pub probe: bool,
@@ -23,8 +53,11 @@ pub fn options(args: Vec<String>) -> Result<Options, String> {
     let mut test_time_policy = false;
     let mut probe = false;
     let mut help = false;
-    for arg in args {
+    let mut shard = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--shard" => shard = Some(args.next().ok_or("--shard needs INDEX/COUNT")?.parse()?),
             "--list" => list = true,
             "--skip-portable" => skip_portable = true,
             "--test-time-policy" => test_time_policy = true,
@@ -44,8 +77,12 @@ pub fn options(args: Vec<String>) -> Result<Options, String> {
         }
         suites.retain(|suite| *suite != Suite::Portable);
     }
+    if shard.is_some() && !suites.iter().all(|suite| suite.applications()) {
+        return Err("--shard divides only application suites; add --skip-portable".into());
+    }
     Ok(Options {
         suites,
+        shard,
         list,
         test_time_policy,
         probe,
@@ -53,7 +90,7 @@ pub fn options(args: Vec<String>) -> Result<Options, String> {
     })
 }
 fn help() {
-    println!("Run explicitly named test suites; Cargo discovers tests.\n\nUsage: seedbox-check [--list] [SUITE ...]\n\n  --list             Check requirements without building or running tests.\n  --skip-portable    Run native suites after portable passed earlier in this job.\n  --test-time-policy Scan test code for host sleeps without running other checks.\n  --help             Show this help.\n\nsuites:");
+    println!("Run explicitly named test suites; Cargo discovers tests.\n\nUsage: seedbox-check [--list] [SUITE ...]\n\n  --list             Check requirements without building or running tests.\n  --skip-portable    Run native suites without the portable checks.\n  --shard INDEX/COUNT Run one part of the application suites' tests.\n  --test-time-policy Scan test code for host sleeps without running other checks.\n  --help             Show this help.\n\nsuites:");
     for s in SUITES {
         println!("  {:16} {}", s.name(), s.description());
     }
@@ -371,7 +408,7 @@ pub fn coordinate<C: Commands>(
     for job in runs {
         run_machine(checks, job)?;
     }
-    native(checks, host, &options.suites)?;
+    native(checks, host, &options.suites, options.shard)?;
     Ok(u8::from(checks.failed))
 }
 pub fn portable<C: Commands>(checks: &mut Checks<C>) -> Result<(), String> {
@@ -716,6 +753,7 @@ pub fn cargo_tests<C: Commands>(
     features: &[String],
     prefix: Option<&[String]>,
     engine_requires_root: bool,
+    shard: Option<Shard>,
 ) -> Result<(), String> {
     // Respect the caller's private target across discovered package builds too.
     let mut env = checks.environment.clone();
@@ -748,6 +786,24 @@ pub fn cargo_tests<C: Commands>(
             "applications" | "long_applications" | "determinism"
         ) {
             command.push("--nocapture".into());
+        }
+        if let Some(shard) = shard {
+            let mut list = Job::new(
+                &format!("{package}/{target}-list"),
+                vec![binary.to_string_lossy().into(), "--list".into()],
+                &env,
+                &checks.root,
+            );
+            list.capture = true;
+            let Some(list) = checks.run(list) else {
+                continue;
+            };
+            let tests = shard.select(&list);
+            if tests.is_empty() {
+                continue;
+            }
+            command.push("--exact".into());
+            command.extend(tests);
         }
         if (package == "seedbox"
             && features.iter().any(|f| {
@@ -803,6 +859,7 @@ fn native<C: Commands>(
     checks: &mut Checks<C>,
     host: &Host,
     suites: &[Suite],
+    shard: Option<Shard>,
 ) -> Result<(), String> {
     let reports_root = checks.root.join("target/check-reports");
     fs::create_dir_all(&reports_root).map_err(|e| e.to_string())?;
@@ -900,6 +957,7 @@ fn native<C: Commands>(
             &tests.features,
             host.root_prefix.as_deref(),
             engine_requires_root,
+            shard,
         )?;
     }
     Ok(())
