@@ -4957,3 +4957,901 @@ fn f2_f3_reallocate_catches_in_phase_point_crash_and_quiet_follower_bugs() {
         "reallocate peer-replica mixing must catch quiet-follower bugs"
     );
 }
+
+// ============================================================================
+// F4 (Chain+) and F5 (Explore+) targeted state-space search tests
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeSearchScenario {
+    /// Fault #1 (`Pause`, 80ms) heals well before a 1s `checkpoint_interval`.
+    /// `m1` emits an early recovery milestone 40ms after heal; a second fault
+    /// arriving strictly before that milestone triggers `early_recovery_race`.
+    EarlyRecoveryShortFault,
+    /// While `m1` is paused by Fault #1 (400ms), peer `m2` emits a degraded
+    /// quorum failover event *before* `healed_at` and nothing after. Pausing
+    /// `m2` concurrently while `m1` is still paused triggers
+    /// `degraded_quorum_overlap`.
+    DegradedQuorumOverlap,
+    /// After Fault #1 heals, `m1` emits no recovery log keywords at all — only
+    /// an HTTP/1 `PUT /tier/snap-1` over real TCP frames to silent `s3`. If
+    /// Fault #2 drops/blocks that upload during recovery, `m1` triggers
+    /// `silent_link_lost`.
+    SilentHttpLinkRecovery,
+    /// Cluster only enters its late clean checkpoint-rotation phase at
+    /// `t >= 300ms` if zero faults struck before `300ms`. A fault in
+    /// `[300ms, 400ms]` after a clean prefix triggers `late_clean_phase_bug`.
+    LateCleanPhase,
+    /// Any fault on `m1` silently corrupts state with zero new log lines; the
+    /// oracle only detects and fails with exit code 1 when the host invokes
+    /// the `done` finish breakpoint.
+    SilentFinishBreakOnly,
+}
+
+#[derive(Clone)]
+struct TreeSearchBoard {
+    scenario: TreeSearchScenario,
+    paused: [bool; 3],
+    crashed: [bool; 3],
+    m1_fault1_healed_at: Option<u64>,
+    m1_early_event_at: Option<u64>,
+    m1_second_fault_before_event: bool,
+    degraded_overlap_triggered: bool,
+    early_fault_before_300ms: bool,
+    late_clean_bug_triggered: bool,
+    silent_corrupted: bool,
+    s3_got_recovery_put: bool,
+    m1_sent_recovery_put_at: Option<u64>,
+}
+
+impl TreeSearchBoard {
+    fn new(scenario: TreeSearchScenario) -> Self {
+        Self {
+            scenario,
+            paused: [false; 3],
+            crashed: [false; 3],
+            m1_fault1_healed_at: None,
+            m1_early_event_at: None,
+            m1_second_fault_before_event: false,
+            degraded_overlap_triggered: false,
+            early_fault_before_300ms: false,
+            late_clean_bug_triggered: false,
+            silent_corrupted: false,
+            s3_got_recovery_put: false,
+            m1_sent_recovery_put_at: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TreeSearchSnapshot {
+    node: TreeSearchNode,
+    board_copy: TreeSearchBoard,
+    _lease: Option<Arc<QuotaLease>>,
+}
+
+#[derive(Clone)]
+struct TreeSearchNode {
+    idx: usize,
+    boot: u64,
+    emitted_ready: bool,
+    emitted_stage0: bool,
+    emitted_recovery: bool,
+    emitted_bug: bool,
+    sent_http_recovery: bool,
+    replied_http: bool,
+    board: Arc<std::sync::Mutex<TreeSearchBoard>>,
+    quota: Option<Arc<LiveQuota>>,
+}
+
+fn ts_mac(idx: usize) -> [u8; 6] {
+    [0x02, 0x00, 0x00, 0x00, 0x00, (idx as u8) + 1]
+}
+
+fn ts_ip(idx: usize) -> [u8; 4] {
+    [10, 0, 0, (idx as u8) + 1]
+}
+
+fn ts_ipv4_checksum(header: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for chunk in header.as_chunks::<2>().0 {
+        sum += u32::from(u16::from_be_bytes(*chunk));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn ts_tcp_frame(
+    from: usize,
+    to: usize,
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let ip_total = 40 + payload.len();
+    let frame_len = (14 + ip_total).max(60);
+    let mut buf = vec![0u8; frame_len];
+    buf[0..6].copy_from_slice(&ts_mac(to));
+    buf[6..12].copy_from_slice(&ts_mac(from));
+    buf[12..14].copy_from_slice(&[0x08, 0x00]);
+    let ip = &mut buf[14..34];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_total as u16).to_be_bytes());
+    ip[4..6].copy_from_slice(&(seq as u16).to_be_bytes());
+    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 6;
+    ip[12..16].copy_from_slice(&ts_ip(from));
+    ip[16..20].copy_from_slice(&ts_ip(to));
+    let csum = ts_ipv4_checksum(ip);
+    ip[10..12].copy_from_slice(&csum.to_be_bytes());
+    let tcp = &mut buf[34..54];
+    tcp[0..2].copy_from_slice(&sport.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dport.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[8..12].copy_from_slice(&1u32.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = 0x18; // PSH|ACK
+    tcp[14..16].copy_from_slice(&4096u16.to_be_bytes());
+    buf[54..54 + payload.len()].copy_from_slice(payload);
+    buf
+}
+
+impl Machine for TreeSearchNode {
+    type Context = ();
+    type Error = String;
+    type Snapshot = TreeSearchSnapshot;
+
+    fn run(
+        &mut self,
+        context: &mut RunContext<'_, ()>,
+        upto: Timestamp,
+    ) -> Result<StopReason, Self::Error> {
+        use seedbox_driver::pv::{ApplicationCommand, CommandResult};
+        const MS: u64 = 1_000_000;
+        let now = context.clock.now();
+        let mut received_http_put = false;
+        let mut acks = Vec::new();
+
+        while let Some(input) = context.inbox.take() {
+            match input.payload {
+                Request::Crash => {
+                    let mut b = self.board.lock().unwrap();
+                    b.crashed[self.idx] = true;
+                    if b.scenario == TreeSearchScenario::LateCleanPhase {
+                        if now < 300 * MS {
+                            b.early_fault_before_300ms = true;
+                        } else if !b.early_fault_before_300ms && now <= 400 * MS {
+                            b.late_clean_bug_triggered = true;
+                        }
+                    }
+                    if b.scenario == TreeSearchScenario::SilentFinishBreakOnly && self.idx == 1 {
+                        b.silent_corrupted = true;
+                    }
+                    if b.scenario == TreeSearchScenario::EarlyRecoveryShortFault
+                        && self.idx == 1
+                        && b.m1_fault1_healed_at.is_some()
+                        && b.m1_early_event_at.is_none()
+                    {
+                        b.m1_second_fault_before_event = true;
+                    }
+                    if b.scenario == TreeSearchScenario::DegradedQuorumOverlap
+                        && self.idx == 2
+                        && (b.paused[1] || b.crashed[1])
+                    {
+                        b.degraded_overlap_triggered = true;
+                    }
+                }
+                Request::Reboot => {
+                    self.boot += 1;
+                    self.emitted_ready = false;
+                    let mut b = self.board.lock().unwrap();
+                    b.crashed[self.idx] = false;
+                    if self.idx == 1 && b.m1_fault1_healed_at.is_none() {
+                        b.m1_fault1_healed_at = Some(now);
+                    }
+                }
+                Request::Application { id, command } => {
+                    acks.push(id);
+                    match command {
+                        ApplicationCommand::Pause => {
+                            let mut b = self.board.lock().unwrap();
+                            b.paused[self.idx] = true;
+                            if b.scenario == TreeSearchScenario::LateCleanPhase {
+                                if now < 300 * MS {
+                                    b.early_fault_before_300ms = true;
+                                } else if !b.early_fault_before_300ms && now <= 400 * MS {
+                                    b.late_clean_bug_triggered = true;
+                                }
+                            }
+                            if b.scenario == TreeSearchScenario::SilentFinishBreakOnly
+                                && self.idx == 1
+                            {
+                                b.silent_corrupted = true;
+                            }
+                            if b.scenario == TreeSearchScenario::EarlyRecoveryShortFault
+                                && self.idx == 1
+                                && b.m1_fault1_healed_at.is_some()
+                                && b.m1_early_event_at.is_none()
+                            {
+                                b.m1_second_fault_before_event = true;
+                            }
+                            if b.scenario == TreeSearchScenario::DegradedQuorumOverlap
+                                && self.idx == 2
+                                && (b.paused[1] || b.crashed[1])
+                            {
+                                b.degraded_overlap_triggered = true;
+                            }
+                        }
+                        ApplicationCommand::Resume => {
+                            let mut b = self.board.lock().unwrap();
+                            b.paused[self.idx] = false;
+                            if self.idx == 1 && b.m1_fault1_healed_at.is_none() {
+                                b.m1_fault1_healed_at = Some(now);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Request::ReceiveFrame { bytes }
+                    if self.idx == 2
+                        && bytes.len() > 54
+                        && bytes[54..].starts_with(b"PUT /tier/") =>
+                {
+                    received_http_put = true;
+                }
+                _ => {}
+            }
+        }
+
+        let scenario = {
+            let b = self.board.lock().unwrap();
+            if b.crashed[self.idx] {
+                return Ok(StopReason::Exited {
+                    reached: at(now),
+                    reason: ExitReason::Crashed,
+                });
+            }
+            b.scenario
+        };
+
+        let mut emit = |time: u64, payload| {
+            context
+                .outbox
+                .emit(Output {
+                    at: at(time),
+                    payload,
+                })
+                .unwrap();
+        };
+        for id in acks {
+            emit(
+                now,
+                Response::CommandAcknowledged {
+                    id,
+                    result: CommandResult::Completed,
+                },
+            );
+        }
+        let prop = |id: &str| Response::Property {
+            frame: seedbox_engine_protocol::property::Frame {
+                session: 1,
+                seq: 1,
+                payload: format!(r#"{{"assert":{{"id":"{id}","kind":"never","condition":true}}}}"#)
+                    .into_bytes(),
+            },
+        };
+
+        if !self.emitted_ready && upto.as_nanos() >= 10 * MS {
+            self.emitted_ready = true;
+            emit((10 * MS).max(now), Response::Ready);
+        }
+
+        match scenario {
+            TreeSearchScenario::EarlyRecoveryShortFault => {
+                if self.idx == 1 && !self.emitted_stage0 && upto.as_nanos() >= 200 * MS {
+                    self.emitted_stage0 = true;
+                    emit(
+                        (200 * MS).max(now),
+                        Response::ApplicationOutput {
+                            stream: Stream::Stdout,
+                            bytes: b"electing leader term=1\n".to_vec(),
+                        },
+                    );
+                }
+                if self.idx == 1 {
+                    let mut b = self.board.lock().unwrap();
+                    if let Some(healed) = b.m1_fault1_healed_at {
+                        let ev_at = healed + 40 * MS;
+                        if !self.emitted_recovery && upto.as_nanos() >= ev_at {
+                            self.emitted_recovery = true;
+                            b.m1_early_event_at = Some(ev_at.max(now));
+                            let hit = b.m1_second_fault_before_event;
+                            drop(b);
+                            emit(
+                                ev_at.max(now),
+                                Response::ApplicationOutput {
+                                    stream: Stream::Stdout,
+                                    bytes: b"recovering snapshot epoch=2\n".to_vec(),
+                                },
+                            );
+                            if hit && !self.emitted_bug {
+                                self.emitted_bug = true;
+                                emit(ev_at.max(now), prop("early_recovery_race"));
+                            }
+                        } else if b.m1_second_fault_before_event && !self.emitted_bug {
+                            self.emitted_bug = true;
+                            drop(b);
+                            emit(now, prop("early_recovery_race"));
+                        }
+                    }
+                }
+                if self.idx == 0 && upto.as_nanos() >= 2_500 * MS {
+                    emit(
+                        (2_500 * MS).max(now),
+                        Response::ApplicationOutcome { code: 0 },
+                    );
+                }
+            }
+            TreeSearchScenario::DegradedQuorumOverlap => {
+                if self.idx == 1 && !self.emitted_stage0 && upto.as_nanos() >= 200 * MS {
+                    self.emitted_stage0 = true;
+                    emit(
+                        (200 * MS).max(now),
+                        Response::ApplicationOutput {
+                            stream: Stream::Stdout,
+                            bytes: b"electing leader term=1\n".to_vec(),
+                        },
+                    );
+                }
+                if self.idx == 2 {
+                    let b = self.board.lock().unwrap();
+                    if (b.paused[1] || b.crashed[1])
+                        && !self.emitted_recovery
+                        && upto.as_nanos() >= 320 * MS
+                    {
+                        self.emitted_recovery = true;
+                        drop(b);
+                        emit(
+                            (320 * MS).max(now),
+                            Response::ApplicationOutput {
+                                stream: Stream::Stdout,
+                                bytes: b"degraded quorum failover started\n".to_vec(),
+                            },
+                        );
+                    } else if b.degraded_overlap_triggered && !self.emitted_bug {
+                        self.emitted_bug = true;
+                        drop(b);
+                        emit(now, prop("degraded_quorum_overlap"));
+                    }
+                }
+                if self.idx == 0 && upto.as_nanos() >= 2_000 * MS {
+                    emit(
+                        (2_000 * MS).max(now),
+                        Response::ApplicationOutcome { code: 0 },
+                    );
+                }
+            }
+            TreeSearchScenario::SilentHttpLinkRecovery => {
+                if self.idx == 1 && !self.emitted_stage0 && upto.as_nanos() >= 200 * MS {
+                    self.emitted_stage0 = true;
+                    emit(
+                        (200 * MS).max(now),
+                        Response::ApplicationOutput {
+                            stream: Stream::Stdout,
+                            bytes: b"electing leader term=1\n".to_vec(),
+                        },
+                    );
+                }
+                if self.idx == 1 {
+                    let mut b = self.board.lock().unwrap();
+                    if let Some(healed) = b.m1_fault1_healed_at {
+                        let send_at = healed + 40 * MS;
+                        if !self.sent_http_recovery && upto.as_nanos() >= send_at {
+                            self.sent_http_recovery = true;
+                            let t = send_at.max(now);
+                            b.m1_sent_recovery_put_at = Some(t);
+                            drop(b);
+                            let bytes = ts_tcp_frame(
+                                1,
+                                2,
+                                41001,
+                                9000,
+                                10,
+                                b"PUT /tier/snap-1 HTTP/1.1\r\nHost: s3\r\n\r\n",
+                            );
+                            emit(t, Response::TransmitFrame { bytes });
+                        } else if let Some(sent_at) = b.m1_sent_recovery_put_at {
+                            if !b.s3_got_recovery_put
+                                && !self.emitted_bug
+                                && upto.as_nanos() >= sent_at + 60 * MS
+                            {
+                                self.emitted_bug = true;
+                                drop(b);
+                                emit((sent_at + 60 * MS).max(now), prop("silent_link_lost"));
+                            }
+                        }
+                    }
+                }
+                if self.idx == 2 && received_http_put && !self.replied_http {
+                    self.replied_http = true;
+                    self.board.lock().unwrap().s3_got_recovery_put = true;
+                    let bytes = ts_tcp_frame(
+                        2,
+                        1,
+                        9000,
+                        41001,
+                        20,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                    );
+                    emit(now, Response::TransmitFrame { bytes });
+                }
+                if self.idx == 0 && upto.as_nanos() >= 2_000 * MS {
+                    emit(
+                        (2_000 * MS).max(now),
+                        Response::ApplicationOutcome { code: 0 },
+                    );
+                }
+            }
+            TreeSearchScenario::LateCleanPhase => {
+                if self.idx == 1 {
+                    let b = self.board.lock().unwrap();
+                    if b.late_clean_bug_triggered && !self.emitted_bug {
+                        self.emitted_bug = true;
+                        drop(b);
+                        emit(now, prop("late_clean_phase_bug"));
+                    }
+                }
+                if self.idx == 0 && upto.as_nanos() >= 600 * MS {
+                    emit(
+                        (600 * MS).max(now),
+                        Response::ApplicationOutcome { code: 0 },
+                    );
+                }
+            }
+            TreeSearchScenario::SilentFinishBreakOnly => {
+                // Step 0 ends at `ready_at + step_window = 110ms`; the oracle
+                // reports its corruption verdict at 150ms (inside the judge's
+                // patience window), so only judging the unkept interior step
+                // catches it.
+                if self.idx == 0 && upto.as_nanos() >= 150 * MS {
+                    let corrupted = self.board.lock().unwrap().silent_corrupted;
+                    if corrupted {
+                        emit(
+                            (150 * MS).max(now),
+                            Response::ApplicationOutcome { code: 1 },
+                        );
+                    }
+                }
+                if self.idx == 0 && upto.as_nanos() >= 2_000 * MS {
+                    emit(
+                        (2_000 * MS).max(now),
+                        Response::ApplicationOutcome { code: 0 },
+                    );
+                }
+            }
+        }
+
+        Ok(StopReason::BoundaryReached)
+    }
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, Self::Error> {
+        let lease = if let Some(quota) = &self.quota {
+            let current = quota.live.load(Ordering::SeqCst);
+            if current >= quota.limit {
+                return Err("PV snapshot store is full (quota exceeded)".into());
+            }
+            quota.live.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::new(QuotaLease(quota.clone())))
+        } else {
+            None
+        };
+        Ok(TreeSearchSnapshot {
+            node: self.clone(),
+            board_copy: self.board.lock().unwrap().clone(),
+            _lease: lease,
+        })
+    }
+}
+
+fn make_tree_search_driver(
+    scenario: TreeSearchScenario,
+    names: [&str; 2],
+    quota: Option<Arc<LiveQuota>>,
+) -> Driver<TreeSearchNode> {
+    use seedbox_driver::driver::NetworkConfig;
+    use seedbox_machine::definition::{MacAddress, NetworkInterface};
+    use std::net::Ipv4Addr;
+
+    let board = Arc::new(std::sync::Mutex::new(TreeSearchBoard::new(scenario)));
+    let mk_def = |idx: usize, name: &str| {
+        let mut def = definition(name);
+        def.network = Some(
+            NetworkInterface::new(
+                MacAddress::new(ts_mac(idx)).unwrap(),
+                Ipv4Addr::from(ts_ip(idx)),
+                24,
+            )
+            .unwrap(),
+        );
+        def
+    };
+    let mut nodes = (0..3)
+        .map(|idx| TreeSearchNode {
+            idx,
+            boot: 0,
+            emitted_ready: false,
+            emitted_stage0: false,
+            emitted_recovery: false,
+            emitted_bug: false,
+            sent_http_recovery: false,
+            replied_http: false,
+            board: board.clone(),
+            quota: if idx == 0 { None } else { quota.clone() },
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+
+    let slice = Duration::from_millis(5);
+    let net = NetworkConfig::new(Duration::from_millis(5), Duration::ZERO, 0).unwrap();
+    let mut driver = Driver::new_seeded(
+        at(0),
+        slice,
+        42,
+        || Ok(()),
+        mk_def(0, "oracle"),
+        vec![mk_def(1, names[0]), mk_def(2, names[1])],
+        vec![],
+        net,
+        move |_| Ok(nodes.next().unwrap()),
+    )
+    .unwrap();
+    driver.set_engine(engine());
+    driver
+}
+
+fn restore_tree_search_driver(
+    cp: &Checkpoint<TreeSearchSnapshot>,
+) -> Result<Driver<TreeSearchNode>, seedbox_driver::driver::Error<String>> {
+    let shared: Arc<std::sync::Mutex<Option<Arc<std::sync::Mutex<TreeSearchBoard>>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let mut driver = Driver::from_checkpoint(
+        cp,
+        || Ok(()),
+        move |saved: &TreeSearchSnapshot| {
+            let mut slot = shared.lock().unwrap();
+            let board = slot
+                .get_or_insert_with(|| Arc::new(std::sync::Mutex::new(saved.board_copy.clone())))
+                .clone();
+            let mut node = saved.node.clone();
+            node.board = board;
+            Ok(node)
+        },
+        |_| unreachable!("no spawns"),
+    )?;
+    driver.set_engine(engine());
+    Ok(driver)
+}
+
+#[test]
+fn chain_stage2_rewinds_before_early_recovery_when_fault_shorter_than_checkpoint_interval() {
+    use seedbox_search::chain::{run_chain, ChainConfig};
+
+    let run = Run::new(
+        make_tree_search_driver(
+            TreeSearchScenario::EarlyRecoveryShortFault,
+            ["n1", "n2"],
+            None,
+        ),
+        Program::default(),
+    )
+    .unwrap();
+    // `fault_duration` (80ms) is far shorter than `checkpoint_interval` (1s).
+    // Without initial post-injection and pre-heal anchors, Stage-2 rewinds
+    // would clamp forward to ~1.17s, far past the 40ms post-heal recovery event.
+    let cfg = ChainConfig {
+        seed: 7,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_secs(1),
+        lead_time: Duration::from_millis(30),
+        fault_duration: Duration::from_millis(80),
+        recovery_window: Duration::from_millis(500),
+        probe_window: Duration::from_millis(400),
+        stage1_candidates: 2,
+        max_stage1_roots: 2,
+        stage2_probes: 12,
+        faults: vec![FaultKind::FreezeProcess],
+        detector: Detector {
+            keywords: vec!["elect".into(), "recover".into(), "snapshot".into()],
+            cooldown_ns: 20_000_000,
+            after_ns: 0,
+        },
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judging: ready_within(Duration::from_millis(100)),
+        ..ChainConfig::default()
+    };
+
+    let report = run_chain(run, &mut restore_tree_search_driver, &cfg).unwrap();
+    assert!(
+        report.stage1_promoted >= 1,
+        "expected promoted Stage-1 root"
+    );
+    let stage2_probes: Vec<_> = report
+        .outcome
+        .probes
+        .iter()
+        .filter(|p| p.depth == 2)
+        .collect();
+    assert!(!stage2_probes.is_empty(), "expected Stage-2 probes to run");
+    for probe in &stage2_probes {
+        assert!(
+            probe.rewind_to < probe.event.at,
+            "Stage-2 rewind {:?} must not forward-clamp past early recovery event {:?}",
+            probe.rewind_to,
+            probe.event.at
+        );
+    }
+    assert!(
+        report.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "early_recovery_race".into(),
+                }
+        }),
+        "Stage 2 must catch early_recovery_race: {:?}",
+        report.outcome.failures
+    );
+}
+
+#[test]
+fn chain_stage2_catches_active_degraded_quorum_overlap_bug() {
+    use seedbox_search::chain::{run_chain, ChainConfig};
+
+    let run = Run::new(
+        make_tree_search_driver(
+            TreeSearchScenario::DegradedQuorumOverlap,
+            ["n1", "n2"],
+            None,
+        ),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ChainConfig {
+        seed: 11,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(600),
+        lead_time: Duration::from_millis(30),
+        fault_duration: Duration::from_millis(400),
+        recovery_window: Duration::from_millis(400),
+        probe_window: Duration::from_millis(800),
+        stage1_candidates: 2,
+        max_stage1_roots: 2,
+        stage2_probes: 12,
+        faults: vec![FaultKind::FreezeProcess],
+        detector: Detector {
+            keywords: vec!["elect".into(), "failover".into(), "quorum".into()],
+            cooldown_ns: 20_000_000,
+            after_ns: 0,
+        },
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judging: ready_within(Duration::from_millis(100)),
+        ..ChainConfig::default()
+    };
+
+    let report = run_chain(run, &mut restore_tree_search_driver, &cfg).unwrap();
+    assert!(
+        report.stage1_promoted >= 1,
+        "degraded-quorum event during [save_from, healed_at] must promote Stage-1 root"
+    );
+    assert!(
+        report.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "degraded_quorum_overlap".into(),
+                }
+        }),
+        "Stage 2 must catch concurrent degraded-quorum bug: {:?}",
+        report.outcome.failures
+    );
+}
+
+#[test]
+fn chain_promotes_silent_http_link_roots_and_finds_depth2_link_bug() {
+    use seedbox_search::chain::{run_chain, ChainConfig};
+
+    let run = Run::new(
+        make_tree_search_driver(
+            TreeSearchScenario::SilentHttpLinkRecovery,
+            ["n1", "s3"],
+            None,
+        ),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ChainConfig {
+        seed: 5,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(500),
+        lead_time: Duration::from_millis(30),
+        fault_duration: Duration::from_millis(80),
+        recovery_window: Duration::from_millis(400),
+        probe_window: Duration::from_millis(500),
+        stage1_candidates: 2,
+        max_stage1_roots: 2,
+        stage2_probes: 16,
+        faults: vec![FaultKind::Crash],
+        detector: Detector {
+            keywords: vec!["elect".into()],
+            cooldown_ns: 20_000_000,
+            after_ns: 0,
+        },
+        coverage: CoverageConfig {
+            links: true,
+            ..CoverageConfig::default()
+        },
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judging: ready_within(Duration::from_millis(100)),
+    };
+
+    let report = run_chain(run, &mut restore_tree_search_driver, &cfg).unwrap();
+    assert!(
+        report.stage1_promoted >= 1,
+        "silent HTTP recovery link must promote Stage-1 root even with zero recovery log keywords"
+    );
+    assert!(
+        !report.outcome.links.listed().is_empty(),
+        "prefix frames passed to judge must preserve recovery HTTP links"
+    );
+    assert!(
+        report
+            .outcome
+            .probes
+            .iter()
+            .any(|p| p.depth == 2 && p.event.exact && p.event.reason.starts_with("sent:")),
+        "Stage 2 must generate exact HTTP link events: {:?}",
+        report
+            .outcome
+            .probes
+            .iter()
+            .filter(|p| p.depth == 2)
+            .map(|p| &p.event)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        report.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "silent_link_lost".into(),
+                }
+        }),
+        "Stage 2 must hit silent HTTP link recovery bug: {:?}",
+        report.outcome.failures
+    );
+}
+
+#[test]
+fn explore_clean_spine_reaches_late_clean_horizon_bug() {
+    let run = Run::new(
+        make_tree_search_driver(TreeSearchScenario::LateCleanPhase, ["n1", "n2"], None),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ExploreConfig {
+        seed: 9,
+        budget: 24,
+        max_depth: 4,
+        max_frontier: 8,
+        step_window: Duration::from_millis(100),
+        fault_duration_min: Duration::from_millis(20),
+        fault_duration_max: Duration::from_millis(40),
+        max_faults_per_step: 1,
+        faults: vec![FaultKind::FreezeProcess],
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judge_every: 4,
+        no_break_window: Duration::ZERO,
+        coverage: CoverageConfig {
+            guidance: Guidance::LogAndWire,
+            bandit: false,
+            ..CoverageConfig::default()
+        },
+        judging: ready_within(Duration::from_millis(100)),
+    };
+
+    let report = explore(run, &mut restore_tree_search_driver, &cfg).unwrap();
+    assert!(
+        report.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "late_clean_phase_bug".into(),
+                }
+        }),
+        "clean-spine seeding must let explore reach late clean phase at depth 1: {:?}",
+        report.outcome.probes
+    );
+    let hit = report
+        .outcome
+        .probes
+        .iter()
+        .find(|p| p.failed())
+        .expect("a failing probe");
+    assert_eq!(
+        hit.depth, 1,
+        "hit should branch directly from the clean spine"
+    );
+    assert!(
+        hit.rewind_to >= at(300_000_000),
+        "hit must start from late clean-spine checkpoint: {:?}",
+        hit.rewind_to
+    );
+}
+
+#[test]
+fn explore_judges_unkept_interior_steps_at_finish_break() {
+    // Allow only 2 live service snapshots (1 branch = root only), guaranteeing
+    // every depth-1 interior child is unkept (`!saved_child`). With
+    // `judge_every = 10 > budget = 4` and `max_depth = 4`, an unjudged drop
+    // would miss the `finish_break`-only oracle failure completely.
+    let quota = Arc::new(LiveQuota {
+        live: AtomicUsize::new(0),
+        limit: 2,
+    });
+    let run = Run::new(
+        make_tree_search_driver(
+            TreeSearchScenario::SilentFinishBreakOnly,
+            ["n1", "n2"],
+            Some(quota),
+        ),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ExploreConfig {
+        seed: 3,
+        budget: 4,
+        max_depth: 4,
+        max_frontier: 4,
+        step_window: Duration::from_millis(100),
+        fault_duration_min: Duration::from_millis(20),
+        fault_duration_max: Duration::from_millis(40),
+        max_faults_per_step: 1,
+        faults: vec![FaultKind::FreezeProcess],
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judge_every: 10,
+        no_break_window: Duration::ZERO,
+        coverage: CoverageConfig::default(),
+        judging: Judging {
+            ready_timeout: Duration::from_millis(100),
+            finish_break: Some("done".into()),
+            settle: Duration::from_millis(10),
+            patience: Duration::from_millis(100),
+            ..Judging::default()
+        },
+    };
+
+    let report = explore(run, &mut restore_tree_search_driver, &cfg).unwrap();
+    assert!(
+        report
+            .outcome
+            .failures
+            .iter()
+            .any(|f| f.kind == FailureKind::OracleFailed { code: 1 }),
+        "unkept interior step must still be judged at finish_break: {:?}",
+        report.outcome.probes
+    );
+    assert!(
+        report
+            .outcome
+            .probes
+            .iter()
+            .any(|p| p.failed() && p.depth == 1 && !p.verdict.kept),
+        "finding must come from an unkept interior depth-1 step: {:?}",
+        report.outcome.probes
+    );
+}
