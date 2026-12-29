@@ -16,7 +16,7 @@ use crate::{
     add_duration,
     bandit::Cells,
     coverage::{add_events, CoverageConfig},
-    faults::FaultKind,
+    faults::{all_service_targets, FaultKind},
     outcome::Outcome,
     repro::Judging,
     search::{Scene, Search, Shrink, Walk},
@@ -190,17 +190,17 @@ pub fn run_chain<M: World>(
         return Ok(ChainReport::new(search));
     }
     // Stage 0: clean scout with sparse checkpoints.
-    let clean = search.walk(
+    let mut clean = search.walk(
         run,
         config.horizon,
         config.checkpoint_interval,
         &config.detector,
     )?;
     let clean_pcs = search.coverage.seen().clone();
-    let root = &clean.checkpoints[0];
+    let lead_ns = u64::try_from(config.lead_time.as_nanos()).unwrap_or(30_000_000);
+    clean.prune_for_events(Duration::from_nanos(lead_ns));
 
     let mut rng = Rng::new(config.seed);
-    let lead_ns = u64::try_from(config.lead_time.as_nanos()).unwrap_or(30_000_000);
 
     // Stage 1: Depth-1 Look-Back + Empty-Suffix Health Screen.
     let mut pairs = Vec::new();
@@ -210,14 +210,17 @@ pub fn run_chain<M: World>(
     rng.shuffle(&mut pairs);
     let mut promoted: Vec<PromotedRoot<M::Snapshot>> = Vec::new();
     let mut stage1_screened = 0usize;
-    for (pair, &(event, kind)) in pairs.iter().enumerate() {
+    for (pair, &(event_idx, kind)) in pairs.iter().enumerate() {
         // Count the roots screened, not the pairs looked at: a pair whose fault
         // cannot be made here screens nothing.
         if stage1_screened >= config.stage1_candidates || search.done() {
             break;
         }
-        let event = &clean.events[event];
-        let mut back = clean.rewind(event, lead_ns, world)?;
+        if kind.min_peers() > clean.max_peers {
+            continue;
+        }
+        let event = clean.events[event_idx].clone();
+        let mut back = clean.rewind_for_event(&event, lead_ns, lead_ns, world)?;
         let Some(target) = back.scene.target(event.machine, &mut rng) else {
             continue;
         };
@@ -288,8 +291,9 @@ pub fn run_chain<M: World>(
             let _ = run.advance(screen_until)?;
         }
         let mut judged = search.judge(run, back.trace_base, recovery_pcs)?;
+        let max_peers = run.barrier(|b| Ok(all_service_targets(&b.view()?).len()))?;
         let end = run.now();
-        let aim = back.aim(0, 1, event, (target, kind), fault1_label.clone());
+        let aim = back.aim(0, 1, &event, (target, kind), fault1_label.clone());
         let (program, trace) = back.run.into_parts();
 
         if let Some(failure) = &judged.failure {
@@ -300,17 +304,23 @@ pub fn run_chain<M: World>(
         // with at least one post-fault checkpoint and event.
         judged.kept = judged.failure.is_none() && !checkpoints.is_empty() && !events.is_empty();
         let (kept, score) = (judged.kept, judged.scored.guided.score);
-        let step = search.record(aim, judged, root, world);
+        let step = search.record(aim, judged, &clean.checkpoints[0], world);
         if kept {
+            let checkpoints_taken = checkpoints.len();
+            let mut recovery = Walk {
+                checkpoints,
+                checkpoints_taken,
+                program,
+                trace,
+                events,
+                max_peers,
+                cache_visits: std::collections::BTreeMap::new(),
+                end,
+            };
+            recovery.prune_for_events(Duration::from_nanos(lead_ns.saturating_mul(2)));
             promoted.push(PromotedRoot {
                 step,
-                recovery: Walk {
-                    checkpoints,
-                    program,
-                    trace,
-                    events,
-                    end,
-                },
+                recovery,
                 fault1_target: target,
                 fault1_label,
                 fault1_rest,
@@ -334,7 +344,11 @@ pub fn run_chain<M: World>(
     }
 
     // Stage 2: Online UCB1 look-back into post-fault recovery events of healthy Stage-1 roots!
+    // Drop Stage-0 intermediate checkpoints now that Stage 1 is done (keeping
+    // `clean.checkpoints[0]` as the shrink root) to free CoW RAM for Stage 2.
+    clean.checkpoints.truncate(1);
     let mut stage2_run = 0usize;
+    let stage2_max_lead_ns = lead_ns.saturating_mul(2);
     if !search.done() {
         let mut aims = Vec::new();
         for (root, from) in promoted.iter().enumerate() {
@@ -347,12 +361,21 @@ pub fn run_chain<M: World>(
             let Some((cell, lead_ns)) = cells.choose(stage2_run, &mut rng) else {
                 break;
             };
-            let Some((from, event, kind)) = cells.get(cell) else {
+            let Some((from_idx, event_idx, kind)) = cells.get(cell) else {
                 break;
             };
-            let from = &promoted[from];
-            let event = &from.recovery.events[event];
-            let mut back = from.recovery.rewind(event, lead_ns, world)?;
+            if kind.min_peers() > promoted[from_idx].recovery.max_peers {
+                cells.remove(cell);
+                continue;
+            }
+            let event = promoted[from_idx].recovery.events[event_idx].clone();
+            let mut back = promoted[from_idx].recovery.rewind_for_event(
+                &event,
+                lead_ns,
+                stage2_max_lead_ns,
+                world,
+            )?;
+            let from = &promoted[from_idx];
             let target =
                 pick_stage2_target(event.machine, from.fault1_target, &back.scene, &mut rng);
             let made = target.and_then(|target| {
@@ -381,7 +404,7 @@ pub fn run_chain<M: World>(
                 .run
                 .advance(add_duration(back.at, config.probe_window))?;
             let judged = search.judge(&mut back.run, back.trace_base, BTreeSet::new())?;
-            let aim = back.aim(from.step, 2, event, (target, kind), fault_label);
+            let aim = back.aim(from.step, 2, &event, (target, kind), fault_label);
             drop(back);
 
             cells.credit(
@@ -391,7 +414,7 @@ pub fn run_chain<M: World>(
                 &mut search.seen_signatures,
                 lead_ns,
             );
-            search.record(aim, judged, root, world);
+            search.record(aim, judged, &clean.checkpoints[0], world);
         }
     }
 

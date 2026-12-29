@@ -21,12 +21,43 @@ use crate::{
     sub_duration, triage_failure, Failure, FailureClass, Observation, Rng, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, History, Program, Restore, Run, Stop, Trace};
-use seedbox_driver::driver::{Connection, MachineId};
+use seedbox_driver::driver::{Connection, FrameFact, MachineId};
 use seedbox_machine::machine::{ExitReason, Timestamp};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
+
+/// Minimum simulated-time gap before a repeated rewind target caches an
+/// intermediate checkpoint.
+const REWIND_CACHE_REPEAT_GAP_NS: u64 = 100_000_000;
+/// Simulated-time gap large enough to justify caching on the very first rewind
+/// (for example after checkpoint thinning on memory-heavy workloads).
+const REWIND_CACHE_IMMEDIATE_GAP_NS: u64 = 1_000_000_000;
+/// Cap on checkpoints retained inside one [`Walk`] (including cached anchors).
+const MAX_WALK_CHECKPOINTS: usize = 16;
+
+/// Whether a branch error indicates the PV CoW snapshot store reached its byte cap.
+pub(crate) fn is_store_full<E: std::fmt::Display>(err: &BranchError<E>) -> bool {
+    let text = err.to_string().to_ascii_lowercase();
+    text.contains("quota") || text.contains("store is full") || text.contains("snapshot store")
+}
+
+/// Drop every second intermediate checkpoint (preserving `checkpoints[0]` and
+/// keeping evenly spread coverage across the timeline) to reclaim CoW pages.
+pub(crate) fn thin_checkpoints<S>(checkpoints: &mut Vec<Branch<S>>) -> bool {
+    if checkpoints.len() <= 2 {
+        return false;
+    }
+    let before = checkpoints.len();
+    let mut keep_idx = 0usize;
+    checkpoints.retain(|_| {
+        let keep = keep_idx == 0 || keep_idx % 2 == 0;
+        keep_idx += 1;
+        keep
+    });
+    checkpoints.len() < before
+}
 
 /// What a new link scores: as much as a new log line.
 const LINK_BONUS: f64 = 2.0;
@@ -84,12 +115,17 @@ pub(crate) fn judging_at_ready<M: World>(
     Ok((judging, unmeasurable))
 }
 
-/// The latest checkpoint at or before `at`, or the first one.
-pub(crate) fn checkpoint_before<S>(checkpoints: &[Branch<S>], at: Timestamp) -> &Branch<S> {
+/// The index of the latest checkpoint at or before `at`, or `0`.
+pub(crate) fn checkpoint_before_index<S>(checkpoints: &[Branch<S>], at: Timestamp) -> usize {
     checkpoints
         .iter()
-        .rfind(|branch| branch.at() <= at)
-        .unwrap_or(&checkpoints[0])
+        .rposition(|branch| branch.at() <= at)
+        .unwrap_or(0)
+}
+
+/// The latest checkpoint at or before `at`, or the first one.
+pub(crate) fn checkpoint_before<S>(checkpoints: &[Branch<S>], at: Timestamp) -> &Branch<S> {
+    &checkpoints[checkpoint_before_index(checkpoints, at)]
 }
 
 /// What a fault can be aimed at in one world, now.
@@ -180,9 +216,16 @@ impl Scene {
 /// A run's checkpoints and the moments in it worth aiming at.
 pub(crate) struct Walk<S> {
     pub checkpoints: Vec<Branch<S>>,
+    /// Number of checkpoints captured during the walk before pruning/caching.
+    pub checkpoints_taken: usize,
     pub program: Program,
     pub trace: Trace,
     pub events: Vec<InterestingEvent>,
+    /// Upper bound on non-oracle service peers observed by the end of the walk.
+    pub max_peers: usize,
+    /// Deterministic count of rewinds aimed at each candidate cache timestamp,
+    /// so we avoid paying checkpoint save cost for one-off targets.
+    pub cache_visits: BTreeMap<u64, usize>,
     /// How far the run got.
     pub end: Timestamp,
 }
@@ -220,22 +263,88 @@ impl<M: World> Rewound<M> {
 }
 
 impl<S> Walk<S> {
+    /// Drop intermediate checkpoints that no event in `self.events` can ever
+    /// rewind to (always retaining `checkpoints[0]` as the shrink anchor).
+    pub fn prune_for_events(&mut self, max_lead: Duration) {
+        if self.checkpoints.len() <= 1 {
+            return;
+        }
+        let root_at = self.checkpoints[0].at();
+        let mut keep = vec![false; self.checkpoints.len()];
+        keep[0] = true;
+        for event in &self.events {
+            let earliest = if event.exact {
+                event.at
+            } else {
+                sub_duration(event.at, max_lead)
+            }
+            .max(root_at);
+            let latest = event.at.max(root_at);
+            keep[checkpoint_before_index(&self.checkpoints, earliest)] = true;
+            keep[checkpoint_before_index(&self.checkpoints, latest)] = true;
+        }
+        let mut idx = 0usize;
+        self.checkpoints.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
+    }
+
     /// Go back to `lead_ns` before `event`, or to `event` itself if that is
     /// where the fault belongs, but not to before the first checkpoint.
-    pub fn rewind<M: World<Snapshot = S>>(
-        &self,
+    ///
+    /// When the nearest checkpoint is far behind the event's rewind window,
+    /// opportunistically caches one intermediate checkpoint at the start of the
+    /// event's look-back window (`event.at - max_lead_ns`) so subsequent probes
+    /// targeting the same event skip replaying the long prefix.
+    pub fn rewind_for_event<M: World<Snapshot = S>>(
+        &mut self,
         event: &InterestingEvent,
         lead_ns: u64,
+        max_lead_ns: u64,
         world: &mut impl Restore<M>,
     ) -> Result<Rewound<M>, BranchError<M::Error>> {
+        let root_at = self.checkpoints[0].at();
         let lead = Duration::from_nanos(if event.exact { 0 } else { lead_ns });
-        let at = sub_duration(event.at, lead).max(self.checkpoints[0].at());
+        let at = sub_duration(event.at, lead).max(root_at);
         let started = Instant::now();
         let history = History {
             program: &self.program,
             trace: &self.trace,
         };
-        let mut run = checkpoint_before(&self.checkpoints, at).rewind(history, at, world)?;
+        let cp_idx = checkpoint_before_index(&self.checkpoints, at);
+        let cp_at = self.checkpoints[cp_idx].at();
+        let cache_lead = Duration::from_nanos(if event.exact { 0 } else { max_lead_ns });
+        let cache_at = sub_duration(event.at, cache_lead).max(root_at).min(at);
+        let gap_ns = cache_at.as_nanos().saturating_sub(cp_at.as_nanos());
+        let visits = self.cache_visits.entry(cache_at.as_nanos()).or_insert(0);
+        *visits += 1;
+        let should_cache = self.checkpoints.len() < MAX_WALK_CHECKPOINTS
+            && cache_at > cp_at
+            && (gap_ns >= REWIND_CACHE_IMMEDIATE_GAP_NS
+                || (*visits >= 2 && gap_ns >= REWIND_CACHE_REPEAT_GAP_NS));
+        let mut run = if should_cache {
+            let (run, cached) =
+                self.checkpoints[cp_idx].rewind_caching(history, cache_at, at, world)?;
+            if let Some(branch) = cached {
+                if self.checkpoints[cp_idx].at() < branch.at() {
+                    let pos = self
+                        .checkpoints
+                        .partition_point(|existing| existing.at() < branch.at());
+                    if self
+                        .checkpoints
+                        .get(pos)
+                        .is_none_or(|existing| existing.at() != branch.at())
+                    {
+                        self.checkpoints.insert(pos, branch);
+                    }
+                }
+            }
+            run
+        } else {
+            self.checkpoints[cp_idx].rewind(history, at, world)?
+        };
         let trace_base = run.trace().len();
         let scene = Scene::of(&mut run)?;
         Ok(Rewound {
@@ -479,11 +588,29 @@ impl Search {
                 break;
             }
             if run.now() < horizon_at {
-                checkpoints.push(run.save()?);
+                let saved = match run.save() {
+                    Ok(cp) => Some(cp),
+                    Err(err) if is_store_full(&err) => {
+                        if thin_checkpoints(&mut checkpoints) {
+                            match run.save() {
+                                Ok(cp) => Some(cp),
+                                Err(err) if is_store_full(&err) => None,
+                                Err(err) => return Err(err),
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
+                if let Some(cp) = saved {
+                    checkpoints.push(cp);
+                }
             }
         }
         let decided = !self.failures.is_empty() || finished_cleanly(&run);
         self.baseline(run.now(), decided);
+        let max_peers = run.barrier(|b| Ok(all_service_targets(&b.view()?).len()))?;
 
         let _ = self
             .novelty
@@ -504,11 +631,15 @@ impl Search {
         let end = run.now();
         // This ends the Driver, so parked workers rewind in place.
         let (program, trace) = run.into_parts();
+        let checkpoints_taken = checkpoints.len();
         Ok(Walk {
             checkpoints,
+            checkpoints_taken,
             program,
             trace,
             events,
+            max_peers,
+            cache_visits: BTreeMap::new(),
             end,
         })
     }
@@ -519,7 +650,17 @@ impl Search {
         &mut self,
         run: &mut Run<M>,
         trace_base: usize,
+        recovered: BTreeSet<Pc>,
+    ) -> Result<Scored, BranchError<M::Error>> {
+        self.score_with_prefix_frames(run, trace_base, recovered, Vec::new())
+    }
+
+    pub fn score_with_prefix_frames<M: World>(
+        &mut self,
+        run: &mut Run<M>,
+        trace_base: usize,
         mut recovered: BTreeSet<Pc>,
+        mut frames: Vec<FrameFact>,
     ) -> Result<Scored, BranchError<M::Error>> {
         let (view, footprint) = run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
         recovered.extend(self.coverage.observe(run.take_coverage()?).pcs);
@@ -531,7 +672,11 @@ impl Search {
             Some(&footprint),
             &pcs,
         );
-        let frames = run.take_frames();
+        if frames.is_empty() {
+            frames = run.take_frames();
+        } else {
+            frames.extend(run.take_frames());
+        }
         let links = extract_links(run.trace(), trace_base, &frames);
         let linked = self.links.observe(&links, &self.names);
         if self.coverage_config.links {
@@ -554,12 +699,22 @@ impl Search {
         trace_base: usize,
         recovered: BTreeSet<Pc>,
     ) -> Result<Judged, BranchError<M::Error>> {
+        self.judge_with_prefix_frames(run, trace_base, recovered, Vec::new())
+    }
+
+    pub fn judge_with_prefix_frames<M: World>(
+        &mut self,
+        run: &mut Run<M>,
+        trace_base: usize,
+        recovered: BTreeSet<Pc>,
+        prefix_frames: Vec<FrameFact>,
+    ) -> Result<Judged, BranchError<M::Error>> {
         // Where the run actually got to, which is not always where it was asked
         // to go: a run that finished early stopped sooner, and one that
         // overshot a window stopped later. A finding is observed here.
         let until = run.now();
         let judged = self.judging.judge_unfinished(run)?;
-        let scored = self.score(run, trace_base, recovered)?;
+        let scored = self.score_with_prefix_frames(run, trace_base, recovered, prefix_frames)?;
         let failure = self
             .judging
             .detect_at(run, Observation { until, judged })?

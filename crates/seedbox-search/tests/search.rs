@@ -4498,3 +4498,37 @@ fn readiness_wait_never_overshoots_observation_horizon_on_slow_candidate() {
         "expected bounded readiness timeout, got: {err}"
     );
 }
+
+#[test]
+fn scout_walk_handles_snapshot_store_full_by_thinning_checkpoints() {
+    // Allow at most 2 snapshots per machine (8 leases across 4 machines): the
+    // walk spans 5 checkpoint intervals so naive saving would fail with store
+    // full, whereas thinning lets `run_scout` finish and still find the bug.
+    let quota = Arc::new(LiveQuota {
+        live: AtomicUsize::new(0),
+        limit: 8,
+    });
+    let driver = make_driver(BugMode::CrashDuringElection, Some(quota.clone()));
+    let run = Run::new(driver, Program::default()).unwrap();
+    let report = run_scout(
+        run,
+        &mut restore_driver,
+        &ScoutConfig {
+            seed: 1,
+            horizon: Duration::from_nanos(500),
+            checkpoint_interval: Duration::from_nanos(50),
+            lead_time: Duration::from_nanos(20),
+            fault_duration: Duration::from_nanos(40),
+            probe_window: Duration::from_nanos(200),
+            max_probes: 8,
+            faults: vec![FaultKind::Crash],
+            reallocate: true,
+            auto_shrink: false,
+            judging: ready_within(Duration::from_nanos(100)),
+            ..ScoutConfig::default()
+        },
+    )
+    .expect("scout walk must survive snapshot store quota via thinning");
+    assert!(!report.outcome.failures.is_empty());
+    assert!(report.checkpoints_taken >= 1);
+}

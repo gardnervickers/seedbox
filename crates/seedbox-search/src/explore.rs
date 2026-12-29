@@ -13,7 +13,7 @@ use crate::{
     faults::{FaultKind, FaultSpan},
     outcome::Outcome,
     repro::Judging,
-    search::{finished_cleanly, Aim, Judged, Scene, Search, Shrink},
+    search::{finished_cleanly, is_store_full, Aim, Judged, Scene, Search, Shrink},
     signals::{extract_features, InterestingEvent, NoveltyScore},
     Observation, Rng, World,
 };
@@ -136,11 +136,6 @@ impl ExploreReport {
             outcome: search.finish(),
         }
     }
-}
-
-fn is_store_full<E: std::fmt::Display>(err: &BranchError<E>) -> bool {
-    let text = err.to_string().to_ascii_lowercase();
-    text.contains("quota") || text.contains("store is full") || text.contains("snapshot store")
 }
 
 /// Select the highest-priority frontier node using novelty + exploration bonus.

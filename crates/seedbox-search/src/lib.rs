@@ -75,8 +75,18 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// A machine a search can branch.
-pub trait World: Machine<Context: 'static, Error: Send + 'static> + Send + 'static {}
-impl<M> World for M where M: Machine<Context: 'static, Error: Send + 'static> + Send + 'static {}
+pub trait World:
+    Machine<Context: 'static, Snapshot: Send, Error: std::fmt::Display + Send + 'static>
+    + Send
+    + 'static
+{
+}
+impl<M> World for M where
+    M: Machine<Context: 'static, Snapshot: Send, Error: std::fmt::Display + Send + 'static>
+        + Send
+        + 'static
+{
+}
 
 /// Prefix [`seedbox_branch::Run::judge`] gives the inputs it schedules itself.
 ///

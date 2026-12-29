@@ -364,7 +364,7 @@ pub(crate) mod world {
     /// scripted cluster: what decides a candidate is then the code that decides it
     /// in production, not a hand-assembled copy of it.
     pub trait BranchWorld {
-        type Machine: Machine + Send + 'static;
+        type Machine: World;
 
         /// Boot a fresh cluster at time zero.
         fn boot(&mut self) -> Result<Run<Self::Machine>, String>;

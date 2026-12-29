@@ -9,7 +9,7 @@ use crate::{
     add_duration,
     faults::{build_crash_disk_span, build_crash_recovery_disk_span, running_targets},
     repro::Judging,
-    search::{checkpoint_before, finished_cleanly, judging_at_ready},
+    search::{checkpoint_before_index, finished_cleanly, is_store_full, judging_at_ready},
     sub_duration, triage_failure, Failure, FailureClass, FailureTriage, Observation, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Program, Restore, Run, Stop};
@@ -204,6 +204,7 @@ pub fn crash_sweep<M: World>(
         trace: &scout_trace,
     };
 
+    let checkpoints_taken = checkpoints.len();
     let points = sample_crash_points(ready_at, scout_end, config.crash_points);
 
     let mut probes_run = 0usize;
@@ -216,23 +217,29 @@ pub fn crash_sweep<M: World>(
 
     for (pt_idx, &crash_at) in points.iter().enumerate() {
         let rewind_to = sub_duration(crash_at, Duration::from_millis(5)).max(ready_at);
-        let anchor = checkpoint_before(&checkpoints, rewind_to);
+        // Crash points are strictly chronological: checkpoints strictly earlier
+        // than this point's anchor will never be needed again, so drop them now
+        // to reclaim CoW snapshot RAM for the per-point anchor below.
+        let anchor_idx = checkpoint_before_index(&checkpoints, rewind_to);
+        if anchor_idx > 0 {
+            checkpoints.drain(..anchor_idx);
+        }
 
-        // Inspect live targets once at this timestamp (from the anchor).
-        let targets: Vec<MachineId> = {
-            let mut probe = anchor.rewind(scout_history, rewind_to, world)?;
-            let view = probe.barrier(|b| b.view())?;
-            let running = running_targets(&view);
-            drop(probe);
-            running
-        };
+        // Rewind once to `rewind_to`, inspect live targets, and keep this run
+        // alive for the first mode while caching one point-local checkpoint for
+        // the remaining modes at this timestamp (skipping repeated replays).
+        let mut first_run = checkpoints[0].rewind(scout_history, rewind_to, world)?;
+        let view = first_run.barrier(|b| b.view())?;
+        let targets = running_targets(&view);
         if targets.is_empty() {
+            drop(first_run);
             continue;
         }
         // Rotate target across crash points so every node gets hit without
         // multiplying probes by cluster size.
         let target = targets[pt_idx % targets.len()];
 
+        let mut tasks = Vec::new();
         for &mode in &config.modes {
             let variants: &[bool] = if config.double_crash {
                 &[false, true]
@@ -266,73 +273,120 @@ pub fn crash_sweep<M: World>(
                 } else {
                     build_crash_disk_span(target, mode, crash_at, config.crash_duration, &id)
                 };
-                let Some(span) = span else { continue };
+                if let Some(span) = span {
+                    tasks.push((mode, is_double, span));
+                }
+            }
+        }
+        if tasks.is_empty() {
+            drop(first_run);
+            continue;
+        }
 
-                probes_run += 1;
-                let t0 = Instant::now();
-                let probe_idx = probes.len();
-                probes.push(CrashSweepProbe {
-                    at: crash_at,
-                    target,
-                    mode,
-                    double_crash: is_double,
-                    failed: false,
-                });
-                let mut branch = anchor.rewind(scout_history, rewind_to, world)?;
-                branch.extend_pending(span.into_inputs())?;
-                let until = add_duration(crash_at, config.probe_window);
-                let _ = branch.advance(until)?;
-                let observed_at = branch.now();
-                let observation = Observation {
-                    until: observed_at,
-                    judged: judging.judge_unfinished(&mut branch)?,
+        // Save a temporary point-local checkpoint right at `rewind_to` so every
+        // subsequent mode at this timestamp restores in O(1) without replaying
+        // `[anchor.at(), rewind_to]` again. If the snapshot store is full and
+        // `checkpoints[0]` is the only remaining scout checkpoint (strictly
+        // before `rewind_to`), drop it and retry: `point_anchor` is strictly
+        // closer for both this point and every later chronological point.
+        let mut point_anchor = if tasks.len() > 1 && rewind_to > checkpoints[0].at() {
+            match first_run.save() {
+                Ok(cp) => Some(cp),
+                Err(err) if is_store_full(&err) && checkpoints.len() == 1 => {
+                    checkpoints.remove(0);
+                    match first_run.save() {
+                        Ok(cp) => Some(cp),
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(err) if is_store_full(&err) => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+        let mut initial_run = Some(first_run);
+
+        for (mode, is_double, span) in tasks {
+            probes_run += 1;
+            let t0 = Instant::now();
+            let probe_idx = probes.len();
+            probes.push(CrashSweepProbe {
+                at: crash_at,
+                target,
+                mode,
+                double_crash: is_double,
+                failed: false,
+            });
+            let mut branch = match initial_run.take() {
+                Some(run) => run,
+                None => match &point_anchor {
+                    Some(cp) => cp.restore(world)?,
+                    None => checkpoints[0].rewind(scout_history, rewind_to, world)?,
+                },
+            };
+            branch.extend_pending(span.into_inputs())?;
+            let until = add_duration(crash_at, config.probe_window);
+            let _ = branch.advance(until)?;
+            let observed_at = branch.now();
+            let observation = Observation {
+                until: observed_at,
+                judged: judging.judge_unfinished(&mut branch)?,
+            };
+            let maybe_fail = judging.detect_at(&mut branch, observation)?.0;
+            if maybe_fail.is_some() || finished_cleanly(&branch) {
+                decided += 1;
+            }
+            if let Some(failure) = maybe_fail {
+                probes[probe_idx].failed = true;
+                let triage = triage_failure(&failure);
+                let lbl = if is_double {
+                    format!("{}+double", mode_label(mode))
+                } else {
+                    mode_label(mode)
                 };
-                let maybe_fail = judging.detect_at(&mut branch, observation)?.0;
-                if maybe_fail.is_some() || finished_cleanly(&branch) {
-                    decided += 1;
+                let sig = format!("{}::{}", lbl, triage.signature);
+                if triage.class == FailureClass::ExpectedFailStopOnEio {
+                    // A node that fail-stops on the disk error this mode
+                    // injected is doing what it should, and the sweep does
+                    // not report it. Counting it per mode anyway made
+                    // `hits_by_mode` disagree with the hits themselves.
+                    drop(branch);
+                    continue;
                 }
-                if let Some(failure) = maybe_fail {
-                    probes[probe_idx].failed = true;
-                    let triage = triage_failure(&failure);
-                    let lbl = if is_double {
-                        format!("{}+double", mode_label(mode))
-                    } else {
-                        mode_label(mode)
-                    };
-                    let sig = format!("{}::{}", lbl, triage.signature);
-                    if triage.class == FailureClass::ExpectedFailStopOnEio {
-                        // A node that fail-stops on the disk error this mode
-                        // injected is doing what it should, and the sweep does
-                        // not report it. Counting it per mode anyway made
-                        // `hits_by_mode` disagree with the hits themselves.
-                        drop(branch);
-                        continue;
-                    }
-                    *hits_by_mode.entry(lbl.clone()).or_insert(0) += 1;
-                    if seen_sigs.insert(sig) {
-                        let (program, _) = branch.into_parts();
-                        unique_hits.push(CrashSweepHit {
-                            target,
-                            at: crash_at,
-                            mode,
-                            double_crash: is_double,
-                            failure,
-                            triage,
-                            program,
-                            until,
-                            wall: t0.elapsed(),
-                        });
-                        continue;
-                    }
+                *hits_by_mode.entry(lbl.clone()).or_insert(0) += 1;
+                if seen_sigs.insert(sig) {
+                    let (program, _) = branch.into_parts();
+                    unique_hits.push(CrashSweepHit {
+                        target,
+                        at: crash_at,
+                        mode,
+                        double_crash: is_double,
+                        failure,
+                        triage,
+                        program,
+                        until,
+                        wall: t0.elapsed(),
+                    });
+                    continue;
                 }
-                drop(branch);
+            }
+            drop(branch);
+        }
+        // If we dropped `checkpoints[0]` to make room for `point_anchor`, retain
+        // `point_anchor` as the anchor for any subsequent chronological point.
+        if let Some(cp) = point_anchor.take() {
+            if pt_idx + 1 < points.len()
+                && checkpoints.first().is_none_or(|first| first.at() > cp.at())
+            {
+                checkpoints.insert(0, cp);
             }
         }
     }
 
     Ok(CrashSweepReport {
         scout_wall,
-        checkpoints_taken: checkpoints.len(),
+        checkpoints_taken,
         probes_run,
         probes,
         decided,

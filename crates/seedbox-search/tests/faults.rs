@@ -298,3 +298,40 @@ fn network_shaping_faults_respect_high_global_network_latency() {
         }
     }
 }
+
+#[test]
+fn min_peers_matches_fault_construction_across_cluster_sizes() {
+    let conn = Connection {
+        from: "m1".into(),
+        src_addr: [10, 0, 0, 2].into(),
+        src_port: 40000,
+        to: "m2".into(),
+        dst_addr: [10, 0, 0, 3].into(),
+        dst_port: 80,
+        incarnation: 1,
+    };
+    let all = FaultKind::all();
+    for peer_count in 1..=3 {
+        let peers: Vec<MachineId> = (1..=peer_count).map(MachineId::at).collect();
+        for &kind in &all {
+            let mut rng = Rng::new(42);
+            let built = build_fault_with_connections(
+                kind,
+                peers[0],
+                &peers,
+                std::slice::from_ref(&conn),
+                2_000_000,
+                START,
+                Duration::from_millis(200),
+                "mp",
+                &mut rng,
+            );
+            assert_eq!(
+                built.is_some(),
+                peer_count >= kind.min_peers(),
+                "kind={kind:?} peer_count={peer_count} min_peers={}",
+                kind.min_peers()
+            );
+        }
+    }
+}

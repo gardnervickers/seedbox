@@ -23,12 +23,19 @@ use crate::{
     signals::{extract_features, Detector, InterestingEvent},
     triage_failure, Rng, World,
 };
-use seedbox_branch::{Error as BranchError, Restore, Run};
+use seedbox_branch::{Branch, Error as BranchError, Restore, Run};
+use seedbox_driver::driver::FrameFact;
 use seedbox_machine::machine::Timestamp;
 use std::{
     collections::BTreeSet,
     time::{Duration, Instant},
 };
+
+/// Maximum clean-prefix checkpoints lazily cached by [`run_plain`] so probes do
+/// not re-simulate `[ready_at, fault_at]` from `ready_at` on every attempt.
+const MAX_PLAIN_CHECKPOINTS: usize = 8;
+/// Minimum spacing between lazily cached clean checkpoints in [`run_plain`].
+const MIN_PLAIN_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub struct ScoutConfig {
@@ -134,6 +141,16 @@ pub fn run_plain<M: World>(
     drop(run);
     let scout_wall = search.started.elapsed();
 
+    let mut clean: Vec<(Branch<M::Snapshot>, Vec<FrameFact>)> = vec![(root, Vec::new())];
+    let plain_interval_ns = u64::try_from(
+        config
+            .checkpoint_interval
+            .max(MIN_PLAIN_INTERVAL)
+            .as_nanos(),
+    )
+    .unwrap_or(u64::MAX)
+    .max(1);
+
     let mut rng = Rng::new(config.seed);
     // The latest moment a fault is placed at, as an offset from `ready_at`.
     let mut last_offset_ns = u64::try_from(config.horizon.as_nanos()).unwrap_or(u64::MAX);
@@ -143,9 +160,40 @@ pub fn run_plain<M: World>(
         let offset = Duration::from_nanos(rng.range_u64(0, last_offset_ns));
         let fault_at = add_duration(ready_at, offset);
         // Run to the fault before choosing it, so the machines and connections
-        // it is made from are the ones there when it lands.
-        let mut branch_run = root.restore(world)?;
-        let _ = branch_run.advance(fault_at)?;
+        // it is made from are the ones there when it lands. Restore from the
+        // nearest lazily cached clean checkpoint and cache new grid points
+        // along the unfaulted prefix as probes reach them.
+        let cp_idx = clean
+            .iter()
+            .rposition(|(branch, _)| branch.at() <= fault_at)
+            .unwrap_or(0);
+        let mut branch_run = clean[cp_idx].0.restore(world)?;
+        let mut prefix_frames = clean[cp_idx].1.clone();
+        while branch_run.finished().is_none() && branch_run.now() < fault_at {
+            if clean.len() < MAX_PLAIN_CHECKPOINTS {
+                let elapsed_ns = branch_run
+                    .now()
+                    .as_nanos()
+                    .saturating_sub(ready_at.as_nanos());
+                let next_grid = Timestamp::from_nanos(ready_at.as_nanos().saturating_add(
+                    (elapsed_ns / plain_interval_ns + 1).saturating_mul(plain_interval_ns),
+                ));
+                if next_grid < fault_at && clean.iter().all(|(b, _)| b.at() != next_grid) {
+                    let _ = branch_run.advance(next_grid)?;
+                    if branch_run.finished().is_none() {
+                        prefix_frames.extend(branch_run.take_frames());
+                        if let Ok(cp) = branch_run.save() {
+                            let pos = clean.partition_point(|(b, _)| b.at() < cp.at());
+                            if clean.get(pos).is_none_or(|(b, _)| b.at() != cp.at()) {
+                                clean.insert(pos, (cp, prefix_frames.clone()));
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            let _ = branch_run.advance(fault_at)?;
+        }
         if branch_run.finished().is_some() {
             // The workload ends before the horizon, and a fault placed after
             // its end is never injected. This run had no fault in it, so it is
@@ -185,7 +233,12 @@ pub fn run_plain<M: World>(
         let fault_label = span.label.clone();
         branch_run.extend_pending(span.into_inputs())?;
         let _ = branch_run.advance(add_duration(fault_at, config.probe_window))?;
-        let judged = search.judge(&mut branch_run, trace_base, BTreeSet::new())?;
+        let judged = search.judge_with_prefix_frames(
+            &mut branch_run,
+            trace_base,
+            BTreeSet::new(),
+            prefix_frames,
+        )?;
         drop(branch_run);
 
         let aim = Aim {
@@ -202,14 +255,14 @@ pub fn run_plain<M: World>(
             fault_label,
             started,
         };
-        search.record(aim, judged, &root, world);
+        search.record(aim, judged, &clean[0].0, world);
         if search.done() {
             break;
         }
     }
 
     Ok(ScoutReport {
-        checkpoints_taken: 1,
+        checkpoints_taken: clean.len(),
         ..ScoutReport::new(search, add_duration(ready_at, config.horizon), scout_wall)
     })
 }
@@ -235,16 +288,22 @@ pub fn run_scout<M: World>(
         let scout_wall = search.started.elapsed();
         return Ok(ScoutReport::new(search, run.now(), scout_wall));
     }
-    let walk = search.walk(
+    let mut walk = search.walk(
         run,
         config.horizon,
         config.checkpoint_interval,
         &config.detector,
     )?;
+    let lead_ns = u64::try_from(config.lead_time.as_nanos()).unwrap_or(50_000_000);
+    let max_lead_ns = if config.reallocate {
+        lead_ns.saturating_mul(2)
+    } else {
+        lead_ns
+    };
+    walk.prune_for_events(Duration::from_nanos(max_lead_ns));
     let scout_wall = search.started.elapsed();
 
     let mut rng = Rng::new(config.seed);
-    let lead_ns = u64::try_from(config.lead_time.as_nanos()).unwrap_or(50_000_000);
     let mut pairs = Vec::new();
     for event in 0..walk.events.len() {
         pairs.extend(config.faults.iter().map(|&kind| (event, kind)));
@@ -258,13 +317,17 @@ pub fn run_scout<M: World>(
         } else {
             Some((probe_id, lead_ns))
         };
-        let Some((cell, lead_ns, (event, kind))) =
+        let Some((cell, lead_ns, (event_idx, kind))) =
             chosen.and_then(|(cell, lead_ns)| Some((cell, lead_ns, cells.get(cell)?)))
         else {
             break;
         };
-        let event = &walk.events[event];
-        let mut back = walk.rewind(event, lead_ns, world)?;
+        if kind.min_peers() > walk.max_peers {
+            cells.remove(cell);
+            continue;
+        }
+        let event = walk.events[event_idx].clone();
+        let mut back = walk.rewind_for_event(&event, lead_ns, max_lead_ns, world)?;
         let made = back
             .scene
             .target(event.machine, &mut rng)
@@ -287,7 +350,7 @@ pub fn run_scout<M: World>(
             .run
             .advance(add_duration(back.at, config.probe_window))?;
         let judged = search.judge(&mut back.run, back.trace_base, BTreeSet::new())?;
-        let aim = back.aim(0, 1, event, (target, kind), fault_label);
+        let aim = back.aim(0, 1, &event, (target, kind), fault_label);
         // The branch has to go before shrinking or the next rewind, so workers park.
         drop(back);
 
@@ -302,7 +365,7 @@ pub fn run_scout<M: World>(
     }
 
     Ok(ScoutReport {
-        checkpoints_taken: walk.checkpoints.len(),
+        checkpoints_taken: walk.checkpoints_taken,
         events_detected: walk.events.len(),
         ..ScoutReport::new(search, walk.end, scout_wall)
     })

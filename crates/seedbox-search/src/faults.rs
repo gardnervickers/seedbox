@@ -267,6 +267,24 @@ impl FaultKind {
     pub fn hits_target(self) -> bool {
         !matches!(self, Self::DropConn | Self::QuorumSplit)
     }
+
+    /// Minimum number of service peers required to construct this fault.
+    ///
+    /// Matches [`build_fault_with_connections`] so search arms can skip
+    /// structurally impossible faults before paying a snapshot rewind.
+    pub fn min_peers(self) -> usize {
+        match self {
+            Self::BridgePartition => 3,
+            Self::Partition
+            | Self::QuorumSplit
+            | Self::ClientMinority
+            | Self::PeerDelay
+            | Self::AsymPartition
+            | Self::NetShape
+            | Self::TcpReset => 2,
+            _ => 1,
+        }
+    }
 }
 
 /// Build a single targeted [`FaultSpan`] against `target` at `at` lasting
