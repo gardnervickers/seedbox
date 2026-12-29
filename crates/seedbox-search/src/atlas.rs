@@ -44,8 +44,8 @@ use crate::{
     outcome::Outcome,
     repro::Judging,
     search::{
-        finished_cleanly, is_store_full, is_transient_invalid_checkpoint, Aim, Scene, Search,
-        Shrink,
+        checkpoint_before_index, finished_cleanly, is_store_full, is_transient_invalid_checkpoint,
+        thin_checkpoints, Aim, Scene, Search, Shrink,
     },
     signals::{extract_features, Detector, InterestingEvent},
     sub_duration, triage_failure, Failure, FailureClass, Rng, World,
@@ -329,6 +329,49 @@ impl FactorizedPosterior {
         }
         self.total_pulls = self.total_pulls.saturating_add(delta.pulls);
     }
+
+    /// Record one probe outcome directly in place (used by single-lane `Atlas`
+    /// to avoid allocating and merging a transient `EpochDelta` every probe).
+    #[allow(clippy::too_many_arguments)]
+    fn record_probe(
+        &mut self,
+        template: &str,
+        kind: FaultKind,
+        role: TargetRole,
+        offset_ns: i64,
+        abs_state: AbstractStateId,
+        reward: f64,
+        bug_sig: Option<String>,
+        is_expected_eio: bool,
+    ) {
+        if let Some(stats) = self.by_template.get_mut(template) {
+            stats.record(reward);
+        } else {
+            let mut stats = ArmStats::default();
+            stats.record(reward);
+            self.by_template.insert(template.to_owned(), stats);
+        }
+        self.by_fault.entry(kind).or_default().record(reward);
+        self.by_role.entry(role).or_default().record(reward);
+        self.total_pulls = self.total_pulls.saturating_add(1);
+        *self.abstract_state_visits.entry(abs_state).or_insert(0) += 1;
+        if let Some(sig) = bug_sig {
+            *self.seen_bug_counts.entry(sig).or_insert(0) += 1;
+        }
+        if reward >= 1.2 && !is_expected_eio {
+            let key = (template.to_owned(), kind);
+            match self.best_offset_ns.get_mut(&key) {
+                Some(cur) => {
+                    if reward > cur.0 {
+                        *cur = (reward, offset_ns);
+                    }
+                }
+                None => {
+                    self.best_offset_ns.insert(key, (reward, offset_ns));
+                }
+            }
+        }
+    }
 }
 
 /// Pure additive delta emitted by one lane over a single synchronization epoch.
@@ -472,20 +515,17 @@ impl SharedCampaignMemory {
 }
 
 fn try_commit_epoch(state: &mut SyncState) -> bool {
-    let active_slots: Vec<usize> = (0..state.total_slots)
-        .filter(|s| !state.departed.contains(s))
-        .collect();
-    if active_slots.is_empty() {
-        if !state.submitted.is_empty() {
-            commit_epoch(state);
-            return true;
+    let mut any_active = false;
+    for slot in 0..state.total_slots {
+        if state.departed.contains(&slot) {
+            continue;
         }
-        return false;
+        any_active = true;
+        if !state.submitted.contains_key(&slot) {
+            return false;
+        }
     }
-    if active_slots
-        .iter()
-        .all(|slot| state.submitted.contains_key(slot))
-    {
+    if any_active || !state.submitted.is_empty() {
         commit_epoch(state);
         return true;
     }
@@ -540,16 +580,13 @@ impl Drop for SlotGuard {
     }
 }
 
-/// One saved CoW checkpoint paired with its observational `WorldFootprint`.
-type Anchor<S> = (Branch<S>, WorldFootprint);
-
 /// One CoW execution trajectory (index `0` is always the unfaulted clean spine).
 struct TrajectoryNode<S> {
     /// Monotonic local ID (never reused after eviction so `LaneLocalState` keys stay valid).
     id: usize,
-    /// Ordered `(Branch, WorldFootprint)` anchors along this trajectory.
+    /// Ordered CoW checkpoints along this trajectory.
     /// Invariant: for `id == 0`, `checkpoints[0]` is pinned at `ready_at` forever.
-    checkpoints: Vec<Anchor<S>>,
+    checkpoints: Vec<Branch<S>>,
     program: Program,
     trace: Trace,
     triggers: Vec<CausalTrigger>,
@@ -753,10 +790,20 @@ pub(crate) fn compute_abstract_state_id(
 
 /// Sorted `(edge_id, delta_bucket)` wire edges strictly exceeding `parent`.
 fn compute_delta_wire(fp: &WorldFootprint, parent: &WorldFootprint) -> Vec<(u16, u8)> {
-    let parent_edges: BTreeMap<u16, u8> = parent.wire_edges.iter().copied().collect();
+    let parent_slice = &parent.wire_edges;
+    let parent_sorted = parent_slice.windows(2).all(|w| w[0].0 < w[1].0);
     let mut out = Vec::new();
     for &(edge_id, bucket) in &fp.wire_edges {
-        let prev = parent_edges.get(&edge_id).copied().unwrap_or(0);
+        let prev = if parent_sorted {
+            parent_slice
+                .binary_search_by_key(&edge_id, |&(id, _)| id)
+                .map_or(0, |idx| parent_slice[idx].1)
+        } else {
+            parent_slice
+                .iter()
+                .find(|&&(id, _)| id == edge_id)
+                .map_or(0, |&(_, b)| b)
+        };
         if bucket > prev {
             out.push((edge_id, bucket - prev));
         }
@@ -765,38 +812,180 @@ fn compute_delta_wire(fp: &WorldFootprint, parent: &WorldFootprint) -> Vec<(u16,
     out
 }
 
-/// Structural compatibility guard evaluated before scoring or rewinding.
-fn is_compatible(
-    trig: &CausalTrigger,
+/// Deterministic per-slot tie-spread in `[0.0, 0.24)` for completely untried
+/// `(template, fault)` pairs in multi-lane `Atlas-Shared`, preventing concurrent
+/// lanes from duplicating the exact same Epoch-0 probes before their first barrier.
+fn shared_slot_spread(lane_slot: usize, template: &str, kind: FaultKind) -> f64 {
+    let mut x = (lane_slot as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (kind as u64);
+    for &b in template.as_bytes() {
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ u64::from(b);
+    }
+    x ^= x >> 30;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    ((x & 0xffff) as f64 / 65536.0) * 0.24
+}
+
+/// Precomputed per-probe PUCT invariants hoisted out of the inner
+/// `(trajectory × trigger × fault × role)` loop.
+struct PrecomputedFaultScore {
     kind: FaultKind,
-    role: TargetRole,
-    max_peers: usize,
-) -> bool {
-    if trig.dirty_disk {
-        if !(is_structured_crash_disk(kind) || kind == FaultKind::CrashRecovery) {
-            return false;
+    min_peers: usize,
+    hits_target: bool,
+    structured_crash: bool,
+    untried: bool,
+    q_plus_u: f64,
+}
+
+struct ProbeScorer {
+    ln_n: f64,
+    u_cell_zero: f64,
+    role_q: [f64; 2],
+    faults: Vec<PrecomputedFaultScore>,
+    shared_slot: Option<usize>,
+}
+
+impl ProbeScorer {
+    fn new(
+        posterior: &PosteriorView<'_>,
+        faults: &[FaultKind],
+        shared_slot: Option<usize>,
+    ) -> Self {
+        let ln_n = ((posterior.total_pulls() + 2) as f64).ln();
+        let u_cell_zero = 0.35 * ln_n.sqrt();
+        let role_q = [
+            0.15 * posterior.role(TargetRole::EventSelf).shrunk_mean(),
+            0.15 * posterior.role(TargetRole::PeerReplica).shrunk_mean(),
+        ];
+        let pooled_crash_pulls: usize = [
+            FaultKind::CrashPrefix,
+            FaultKind::CrashSuffix,
+            FaultKind::CrashDropWindow,
+            FaultKind::CrashTear4k,
+        ]
+        .into_iter()
+        .map(|k| posterior.fault(k).pulls)
+        .sum();
+        let pre_faults = faults
+            .iter()
+            .map(|&kind| {
+                let stats = posterior.fault(kind);
+                let structured = is_structured_crash_disk(kind);
+                let n_fault = if structured {
+                    pooled_crash_pulls as f64
+                } else {
+                    stats.pulls as f64
+                };
+                let q_fault = 0.40 * stats.shrunk_mean();
+                let u_fault = 0.75 * (ln_n / (1.0 + n_fault)).sqrt();
+                PrecomputedFaultScore {
+                    kind,
+                    min_peers: kind.min_peers(),
+                    hits_target: kind.hits_target(),
+                    structured_crash: structured,
+                    untried: stats.pulls == 0,
+                    q_plus_u: q_fault + u_fault,
+                }
+            })
+            .collect();
+        Self {
+            ln_n,
+            u_cell_zero,
+            role_q,
+            faults: pre_faults,
+            shared_slot,
         }
-        if role != TargetRole::EventSelf {
-            return false;
+    }
+
+    fn select<S>(
+        &self,
+        trajectories: &[TrajectoryNode<S>],
+        max_depth: usize,
+        posterior: &PosteriorView<'_>,
+        local: &LaneLocalState,
+        rng: &mut Rng,
+    ) -> Option<(usize, usize, FaultKind, TargetRole)> {
+        let mut best: Option<(usize, usize, FaultKind, TargetRole, f64)> = None;
+        for (traj_idx, traj) in trajectories.iter().enumerate() {
+            if traj.depth >= max_depth {
+                continue;
+            }
+            let depth_bonus = if traj.depth == 1 { 0.45 } else { 0.0 };
+            let n_abs = if traj.depth == 0 {
+                0.0
+            } else {
+                posterior.abstract_visits(traj.abs_state) as f64
+            };
+            let max_peers = traj.max_peers;
+            for (trig_idx, trig) in traj.triggers.iter().enumerate() {
+                let tmpl_stats = posterior.template(&trig.template);
+                let n_tmpl = tmpl_stats.pulls as f64;
+                let n_trig = local
+                    .trig_pulls
+                    .get(&(traj.id, trig_idx))
+                    .copied()
+                    .unwrap_or(0) as f64;
+                let prior =
+                    (0.40 + 0.60 * trig.rarity_weight) * if trig.exact_point { 1.15 } else { 1.0 };
+                let trig_base = 0.45 * tmpl_stats.shrunk_mean()
+                    + depth_bonus
+                    + 1.35 * prior * (self.ln_n / (1.0 + n_tmpl)).sqrt()
+                    + 0.85 * prior * (self.ln_n / (1.0 + n_trig + 0.5 * n_abs)).sqrt();
+                let tmpl_untried = tmpl_stats.pulls == 0;
+                let can_peer_on_trig = !trig.dirty_disk
+                    && !trig.exact_point
+                    && trig.machine.is_some()
+                    && max_peers >= 2;
+
+                for f in &self.faults {
+                    if trig.dirty_disk {
+                        if !(f.structured_crash || f.kind == FaultKind::CrashRecovery) {
+                            continue;
+                        }
+                    } else if f.structured_crash {
+                        continue;
+                    }
+                    if f.min_peers > max_peers {
+                        continue;
+                    }
+                    let slot_bonus = match self.shared_slot {
+                        Some(slot) if tmpl_untried || f.untried => {
+                            shared_slot_spread(slot, &trig.template, f.kind)
+                        }
+                        _ => 0.0,
+                    };
+                    let tf_base = trig_base + f.q_plus_u + slot_bonus;
+                    let allow_peer = can_peer_on_trig && f.hits_target;
+                    let roles: &[TargetRole] = if allow_peer {
+                        &[TargetRole::EventSelf, TargetRole::PeerReplica]
+                    } else {
+                        &[TargetRole::EventSelf]
+                    };
+                    for &role in roles {
+                        let key = (traj.id, trig_idx, f.kind, role);
+                        if local.blocked.contains(&key) {
+                            continue;
+                        }
+                        let role_idx = usize::from(role == TargetRole::PeerReplica);
+                        let u_cell = match local.exact_pulls.get(&key).copied() {
+                            None | Some(0) => self.u_cell_zero,
+                            Some(n) => 0.35 * (self.ln_n / (1.0 + n as f64)).sqrt(),
+                        };
+                        let jitter = (rng.next_u64() & 0xffff) as f64 / 65536.0 * 0.06;
+                        let score = tf_base + self.role_q[role_idx] + u_cell + jitter;
+                        if best.is_none_or(|b| score > b.4) {
+                            best = Some((traj_idx, trig_idx, f.kind, role, score));
+                        }
+                    }
+                }
+            }
         }
-    } else if is_structured_crash_disk(kind) {
-        return false;
+        best.map(|(ti, tri, k, r, _)| (ti, tri, k, r))
     }
-    if kind.min_peers() > max_peers {
-        return false;
-    }
-    if !kind.hits_target() && role != TargetRole::EventSelf {
-        return false;
-    }
-    if role == TargetRole::PeerReplica
-        && (trig.exact_point || trig.machine.is_none() || max_peers < 2)
-    {
-        return false;
-    }
-    true
 }
 
 /// One candidate `(trajectory, trigger, fault, target_role)` tuple scored by PUCT.
+#[cfg(test)]
 struct CandidateRef<'a> {
     traj_id: usize,
     traj_depth: usize,
@@ -809,6 +998,7 @@ struct CandidateRef<'a> {
 
 /// Factorized marginal PUCT objective combining Empirical-Bayes value estimate
 /// and 4-term marginal exploration bonuses.
+#[cfg(test)]
 fn score_candidate(
     posterior: &PosteriorView<'_>,
     local: &LaneLocalState,
@@ -1086,9 +1276,10 @@ fn pick_target_for_role(
 }
 
 /// Structured [`CrashDiskMode`] candidates associated with `kind`, honoring
-/// `configured_modes` while providing deterministic fallbacks.
+/// `configured_modes` while prioritizing asymmetric `Tear4k { keep_upper: true }`
+/// ahead of `keep_upper: false` (which overlaps `PrefixPermille(500)` on a 4 KiB page).
 fn crash_modes_for_kind(kind: FaultKind, configured_modes: &[CrashDiskMode]) -> Vec<CrashDiskMode> {
-    let matched: Vec<CrashDiskMode> = configured_modes
+    let mut matched: Vec<CrashDiskMode> = configured_modes
         .iter()
         .copied()
         .filter(|mode| {
@@ -1105,6 +1296,9 @@ fn crash_modes_for_kind(kind: FaultKind, configured_modes: &[CrashDiskMode]) -> 
         })
         .collect();
     if !matched.is_empty() {
+        if kind == FaultKind::CrashTear4k {
+            matched.sort_by_key(|m| !matches!(m, CrashDiskMode::Tear4k { keep_upper: true }));
+        }
         return matched;
     }
     match kind {
@@ -1133,11 +1327,36 @@ fn crash_modes_for_kind(kind: FaultKind, configured_modes: &[CrashDiskMode]) -> 
             },
         ],
         FaultKind::CrashTear4k => vec![
-            CrashDiskMode::Tear4k { keep_upper: false },
             CrashDiskMode::Tear4k { keep_upper: true },
+            CrashDiskMode::Tear4k { keep_upper: false },
         ],
         _ => Vec::new(),
     }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle` is lowercase ASCII).
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let limit = h.len() - n.len();
+    for i in 0..=limit {
+        if h[i].to_ascii_lowercase() == first
+            && h[i + 1..i + n.len()]
+                .iter()
+                .zip(&n[1..])
+                .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn recovery_detector(base: &Detector, after_ns: u64) -> Detector {
@@ -1208,24 +1427,22 @@ fn extract_causal_triggers(
                 )
             }
             What::Said(text) => {
-                let lower = text.to_ascii_lowercase();
                 let matched = PRIORITY_STRUCTURAL_KEYWORDS
                     .iter()
                     .copied()
-                    .find(|kw| lower.contains(kw))
-                    .map(str::to_owned)
+                    .find(|kw| contains_ascii_icase(text, kw))
                     .or_else(|| {
                         lowered_detector
                             .iter()
-                            .find(|(_, kw_lower)| lower.contains(kw_lower.as_str()))
-                            .map(|(orig, _)| (*orig).to_owned())
+                            .find(|(_, kw_lower)| contains_ascii_icase(text, kw_lower.as_str()))
+                            .map(|(orig, _)| *orig)
                     });
                 let Some(kw) = matched else {
                     continue;
                 };
                 (
                     TriggerSource::LogMilestone {
-                        keyword: kw.clone(),
+                        keyword: kw.to_owned(),
                     },
                     format!("log:{kw}"),
                     false,
@@ -1482,29 +1699,57 @@ fn select_representative_dirty_epochs(
     out
 }
 
-fn checkpoint_before_paired<S>(
-    checkpoints: &[(Branch<S>, WorldFootprint)],
-    at: Timestamp,
-) -> usize {
-    checkpoints
-        .iter()
-        .rposition(|(branch, _)| branch.at() <= at)
-        .unwrap_or(0)
-}
-
-/// Thin every second intermediate checkpoint (never dropping index `0`).
-fn thin_paired_checkpoints<S>(checkpoints: &mut Vec<(Branch<S>, WorldFootprint)>) -> bool {
-    if checkpoints.len() <= 2 {
-        return false;
+/// Append `dirty_epochs` triggers to an already-extracted trigger list and
+/// recompute rarity weights + canonical chronological sort without rescanning the trace.
+fn append_dirty_epoch_triggers(
+    triggers: &mut Vec<CausalTrigger>,
+    dirty_epochs: &[(Timestamp, MachineId)],
+    names: &[String],
+    after_ns: u64,
+) {
+    let mut added = false;
+    for &(at, machine) in dirty_epochs {
+        if at.as_nanos() < after_ns || machine == MachineId::ORACLE {
+            continue;
+        }
+        let svc_kind = names
+            .get(machine.index())
+            .map(|n| service_kind(n.as_str()))
+            .unwrap_or("svc");
+        triggers.push(CausalTrigger {
+            at,
+            machine: Some(machine),
+            template: format!("dirty_flush:{svc_kind}"),
+            source: TriggerSource::DirtyDiskEpoch {
+                op: DiskOp::Flush,
+                nth: None,
+            },
+            exact_point: true,
+            dirty_disk: true,
+            rarity_weight: 0.95,
+        });
+        added = true;
     }
-    let before = checkpoints.len();
-    let mut keep_idx = 0usize;
-    checkpoints.retain(|_| {
-        let keep = keep_idx == 0 || keep_idx.is_multiple_of(2);
-        keep_idx += 1;
-        keep
+    if !added {
+        return;
+    }
+    let mut freq: BTreeMap<String, usize> = BTreeMap::new();
+    for trig in triggers.iter().filter(|t| t.dirty_disk) {
+        *freq.entry(trig.template.clone()).or_insert(0) += 1;
+    }
+    for trig in triggers.iter_mut().filter(|t| t.dirty_disk) {
+        let count = freq.get(&trig.template).copied().unwrap_or(1).max(1) as f64;
+        trig.rarity_weight = 0.95 / count.sqrt();
+    }
+    triggers.sort_by(|a, b| {
+        a.at.cmp(&b.at)
+            .then_with(|| a.template.cmp(&b.template))
+            .then_with(|| {
+                a.machine
+                    .map(MachineId::index)
+                    .cmp(&b.machine.map(MachineId::index))
+            })
     });
-    checkpoints.len() < before
 }
 
 /// Retain priority for non-root trajectories (`id > 0`).
@@ -1551,33 +1796,23 @@ fn evict_coldest_trajectory<S>(
     true
 }
 
-/// Save `(Branch, WorldFootprint)` under the 4-step deterministic `is_store_full`
-/// reclamation cascade, permanently preserving `trajectories[0].checkpoints[0]`.
+/// Save a speculative [`Branch`] under the deterministic `is_store_full`
+/// reclamation cascade, permanently preserving `trajectories[0].checkpoints[0]`
+/// and never pre-evicting healthy trajectories unless the CoW store actually fills.
 fn save_with_quota_cascade<M: World>(
     run: &mut Run<M>,
     trajectories: &mut Vec<TrajectoryNode<M::Snapshot>>,
-    max_trajectories: usize,
     posterior: &PosteriorView<'_>,
     trajectories_evicted: &mut usize,
-) -> Result<Option<Anchor<M::Snapshot>>, BranchError<M::Error>> {
-    // Step 1: Enforce trajectory cap before attempting a speculative save.
-    while trajectories.len() >= max_trajectories && trajectories.len() > 1 {
-        if evict_coldest_trajectory(trajectories, posterior) {
-            *trajectories_evicted += 1;
-        } else {
-            break;
-        }
-    }
-
-    let fp = run.barrier(|b| b.world_footprint())?;
+) -> Result<Option<Branch<M::Snapshot>>, BranchError<M::Error>> {
     match run.save() {
-        Ok(branch) => return Ok(Some((branch, fp))),
+        Ok(branch) => return Ok(Some(branch)),
         Err(err) if is_transient_invalid_checkpoint(&err) => return Ok(None),
         Err(err) if is_store_full(&err) => {}
         Err(err) => return Err(err),
     }
 
-    // Step 2: Thin intermediate checkpoints on the coldest non-root trajectory
+    // Step 1: Thin intermediate checkpoints on the coldest non-root trajectory
     // that has more than 2 checkpoints (preserving its index 0).
     let mut non_root_thinnable: Vec<(usize, f64)> = trajectories
         .iter()
@@ -1588,9 +1823,9 @@ fn save_with_quota_cascade<M: World>(
         .collect();
     non_root_thinnable.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     for (idx, _) in non_root_thinnable {
-        if thin_paired_checkpoints(&mut trajectories[idx].checkpoints) {
+        if thin_checkpoints(&mut trajectories[idx].checkpoints) {
             match run.save() {
-                Ok(branch) => return Ok(Some((branch, fp))),
+                Ok(branch) => return Ok(Some(branch)),
                 Err(err) if is_transient_invalid_checkpoint(&err) => return Ok(None),
                 Err(err) if is_store_full(&err) => {}
                 Err(err) => return Err(err),
@@ -1598,25 +1833,25 @@ fn save_with_quota_cascade<M: World>(
         }
     }
 
-    // Step 3: Evict up to 3 coldest non-root trajectories, retrying after each drop.
+    // Step 2: Evict up to 3 coldest non-root trajectories, retrying after each drop.
     for _ in 0..3 {
         if !evict_coldest_trajectory(trajectories, posterior) {
             break;
         }
         *trajectories_evicted += 1;
         match run.save() {
-            Ok(branch) => return Ok(Some((branch, fp))),
+            Ok(branch) => return Ok(Some(branch)),
             Err(err) if is_transient_invalid_checkpoint(&err) => return Ok(None),
             Err(err) if is_store_full(&err) => {}
             Err(err) => return Err(err),
         }
     }
 
-    // Step 4: Thin intermediate checkpoints on the clean spine (`trajectories[0]`),
+    // Step 3: Thin intermediate checkpoints on the clean spine (`trajectories[0]`),
     // NEVER dropping `trajectories[0].checkpoints[0]` (the pinned `ready_at` root).
-    while !trajectories.is_empty() && thin_paired_checkpoints(&mut trajectories[0].checkpoints) {
+    while !trajectories.is_empty() && thin_checkpoints(&mut trajectories[0].checkpoints) {
         match run.save() {
-            Ok(branch) => return Ok(Some((branch, fp))),
+            Ok(branch) => return Ok(Some(branch)),
             Err(err) if is_transient_invalid_checkpoint(&err) => return Ok(None),
             Err(err) if is_store_full(&err) => {}
             Err(err) => return Err(err),
@@ -1685,24 +1920,34 @@ pub fn run_atlas<M: World>(
     }
 
     // Phase 0: Clean spine walk (`ready_at -> ready_at + horizon`) with sparse
-    // `(Branch, WorldFootprint)` checkpoints and persistent-disk tracking.
+    // CoW checkpoints and persistent-disk tracking (only when structured crash
+    // modes are enabled).
     let horizon_at = add_duration(search.ready_at, config.horizon);
-    let root_fp = run.barrier(|b| b.world_footprint())?;
     let root_cp = run.save()?;
-    let mut spine_cps: Vec<(Branch<M::Snapshot>, WorldFootprint)> = vec![(root_cp, root_fp)];
+    let mut spine_cps: Vec<Branch<M::Snapshot>> = vec![root_cp];
 
     let service_ids = run.barrier(|b| Ok(all_service_targets(&b.view()?)))?;
     let names = search.names().to_vec();
 
+    let track_dirty_disks = !config.crash_modes.is_empty()
+        && config
+            .faults
+            .iter()
+            .any(|&f| is_structured_crash_disk(f) || f == FaultKind::CrashRecovery);
     let mut prev_disks: BTreeMap<MachineId, Option<String>> = BTreeMap::new();
+    let mut stateless_probed: BTreeSet<MachineId> = BTreeSet::new();
     let mut saw_any_evidence = false;
-    for &m in &service_ids {
-        if let Some(ev) = run.execution_evidence(m)? {
-            saw_any_evidence = true;
-            if ev.disk.is_some() {
-                lane_local.stateful_machines.insert(m);
+    if track_dirty_disks {
+        for &m in &service_ids {
+            if let Some(ev) = run.execution_evidence(m)? {
+                saw_any_evidence = true;
+                if ev.disk.is_some() {
+                    lane_local.stateful_machines.insert(m);
+                } else {
+                    stateless_probed.insert(m);
+                }
+                prev_disks.insert(m, ev.disk);
             }
-            prev_disks.insert(m, ev.disk);
         }
     }
 
@@ -1722,32 +1967,38 @@ pub fn run_atlas<M: World>(
                 break;
             }
         }
-        for &m in &service_ids {
-            if let Some(ev) = run.execution_evidence(m)? {
-                saw_any_evidence = true;
-                if let Some(ref cur_disk) = ev.disk {
-                    lane_local.stateful_machines.insert(m);
-                    if let Some(Some(prev_disk)) = prev_disks.get(&m) {
-                        if prev_disk != cur_disk {
-                            raw_dirty_epochs.push((run.now(), m));
-                        }
-                    }
+        if track_dirty_disks {
+            for &m in &service_ids {
+                if stateless_probed.contains(&m) {
+                    continue;
                 }
-                prev_disks.insert(m, ev.disk);
+                if let Some(ev) = run.execution_evidence(m)? {
+                    saw_any_evidence = true;
+                    if let Some(ref cur_disk) = ev.disk {
+                        lane_local.stateful_machines.insert(m);
+                        if let Some(Some(prev_disk)) = prev_disks.get(&m) {
+                            if prev_disk != cur_disk {
+                                raw_dirty_epochs.push((run.now(), m));
+                            }
+                        }
+                    } else {
+                        stateless_probed.insert(m);
+                    }
+                    prev_disks.insert(m, ev.disk);
+                }
             }
         }
         if matches!(stop, Stop::Finished(_)) {
             break;
         }
         if run.now() < horizon_at {
-            let fp = run.barrier(|b| b.world_footprint())?;
             let saved = match run.save() {
-                Ok(cp) => Some((cp, fp)),
+                Ok(cp) => Some(cp),
                 Err(err) if is_transient_invalid_checkpoint(&err) => None,
                 Err(err) if is_store_full(&err) => {
-                    if thin_paired_checkpoints(&mut spine_cps) {
+                    if thin_checkpoints(&mut spine_cps) {
                         match run.save() {
-                            Ok(cp) => Some((cp, fp)),
+                            Ok(cp) => Some(cp),
                             Err(err)
                                 if is_store_full(&err) || is_transient_invalid_checkpoint(&err) =>
                             {
@@ -1761,8 +2012,8 @@ pub fn run_atlas<M: World>(
                 }
                 Err(err) => return Err(err),
             };
-            if let Some(pair) = saved {
-                spine_cps.push(pair);
+            if let Some(cp) = saved {
+                spine_cps.push(cp);
             }
         }
     }
@@ -1790,7 +2041,7 @@ pub fn run_atlas<M: World>(
     let horizon_ns = spine_end
         .as_nanos()
         .saturating_sub(search.ready_at.as_nanos());
-    let base_spine_triggers = extract_causal_triggers(
+    let mut spine_triggers = extract_causal_triggers(
         &spine_trace,
         0,
         &spine_links,
@@ -1801,38 +2052,18 @@ pub fn run_atlas<M: World>(
         horizon_ns,
         &config.detector,
     );
-    let has_structured_faults = config
-        .faults
-        .iter()
-        .any(|&f| is_structured_crash_disk(f) || f == FaultKind::CrashRecovery);
-    let dirty_epochs = if !config.crash_modes.is_empty() && has_structured_faults {
-        select_representative_dirty_epochs(
-            &base_spine_triggers,
+    if track_dirty_disks {
+        let dirty_epochs = select_representative_dirty_epochs(
+            &spine_triggers,
             &raw_dirty_epochs,
             &lane_local.stateful_machines,
             saw_any_evidence,
             &service_ids,
             search.ready_at,
             spine_end,
-        )
-    } else {
-        Vec::new()
-    };
-    let mut spine_triggers = if dirty_epochs.is_empty() {
-        base_spine_triggers
-    } else {
-        extract_causal_triggers(
-            &spine_trace,
-            0,
-            &spine_links,
-            &spine_bursts,
-            &dirty_epochs,
-            &names,
-            after_ns,
-            horizon_ns,
-            &config.detector,
-        )
-    };
+        );
+        append_dirty_epoch_triggers(&mut spine_triggers, &dirty_epochs, &names, after_ns);
+    }
     if spine_triggers.is_empty() && spine_end > search.ready_at && !service_ids.is_empty() {
         let mid = Timestamp::from_nanos(search.ready_at.as_nanos().saturating_add(horizon_ns / 2));
         spine_triggers.push(CausalTrigger {
@@ -1892,6 +2123,9 @@ pub fn run_atlas<M: World>(
     let spine_cp_cap = config.max_checkpoints_per_trajectory.max(2);
     let child_cp_cap = config.max_checkpoints_per_trajectory.clamp(2, 4);
 
+    let shared_slot = config.shared.as_ref().map(|_| config.lane_slot);
+    let cache_lead = config.lead_time.max(Duration::from_millis(20));
+
     while probes_done < config.max_probes && !search.done() && !config.faults.is_empty() {
         let base_posterior: &FactorizedPosterior = match &shared_snapshot {
             Some(snap) => snap.as_ref(),
@@ -1902,47 +2136,16 @@ pub fn run_atlas<M: World>(
             local: &local_delta,
         };
 
-        // Select the highest-scoring unblocked `(traj_idx, trig_idx, fault_kind, role)`.
-        let mut best_cand: Option<(usize, usize, FaultKind, TargetRole, f64)> = None;
-        for (traj_idx, traj) in trajectories.iter().enumerate() {
-            if traj.depth >= max_depth {
-                continue;
-            }
-            for (trig_idx, trig) in traj.triggers.iter().enumerate() {
-                for &kind in &config.faults {
-                    for role in [TargetRole::EventSelf, TargetRole::PeerReplica] {
-                        if !is_compatible(trig, kind, role, traj.max_peers) {
-                            continue;
-                        }
-                        if lane_local
-                            .blocked
-                            .contains(&(traj.id, trig_idx, kind, role))
-                        {
-                            continue;
-                        }
-                        let jitter = (rng.next_u64() & 0xffff) as f64 / 65536.0 * 0.06;
-                        let score = score_candidate(
-                            &posterior_view,
-                            &lane_local,
-                            &CandidateRef {
-                                traj_id: traj.id,
-                                traj_depth: traj.depth,
-                                traj_abs_state: traj.abs_state,
-                                trig_idx,
-                                trig,
-                                kind,
-                                role,
-                            },
-                        ) + jitter;
-                        if best_cand.is_none_or(|b| score > b.4) {
-                            best_cand = Some((traj_idx, trig_idx, kind, role, score));
-                        }
-                    }
-                }
-            }
-        }
-
-        let Some((traj_idx, trig_idx, kind, role, _)) = best_cand else {
+        // Select the highest-scoring unblocked `(traj_idx, trig_idx, fault_kind, role)`
+        // with per-probe, per-trajectory, and per-trigger invariants hoisted out.
+        let scorer = ProbeScorer::new(&posterior_view, &config.faults, shared_slot);
+        let Some((traj_idx, trig_idx, kind, role)) = scorer.select(
+            &trajectories,
+            max_depth,
+            &posterior_view,
+            &lane_local,
+            &mut rng,
+        ) else {
             break;
         };
 
@@ -1955,7 +2158,7 @@ pub fn run_atlas<M: World>(
         let best_off = posterior_view.best_offset_ns(&trig.template, kind);
         let offset_ns = draw_physics_offset_ns(&trig, kind, best_off, config.lead_time, &mut rng);
 
-        let root_at = trajectories[traj_idx].checkpoints[0].0.at();
+        let root_at = trajectories[traj_idx].checkpoints[0].at();
         let traj_end = trajectories[traj_idx].end;
         let traj_span_ns = traj_end.as_nanos().saturating_sub(root_at.as_nanos());
         let tail_guard_ns = if traj_span_ns > 200_000_000 {
@@ -1967,6 +2170,13 @@ pub fn run_atlas<M: World>(
             .max(trig.at.min(sub_duration(traj_end, Duration::from_nanos(1))))
             .max(root_at);
         let mut inject_at = apply_signed_offset(trig.at, offset_ns).clamp(root_at, upper);
+        let trig_cache_at = if trig.exact_point {
+            trig.at
+        } else {
+            sub_duration(trig.at, cache_lead)
+        }
+        .max(root_at)
+        .min(inject_at);
 
         let started = Instant::now();
         let cp_cap = if traj_idx == 0 {
@@ -1974,8 +2184,13 @@ pub fn run_atlas<M: World>(
         } else {
             child_cp_cap
         };
-        let mut branch_run =
-            rewind_trajectory(&mut trajectories[traj_idx], inject_at, cp_cap, world)?;
+        let mut branch_run = rewind_trajectory(
+            &mut trajectories[traj_idx],
+            trig_cache_at,
+            inject_at,
+            cp_cap,
+            world,
+        )?;
         if branch_run.finished().is_some() {
             drop(branch_run);
             lane_local.blocked.insert((traj_id, trig_idx, kind, role));
@@ -1995,8 +2210,13 @@ pub fn run_atlas<M: World>(
             if retry_at > inject_at {
                 drop(branch_run);
                 inject_at = retry_at;
-                branch_run =
-                    rewind_trajectory(&mut trajectories[traj_idx], inject_at, cp_cap, world)?;
+                branch_run = rewind_trajectory(
+                    &mut trajectories[traj_idx],
+                    inject_at,
+                    inject_at,
+                    cp_cap,
+                    world,
+                )?;
                 if branch_run.finished().is_some() {
                     drop(branch_run);
                     lane_local.blocked.insert((traj_id, trig_idx, kind, role));
@@ -2079,13 +2299,17 @@ pub fn run_atlas<M: World>(
 
         // Propagate undelivered ancestor fault tails so rewinding into an active
         // fault anchor never leaves ancestor faults unhealed.
-        let delivered = branch_run.program().delivered();
-        let ancestor_tail: Vec<Input> = trajectories[traj_idx]
-            .pending_tail
-            .iter()
-            .filter(|inp| inp.at >= inject_at && !delivered.iter().any(|d| d.key == inp.key))
-            .cloned()
-            .collect();
+        let ancestor_tail: Vec<Input> = if trajectories[traj_idx].pending_tail.is_empty() {
+            Vec::new()
+        } else {
+            let delivered = branch_run.program().delivered();
+            trajectories[traj_idx]
+                .pending_tail
+                .iter()
+                .filter(|inp| inp.at >= inject_at && !delivered.iter().any(|d| d.key == inp.key))
+                .cloned()
+                .collect()
+        };
 
         let trace_base = branch_run.trace().len();
         let parent_fp = scene.footprint.clone();
@@ -2165,7 +2389,7 @@ pub fn run_atlas<M: World>(
 
         let probe_end = add_duration(inject_at, config.probe_window);
         let can_promote = traj_depth + 1 < max_depth;
-        let mut child_cps: Vec<(Branch<M::Snapshot>, WorldFootprint)> = Vec::new();
+        let mut child_cps: Vec<Branch<M::Snapshot>> = Vec::new();
         let mut recovery_pcs: BTreeSet<Pc> = BTreeSet::new();
         let mut recovery_bursts: Vec<InterestingEvent> = Vec::new();
 
@@ -2184,12 +2408,22 @@ pub fn run_atlas<M: World>(
                 healed_at,
                 Duration::from_millis(300).min(config.probe_window / 3),
             );
-            let mut anchors: Vec<Timestamp> = [t_deg, t_heal, t_mid]
+            let mut raw_anchors: Vec<Timestamp> = [t_deg, t_heal, t_mid]
                 .into_iter()
                 .filter(|&t| t > branch_run.now() && t < probe_end)
                 .collect();
-            anchors.sort();
-            anchors.dedup();
+            raw_anchors.sort();
+            raw_anchors.dedup();
+            // Skip near-duplicate anchors within 25ms to conserve CoW RAM.
+            const MIN_ANCHOR_SPACING_NS: u64 = 25_000_000;
+            let mut anchors: Vec<Timestamp> = Vec::with_capacity(raw_anchors.len());
+            for t in raw_anchors {
+                if anchors.last().is_none_or(|prev| {
+                    t.as_nanos().saturating_sub(prev.as_nanos()) >= MIN_ANCHOR_SPACING_NS
+                }) {
+                    anchors.push(t);
+                }
+            }
 
             for anchor_at in anchors {
                 if branch_run.finished().is_some() || branch_run.now() >= anchor_at {
@@ -2219,7 +2453,6 @@ pub fn run_atlas<M: World>(
                     if let Some(saved) = save_with_quota_cascade(
                         &mut branch_run,
                         &mut trajectories,
-                        max_trajectories,
                         &pv,
                         &mut trajectories_evicted,
                     )? {
@@ -2243,13 +2476,18 @@ pub fn run_atlas<M: World>(
         // and observational snapshot STRICTLY BEFORE `judge_unfinished` mutates
         // the program/trace with `judge-*` recovery and finish-breakpoint inputs!
         let prefix_frames = branch_run.take_frames();
-        let child_links = extract_links(branch_run.trace(), trace_base, &prefix_frames);
+        let will_extract_child = can_promote && !child_cps.is_empty();
+        let child_links = if will_extract_child {
+            extract_links(branch_run.trace(), trace_base, &prefix_frames)
+        } else {
+            Vec::new()
+        };
         let (pre_view, pre_fp) = branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
         let slice_features = extract_features(branch_run.trace(), trace_base, Some(&pre_view));
         let delta_wire = compute_delta_wire(&pre_fp, &parent_fp);
         let child_max_peers = all_service_targets(&pre_view).len();
         let child_end = branch_run.now();
-        let (child_program, child_trace) = if can_promote && !child_cps.is_empty() {
+        let (child_program, child_trace) = if will_extract_child {
             let (p, t) = branch_run.fork_history();
             (Some(p), Some(t))
         } else {
@@ -2347,7 +2585,7 @@ pub fn run_atlas<M: World>(
             started,
         };
         let prev_shrunk_len = search.shrunk_signatures().len();
-        let step = search.record(aim, judged, &trajectories[0].checkpoints[0].0, world);
+        let step = search.record(aim, judged, &trajectories[0].checkpoints[0], world);
 
         if search.shrunk_signatures().len() > prev_shrunk_len {
             if config.shared.is_some() {
@@ -2362,24 +2600,41 @@ pub fn run_atlas<M: World>(
         }
 
         // Credit factorized posterior (local epoch delta in `Atlas-Shared`, or
-        // immediate merge in standalone `Atlas`).
-        record_probe_credit(
-            &mut local_delta,
-            &mut lane_local,
-            traj_id,
-            trig_idx,
-            &trig.template,
-            kind,
-            role,
-            offset_ns,
-            abs_state,
-            reward,
-            bug_sig,
-            is_expected_eio,
-        );
-        if config.shared.is_none() {
-            standalone_posterior.merge_delta(&local_delta);
-            local_delta = EpochDelta::default();
+        // direct in-place update in standalone `Atlas` to avoid transient maps).
+        if config.shared.is_some() {
+            record_probe_credit(
+                &mut local_delta,
+                &mut lane_local,
+                traj_id,
+                trig_idx,
+                &trig.template,
+                kind,
+                role,
+                offset_ns,
+                abs_state,
+                reward,
+                bug_sig,
+                is_expected_eio,
+            );
+        } else {
+            standalone_posterior.record_probe(
+                &trig.template,
+                kind,
+                role,
+                offset_ns,
+                abs_state,
+                reward,
+                bug_sig,
+                is_expected_eio,
+            );
+            *lane_local
+                .trig_pulls
+                .entry((traj_id, trig_idx))
+                .or_insert(0) += 1;
+            *lane_local
+                .exact_pulls
+                .entry((traj_id, trig_idx, kind, role))
+                .or_insert(0) += 1;
         }
 
         // Promote novel healthy child trajectory back into the pool.
@@ -2479,9 +2734,11 @@ pub fn run_atlas<M: World>(
 }
 
 /// Rewind `traj` to `target_at`, opportunistically caching one intermediate
-/// `(Branch, WorldFootprint)` anchor when the replay gap is large and quota permits.
+/// CoW anchor at `cache_at` (`cp_at < cache_at <= target_at`) when the replay
+/// gap is large and quota permits.
 fn rewind_trajectory<M: World>(
     traj: &mut TrajectoryNode<M::Snapshot>,
+    cache_at: Timestamp,
     target_at: Timestamp,
     cp_cap: usize,
     world: &mut impl Restore<M>,
@@ -2490,43 +2747,36 @@ fn rewind_trajectory<M: World>(
         program: &traj.program,
         trace: &traj.trace,
     };
-    let cp_idx = checkpoint_before_paired(&traj.checkpoints, target_at);
-    let cp_at = traj.checkpoints[cp_idx].0.at();
-    let gap_ns = target_at.as_nanos().saturating_sub(cp_at.as_nanos());
-    let visits = traj.cache_visits.entry(target_at.as_nanos()).or_insert(0);
+    let cp_idx = checkpoint_before_index(&traj.checkpoints, target_at);
+    let cp_at = traj.checkpoints[cp_idx].at();
+    let cache_at = cache_at.min(target_at);
+    let gap_ns = cache_at.as_nanos().saturating_sub(cp_at.as_nanos());
+    let visits = traj.cache_visits.entry(cache_at.as_nanos()).or_insert(0);
     *visits += 1;
     let should_cache = traj.checkpoints.len() < cp_cap
-        && target_at > cp_at
+        && cache_at > cp_at
         && (gap_ns >= REWIND_CACHE_IMMEDIATE_GAP_NS
             || (*visits >= 2 && gap_ns >= REWIND_CACHE_REPEAT_GAP_NS));
     if should_cache {
-        match traj.checkpoints[cp_idx]
-            .0
-            .rewind_caching(history, target_at, target_at, world)
-        {
-            Ok((mut run, Some(branch))) => {
-                if traj.checkpoints[cp_idx].0.at() < branch.at() {
-                    if let Ok(fp) = run.barrier(|b| b.world_footprint()) {
-                        let pos = traj
-                            .checkpoints
-                            .partition_point(|(existing, _)| existing.at() < branch.at());
-                        if traj
-                            .checkpoints
-                            .get(pos)
-                            .is_none_or(|(existing, _)| existing.at() != branch.at())
-                        {
-                            traj.checkpoints.insert(pos, (branch, fp));
-                        }
-                    }
+        let (run, cached) =
+            traj.checkpoints[cp_idx].rewind_caching(history, cache_at, target_at, world)?;
+        if let Some(branch) = cached {
+            if traj.checkpoints[cp_idx].at() < branch.at() {
+                let pos = traj
+                    .checkpoints
+                    .partition_point(|existing| existing.at() < branch.at());
+                if traj
+                    .checkpoints
+                    .get(pos)
+                    .is_none_or(|existing| existing.at() != branch.at())
+                {
+                    traj.checkpoints.insert(pos, branch);
                 }
-                return Ok(run);
             }
-            Ok((run, None)) => return Ok(run),
-            Err(err) if is_store_full(&err) || is_transient_invalid_checkpoint(&err) => {}
-            Err(err) => return Err(err),
         }
+        return Ok(run);
     }
-    traj.checkpoints[cp_idx].0.rewind(history, target_at, world)
+    traj.checkpoints[cp_idx].rewind(history, target_at, world)
 }
 
 #[cfg(test)]
