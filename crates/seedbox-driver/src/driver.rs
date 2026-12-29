@@ -221,7 +221,7 @@ enum Scheduled {
 /// whole commit has been processed and then queued in output order.
 enum Consequence {
     Item(Timestamp, Box<Scheduled>),
-    Plans(Vec<crate::oracle::service::Plan>),
+    Plans(Timestamp, Vec<crate::oracle::service::Plan>),
 }
 
 impl<M> Entry<M> {
@@ -1392,7 +1392,9 @@ where
             for consequence in consequences {
                 match consequence {
                     Consequence::Item(at, item) => self.enqueue(at, *item)?,
-                    Consequence::Plans(plans) => self.control_plans(plans)?,
+                    Consequence::Plans(at, plans) => {
+                        self.control_plans_with_settle(plans, Some(at))?
+                    }
                 }
             }
         }
@@ -1419,7 +1421,11 @@ where
             output,
             act,
         )?;
-        consequences.extend(plans.into_iter().map(Consequence::Plans));
+        consequences.extend(
+            plans
+                .into_iter()
+                .map(|plans| Consequence::Plans(act, plans)),
+        );
         Self::check_authorized(&self.execution.control, output)?;
         if let Response::SimulationControl { id, payload } = &output.payload {
             // With a controller a call is admitted one control latency after
@@ -1521,7 +1527,7 @@ where
             .control
             .terminal(&mut self.execution.machines, id, act)
             .map_err(Error::Control)?;
-        consequences.push(Consequence::Plans(plans));
+        consequences.push(Consequence::Plans(act, plans));
         Ok(())
     }
 
@@ -1693,6 +1699,14 @@ where
         &mut self,
         plans: Vec<crate::oracle::service::Plan>,
     ) -> Result<(), Error<M::Error>> {
+        self.control_plans_with_settle(plans, None)
+    }
+
+    fn control_plans_with_settle(
+        &mut self,
+        plans: Vec<crate::oracle::service::Plan>,
+        settle_at: Option<Timestamp>,
+    ) -> Result<(), Error<M::Error>> {
         use crate::oracle::service::Plan;
         for plan in plans {
             if let Plan::Settled(settlement) = plan {
@@ -1706,13 +1720,12 @@ where
                     });
                 }
                 self.execution.events.retain(|_, events| !events.is_empty());
-                if waited {
-                    // An acknowledgement is committed wherever its round
-                    // ends, and what follows from it is due one floor after
-                    // it. Until then the world is not idle, or the time it
-                    // went idle would depend on where that round ended.
-                    let outcome = Timestamp::from_nanos(settlement.committed_at);
-                    let at = self.consequence_of(outcome)?.max(self.now());
+                if let (true, Some(at)) = (waited, settle_at) {
+                    // An output or exit is committed wherever its round ends,
+                    // and what follows from it is due one floor after it.
+                    // Until then the world is not idle, or the time it went
+                    // idle would depend on where that round ended.
+                    let at = at.max(self.now());
                     let settles = Plan::Deadline {
                         fault,
                         at: at.as_nanos(),

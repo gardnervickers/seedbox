@@ -920,6 +920,38 @@ fn going_idle_after_a_guest_command_does_not_depend_on_stops() {
         own.outcome,
         format!("Blocked {{ at: Timestamp({}) }}", 11 * MS + 6)
     );
+
+    // Settling a pending command synchronously at a barrier (such as Crash)
+    // retires its deadline without adding a latency floor tail.
+    let crashed = holds(
+        Scenario {
+            machines: vec![
+                Spec::idle().emit(0, Response::Ready),
+                Spec::idle().emit(0, Response::Ready),
+            ],
+            network: NetworkConfig::new(Duration::from_millis(2), Duration::ZERO, 0)
+                .unwrap()
+                .into(),
+            inputs: vec![
+                (
+                    9 * MS + 5,
+                    "stop",
+                    Action::Stop {
+                        target: Target::Name("m1".into()),
+                        deadline: Duration::from_secs(5),
+                    },
+                ),
+                (10 * MS, "crash", Action::Crash(Target::Name("m1".into()))),
+            ],
+            end: 40 * MS,
+            breaks: false,
+        },
+        3,
+    );
+    assert_eq!(
+        crashed.outcome,
+        format!("Blocked {{ at: Timestamp({}) }}", 10 * MS)
+    );
 }
 
 /// A busy machine with a fast clock takes its frames and emits its output at
