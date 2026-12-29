@@ -51,7 +51,9 @@ jobs:
   portable:
     needs: changes
     # Run conservatively if change detection fails rather than skipping tests.
-    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true')
+    # Not always(), which would keep a cancelled run going to its end while the
+    # run that replaced it waits.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -220,7 +222,7 @@ jobs:
   # The application tests take longest, so three runners divide them.
   apps:
     needs: changes
-    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true')
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     strategy:
@@ -241,7 +243,7 @@ jobs:
   # Needs neither KVM nor an image engine.
   tcg:
     needs: changes
-    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true')
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
