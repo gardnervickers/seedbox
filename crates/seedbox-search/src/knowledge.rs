@@ -26,6 +26,9 @@ pub struct CleanDiskEpoch {
     pub checkpoint_at: Timestamp,
     /// Flush ordinal relative to `checkpoint_at` (for `What::BlockRequest`).
     pub flush_ordinal_from_checkpoint: u64,
+    /// When `Some(t_ns)`, advance directly to `t_ns` to crash inside an
+    /// unflushed dirty-write window rather than waiting for `DiskOp::Flush`.
+    pub crash_at_ns: Option<u64>,
 }
 
 /// Step-windowed clean-spine baseline captured once per `sim_seed`.
@@ -111,15 +114,22 @@ impl CleanSpineBaseline {
     }
 
     /// Record clean disk epochs from a machine's `DiskTelemetry` delta.
+    ///
+    /// Captures explicit `VIRTIO_BLK_T_FLUSH` epochs when present, and also
+    /// synthesizes time-anchored dirty-window epochs when unflushed sectors
+    /// exist without an explicit flush (e.g. `O_DIRECT` without `fsync` or
+    /// async page-cache writeback on Kafka/databases).
     pub fn record_disk_epochs(
         &mut self,
         machine: MachineId,
         telemetry: &DiskTelemetry,
         checkpoint_at: Timestamp,
         flushes_at_checkpoint: u64,
+        step_at: Timestamp,
     ) {
         self.disk_totals
             .insert(machine, (telemetry.total_writes, telemetry.total_flushes));
+        let mut recorded_flush = false;
         for ep in &telemetry.recent_epochs {
             if ep.dirty_sectors_before_flush == 0 || ep.flush_ordinal <= flushes_at_checkpoint {
                 continue;
@@ -138,6 +148,26 @@ impl CleanSpineBaseline {
                     flush_ordinal_from_checkpoint: ep
                         .flush_ordinal
                         .saturating_sub(flushes_at_checkpoint),
+                    crash_at_ns: None,
+                });
+                recorded_flush = true;
+            }
+        }
+        if !recorded_flush && telemetry.current_unflushed_sectors > 0 && step_at > checkpoint_at {
+            let synthetic_ord = (1u64 << 63) | step_at.as_nanos();
+            let already = self
+                .disk_epochs
+                .iter()
+                .any(|e| e.machine == machine && e.flush_ordinal == synthetic_ord);
+            if !already {
+                self.disk_epochs.push(CleanDiskEpoch {
+                    machine,
+                    flush_ordinal: synthetic_ord,
+                    writes_before_flush: telemetry.total_writes,
+                    dirty_sectors: telemetry.current_unflushed_sectors,
+                    checkpoint_at,
+                    flush_ordinal_from_checkpoint: 0,
+                    crash_at_ns: Some(step_at.as_nanos()),
                 });
             }
         }
@@ -187,6 +217,16 @@ impl CleanSpineBaseline {
 
     pub fn has_any_disk_activity(&self) -> bool {
         !self.disk_epochs.is_empty() || self.disk_totals.values().any(|&(w, f)| w > 0 || f > 0)
+    }
+
+    /// Whether `machine` performed any persistent disk writes or flushes on the
+    /// clean baseline spine (used to skip disk-only faults on stateless nodes).
+    pub fn machine_has_disk_activity(&self, machine: MachineId) -> bool {
+        self.disk_epochs.iter().any(|e| e.machine == machine)
+            || self
+                .disk_totals
+                .get(&machine)
+                .is_some_and(|&(w, f)| w > 0 || f > 0)
     }
 
     pub fn depth_baseline(&self, depth: usize) -> Option<&BTreeSet<u64>> {
@@ -631,6 +671,7 @@ pub struct PendingCrashWork {
     pub checkpoint_at_ns: u64,
     pub flush_ordinal: u64,
     pub flush_ordinal_from_checkpoint: u64,
+    pub crash_at_ns: Option<u64>,
     pub mode: seedbox_driver::pv::CrashDiskMode,
     pub double_crash_flush_nth: Option<u64>,
     pub use_write_hold: bool,

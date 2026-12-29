@@ -202,9 +202,10 @@ pub(crate) fn run_clean_spine<M: World>(
             } else {
                 BTreeMap::new()
             };
+            let step_at = run.now();
             for (m, dt) in &cur_disks {
                 let prev_f = flushes_at_cp.get(m).copied().unwrap_or(0);
-                baseline.record_disk_epochs(*m, dt, last_cp_at, prev_f);
+                baseline.record_disk_epochs(*m, dt, last_cp_at, prev_f, step_at);
             }
 
             if let Some(fail) = judging.detect(&mut run)?.0 {

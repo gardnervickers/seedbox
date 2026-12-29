@@ -190,48 +190,58 @@ pub(crate) fn execute_crash_slot<M: World>(
             checkpoint_at_ns,
             flush_ordinal,
             flush_ordinal_from_checkpoint,
+            crash_at_ns,
             dirty_sectors,
             candidate_modes,
             use_write_hold,
         } => {
             let anchor = checkpoint_before(checkpoints, Timestamp::from_nanos(checkpoint_at_ns));
             let mut run = anchor.restore(world)?;
-            let op = if use_write_hold {
-                DiskOp::Write
-            } else {
-                DiskOp::Flush
-            };
-            let arm_at = run.now();
-            let arm_key = InputKey::new(format!("cs-arm-r{round}-s{slot_id}")).unwrap();
-            run.extend_pending(vec![Input::block_request(
-                arm_at,
-                arm_key,
-                Target::Machine(target),
-                op,
-                flush_ordinal_from_checkpoint.max(1),
-            )])?;
-            // Watch for the block-request hold (emitted as BreakHit in trace)
-            // up to 4 seconds past the checkpoint.
-            let deadline = add_duration(arm_at, Duration::from_secs(4));
             let mut held = false;
-            let _ =
-                run.advance_watching(deadline, Some(Duration::from_millis(5)), |trace, from| {
-                    for rec in trace.since(from) {
-                        if matches!(
-                            &rec.entry,
-                            Entry::Event(ev)
-                                if matches!(
-                                    &**ev,
-                                    seedbox_driver::driver::EventKind::BreakHit { machine, .. }
-                                        if *machine == target
-                                )
-                        ) {
-                            held = true;
-                            return true;
+            if let Some(t_ns) = crash_at_ns {
+                let target_at = Timestamp::from_nanos(t_ns).max(run.now());
+                let _ = run.advance(target_at)?;
+                held = true;
+            } else {
+                let op = if use_write_hold {
+                    DiskOp::Write
+                } else {
+                    DiskOp::Flush
+                };
+                let arm_at = run.now();
+                let arm_key = InputKey::new(format!("cs-arm-r{round}-s{slot_id}")).unwrap();
+                run.extend_pending(vec![Input::block_request(
+                    arm_at,
+                    arm_key,
+                    Target::Machine(target),
+                    op,
+                    flush_ordinal_from_checkpoint.max(1),
+                )])?;
+                // Watch for the block-request hold (emitted as BreakHit in trace)
+                // up to 4 seconds past the checkpoint.
+                let deadline = add_duration(arm_at, Duration::from_secs(4));
+                let _ = run.advance_watching(
+                    deadline,
+                    Some(Duration::from_millis(5)),
+                    |trace, from| {
+                        for rec in trace.since(from) {
+                            if matches!(
+                                &rec.entry,
+                                Entry::Event(ev)
+                                    if matches!(
+                                        &**ev,
+                                        seedbox_driver::driver::EventKind::BreakHit { machine, .. }
+                                            if *machine == target
+                                    )
+                            ) {
+                                held = true;
+                                return true;
+                            }
                         }
-                    }
-                    false
-                })?;
+                        false
+                    },
+                )?;
+            }
             let hold_at = run.now();
             // Crash cleanly at hold_at so PV exports SBXSTOR3 to host without
             // rebooting, clearing `self.held`.
@@ -264,6 +274,7 @@ pub(crate) fn execute_crash_slot<M: World>(
                         checkpoint_at_ns: anchor.at().as_nanos(),
                         flush_ordinal,
                         flush_ordinal_from_checkpoint,
+                        crash_at_ns,
                         mode,
                         double_crash_flush_nth: None,
                         use_write_hold,
@@ -287,6 +298,7 @@ pub(crate) fn execute_crash_slot<M: World>(
                             checkpoint_at_ns: anchor.at().as_nanos(),
                             flush_ordinal,
                             flush_ordinal_from_checkpoint,
+                            crash_at_ns,
                             mode,
                             double_crash_flush_nth: Some(1),
                             use_write_hold,
@@ -302,6 +314,7 @@ pub(crate) fn execute_crash_slot<M: World>(
                                 checkpoint_at_ns: anchor.at().as_nanos(),
                                 flush_ordinal,
                                 flush_ordinal_from_checkpoint,
+                                crash_at_ns,
                                 mode,
                                 double_crash_flush_nth: Some(boot_f.saturating_add(1)),
                                 use_write_hold,
@@ -323,6 +336,7 @@ pub(crate) fn execute_crash_slot<M: World>(
                                 checkpoint_at_ns: anchor.at().as_nanos(),
                                 flush_ordinal,
                                 flush_ordinal_from_checkpoint,
+                                crash_at_ns,
                                 mode,
                                 double_crash_flush_nth: None,
                                 use_write_hold,
@@ -364,34 +378,42 @@ pub(crate) fn execute_crash_slot<M: World>(
             let anchor =
                 checkpoint_before(checkpoints, Timestamp::from_nanos(work.checkpoint_at_ns));
             let mut run = anchor.restore(world)?;
-            let op = if work.use_write_hold {
-                DiskOp::Write
+            if let Some(t_ns) = work.crash_at_ns {
+                let target_at = Timestamp::from_nanos(t_ns).max(run.now());
+                let _ = run.advance(target_at)?;
             } else {
-                DiskOp::Flush
-            };
-            let arm_at = run.now();
-            run.extend_pending(vec![Input::block_request(
-                arm_at,
-                InputKey::new(format!("cs-arm-r{round}-s{slot_id}")).unwrap(),
-                Target::Machine(work.target),
-                op,
-                work.flush_ordinal_from_checkpoint.max(1),
-            )])?;
-            let deadline = add_duration(arm_at, Duration::from_secs(4));
-            let _ =
-                run.advance_watching(deadline, Some(Duration::from_millis(5)), |trace, from| {
-                    trace.since(from).any(|r| {
-                        matches!(
-                            &r.entry,
-                            Entry::Event(ev)
-                                if matches!(
-                                    &**ev,
-                                    seedbox_driver::driver::EventKind::BreakHit { machine, .. }
-                                        if *machine == work.target
-                                )
-                        )
-                    })
-                })?;
+                let op = if work.use_write_hold {
+                    DiskOp::Write
+                } else {
+                    DiskOp::Flush
+                };
+                let arm_at = run.now();
+                run.extend_pending(vec![Input::block_request(
+                    arm_at,
+                    InputKey::new(format!("cs-arm-r{round}-s{slot_id}")).unwrap(),
+                    Target::Machine(work.target),
+                    op,
+                    work.flush_ordinal_from_checkpoint.max(1),
+                )])?;
+                let deadline = add_duration(arm_at, Duration::from_secs(4));
+                let _ = run.advance_watching(
+                    deadline,
+                    Some(Duration::from_millis(5)),
+                    |trace, from| {
+                        trace.since(from).any(|r| {
+                            matches!(
+                                &r.entry,
+                                Entry::Event(ev)
+                                    if matches!(
+                                        &**ev,
+                                        seedbox_driver::driver::EventKind::BreakHit { machine, .. }
+                                            if *machine == work.target
+                                    )
+                            )
+                        })
+                    },
+                )?;
+            }
             let hold_at = run.now();
             let reboot_at = add_duration(hold_at, crash_duration);
             let mode_handle = FaultHandle::named(format!("cs-mode-r{round}-s{slot_id}")).unwrap();
@@ -578,9 +600,10 @@ pub fn crash_sweep<M: World>(
         let next = add_duration(scout.now(), config.checkpoint_interval).min(horizon_at);
         let stop = scout.advance(next)?;
         let view = scout.barrier(|b| b.view())?;
+        let step_at = scout.now();
         for (m, dt) in crate::causal_tree::collect_disk_telemetry(&mut scout, &view) {
             let prev_f = flushes_at_cp.get(&m).copied().unwrap_or(0);
-            clean_baseline.record_disk_epochs(m, &dt, last_cp_at, prev_f);
+            clean_baseline.record_disk_epochs(m, &dt, last_cp_at, prev_f, step_at);
         }
         if matches!(stop, Stop::Finished(_)) || scout.now() >= horizon_at {
             break;
@@ -633,6 +656,7 @@ pub fn crash_sweep<M: World>(
                     checkpoint_at_ns: ep.checkpoint_at.as_nanos(),
                     flush_ordinal: ep.flush_ordinal,
                     flush_ordinal_from_checkpoint: ep.flush_ordinal_from_checkpoint.max(1),
+                    crash_at_ns: ep.crash_at_ns,
                     dirty_sectors: ep.dirty_sectors,
                     candidate_modes: config.modes.clone(),
                     use_write_hold: false,

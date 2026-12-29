@@ -256,31 +256,49 @@ impl SharedHierTS {
     }
 
     /// Sample one feasible action via exact top-down ancestral HierTS, weighted
-    /// by per-candidate `tabu_multipliers` (`<= 1.0`) and an every-5th-slot
-    /// Level-1 family exploration guard.
+    /// by per-candidate `tabu_multipliers` (`<= 1.0`), mild additive
+    /// `prior_bonuses` (e.g. causal anchor priority), and a stratified
+    /// least-observed Level-1 family exploration guard.
     pub fn sample_action(
         &self,
         candidates: &[DiscreteActionKey],
         tabu_multipliers: &[f64],
+        prior_bonuses: &[f64],
         global_slot_seq: usize,
         rng: &mut Rng,
     ) -> Option<usize> {
         if candidates.is_empty() {
             return None;
         }
-        // Every 5th slot: pick uniformly among feasible Level-1 families first
-        // so all 5 fault families are covered early even after a lucky pull 1.
-        let forced_family = if global_slot_seq.is_multiple_of(5) {
-            let mut fams: Vec<FaultFamily> =
-                candidates.iter().map(|c| FaultFamily::of(c.kind)).collect();
-            fams.sort();
-            fams.dedup();
-            Some(fams[rng.range_usize(fams.len())])
+        let (root_prec, root_eta, fam_stats, kind_stats, leaf_stats) = self.bottom_up(candidates);
+
+        // Stratified family sweep: across the first `fams.len()` slots (and
+        // every 5th slot thereafter), steer toward the least-observed feasible
+        // Level-1 family (including in-flight slots) so every fault family is
+        // exercised immediately without random collisions.
+        let mut fams: Vec<FaultFamily> =
+            candidates.iter().map(|c| FaultFamily::of(c.kind)).collect();
+        fams.sort();
+        fams.dedup();
+        let forced_family = if !fams.is_empty()
+            && (global_slot_seq < fams.len() || global_slot_seq.is_multiple_of(5))
+        {
+            let rot = global_slot_seq % fams.len();
+            let mut best_fam = fams[rot];
+            let mut best_prec = f64::INFINITY;
+            for offset in 0..fams.len() {
+                let fam = fams[(rot + offset) % fams.len()];
+                let prec = fam_stats[fam.index()].0;
+                if prec + 1e-9 < best_prec {
+                    best_prec = prec;
+                    best_fam = fam;
+                }
+            }
+            Some(best_fam)
         } else {
             None
         };
 
-        let (root_prec, root_eta, fam_stats, kind_stats, leaf_stats) = self.bottom_up(candidates);
         let root_tau = 1.0 / ROOT_VAR;
         let root_var = 1.0 / (root_tau + root_prec);
         let root_mean = (root_tau * ROOT_MEAN + root_eta) * root_var;
@@ -323,8 +341,9 @@ impl SharedHierTS {
             let var = 1.0 / (tau + lp);
             let mean = (tau * k_sample + le) * var;
             let draw = mean + var.sqrt() * normal_draw(rng);
+            let bonus = prior_bonuses.get(idx).copied().unwrap_or(0.0);
             let mult = tabu_multipliers.get(idx).copied().unwrap_or(1.0);
-            let scored = draw * mult;
+            let scored = (draw + bonus) * mult;
             if scored > best_val {
                 best_val = scored;
                 best_idx = Some(idx);
@@ -341,6 +360,7 @@ impl SharedHierTS {
         first_kind: FaultKind,
         candidates: &[DiscreteActionKey],
         tabu_multipliers: &[f64],
+        prior_bonuses: &[f64],
         rng: &mut Rng,
     ) -> Option<usize> {
         if candidates.is_empty() {
@@ -391,8 +411,9 @@ impl SharedHierTS {
             } else {
                 0.0
             };
+            let bonus = prior_bonuses.get(idx).copied().unwrap_or(0.0);
             let mult = tabu_multipliers.get(idx).copied().unwrap_or(1.0);
-            let scored = (draw + syn + cross_fam_bonus) * mult;
+            let scored = (draw + syn + cross_fam_bonus + bonus) * mult;
             if scored > best_val {
                 best_val = scored;
                 best_idx = Some(idx);
@@ -584,13 +605,39 @@ mod tests {
         let mut picked = std::collections::BTreeSet::new();
         for _ in 0..40 {
             let idx = ts
-                .sample_compound_second(FaultKind::Crash, &cands, &[1.0; 4], &mut rng)
+                .sample_compound_second(FaultKind::Crash, &cands, &[1.0; 4], &[], &mut rng)
                 .unwrap();
             picked.insert(idx);
         }
         assert!(
             picked.len() >= 3,
             "expected compound sampling to explore >=3 distinct partners, got {picked:?}"
+        );
+    }
+
+    #[test]
+    fn initial_slots_stratify_across_all_feasible_fault_families() {
+        let mut ts = SharedHierTS::default();
+        let cands = vec![
+            DiscreteActionKey::new(FaultKind::Crash, OrbitRole::Primary, "scene:orbit"),
+            DiscreteActionKey::new(FaultKind::Pause, OrbitRole::Primary, "scene:orbit"),
+            DiscreteActionKey::new(FaultKind::Partition, OrbitRole::Primary, "scene:orbit"),
+            DiscreteActionKey::new(FaultKind::PeerDelay, OrbitRole::Primary, "scene:orbit"),
+            DiscreteActionKey::new(FaultKind::ClockSkew, OrbitRole::Primary, "scene:orbit"),
+        ];
+        let mut rng = Rng::new(42);
+        let mut families_hit = std::collections::BTreeSet::new();
+        for seq in 0..5 {
+            let idx = ts
+                .sample_action(&cands, &[1.0; 5], &[0.0; 5], seq, &mut rng)
+                .unwrap();
+            ts.mark_in_flight(&cands[idx]);
+            families_hit.insert(FaultFamily::of(cands[idx].kind));
+        }
+        assert_eq!(
+            families_hit.len(),
+            5,
+            "first 5 in-flight slots must cover all 5 active families: {families_hit:?}"
         );
     }
 }

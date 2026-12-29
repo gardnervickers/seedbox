@@ -147,6 +147,22 @@ impl FaultKind {
         ]
     }
 
+    /// Whether this fault acts solely on persistent virtio-blk storage (so it is
+    /// a guaranteed no-op on machines that performed zero disk writes/flushes).
+    pub const fn is_disk_only(self) -> bool {
+        matches!(
+            self,
+            Self::DiskLatency
+                | Self::DiskEio
+                | Self::DiskCorrupt
+                | Self::DiskFlushEio
+                | Self::CrashPrefix
+                | Self::CrashSuffix
+                | Self::CrashDropWindow
+                | Self::CrashTear4k
+        )
+    }
+
     /// Parse a comma-separated list of fault names for CLI configuration.
     pub fn parse_list(spec: &str) -> Result<Vec<Self>, String> {
         let trimmed = spec.trim();

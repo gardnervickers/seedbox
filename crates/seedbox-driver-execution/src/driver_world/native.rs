@@ -171,6 +171,38 @@ impl Machine for Native {
             Self::Tcg { machine, .. } => machine.take_coverage().map_err(|error| error.to_string()),
         }
     }
+    fn disk_telemetry(
+        &mut self,
+    ) -> Result<Option<seedbox_machine::machine::DiskTelemetry>, String> {
+        match self {
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            ))]
+            Self::Pv { machine, .. } => machine.disk_telemetry().map_err(|error| error.to_string()),
+            Self::Tcg { machine, .. } => {
+                machine.disk_telemetry().map_err(|error| error.to_string())
+            }
+        }
+    }
+    #[allow(clippy::type_complexity)]
+    fn preview_crash_modes(
+        &mut self,
+        modes: &[seedbox_machine::pv::CrashDiskMode],
+    ) -> Result<Option<Vec<(seedbox_machine::pv::CrashDiskMode, u64, String)>>, String> {
+        match self {
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            ))]
+            Self::Pv { machine, .. } => machine
+                .preview_crash_modes(modes)
+                .map_err(|error| error.to_string()),
+            Self::Tcg { machine, .. } => machine
+                .preview_crash_modes(modes)
+                .map_err(|error| error.to_string()),
+        }
+    }
     fn snapshot(&mut self) -> Result<Snapshot, String> {
         match self {
             #[cfg(any(

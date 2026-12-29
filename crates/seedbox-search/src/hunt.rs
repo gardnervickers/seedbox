@@ -503,11 +503,10 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
     stop_after_wave: impl Fn(usize) -> bool,
 ) -> Result<HuntReport, String> {
     let total_start = Instant::now();
-    let step_window = if horizon >= Duration::from_millis(1_600) {
-        Duration::from_millis(((horizon.as_millis() as u64) / 4).clamp(400, 2_000))
-    } else {
-        (horizon / 4).max(Duration::from_nanos(1))
-    };
+    let step_window = step_window_for_horizon(horizon);
+    let fault_duration_max = config
+        .fault_duration_max
+        .max((horizon / 4).min(Duration::from_secs(6)));
     let mut detector = Detector::default();
     if let Some(kws) = &config.keywords {
         detector.keywords = kws.clone();
@@ -523,7 +522,7 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
         step_window,
         probe_window,
         config.fault_duration_min,
-        config.fault_duration_max,
+        fault_duration_max,
         config.stop_on_first_failure,
     );
 
@@ -1077,6 +1076,14 @@ fn program_prefix_hash(program: &seedbox_branch::Program) -> u64 {
 
 const LANE_CELL_CACHE_CAP: usize = 4;
 
+fn step_window_for_horizon(horizon: Duration) -> Duration {
+    if horizon >= Duration::from_millis(1_600) {
+        Duration::from_millis(((horizon.as_millis() as u64) / 4).clamp(400, 5_000))
+    } else {
+        (horizon / 4).max(Duration::from_nanos(1))
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn execute_wave_slot<F: HuntWorldFactory>(
     factory: &F,
@@ -1106,11 +1113,7 @@ fn execute_wave_slot<F: HuntWorldFactory>(
     >,
     lane_cell_order: &mut std::collections::VecDeque<(u64, ResidualCellKey, u64)>,
 ) -> Result<SlotOutcome, String> {
-    let step_window = if horizon >= Duration::from_millis(1_600) {
-        Duration::from_millis(((horizon.as_millis() as u64) / 4).clamp(400, 2_000))
-    } else {
-        (horizon / 4).max(Duration::from_nanos(1))
-    };
+    let step_window = step_window_for_horizon(horizon);
     match slot.operation {
         SlotOperation::PrimeCleanSeed {
             sim_seed,

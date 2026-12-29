@@ -97,6 +97,7 @@ pub enum CrashEpochTask {
         checkpoint_at_ns: u64,
         flush_ordinal: u64,
         flush_ordinal_from_checkpoint: u64,
+        crash_at_ns: Option<u64>,
         dirty_sectors: u64,
         candidate_modes: Vec<CrashDiskMode>,
         use_write_hold: bool,
@@ -826,6 +827,7 @@ impl CampaignPlanner {
                         checkpoint_at_ns: ep.checkpoint_at.as_nanos(),
                         flush_ordinal: ep.flush_ordinal,
                         flush_ordinal_from_checkpoint: ep.flush_ordinal_from_checkpoint.max(1),
+                        crash_at_ns: ep.crash_at_ns,
                         dirty_sectors: ep.dirty_sectors,
                         candidate_modes,
                         use_write_hold: false,
@@ -870,7 +872,14 @@ impl CampaignPlanner {
             self.fault_duration_max.as_nanos() as u64,
         ));
         let id = format!("pl-r{round}-s{slot_id}");
-        let mut menu = fault_menu.to_vec();
+        let mut menu: Vec<FaultKind> = fault_menu
+            .iter()
+            .copied()
+            .filter(|k| !k.is_disk_only() || base.machine_has_disk_activity(target))
+            .collect();
+        if menu.is_empty() {
+            menu = fault_menu.to_vec();
+        }
         while !menu.is_empty() {
             let kind = menu.swap_remove(rng.range_usize(menu.len()));
             if let Some(span) = build_fault_with_connections(
@@ -931,8 +940,6 @@ impl CampaignPlanner {
         // Build deduplicated candidate discrete actions across canonical orbit
         // roles & phase-compatible causal anchors so each DiscreteActionKey
         // receives exactly one Thompson-sampling draw.
-        let mut by_key: BTreeMap<DiscreteActionKey, Vec<(MachineId, Option<CausalAnchor>)>> =
-            BTreeMap::new();
         let reps = parent
             .scene
             .orbits
@@ -945,35 +952,71 @@ impl CampaignPlanner {
             Vec::new()
         };
 
-        for &kind in fault_menu {
-            if !anchors.is_empty() {
-                for anchor in anchors.iter().take(6) {
-                    if !parent.scene.running.contains(&anchor.target)
-                        || !anchor.phase.matches_kind(kind)
+        let build_candidates = |filter_disk: bool| {
+            let mut by_key: BTreeMap<DiscreteActionKey, Vec<(MachineId, Option<CausalAnchor>)>> =
+                BTreeMap::new();
+            for &kind in fault_menu {
+                if !anchors.is_empty() {
+                    for anchor in anchors.iter().take(8) {
+                        if !parent.scene.running.contains(&anchor.target)
+                            || !anchor.phase.matches_kind(kind)
+                        {
+                            continue;
+                        }
+                        if filter_disk
+                            && kind.is_disk_only()
+                            && !baseline.machine_has_disk_activity(anchor.target)
+                        {
+                            continue;
+                        }
+                        let role = parent.scene.orbits.role_of(anchor.target);
+                        let key = DiscreteActionKey::new(kind, role, anchor.event_class.clone());
+                        by_key
+                            .entry(key)
+                            .or_default()
+                            .push((anchor.target, Some(anchor.clone())));
+                    }
+                }
+                for &rep in &reps {
+                    if filter_disk
+                        && kind.is_disk_only()
+                        && !baseline.machine_has_disk_activity(rep)
                     {
                         continue;
                     }
-                    let role = parent.scene.orbits.role_of(anchor.target);
-                    let key = DiscreteActionKey::new(kind, role, anchor.event_class.clone());
-                    by_key
-                        .entry(key)
-                        .or_default()
-                        .push((anchor.target, Some(anchor.clone())));
+                    let role = parent.scene.orbits.role_of(rep);
+                    let key = DiscreteActionKey::new(kind, role, "scene:orbit");
+                    by_key.entry(key).or_default().push((rep, None));
                 }
             }
-            for &rep in &reps {
-                let role = parent.scene.orbits.role_of(rep);
-                let key = DiscreteActionKey::new(kind, role, "scene:orbit");
-                by_key.entry(key).or_default().push((rep, None));
-            }
+            by_key
+                .into_iter()
+                .map(|(key, group)| {
+                    let max_prio = group
+                        .iter()
+                        .filter_map(|(_, a)| a.as_ref().map(|x| x.priority))
+                        .max()
+                        .unwrap_or(0);
+                    let top: Vec<&(MachineId, Option<CausalAnchor>)> = if max_prio > 0 {
+                        group
+                            .iter()
+                            .filter(|(_, a)| {
+                                a.as_ref().map_or(0, |x| x.priority) >= max_prio.saturating_sub(10)
+                            })
+                            .collect()
+                    } else {
+                        group.iter().collect()
+                    };
+                    let pick = top[rotation % top.len()];
+                    (key, pick.0, pick.1.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut candidates = build_candidates(true);
+        if candidates.is_empty() {
+            candidates = build_candidates(false);
         }
-        let candidates: Vec<(DiscreteActionKey, MachineId, Option<CausalAnchor>)> = by_key
-            .into_iter()
-            .map(|(key, group)| {
-                let pick = &group[rotation % group.len()];
-                (key, pick.0, pick.1.clone())
-            })
-            .collect();
         if candidates.is_empty() {
             return None;
         }
@@ -985,8 +1028,26 @@ impl CampaignPlanner {
 
         let arity = if stage.max_arity <= 1 || parent.scene.running.is_empty() {
             1
+        } else if stage.max_arity == 2 {
+            let compound_pct = if stage.stage == EscalationStage::Stage2Medium {
+                35
+            } else {
+                50
+            };
+            if rng.range_usize(100) < compound_pct {
+                2
+            } else {
+                1
+            }
         } else {
-            1 + rng.range_usize(stage.max_arity)
+            let draw = rng.range_usize(100);
+            if draw < 40 {
+                1
+            } else if draw < 75 {
+                2
+            } else {
+                3.min(stage.max_arity)
+            }
         };
 
         let mut chosen_actions = Vec::new();
@@ -1018,6 +1079,13 @@ impl CampaignPlanner {
                 .iter()
                 .map(|k| self.kb.bug_tabu.region_multiplier(parent_key, k))
                 .collect();
+            let prior_bonuses: Vec<f64> = filt
+                .iter()
+                .map(|(_, _, anc)| match anc {
+                    Some(a) => (((a.priority as f64) - 50.0).clamp(0.0, 70.0) / 70.0) * 0.14 + 0.04,
+                    None => 0.0,
+                })
+                .collect();
 
             let picked_idx = if should_widen || k_idx > 0 || parent.children.is_empty() {
                 // For compound arity >= 2, use Thompson-sampled cross-family
@@ -1025,12 +1093,18 @@ impl CampaignPlanner {
                 if k_idx > 0 && !chosen_kinds.is_empty() {
                     self.kb
                         .hierts
-                        .sample_compound_second(chosen_kinds[0], &keys, &tabu_mults, rng)
+                        .sample_compound_second(
+                            chosen_kinds[0],
+                            &keys,
+                            &tabu_mults,
+                            &prior_bonuses,
+                            rng,
+                        )
                         .unwrap_or(0)
                 } else {
                     self.kb
                         .hierts
-                        .sample_action(&keys, &tabu_mults, seq, rng)
+                        .sample_action(&keys, &tabu_mults, &prior_bonuses, seq, rng)
                         .unwrap_or(0)
                 }
             } else {
@@ -1041,7 +1115,8 @@ impl CampaignPlanner {
                 let mut best_v = f64::NEG_INFINITY;
                 for (i, k) in keys.iter().enumerate() {
                     if let Some(edge) = parent.children.get(k) {
-                        let v = edge.puct_score(parent_n, priors[i], 1.0) * tabu_mults[i];
+                        let v = (edge.puct_score(parent_n, priors[i], 1.0) + prior_bonuses[i])
+                            * tabu_mults[i];
                         if v > best_v {
                             best_v = v;
                             best_i = Some(i);
@@ -1051,7 +1126,7 @@ impl CampaignPlanner {
                 best_i.unwrap_or_else(|| {
                     self.kb
                         .hierts
-                        .sample_action(&keys, &tabu_mults, seq, rng)
+                        .sample_action(&keys, &tabu_mults, &prior_bonuses, seq, rng)
                         .unwrap_or(0)
                 })
             };
@@ -1362,5 +1437,91 @@ mod tests {
                 EmitterKind::Plain
             ]
         );
+    }
+
+    #[test]
+    fn disk_only_faults_are_pruned_on_diskless_machines() {
+        let cur = CurriculumConfig {
+            max_waves: Some(EffortLevel::Low.target_waves()),
+            seeds: crate::effort::SeedPoolSpec::Explicit(vec![1]),
+            faults: crate::effort::FaultMenuSpec::Explicit(vec![
+                FaultKind::DiskLatency,
+                FaultKind::DiskEio,
+                FaultKind::CrashTear4k,
+                FaultKind::Pause,
+            ]),
+            ..CurriculumConfig::default()
+        };
+        let mut planner = CampaignPlanner::new(
+            1,
+            cur,
+            vec![EmitterKind::CausalTree],
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+            false,
+        );
+        // Machine 1 has zero disk activity; Machine 2 has writes.
+        let mut base = CleanSpineBaseline {
+            sim_seed: 1,
+            ready_at: Timestamp::from_nanos(0),
+            horizon_end: Timestamp::from_nanos(5_000_000_000),
+            ..Default::default()
+        };
+        base.disk_totals.insert(MachineId::at(1), (0, 0));
+        base.disk_totals.insert(MachineId::at(2), (12, 2));
+        let mut orbits = OrbitPartition::default();
+        orbits.orbits.push(crate::symmetry::Orbit {
+            signature: crate::symmetry::MachineSignature {
+                tier: "svc".into(),
+                state: 0,
+                active_fault_count_bucket: 0,
+                cut_deg_bucket: 0,
+                role: OrbitRole::Primary,
+                tx_log2_bucket: 0,
+                log_hint: crate::symmetry::LogRoleHint::None,
+            },
+            members: vec![MachineId::at(1)],
+        });
+        orbits.roles.insert(MachineId::at(1), OrbitRole::Primary);
+        let root = CellRecord {
+            key: ResidualCellKey(1),
+            sim_seed: 1,
+            topology_hash: 1,
+            pinned_root: true,
+            program_prefix: Program::default(),
+            lineage_features: BTreeSet::new(),
+            scene: crate::archive::SceneSummary {
+                at: Timestamp::from_nanos(1_000_000_000),
+                running: vec![MachineId::at(1)],
+                peers: vec![MachineId::at(1), MachineId::at(2)],
+                orbits,
+                ..Default::default()
+            },
+            depth: 0,
+            fault_spans: 0,
+            arrival_div: 0.0,
+            ema_yield: 0.0,
+            has_watermark_anomaly: false,
+            near_miss_timing: None,
+            times_seen: 1,
+            times_chosen: 0,
+            times_chosen_since_new: 0,
+            in_flight: 0,
+            children: BTreeMap::new(),
+        };
+        planner.seed_preflight(base, root);
+        let plan = planner.plan_wave();
+        assert!(!plan.slots.is_empty());
+        for slot in &plan.slots {
+            if let SlotOperation::TreeProbe { fault_kinds, .. } = &slot.operation {
+                assert!(
+                    fault_kinds.iter().all(|k| !k.is_disk_only()),
+                    "disk-only fault selected for diskless machine 1: {fault_kinds:?}"
+                );
+            }
+        }
     }
 }

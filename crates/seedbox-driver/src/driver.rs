@@ -2832,26 +2832,23 @@ where
             .control
             .world_view(&driver.execution.machines)
             .map_err(Error::Control)?;
-        let machine = match target {
-            Target::Machine(id) => view
-                .machines
-                .iter()
-                .find(|m| m.id == *id)
-                .ok_or(Error::UnknownMachine(*id))?
-                .name
-                .clone()
-                .ok_or(Error::UnknownMachine(*id))?,
-            Target::Name(name) => {
-                if !view
-                    .machines
+        let machine_id = match target {
+            Target::Machine(id) => {
+                view.machines
                     .iter()
-                    .any(|m| m.name.as_deref() == Some(name.as_str()))
-                {
-                    return Err(Error::UnknownName(name.clone()));
-                }
-                name.clone()
+                    .find(|m| m.id == *id)
+                    .ok_or(Error::UnknownMachine(*id))?
+                    .id
+            }
+            Target::Name(name) => {
+                view.machines
+                    .iter()
+                    .find(|m| m.name.as_deref() == Some(name.as_str()))
+                    .ok_or_else(|| Error::UnknownName(name.clone()))?
+                    .id
             }
         };
+        let machine = control::Control::source(machine_id);
         let now = driver.now().as_nanos();
         let plans = driver
             .execution

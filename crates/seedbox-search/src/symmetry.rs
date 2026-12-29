@@ -133,11 +133,14 @@ fn extract_log_role_hints(trace: &Trace, from: usize) -> BTreeMap<MachineId, Log
             || lower.contains("is leader")
             || lower.contains("role=primary")
             || lower.contains("became primary")
+            || lower.contains("active controller")
+            || lower.contains("transitioned to leader")
         {
             Some(LogRoleHint::Leader)
         } else if lower.contains("became candidate")
             || lower.contains("starting election")
             || lower.contains("role=candidate")
+            || lower.contains("transitioned to candidate")
         {
             Some(LogRoleHint::Candidate)
         } else if lower.contains("became follower")
@@ -145,6 +148,7 @@ fn extract_log_role_hints(trace: &Trace, from: usize) -> BTreeMap<MachineId, Log
             || lower.contains("role=follower")
             || lower.contains("role=standby")
             || lower.contains("role=replica")
+            || lower.contains("transitioned to follower")
         {
             Some(LogRoleHint::Follower)
         } else {

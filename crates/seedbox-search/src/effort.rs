@@ -169,7 +169,7 @@ impl WaveStage {
                 max_depth: 3,
                 pw_k: 2.0,
                 pw_alpha: 0.50,
-                max_arity: 1,
+                max_arity: 2,
                 active_seed_count: 2,
                 max_crash_epochs: 6,
                 use_timing_gp: true,
