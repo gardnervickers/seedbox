@@ -133,6 +133,18 @@ where
             .with_barrier(|barrier| barrier.take_coverage())?)
     }
 
+    /// Observe native execution evidence for one machine at the current
+    /// barrier (including its post-loss surviving disk digest once crashed).
+    /// Advances no time, runs no code, and changes no Driver policy or RNG.
+    pub fn execution_evidence(
+        &mut self,
+        id: seedbox_driver::driver::MachineId,
+    ) -> Result<Option<seedbox_machine::machine::ExecutionEvidence>, Error<M::Error>> {
+        Ok(self
+            .driver
+            .with_barrier(|barrier| barrier.execution_evidence(id))?)
+    }
+
     /// Record every frame sent from here on, also in runs restored from
     /// branches saved later. It is only watched: the run is the same.
     pub fn record_frames(&mut self) {
