@@ -757,27 +757,6 @@ impl Search {
         })
     }
 
-    /// Score what a branch did since `trace_base`, and count it as seen.
-    /// `recovered` is code it ran that was already taken from it.
-    pub fn score<M: World>(
-        &mut self,
-        run: &mut Run<M>,
-        trace_base: usize,
-        recovered: BTreeSet<Pc>,
-    ) -> Result<Scored, BranchError<M::Error>> {
-        self.score_with_prefix_frames(run, trace_base, recovered, Vec::new())
-    }
-
-    pub fn score_with_prefix_frames<M: World>(
-        &mut self,
-        run: &mut Run<M>,
-        trace_base: usize,
-        recovered: BTreeSet<Pc>,
-        frames: Vec<FrameFact>,
-    ) -> Result<Scored, BranchError<M::Error>> {
-        self.score_with_context(run, trace_base, recovered, frames, None)
-    }
-
     /// Score what a branch did since `trace_base`, scoring wire-protocol edges
     /// and residual counters by branch delta relative to `parent_footprint`
     /// when provided.
@@ -820,16 +799,6 @@ impl Search {
         })
     }
 
-    /// Take a branch from where it stands to a verdict, and score it.
-    pub fn judge<M: World>(
-        &mut self,
-        run: &mut Run<M>,
-        trace_base: usize,
-        recovered: BTreeSet<Pc>,
-    ) -> Result<Judged, BranchError<M::Error>> {
-        self.judge_with_context(run, trace_base, recovered, Vec::new(), None)
-    }
-
     /// Take a branch from where it stands to a verdict, scoring wire coverage
     /// relative to `parent_footprint`.
     pub fn judge_with_parent<M: World>(
@@ -840,17 +809,6 @@ impl Search {
         parent_footprint: Option<&WorldFootprint>,
     ) -> Result<Judged, BranchError<M::Error>> {
         self.judge_with_context(run, trace_base, recovered, Vec::new(), parent_footprint)
-    }
-
-    #[allow(dead_code)]
-    pub fn judge_with_prefix_frames<M: World>(
-        &mut self,
-        run: &mut Run<M>,
-        trace_base: usize,
-        recovered: BTreeSet<Pc>,
-        prefix_frames: Vec<FrameFact>,
-    ) -> Result<Judged, BranchError<M::Error>> {
-        self.judge_with_context(run, trace_base, recovered, prefix_frames, None)
     }
 
     pub fn judge_with_context<M: World>(

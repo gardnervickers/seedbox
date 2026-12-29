@@ -412,7 +412,9 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         if !baseline_failed && run.finished().is_none() && run.now() < horizon_at {
             let _ = run.advance(horizon_at)?;
         }
-        let _ = search.score(&mut run, trace_start, BTreeSet::new())?;
+        search.clean_code(&mut run)?;
+        let seen_pcs: Vec<_> = search.coverage.seen().iter().copied().collect();
+        let _ = search.prime_clean(&mut run, trace_start, &seen_pcs)?;
         // For PC/bandit-guided runs, a failure found during the unfaulted
         // baseline walk is recorded as its own attempt and finding.
         if prewalk_records_baseline {
@@ -530,7 +532,13 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         if candidate.finished().is_none() && candidate.now() < until {
             let _ = candidate.advance(until)?;
         }
-        let scored = search.score(&mut candidate, trace_start, BTreeSet::new())?;
+        let scored = search.score_with_context(
+            &mut candidate,
+            trace_start,
+            BTreeSet::new(),
+            Vec::new(),
+            Some(&scene.footprint),
+        )?;
         let score = scored.guided.score;
         frontier[parent_idx].rank.credit(&score);
         max_depth_reached = max_depth_reached.max(next_depth);
@@ -653,7 +661,12 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         }
 
         if config.coverage.bandit {
-            bandit.credit(&faults, scored.code_new + judge_pc_new, failure.as_ref());
+            bandit.credit_novelty(
+                &faults,
+                &score,
+                scored.code_new + judge_pc_new,
+                failure.as_ref(),
+            );
         }
 
         let judged = Judged {

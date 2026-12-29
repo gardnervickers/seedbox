@@ -14,7 +14,7 @@
 //!    judge, and auto-shrink any discovered failure from the post-boot anchor.
 use crate::{
     add_duration,
-    bandit::Cells,
+    bandit::{CellMeta, Cells},
     coverage::{add_events, CoverageConfig},
     faults::{all_service_targets, FaultKind},
     links::{extract_links, Link},
@@ -541,8 +541,13 @@ pub fn run_chain<M: World>(
         if run.finished().is_none() && run.now() < screen_until {
             let _ = run.advance(screen_until)?;
         }
-        let mut judged =
-            search.judge_with_prefix_frames(run, back.trace_base, recovery_pcs, prefix_frames)?;
+        let mut judged = search.judge_with_context(
+            run,
+            back.trace_base,
+            recovery_pcs,
+            prefix_frames,
+            Some(&back.scene.footprint),
+        )?;
         let max_peers = run.barrier(|b| Ok(all_service_targets(&b.view()?).len()))?;
         let end = run.now();
         let aim = back.aim(0, 1, &event, (target, kind), fault1_label.clone());
@@ -609,12 +614,24 @@ pub fn run_chain<M: World>(
         let balanced =
             balanced_stage2_events(&root_events, config.stage2_probes, config.faults.len());
         let mut aims = Vec::with_capacity(balanced.len() * config.faults.len());
-        for (root, event) in balanced {
-            aims.extend(config.faults.iter().map(|&kind| (root, event, kind)));
+        for (event_id, (root, event)) in balanced.into_iter().enumerate() {
+            let ev = &promoted[root].recovery.events[event];
+            for &kind in &config.faults {
+                aims.push((
+                    (root, event, kind),
+                    CellMeta {
+                        event_id,
+                        template: ev.reason.clone(),
+                        fault: Some(kind),
+                        exact: ev.exact,
+                        has_machine: ev.machine.is_some(),
+                    },
+                ));
+            }
         }
-        let mut cells = Cells::new(aims, lead_ns, config.stage2_probes, &mut rng);
+        let mut cells = Cells::with_meta(aims, lead_ns, false, &mut rng);
         while stage2_run < config.stage2_probes && !search.done() {
-            let Some((cell, lead_ns)) = cells.choose(stage2_run, &mut rng) else {
+            let Some((cell, offset_ns, role)) = cells.choose_factorized(&mut rng) else {
                 break;
             };
             let Some((from_idx, event_idx, kind)) = cells.get(cell) else {
@@ -625,9 +642,16 @@ pub fn run_chain<M: World>(
                 continue;
             }
             let event = promoted[from_idx].recovery.events[event_idx].clone();
+            let probe_lead_ns = if event.exact {
+                0
+            } else if offset_ns < 0 {
+                offset_ns.unsigned_abs()
+            } else {
+                lead_ns / 2
+            };
             let mut back = promoted[from_idx].recovery.rewind_for_event(
                 &event,
-                lead_ns,
+                probe_lead_ns,
                 stage2_max_lead_ns,
                 world,
             )?;
@@ -692,16 +716,22 @@ pub fn run_chain<M: World>(
             let _ = back
                 .run
                 .advance(add_duration(back.at, config.probe_window))?;
-            let judged = search.judge(&mut back.run, back.trace_base, BTreeSet::new())?;
+            let judged = search.judge_with_parent(
+                &mut back.run,
+                back.trace_base,
+                BTreeSet::new(),
+                Some(&back.scene.footprint),
+            )?;
             let aim = back.aim(from.step, 2, &event, (target, kind), fault_label);
             drop(back);
 
-            cells.credit(
+            cells.credit_factorized(
                 cell,
+                role,
+                -(probe_lead_ns.min(i64::MAX as u64) as i64),
                 &judged.scored.guided.score,
                 judged.failure.as_ref(),
                 &mut search.seen_signatures,
-                lead_ns,
             );
             search.record(aim, judged, &clean.checkpoints[0], world);
         }

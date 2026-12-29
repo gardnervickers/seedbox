@@ -200,6 +200,7 @@ impl FaultBandit {
 
     /// Credit one step to each fault it injected (PC-block novelty), splitting
     /// credit `1 / k` across `k` co-injected faults.
+    #[cfg(test)]
     pub(crate) fn credit(
         &mut self,
         faults: &[(MachineId, FaultKind)],
@@ -212,7 +213,6 @@ impl FaultBandit {
 
     /// Credit one step with combined net novelty and PC blocks, splitting
     /// credit `1 / k` across `k` co-injected faults.
-    #[allow(dead_code)]
     pub(crate) fn credit_novelty(
         &mut self,
         faults: &[(MachineId, FaultKind)],
@@ -248,6 +248,7 @@ impl FaultBandit {
 
 /// Pick the next arm by finite Empirical-Bayes UCB, breaking ties with a small
 /// seeded jitter.
+#[cfg(test)]
 fn pick_ucb(arms: &[&Arm], total_pulls: usize, rng: &mut Rng) -> usize {
     let ln_n = ((total_pulls + 2) as f64).ln();
     let mut best_idx = 0usize;
@@ -272,6 +273,7 @@ fn warmup_lead_ns(base_lead_ns: u64, rng: &mut Rng) -> u64 {
 
 /// Draw a look-back offset around an arm's best known offset, narrowing once
 /// the cell has produced a hit.
+#[cfg(test)]
 fn focused_lead_ns(arm: &Arm, base_lead_ns: u64, rng: &mut Rng) -> u64 {
     let spread = if arm.hits > 0 {
         (base_lead_ns / 4).max(1)
@@ -376,9 +378,6 @@ struct CellEntry<T> {
 pub(crate) struct Cells<T> {
     cells: Vec<CellEntry<T>>,
     base_lead_ns: u64,
-    /// How many probes take the cells in turn before the bandit chooses (used
-    /// by the metadata-free [`Cells::new`] path).
-    warmup: usize,
     allow_peer_role: bool,
     total_pulls: usize,
     by_template: BTreeMap<String, (usize, f64)>,
@@ -391,9 +390,8 @@ pub(crate) struct Cells<T> {
 impl<T: Copy> Cells<T> {
     /// Shuffled, because in table order a budget smaller than the table would
     /// never reach the last faults or the second event, whatever the seed.
-    pub fn new(mut items: Vec<T>, base_lead_ns: u64, probes: usize, rng: &mut Rng) -> Self {
+    pub fn new(mut items: Vec<T>, base_lead_ns: u64, _probes: usize, rng: &mut Rng) -> Self {
         rng.shuffle(&mut items);
-        let warmup = (probes / 3).max(1).min(items.len());
         let cells = items
             .into_iter()
             .enumerate()
@@ -414,7 +412,6 @@ impl<T: Copy> Cells<T> {
         Self {
             cells,
             base_lead_ns,
-            warmup,
             allow_peer_role: false,
             total_pulls: 0,
             by_template: BTreeMap::new(),
@@ -463,7 +460,6 @@ impl<T: Copy> Cells<T> {
         Self {
             cells,
             base_lead_ns,
-            warmup: 0,
             allow_peer_role,
             total_pulls: 0,
             by_template: BTreeMap::new(),
@@ -476,24 +472,6 @@ impl<T: Copy> Cells<T> {
 
     pub fn get(&self, index: usize) -> Option<T> {
         self.cells.get(index).map(|entry| entry.item)
-    }
-
-    /// The cell for probe number `probe` and how far before its event to go
-    /// back. `None` once no cell is left.
-    pub fn choose(&self, probe: usize, rng: &mut Rng) -> Option<(usize, u64)> {
-        if self.cells.is_empty() {
-            return None;
-        }
-        if probe < self.warmup {
-            return Some((
-                probe % self.cells.len(),
-                warmup_lead_ns(self.base_lead_ns, rng),
-            ));
-        }
-        let arms: Vec<&Arm> = self.cells.iter().map(|entry| &entry.arm).collect();
-        let index = pick_ucb(&arms, self.total_pulls.max(probe), rng);
-        let lead_ns = focused_lead_ns(&self.cells[index].arm, self.base_lead_ns, rng);
-        Some((index, lead_ns))
     }
 
     /// Score a `(cell, target_role)` candidate using the factorized marginal
