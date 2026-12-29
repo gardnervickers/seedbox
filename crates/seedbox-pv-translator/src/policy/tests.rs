@@ -561,6 +561,31 @@ fn syscall_restart_and_explicit_same_pc_transfers_have_distinct_credit() {
     }
 }
 
+/// A branch ignores the top byte of a user address and the PC never holds it,
+/// so neither does any PC given back to Linux or looked up again.
+#[test]
+fn a_tagged_branch_target_loses_its_tag() {
+    let user = 0x0000_5a5a_1234_5678;
+    for (target, pc) in [
+        (user, user),
+        (user | 0x5a << 56, user),
+        (user | 0xff << 56, user),
+        // Bit 55 selects the kernel's half, where nothing is ignored.
+        (user | 0x5a80 << 48, user | 0x5a80 << 48),
+    ] {
+        for off in [MISS_GATE, ENTER, SLOW] {
+            let mut regs = [0u64; 31];
+            regs[usize::from(TARGET)] = target;
+            let control = arena::Control {
+                pc: target,
+                ..arena::Control::default()
+            };
+            let restored = arena::restore(None, off as u32, &control, &mut regs);
+            assert_eq!(restored.pc, pc, "{target:#x} at {off:#x}");
+        }
+    }
+}
+
 #[test]
 fn misaligned_arena_and_dispatch_offsets_fail_closed() {
     let mut regs = [0u64; 31];

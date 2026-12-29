@@ -120,6 +120,17 @@ fn lookup(page: &Page, mut off: usize, regs: &Registers) -> Option<(Recovery, [u
     }
 }
 
+/// Where the processor goes for a branch to `target`. It ignores the top byte
+/// of a user address, bit 55 clear, and never holds it in the PC. Generated
+/// code leaves it in X17, where a lookup then misses: only that path pays.
+fn untagged(target: u64) -> u64 {
+    if target & (1 << 55) == 0 {
+        target & !(0xff << 56)
+    } else {
+        target
+    }
+}
+
 /// A missing page denotes the runtime dispatcher. Linux has already
 /// checked that the interrupted PC falls in the indicated mapping.
 pub fn restore(page: Option<&Page>, off: u32, c: &Control, regs: &mut Registers) -> Restored {
@@ -182,7 +193,7 @@ pub fn restore(page: Option<&Page>, off: u32, c: &Control, regs: &mut Registers)
         }
     }
     Restored {
-        pc: r.pc,
+        pc: untagged(r.pc),
         credits,
         remaining: r.remaining,
         clear_epoch: r.clear_epoch,
