@@ -83,6 +83,7 @@ pub(crate) enum Shrink {
     Never,
     First,
     Every,
+    OncePerSignature,
 }
 
 impl Shrink {
@@ -97,6 +98,14 @@ impl Shrink {
     pub fn every(enabled: bool) -> Self {
         if enabled {
             Self::Every
+        } else {
+            Self::Never
+        }
+    }
+
+    pub fn once_per_signature(enabled: bool) -> Self {
+        if enabled {
+            Self::OncePerSignature
         } else {
             Self::Never
         }
@@ -597,6 +606,22 @@ impl Search {
         Ok(failed)
     }
 
+    /// Every machine's name in order, the oracle's first.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Merge already-minimized signatures (e.g. from sibling `Atlas-Shared`
+    /// lanes) so this search does not redundantly shrink them.
+    pub fn seed_shrunk_signatures(&mut self, signatures: &BTreeSet<String>) {
+        self.shrunk_signatures.extend(signatures.iter().cloned());
+    }
+
+    /// Signatures already minimized by this search (or seeded from siblings).
+    pub fn shrunk_signatures(&self) -> &BTreeSet<String> {
+        &self.shrunk_signatures
+    }
+
     /// Keep a failure that needed no fault.
     pub fn baseline_failure(&mut self, failure: Failure) {
         self.hits.record(0, &failure);
@@ -909,7 +934,7 @@ impl Search {
             && match self.shrink {
                 Shrink::Never => false,
                 Shrink::First if self.stop_on_first_failure => self.shrunk.is_empty(),
-                Shrink::First | Shrink::Every => {
+                Shrink::First | Shrink::Every | Shrink::OncePerSignature => {
                     !self.shrunk_signatures.contains(&triage.signature)
                 }
             };

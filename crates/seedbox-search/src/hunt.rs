@@ -13,8 +13,10 @@
 //!    `bucket-*.json` reproducers plus `report.json`.
 use crate::{
     add_duration,
+    atlas::{run_atlas, AtlasConfig, FactorizedPosterior, SharedCampaignMemory},
     chain::{run_chain, ChainConfig},
     coverage::CoverageConfig,
+    crash_sweep::{crash_sweep, default_crash_modes, CrashSweepConfig},
     explore::{explore, ExploreConfig},
     faults::FaultKind,
     general_oracles::{
@@ -35,10 +37,10 @@ use seedbox_driver::driver::WorldFootprint;
 use seedbox_machine::machine::{ExitReason, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -52,6 +54,9 @@ pub enum HuntArm {
     Chain,
     Explore,
     ExplorePcBandit,
+    Atlas,
+    AtlasShared,
+    CrashSweep,
 }
 
 impl HuntArm {
@@ -65,6 +70,14 @@ impl HuntArm {
                 Self::Plain,
             ]);
         }
+        if trimmed.eq_ignore_ascii_case("atlas-portfolio") {
+            return Ok(vec![
+                Self::AtlasShared,
+                Self::AtlasShared,
+                Self::AtlasShared,
+                Self::CrashSweep,
+            ]);
+        }
         let mut out = Vec::new();
         for tok in trimmed.split(',') {
             let arm = match tok.trim().to_ascii_lowercase().as_str() {
@@ -75,6 +88,9 @@ impl HuntArm {
                 "chain" | "depth2" | "lookback-tree" => Self::Chain,
                 "explore" | "explore-random" | "tree" => Self::Explore,
                 "explore-pc-bandit" | "pc-bandit" => Self::ExplorePcBandit,
+                "atlas" => Self::Atlas,
+                "atlas-shared" | "atlas_shared" => Self::AtlasShared,
+                "crash-sweep" | "crash_sweep" => Self::CrashSweep,
                 other => return Err(format!("unknown hunt arm `{other}`")),
             };
             out.push(arm);
@@ -93,6 +109,9 @@ impl HuntArm {
             Self::Chain => "chain",
             Self::Explore => "explore",
             Self::ExplorePcBandit => "explore-pc-bandit",
+            Self::Atlas => "atlas",
+            Self::AtlasShared => "atlas-shared",
+            Self::CrashSweep => "crash-sweep",
         }
     }
 }
@@ -125,6 +144,8 @@ pub struct HuntConfig {
     pub stop_on_first_failure: bool,
     /// Automatically minimize discovered failures within each task.
     pub auto_shrink: bool,
+    /// Probes per deterministic synchronization epoch for `atlas-shared` lanes.
+    pub sync_epoch_probes: usize,
     /// How every lane, the preflight controls and the bucket verification reach
     /// a verdict. The clean control fills in the baseline, so a campaign that
     /// skips preflight has no baseline-backed oracle.
@@ -576,54 +597,103 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
         detector.keywords = kws.clone();
     }
 
-    // Build work queue of (arm, seed) tasks.
-    let mut queue: Vec<(HuntArm, u64)> = Vec::new();
-    for &seed in &config.seeds {
-        for &arm in &config.arms {
-            queue.push((arm, seed));
-        }
-    }
-
-    let lanes = config.lanes.max(1).min(queue.len().max(1));
-    let work_queue = Mutex::new(std::collections::VecDeque::from(queue));
+    // Partition work into deterministic `AtlasShared` waves (bounded by `lanes`
+    // so every barrier slot runs concurrently on its own OS thread and can never
+    // deadlock when total `AtlasShared` tasks exceed `lanes`) and independent tasks.
+    let (shared_seeds, independent_queue) = partition_hunt_tasks(&config.arms, &config.seeds);
+    let total_tasks = shared_seeds.len() + independent_queue.len();
+    let lanes = config.lanes.max(1).min(total_tasks.max(1));
     let tasks_out: Mutex<Vec<TaskSummary>> = Mutex::new(Vec::new());
     let found_out: Mutex<Vec<FoundItem>> = Mutex::new(Vec::new());
 
-    std::thread::scope(|scope| {
-        for _ in 0..lanes {
-            scope.spawn(|| loop {
-                let next = {
-                    let mut q = work_queue.lock().unwrap();
-                    q.pop_front()
-                };
-                let Some((arm, seed)) = next else { break };
-                let task_start = Instant::now();
-                let res = run_single_task(
-                    &prepared,
-                    arm,
-                    seed,
-                    horizon,
-                    probe_window,
-                    &detector,
-                    config,
-                    &judging,
-                );
-                match res {
-                    Ok((summary, items)) => {
-                        tasks_out.lock().unwrap().push(summary);
-                        found_out.lock().unwrap().extend(items);
-                    }
-                    Err(err) => {
-                        tasks_out.lock().unwrap().push(TaskSummary {
-                            wall_ms: task_start.elapsed().as_secs_f64() * 1e3,
-                            error: Some(err),
-                            ..TaskSummary::new(arm, seed)
-                        });
-                    }
+    if !shared_seeds.is_empty() {
+        let mut carried_posterior = FactorizedPosterior::default();
+        for wave in plan_atlas_shared_waves(&shared_seeds, lanes) {
+            let shared_memory = Arc::new(SharedCampaignMemory::from_posterior(
+                wave.len(),
+                carried_posterior,
+            ));
+            std::thread::scope(|scope| {
+                for (lane_slot, seed) in wave {
+                    let shared_ref = Arc::clone(&shared_memory);
+                    let tasks_ref = &tasks_out;
+                    let found_ref = &found_out;
+                    let detector_ref = &detector;
+                    let judging_ref = &judging;
+                    let prepared_ref = &prepared;
+                    scope.spawn(move || {
+                        let task_start = Instant::now();
+                        let res = run_single_task(
+                            prepared_ref,
+                            HuntArm::AtlasShared,
+                            seed,
+                            horizon,
+                            probe_window,
+                            detector_ref,
+                            config,
+                            judging_ref,
+                            Some((shared_ref, lane_slot)),
+                        );
+                        match res {
+                            Ok((summary, items)) => {
+                                tasks_ref.lock().unwrap().push(summary);
+                                found_ref.lock().unwrap().extend(items);
+                            }
+                            Err(err) => {
+                                tasks_ref.lock().unwrap().push(TaskSummary {
+                                    wall_ms: task_start.elapsed().as_secs_f64() * 1e3,
+                                    error: Some(err),
+                                    ..TaskSummary::new(HuntArm::AtlasShared, seed)
+                                });
+                            }
+                        }
+                    });
                 }
             });
+            carried_posterior = (*shared_memory.snapshot()).clone();
         }
-    });
+    }
+
+    if !independent_queue.is_empty() {
+        let ind_lanes = lanes.min(independent_queue.len());
+        let work_queue = Mutex::new(std::collections::VecDeque::from(independent_queue));
+        std::thread::scope(|scope| {
+            for _ in 0..ind_lanes {
+                scope.spawn(|| loop {
+                    let next = {
+                        let mut q = work_queue.lock().unwrap();
+                        q.pop_front()
+                    };
+                    let Some((arm, seed)) = next else { break };
+                    let task_start = Instant::now();
+                    let res = run_single_task(
+                        &prepared,
+                        arm,
+                        seed,
+                        horizon,
+                        probe_window,
+                        &detector,
+                        config,
+                        &judging,
+                        None,
+                    );
+                    match res {
+                        Ok((summary, items)) => {
+                            tasks_out.lock().unwrap().push(summary);
+                            found_out.lock().unwrap().extend(items);
+                        }
+                        Err(err) => {
+                            tasks_out.lock().unwrap().push(TaskSummary {
+                                wall_ms: task_start.elapsed().as_secs_f64() * 1e3,
+                                error: Some(err),
+                                ..TaskSummary::new(arm, seed)
+                            });
+                        }
+                    }
+                });
+            }
+        });
+    }
 
     let mut tasks = tasks_out.into_inner().unwrap();
     tasks.sort_by_key(|t| (t.seed, t.arm.as_str()));
@@ -784,6 +854,9 @@ fn chain_arm_config(
 /// Scope coverage recording per arm so non-PC arms do not pay ARM64
 /// PC-coverage SMCCC overhead when run alongside `explore-pc-bandit`.
 fn task_coverage(coverage: &CoverageConfig, arm: HuntArm) -> CoverageConfig {
+    if arm == HuntArm::CrashSweep {
+        return CoverageConfig::default();
+    }
     let mut cov = coverage.clone();
     if arm == HuntArm::ExplorePcBandit {
         cov.bandit = true;
@@ -792,6 +865,91 @@ fn task_coverage(coverage: &CoverageConfig, arm: HuntArm) -> CoverageConfig {
         cov.machines.clear();
     }
     cov
+}
+
+/// Partition `arms × seeds` into unique-seed `AtlasShared` tasks and
+/// independent tasks while preserving deterministic ordering.
+fn partition_hunt_tasks(arms: &[HuntArm], seeds: &[u64]) -> (Vec<u64>, Vec<(HuntArm, u64)>) {
+    let mut shared_seeds = Vec::new();
+    let mut used_shared_seeds: BTreeSet<u64> = BTreeSet::new();
+    let mut independent = Vec::new();
+    for &seed in seeds {
+        for &arm in arms {
+            if arm == HuntArm::AtlasShared {
+                let mut eff = seed;
+                while !used_shared_seeds.insert(eff) {
+                    eff = eff.wrapping_add(1);
+                }
+                shared_seeds.push(eff);
+            } else {
+                independent.push((arm, seed));
+            }
+        }
+    }
+    (shared_seeds, independent)
+}
+
+/// Group `AtlasShared` seeds into deterministic waves of size `<= lanes`
+/// with canonical `0..wave.len()` slot indices so no barrier can ever wait on
+/// an unscheduled task.
+fn plan_atlas_shared_waves(shared_seeds: &[u64], lanes: usize) -> Vec<Vec<(usize, u64)>> {
+    let wave_size = lanes.max(1);
+    shared_seeds
+        .chunks(wave_size)
+        .map(|chunk| chunk.iter().copied().enumerate().collect())
+        .collect()
+}
+
+/// Build the unified `Atlas` (or `Atlas-Shared`) configuration for one lane.
+fn atlas_arm_config(
+    config: &HuntConfig,
+    arm: HuntArm,
+    lane: LaneSizing,
+    detector: &Detector,
+    judging: &Judging,
+    shared: Option<(Arc<SharedCampaignMemory>, usize)>,
+) -> AtlasConfig {
+    let (shared_mem, lane_slot) = match shared {
+        Some((mem, slot)) => (Some(mem), slot),
+        None => (None, 0),
+    };
+    AtlasConfig {
+        seed: lane.seed,
+        horizon: lane.horizon,
+        checkpoint_interval: config.checkpoint_interval,
+        lead_time: config.lead_time,
+        fault_duration: config.fault_duration,
+        probe_window: lane.probe_window,
+        max_probes: config.probes_per_task,
+        faults: config.faults.clone(),
+        detector: detector.clone(),
+        stop_on_first_failure: config.stop_on_first_failure,
+        auto_shrink: config.auto_shrink,
+        coverage: task_coverage(&config.coverage, arm),
+        judging: judging.clone(),
+        sync_epoch_probes: config.sync_epoch_probes.max(1),
+        shared: shared_mem,
+        lane_slot,
+        ..AtlasConfig::default()
+    }
+}
+
+/// Build the structured crash-sweep configuration for one lane.
+fn crash_sweep_arm_config(
+    config: &HuntConfig,
+    lane: LaneSizing,
+    judging: &Judging,
+) -> CrashSweepConfig {
+    CrashSweepConfig {
+        horizon: lane.horizon,
+        probe_window: lane.probe_window,
+        checkpoint_interval: config.checkpoint_interval,
+        crash_points: (config.probes_per_task / 4).clamp(2, 6),
+        crash_duration: Duration::from_millis(40),
+        double_crash: true,
+        modes: default_crash_modes(),
+        judging: judging.clone(),
+    }
 }
 
 /// Build the multiverse-explore configuration for one lane.
@@ -889,11 +1047,22 @@ fn run_single_task(
     detector: &Detector,
     config: &HuntConfig,
     judging: &Judging,
+    shared: Option<(Arc<SharedCampaignMemory>, usize)>,
 ) -> Result<(TaskSummary, Vec<FoundItem>), String> {
     let started = Instant::now();
-    let (mut session, _lane_dir) = prepared.open_session(seed)?;
-    task_coverage(&config.coverage, arm).enable(&mut session)?;
-    let run = boot_run(&session)?;
+    // Ensure a failed session setup/boot still departs its shared barrier slot.
+    let shared_slot = shared.as_ref().map(|(mem, slot)| (Arc::clone(mem), *slot));
+    let depart_on_err = |err: String| {
+        if let Some((mem, slot)) = &shared_slot {
+            mem.depart(*slot);
+        }
+        err
+    };
+    let (mut session, _lane_dir) = prepared.open_session(seed).map_err(depart_on_err)?;
+    task_coverage(&config.coverage, arm)
+        .enable(&mut session)
+        .map_err(depart_on_err)?;
+    let run = boot_run(&session).map_err(depart_on_err)?;
     let services = session.service_names();
     let mut restorer = SessionRestore(&mut session);
     let lane = LaneSizing {
@@ -903,6 +1072,32 @@ fn run_single_task(
     };
 
     let world = &mut restorer;
+    if arm == HuntArm::CrashSweep {
+        let cfg = crash_sweep_arm_config(config, lane, judging);
+        let report = crash_sweep(run, world, &cfg).map_err(|e| format!("crash-sweep: {e}"))?;
+        let summary = TaskSummary {
+            attempts: report.probes_run,
+            decided: report.decided,
+            failed_attempts: report.probes.iter().filter(|p| p.failed).count(),
+            findings: report.unique_hits.len(),
+            wall_ms: started.elapsed().as_secs_f64() * 1e3,
+            ..TaskSummary::new(arm, seed)
+        };
+        let found: Vec<FoundItem> = report
+            .unique_hits
+            .into_iter()
+            .map(|hit| FoundItem {
+                arm,
+                seed,
+                triage: hit.triage,
+                failure: hit.failure,
+                shrunk_inputs: None,
+                judging: judging.clone(),
+            })
+            .collect();
+        return Ok((summary, found));
+    }
+
     let outcome: Outcome = match arm {
         HuntArm::Plain => {
             let cfg = scout_arm_config(config, arm, lane, detector, judging);
@@ -920,6 +1115,11 @@ fn run_single_task(
             let cfg = explore_arm_config(config, arm, lane, judging);
             explore(run, world, &cfg).map(|report| report.outcome)
         }
+        HuntArm::Atlas | HuntArm::AtlasShared => {
+            let cfg = atlas_arm_config(config, arm, lane, detector, judging, shared);
+            run_atlas(run, world, &cfg).map(|report| report.outcome)
+        }
+        HuntArm::CrashSweep => unreachable!("handled above"),
     }
     .map_err(|e| format!("{}: {e}", arm.as_str()))?;
     // The findings stand even if these cannot be written.
@@ -1178,6 +1378,7 @@ mod tests {
             max_faults_per_step: 2,
             stop_on_first_failure: false,
             auto_shrink: true,
+            sync_epoch_probes: 4,
             judging: Judging {
                 ready_timeout: Duration::from_secs(15),
                 finish_break: Some("done".into()),
@@ -1282,6 +1483,41 @@ mod tests {
         assert_eq!(
             HuntArm::parse_list("all").unwrap(),
             HuntArm::parse_list("portfolio").unwrap()
+        );
+        assert_eq!(
+            HuntArm::parse_list("atlas-portfolio").unwrap(),
+            vec![
+                HuntArm::AtlasShared,
+                HuntArm::AtlasShared,
+                HuntArm::AtlasShared,
+                HuntArm::CrashSweep,
+            ]
+        );
+        assert_eq!(
+            HuntArm::parse_list("atlas,atlas-shared,crash-sweep").unwrap(),
+            vec![HuntArm::Atlas, HuntArm::AtlasShared, HuntArm::CrashSweep]
+        );
+        for arm in [HuntArm::Atlas, HuntArm::AtlasShared, HuntArm::CrashSweep] {
+            assert_eq!(serde_json::to_value(arm).unwrap(), arm.as_str());
+            assert_eq!(HuntArm::parse_list(arm.as_str()).unwrap(), vec![arm]);
+        }
+
+        // Verify deadlock-free wave planning when AtlasShared tasks > lanes.
+        let (shared_seeds, independent) =
+            partition_hunt_tasks(&HuntArm::parse_list("atlas-portfolio").unwrap(), &[1, 2]);
+        assert_eq!(shared_seeds, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            independent,
+            vec![(HuntArm::CrashSweep, 1), (HuntArm::CrashSweep, 2)]
+        );
+        let waves = plan_atlas_shared_waves(&shared_seeds, 2);
+        assert_eq!(
+            waves,
+            vec![
+                vec![(0, 1), (1, 2)],
+                vec![(0, 3), (1, 4)],
+                vec![(0, 5), (1, 6)],
+            ]
         );
         assert_eq!(
             HuntArm::parse_list(

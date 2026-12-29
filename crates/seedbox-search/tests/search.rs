@@ -3990,6 +3990,7 @@ fn explore_records_only_the_faults_a_step_got_to() {
 #[test]
 fn zero_checkpoint_interval_returns_error_in_all_library_entry_points() {
     use seedbox_search::{
+        atlas::{run_atlas, AtlasConfig},
         bisect::{bisect_point_of_no_return, BisectConfig},
         chain::{run_chain, ChainConfig},
         crash_sweep::{crash_sweep, CrashSweepConfig},
@@ -4023,6 +4024,17 @@ fn zero_checkpoint_interval_returns_error_in_all_library_entry_points() {
         },
     )
     .expect_err("run_chain must reject zero checkpoint_interval");
+    assert!(err.to_string().contains("checkpoint_interval"), "{err}");
+
+    let err = run_atlas(
+        fresh(),
+        &mut restore_driver,
+        &AtlasConfig {
+            checkpoint_interval: Duration::ZERO,
+            ..AtlasConfig::default()
+        },
+    )
+    .expect_err("run_atlas must reject zero checkpoint_interval");
     assert!(err.to_string().contains("checkpoint_interval"), "{err}");
 
     let err = crash_sweep(
@@ -6265,5 +6277,649 @@ fn crash_sweep_calibrates_double_crash_to_post_ready_wal_recovery() {
         }),
         "125ms boot must calibrate double-crash to 165ms post-reboot WAL replay: {:?}",
         report.unique_hits
+    );
+}
+
+#[test]
+fn atlas_unifies_depth1_point_link_late_spine_and_depth2_cascade_bugs() {
+    use seedbox_search::{
+        atlas::{run_atlas, AtlasConfig},
+        repro::Reproducer,
+        test_support::{replay_in_world, BranchWorld},
+    };
+
+    // 1. Depth-1 exact guest breakpoint (`Happening::on`) + in-phase crash bug
+    //    verified through cold-boot `Reproducer` replay!
+    #[derive(Clone)]
+    struct BreakPointNode {
+        idx: usize,
+        emitted_ready: bool,
+        declared: bool,
+        emitted_break: bool,
+        resumed_break: bool,
+        held: bool,
+        crashed_in_break_window: bool,
+        crashed: bool,
+        emitted_bug: bool,
+    }
+    impl Machine for BreakPointNode {
+        type Context = ();
+        type Error = String;
+        type Snapshot = Self;
+        fn run(
+            &mut self,
+            context: &mut RunContext<'_, ()>,
+            upto: Timestamp,
+        ) -> Result<StopReason, Self::Error> {
+            use seedbox_driver::pv::SimulationControlId;
+            use std::num::NonZeroU32;
+
+            let now = context.clock.now();
+            while let Some(input) = context.inbox.take() {
+                match input.payload {
+                    Request::Crash => {
+                        self.crashed = true;
+                        self.held = false;
+                        // Bug only triggers when crashed AT OR AFTER the 120ms guest breakpoint
+                        // (pre-event lead subtraction would miss it!).
+                        if self.idx == 1 && (120_000_000..=150_000_000).contains(&now) {
+                            self.crashed_in_break_window = true;
+                        }
+                    }
+                    Request::Reboot => {
+                        self.crashed = false;
+                    }
+                    Request::ResumeBreak => {
+                        self.held = false;
+                    }
+                    _ => {}
+                }
+            }
+            if self.crashed {
+                return Ok(StopReason::Exited {
+                    reached: at(now),
+                    reason: ExitReason::Crashed,
+                });
+            }
+            if self.held {
+                return Ok(StopReason::Blocked {
+                    reached: at(now),
+                    deadline: None,
+                });
+            }
+            let mut emit = |t: u64, payload| {
+                context.outbox.emit(Output { at: at(t), payload }).unwrap();
+            };
+            if !self.emitted_ready && upto.as_nanos() >= 10_000_000 {
+                self.emitted_ready = true;
+                emit(10_000_000u64.max(now), Response::Ready);
+            }
+            if self.idx == 0 && !self.declared && upto.as_nanos() >= 20_000_000 {
+                self.declared = true;
+                emit(
+                    20_000_000u64.max(now),
+                    Response::SimulationControl {
+                        id: SimulationControlId {
+                            session: NonZeroU32::new(1).unwrap(),
+                            request: NonZeroU32::new(1).unwrap(),
+                        },
+                        payload:
+                            br#"{"version":1,"id":1,"op":"declare_breaks","names":["apply_fence"]}"#
+                                .to_vec(),
+                    },
+                );
+            }
+            if self.idx == 0 && !self.resumed_break && upto.as_nanos() >= 130_000_000 {
+                self.resumed_break = true;
+                emit(
+                    130_000_000u64.max(now),
+                    Response::SimulationControl {
+                        id: SimulationControlId {
+                            session: NonZeroU32::new(1).unwrap(),
+                            request: NonZeroU32::new(2).unwrap(),
+                        },
+                        payload: br#"{"version":1,"id":2,"op":"resume_break","break_id":1}"#
+                            .to_vec(),
+                    },
+                );
+            }
+            if self.idx == 1 && !self.emitted_break && upto.as_nanos() >= 120_000_000 {
+                self.emitted_break = true;
+                self.held = true;
+                let t = 120_000_000u64.max(now);
+                emit(
+                    t,
+                    Response::Break {
+                        name: "apply_fence".into(),
+                    },
+                );
+                return Ok(StopReason::Blocked {
+                    reached: at(t),
+                    deadline: None,
+                });
+            }
+            if self.idx == 1 && self.crashed_in_break_window && !self.emitted_bug {
+                self.emitted_bug = true;
+                let payload =
+                    br#"{"assert":{"id":"break_in_phase_bug","kind":"never","condition":true}}"#
+                        .to_vec();
+                emit(
+                    now,
+                    Response::Property {
+                        frame: seedbox_engine_protocol::property::Frame {
+                            session: 1,
+                            seq: 1,
+                            payload,
+                        },
+                    },
+                );
+            }
+            if self.idx == 0 && upto.as_nanos() >= 1_000_000_000 {
+                emit(
+                    1_000_000_000u64.max(now),
+                    Response::ApplicationOutcome { code: 0 },
+                );
+            }
+            Ok(StopReason::BoundaryReached)
+        }
+        fn snapshot(&mut self) -> Result<Self::Snapshot, Self::Error> {
+            Ok(self.clone())
+        }
+    }
+
+    struct BreakWorld;
+    impl BreakWorld {
+        fn make() -> Driver<BreakPointNode> {
+            let slice = Duration::from_millis(5);
+            let mut nodes = (0..3)
+                .map(|idx| BreakPointNode {
+                    idx,
+                    emitted_ready: false,
+                    declared: false,
+                    emitted_break: false,
+                    resumed_break: false,
+                    held: false,
+                    crashed_in_break_window: false,
+                    crashed: false,
+                    emitted_bug: false,
+                })
+                .collect::<Vec<_>>()
+                .into_iter();
+            let mut driver = Driver::new_seeded(
+                at(0),
+                slice,
+                11,
+                || Ok(()),
+                definition("oracle"),
+                vec![definition("n1"), definition("n2")],
+                vec![],
+                seedbox_driver::test_support::floor(slice),
+                move |_| Ok(nodes.next().unwrap()),
+            )
+            .unwrap();
+            driver.set_engine(engine());
+            driver
+        }
+        fn restore_cp(
+            cp: &Checkpoint<BreakPointNode>,
+        ) -> Result<Driver<BreakPointNode>, seedbox_driver::driver::Error<String>> {
+            let mut drv = Driver::from_checkpoint(
+                cp,
+                || Ok(()),
+                |s: &BreakPointNode| Ok(s.clone()),
+                |_| unreachable!(),
+            )?;
+            drv.set_engine(engine());
+            Ok(drv)
+        }
+    }
+    impl BranchWorld for BreakWorld {
+        type Machine = BreakPointNode;
+        fn boot(&mut self) -> Result<Run<Self::Machine>, String> {
+            Run::new(Self::make(), Program::default()).map_err(|e| e.to_string())
+        }
+        fn service_names(&self) -> Vec<String> {
+            vec!["n1".into(), "n2".into()]
+        }
+        fn restore(
+            &mut self,
+            branch: &seedbox_branch::Branch<BreakPointNode>,
+        ) -> Result<Run<Self::Machine>, String> {
+            branch
+                .restore(&mut Self::restore_cp)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    let bp_cfg = AtlasConfig {
+        seed: 7,
+        horizon: Duration::from_millis(300),
+        checkpoint_interval: Duration::from_millis(100),
+        lead_time: Duration::from_millis(30),
+        fault_duration: Duration::from_millis(40),
+        probe_window: Duration::from_millis(250),
+        max_probes: 12,
+        max_depth: 2,
+        faults: vec![FaultKind::Crash],
+        stop_on_first_failure: true,
+        auto_shrink: true,
+        judging: ready_within(Duration::from_millis(100)),
+        ..AtlasConfig::default()
+    };
+    let bp_report = run_atlas(
+        Run::new(BreakWorld::make(), Program::default()).unwrap(),
+        &mut BreakWorld::restore_cp,
+        &bp_cfg,
+    )
+    .unwrap();
+    let bp_fail = bp_report
+        .outcome
+        .best_failure()
+        .expect("Atlas must catch exact guest breakpoint in-phase bug");
+    assert_eq!(
+        bp_fail.kind,
+        FailureKind::PropertyViolated {
+            property: "break_in_phase_bug".into(),
+        }
+    );
+    // Cold-boot Reproducer round-trip verification!
+    let services = vec!["n1".to_owned(), "n2".to_owned()];
+    let repro = Reproducer::from_failure(7, false, &bp_cfg.judging, &services, bp_fail)
+        .unwrap()
+        .round_trip()
+        .unwrap();
+    let cold = replay_in_world(
+        &mut BreakWorld,
+        &repro,
+        &services,
+        None,
+        seedbox_search::runner::Show::default(),
+    )
+    .unwrap();
+    assert!(
+        cold.reproduced && cold.matched_kind,
+        "Atlas reproducer must cold-replay cleanly: {cold:?}"
+    );
+
+    // 2. Late clean-spine bug (no early-clustering starvation).
+    let late_cfg = AtlasConfig {
+        seed: 9,
+        horizon: Duration::from_millis(500),
+        checkpoint_interval: Duration::from_millis(100),
+        lead_time: Duration::from_millis(20),
+        fault_duration: Duration::from_millis(40),
+        probe_window: Duration::from_millis(200),
+        max_probes: 16,
+        max_depth: 2,
+        faults: vec![FaultKind::FreezeProcess],
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judging: ready_within(Duration::from_millis(100)),
+        ..AtlasConfig::default()
+    };
+    let late_report = run_atlas(
+        Run::new(
+            make_tree_search_driver(TreeSearchScenario::LateCleanPhase, ["n1", "n2"], None),
+            Program::default(),
+        )
+        .unwrap(),
+        &mut restore_tree_search_driver,
+        &late_cfg,
+    )
+    .unwrap();
+    assert!(
+        late_report.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "late_clean_phase_bug".into(),
+                }
+        }),
+        "Atlas must reach late-spine bug: {:?}",
+        late_report.outcome.probes
+    );
+
+    // 3. Depth-2 active degraded-quorum overlap bug (dual-phase promotion + pending_tail).
+    let deg_cfg = AtlasConfig {
+        seed: 11,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(200),
+        lead_time: Duration::from_millis(30),
+        fault_duration: Duration::from_millis(400),
+        probe_window: Duration::from_millis(800),
+        max_probes: 16,
+        max_depth: 3,
+        faults: vec![FaultKind::FreezeProcess],
+        detector: Detector {
+            keywords: vec!["elect".into(), "failover".into(), "quorum".into()],
+            cooldown_ns: 20_000_000,
+            after_ns: 0,
+        },
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judging: ready_within(Duration::from_millis(100)),
+        ..AtlasConfig::default()
+    };
+    let deg_report = run_atlas(
+        Run::new(
+            make_tree_search_driver(
+                TreeSearchScenario::DegradedQuorumOverlap,
+                ["n1", "n2"],
+                None,
+            ),
+            Program::default(),
+        )
+        .unwrap(),
+        &mut restore_tree_search_driver,
+        &deg_cfg,
+    )
+    .unwrap();
+    assert!(
+        deg_report.trajectories_promoted >= 1,
+        "Atlas must promote depth-1 degraded-quorum trajectory"
+    );
+    assert!(
+        deg_report.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "degraded_quorum_overlap".into(),
+                }
+        }),
+        "Atlas must catch depth-2 degraded-quorum overlap bug: {:?}",
+        deg_report.outcome.failures
+    );
+
+    // 4. Depth-2 silent HTTP/1 link bug on promoted child trajectory.
+    let link_cfg = AtlasConfig {
+        seed: 5,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(200),
+        lead_time: Duration::from_millis(30),
+        fault_duration: Duration::from_millis(80),
+        probe_window: Duration::from_millis(500),
+        max_probes: 16,
+        max_depth: 3,
+        faults: vec![FaultKind::Crash],
+        detector: Detector {
+            keywords: vec!["elect".into()],
+            cooldown_ns: 20_000_000,
+            after_ns: 0,
+        },
+        coverage: CoverageConfig {
+            links: true,
+            ..CoverageConfig::default()
+        },
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judging: ready_within(Duration::from_millis(100)),
+        ..AtlasConfig::default()
+    };
+    let link_report = run_atlas(
+        Run::new(
+            make_tree_search_driver(
+                TreeSearchScenario::SilentHttpLinkRecovery,
+                ["n1", "s3"],
+                None,
+            ),
+            Program::default(),
+        )
+        .unwrap(),
+        &mut restore_tree_search_driver,
+        &link_cfg,
+    )
+    .unwrap();
+    assert!(
+        link_report.trajectories_promoted >= 1,
+        "Atlas must promote depth-1 trajectory carrying silent HTTP/1 recovery links"
+    );
+    assert!(
+        link_report.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "silent_link_lost".into(),
+                }
+        }),
+        "Atlas must catch depth-2 silent HTTP/1 link bug: {:?}",
+        link_report.outcome.failures
+    );
+}
+
+#[test]
+fn atlas_deduplicates_crash_disk_digests_and_survives_snapshot_quota() {
+    use seedbox_search::{
+        atlas::{run_atlas, AtlasConfig},
+        crash_sweep::default_crash_modes,
+    };
+
+    // Part A: Post-crash `surviving_disk` digest deduplication skips duplicate
+    // crash modes without spending budget and still catches `torn_4k_upper_bug`.
+    let reboots = Arc::new(AtomicUsize::new(0));
+    let disk_cfg = AtlasConfig {
+        seed: 13,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(200),
+        lead_time: Duration::from_millis(20),
+        fault_duration: Duration::from_millis(20),
+        probe_window: Duration::from_millis(300),
+        max_probes: 8,
+        max_depth: 1,
+        faults: vec![
+            FaultKind::CrashPrefix,
+            FaultKind::CrashSuffix,
+            FaultKind::CrashDropWindow,
+            FaultKind::CrashTear4k,
+        ],
+        crash_modes: default_crash_modes(),
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        judging: ready_within(Duration::from_millis(100)),
+        ..AtlasConfig::default()
+    };
+    let disk_report = run_atlas(
+        Run::new(
+            make_crash_sweep_test_driver(
+                CrashSweepScenario::DigestDedupAndStateless,
+                reboots.clone(),
+            ),
+            Program::default(),
+        )
+        .unwrap(),
+        &mut restore_crash_sweep_test_driver,
+        &disk_cfg,
+    )
+    .unwrap();
+    assert!(
+        disk_report.crash_modes_deduped > 0,
+        "duplicate surviving_disk digests must be short-circuited: {disk_report:?}"
+    );
+    assert!(
+        disk_report.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "torn_4k_upper_bug".into(),
+                }
+        }),
+        "distinct Tear4k(true) digest must still run and trigger torn_4k_upper_bug: {:?}",
+        disk_report.outcome.failures
+    );
+
+    // Part B: Tight snapshot store quota forces eviction/thinning while keeping
+    // `trajectories[0].checkpoints[0]` permanently pinned so `auto_shrink` succeeds!
+    let quota = Arc::new(LiveQuota {
+        live: AtomicUsize::new(0),
+        // Allow only 4 live service snapshots total (= 2 full 2-service branches).
+        limit: 4,
+    });
+    let quota_cfg = AtlasConfig {
+        seed: 3,
+        horizon: Duration::from_millis(500),
+        checkpoint_interval: Duration::from_millis(100),
+        lead_time: Duration::from_millis(20),
+        fault_duration: Duration::from_millis(40),
+        probe_window: Duration::from_millis(200),
+        max_probes: 12,
+        max_depth: 3,
+        max_trajectories: 4,
+        faults: vec![FaultKind::FreezeProcess],
+        stop_on_first_failure: true,
+        auto_shrink: true,
+        judging: ready_within(Duration::from_millis(100)),
+        ..AtlasConfig::default()
+    };
+    let quota_report = run_atlas(
+        Run::new(
+            make_tree_search_driver(
+                TreeSearchScenario::LateCleanPhase,
+                ["n1", "n2"],
+                Some(quota),
+            ),
+            Program::default(),
+        )
+        .unwrap(),
+        &mut restore_tree_search_driver,
+        &quota_cfg,
+    )
+    .unwrap();
+    assert!(
+        !quota_report.outcome.failures.is_empty(),
+        "Atlas must still find the bug under tight snapshot quota"
+    );
+    assert!(
+        !quota_report.outcome.shrunk.is_empty(),
+        "pinned root checkpoint[0] must survive quota pressure so auto_shrink succeeds"
+    );
+}
+
+#[test]
+fn atlas_shared_multi_lane_runs_deterministically_across_threads() {
+    use seedbox_search::atlas::{
+        run_atlas, AtlasConfig, AtlasReport, FactorizedPosterior, SharedCampaignMemory,
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ProbeSig {
+        step: usize,
+        parent: usize,
+        depth: usize,
+        reason: String,
+        rewind_to_ns: u64,
+        faults: Vec<(seedbox_driver::driver::MachineId, FaultKind)>,
+        fault_label: String,
+        until_ns: u64,
+        decided: bool,
+        failure: Option<String>,
+        score_bits: u64,
+        brand_new: usize,
+        kept: bool,
+    }
+
+    let summarize = |r: &AtlasReport| -> Vec<ProbeSig> {
+        r.outcome
+            .probes
+            .iter()
+            .map(|p| ProbeSig {
+                step: p.step,
+                parent: p.parent,
+                depth: p.depth,
+                reason: p.event.reason.clone(),
+                rewind_to_ns: p.rewind_to.as_nanos(),
+                faults: p.faults.clone(),
+                fault_label: p.fault_label.clone(),
+                until_ns: p.verdict.until.as_nanos(),
+                decided: p.verdict.decided,
+                failure: p.verdict.failure.clone(),
+                score_bits: p.verdict.score.to_bits(),
+                brand_new: p.verdict.brand_new,
+                kept: p.verdict.kept,
+            })
+            .collect()
+    };
+
+    let run_campaign = |reverse_spawn: bool| -> (Vec<Vec<ProbeSig>>, FactorizedPosterior) {
+        let shared = Arc::new(SharedCampaignMemory::new(3));
+        let start_barrier = Arc::new(std::sync::Barrier::new(3));
+        let seeds = [11u64, 22, 33];
+        let order: Vec<usize> = if reverse_spawn {
+            vec![2, 1, 0]
+        } else {
+            vec![0, 1, 2]
+        };
+        let results: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<ProbeSig>>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+        std::thread::scope(|scope| {
+            for &slot in &order {
+                let shared = Arc::clone(&shared);
+                let start_barrier = Arc::clone(&start_barrier);
+                let results = &results;
+                let seed = seeds[slot];
+                scope.spawn(move || {
+                    // Synchronize launch deterministically without host sleeps;
+                    // yield extra times on reversed slots to scramble arrival order.
+                    start_barrier.wait();
+                    let yields = if reverse_spawn {
+                        slot * 3
+                    } else {
+                        (2 - slot) * 3
+                    };
+                    for _ in 0..yields {
+                        std::thread::yield_now();
+                    }
+                    let run = Run::new(
+                        make_tree_search_driver(
+                            TreeSearchScenario::DegradedQuorumOverlap,
+                            ["n1", "n2"],
+                            None,
+                        ),
+                        Program::default(),
+                    )
+                    .unwrap();
+                    let cfg = AtlasConfig {
+                        seed,
+                        horizon: Duration::from_millis(400),
+                        checkpoint_interval: Duration::from_millis(200),
+                        lead_time: Duration::from_millis(30),
+                        fault_duration: Duration::from_millis(400),
+                        probe_window: Duration::from_millis(700),
+                        max_probes: 8,
+                        max_depth: 3,
+                        faults: vec![FaultKind::FreezeProcess, FaultKind::Pause],
+                        detector: Detector {
+                            keywords: vec!["elect".into(), "failover".into(), "quorum".into()],
+                            cooldown_ns: 20_000_000,
+                            after_ns: 0,
+                        },
+                        stop_on_first_failure: false,
+                        auto_shrink: false,
+                        sync_epoch_probes: 2,
+                        shared: Some(shared),
+                        lane_slot: slot,
+                        judging: ready_within(Duration::from_millis(100)),
+                        ..AtlasConfig::default()
+                    };
+                    let report = run_atlas(run, &mut restore_tree_search_driver, &cfg).unwrap();
+                    results.lock().unwrap().insert(slot, summarize(&report));
+                });
+            }
+        });
+
+        let per_lane: Vec<Vec<ProbeSig>> = results.into_inner().unwrap().into_values().collect();
+        let final_posterior = (*shared.snapshot()).clone();
+        (per_lane, final_posterior)
+    };
+
+    let (lanes_a, post_a) = run_campaign(false);
+    let (lanes_b, post_b) = run_campaign(true);
+    assert_eq!(lanes_a.len(), 3);
+    assert_eq!(
+        lanes_a, lanes_b,
+        "Atlas-Shared per-lane ProbeRecords must be bit-for-bit identical across thread schedules"
+    );
+    assert_eq!(
+        post_a, post_b,
+        "Atlas-Shared final FactorizedPosterior must be identical across thread schedules"
+    );
+    assert!(
+        post_a.total_pulls >= 12,
+        "expected shared pulls across 3 lanes: {post_a:?}"
     );
 }

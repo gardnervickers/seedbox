@@ -357,31 +357,14 @@ pub fn build_fault_with_connections(
         )),
         FaultKind::CrashRecovery => {
             // Crash -> quick reboot -> second crash mid-boot/WAL-replay -> final reboot.
-            let total_ns = u64::try_from(duration.as_nanos()).unwrap_or(600_000_000);
-            let first_down = Duration::from_nanos((total_ns / 4).clamp(20_000_000, 200_000_000));
             let boot_window_ms = [15u64, 35, 70, 120][rng.range_usize(4)];
-            let boot_window = Duration::from_millis(boot_window_ms);
-            let t_reboot1 = add_duration(at, first_down);
-            let t_crash2 = add_duration(t_reboot1, boot_window);
-            let t_reboot2 = add_duration(t_crash2, first_down).max(end_at);
-            let k_r1 = InputKey::new(format!("{id}-m1")).ok()?;
-            let k_c2 = InputKey::new(format!("{id}-m2")).ok()?;
-            Some(FaultSpan {
-                label: format!(
-                    "crash-recovery(m{},boot={boot_window_ms}ms)",
-                    target.index()
-                ),
-                start: Input::action(at, key_start, Action::Crash(target_ref.clone())),
-                middle: vec![
-                    Input::action(t_reboot1, k_r1, Action::Reboot(target_ref.clone())),
-                    Input::action(t_crash2, k_c2, Action::Crash(target_ref.clone())),
-                ],
-                end: Some(Input::action(
-                    t_reboot2,
-                    key_end,
-                    Action::Reboot(target_ref),
-                )),
-            })
+            build_crash_recovery_span(
+                target,
+                at,
+                duration,
+                Duration::from_millis(boot_window_ms),
+                id,
+            )
         }
         FaultKind::CrashPrefix => {
             let permille = [250u16, 500, 750][rng.range_usize(3)];
@@ -1080,6 +1063,45 @@ pub fn build_fault_with_connections(
             })
         }
     }
+}
+
+/// Build a double-crash [`FaultSpan`] (`Crash -> Reboot -> Crash(boot_window) -> Reboot`)
+/// with an explicit post-reboot recovery window.
+pub fn build_crash_recovery_span(
+    target: MachineId,
+    at: Timestamp,
+    duration: Duration,
+    boot_window: Duration,
+    id: &str,
+) -> Option<FaultSpan> {
+    let end_at = add_duration(at, duration);
+    let key_start = InputKey::new(format!("{id}-start")).ok()?;
+    let key_end = InputKey::new(format!("{id}-end")).ok()?;
+    let target_ref = Target::Machine(target);
+    let total_ns = u64::try_from(duration.as_nanos()).unwrap_or(600_000_000);
+    let first_down = Duration::from_nanos((total_ns / 4).clamp(20_000_000, 200_000_000));
+    let boot_window_ms = u64::try_from(boot_window.as_millis()).unwrap_or(u64::MAX);
+    let t_reboot1 = add_duration(at, first_down);
+    let t_crash2 = add_duration(t_reboot1, boot_window);
+    let t_reboot2 = add_duration(t_crash2, first_down).max(end_at);
+    let k_r1 = InputKey::new(format!("{id}-m1")).ok()?;
+    let k_c2 = InputKey::new(format!("{id}-m2")).ok()?;
+    Some(FaultSpan {
+        label: format!(
+            "crash-recovery(m{},boot={boot_window_ms}ms)",
+            target.index()
+        ),
+        start: Input::action(at, key_start, Action::Crash(target_ref.clone())),
+        middle: vec![
+            Input::action(t_reboot1, k_r1, Action::Reboot(target_ref.clone())),
+            Input::action(t_crash2, k_c2, Action::Crash(target_ref.clone())),
+        ],
+        end: Some(Input::action(
+            t_reboot2,
+            key_end,
+            Action::Reboot(target_ref),
+        )),
+    })
 }
 
 /// Build a structured crash-disk [`FaultSpan`]: installs `DeviceFault::CrashDisk { mode }`

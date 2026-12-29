@@ -9,7 +9,7 @@ run PV (Linux x86-64 or macOS on Apple Silicon), and every subcommand that runs
 a world takes `--engine`, `--runtime` and a cache directory.
 
 The code is in [`crates/seedbox-search`](../crates/seedbox-search/src):
-`scout`, `chain`, `explore` and `crash_sweep` are the search arms, `hunt` the
+`atlas`, `scout`, `chain`, `explore` and `crash_sweep` are the search arms, `hunt` the
 campaign runner, `repro` judging and the reproducer format, `runner` the
 reproducer tools and `general_oracles` the runtime oracles. The history checkers
 are in [`seedbox-oracle`](../crates/seedbox-oracle/src/lib.rs), so an oracle can
@@ -66,6 +66,8 @@ first failure unless given `--keep-going`.
 | `chain` | Two faults. Stage 1 injects the first, watches its recovery for moments, and screens the branch for `--probe-window-ms` with no further faults. Stage 2 aims a second fault into the recoveries it promoted, with the same bandit. |
 | `explore` | No scout. It keeps a frontier of checkpoints scored by novelty and visits, injects faults into the best one and extends it by `--step-ms`, and evicts cold ones at `--max-frontier` or when the snapshot store fills. |
 | `crash-sweep` | No detector and no randomness. At evenly spaced times it crashes one machine, in rotation, under each disk-loss mode (what a power cut may leave of unsynced writes). For three of the modes it also crashes the machine again during recovery, unless `--no-double-crash`. It refuses a workload that already fails without a crash. |
+| `atlas` | Unified causal state-abstracted branching search. Walks one clean spine with full signal priming, extracts rarity-weighted breakpoints, log milestones, multi-epoch HTTP/1 links, PC bursts and dirty-disk anchors, selects `(trajectory, trigger, fault, role)` via factorized marginal PUCT with fault-physics timing and post-crash disk-digest dedup, always judges every probe in place, and promotes healthy novel trajectories (degraded-quorum and post-heal anchors) up to `--max-depth`. |
+| `atlas-shared` | Deterministic multi-lane `atlas` inside `hunt`: synchronizes semantic factorized posteriors and shrunk signatures across lanes at fixed `--sync-epoch-probes` barriers, reducing deltas in canonical slot order so results never depend on thread scheduling. Preset `--arms atlas-portfolio` runs three `atlas-shared` lanes alongside `crash-sweep`. |
 
 `chain` promotes up to `--max-stage1-roots` stage-1 branches that did not fail
 and left a recovery to aim into, even if their screen reached no verdict. The
