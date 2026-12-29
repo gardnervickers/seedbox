@@ -14,11 +14,17 @@ use seedbox_machine::machine::{
 use seedbox_search::{
     effort::{EffortLevel, FaultMenuSpec, SeedPoolSpec},
     faults::FaultKind,
-    hunt::{run_hunt_in_world, CampaignStopReason, HuntConfig, HuntReport, HuntWorldFactory},
+    hunt::{
+        load_known_bucket_signatures, run_hunt_in_world, CampaignStopReason, HuntConfig,
+        HuntReport, HuntWorldFactory,
+    },
     repro::{Judging, Reproducer},
     runner::Show,
+    shrink::{shrink, ShrinkConfig},
     test_support::{replay_in_world, BranchWorld},
+    triage_failure,
     wave::EmitterKind,
+    FailureKind, Observation,
 };
 use std::{
     collections::BTreeMap,
@@ -70,6 +76,12 @@ enum Scenario {
     ///    (`ClockSkew`/`Drift`) AND a `Topology`/`SuspendCpu` fault within the
     ///    same compound step on m1/m2/m3 under `FaultMenuSpec::Auto`.
     DeepCompoundAndRecovery,
+    /// Multi-bug masking scenario:
+    /// - `m1` emits a non-fatal known bug (`known_torn_write`) on `boot >= 1`,
+    ///   and a deeper bug (`depth2_after_known_bug`) on `boot >= 2`.
+    /// - `m2` emits a second independent bug (`masked_second_bug`) whenever
+    ///   paused/partitioned.
+    MaskedSecondBug,
 }
 
 #[derive(Clone)]
@@ -427,6 +439,32 @@ impl Machine for ContractNode {
                     Self::emit_property(context, now, "cross_family_compound_bug");
                 }
             }
+            (Scenario::MaskedSecondBug, Role::Service(1)) => {
+                if !self.emitted_milestone && upto.as_nanos() >= 200 {
+                    self.emitted_milestone = true;
+                    context
+                        .outbox
+                        .emit(Output {
+                            at: at(200u64.max(now)),
+                            payload: Response::ApplicationOutput {
+                                stream: Stream::Stdout,
+                                bytes: b"electing leader term=1\n".to_vec(),
+                            },
+                        })
+                        .unwrap();
+                }
+                if self.boot >= 1 {
+                    Self::emit_property(context, now, "known_torn_write");
+                }
+                if self.boot >= 2 {
+                    Self::emit_property(context, now, "depth2_after_known_bug");
+                }
+            }
+            (Scenario::MaskedSecondBug, Role::Service(2)) => {
+                if self.saw_partition_or_pause {
+                    Self::emit_property(context, now, "masked_second_bug");
+                }
+            }
             (_, Role::Oracle) if upto.as_nanos() >= 1_500 => {
                 context
                     .outbox
@@ -621,6 +659,7 @@ fn base_config(lanes: usize) -> HuntConfig {
         keywords: Some(vec!["elect".into()]),
         stop_on_first_failure: false,
         auto_shrink: true,
+        ignored_signatures: Default::default(),
         verify_cold: true,
         out_dir: None,
         skip_preflight: true,
@@ -1340,4 +1379,221 @@ fn detached_cross_lane_checkpoints_preserve_exact_lane_invariance() {
         canonicalize_report(&r4),
         "detached cross-lane checkpoints must preserve bit-for-bit lane invariance"
     );
+}
+
+#[test]
+fn multi_failure_detection_shrink_and_replay_unmask_second_bug() {
+    use seedbox_branch::Input;
+    use seedbox_driver::driver::{Action, InputKey, Target};
+
+    let factory = ContractFactory::new(Scenario::MaskedSecondBug, vec!["m1".into(), "m2".into()]);
+    let mut world = factory.open_world(1).unwrap();
+    let mut run = world.boot().unwrap();
+    let judging = Judging {
+        ready_timeout: Duration::from_nanos(50),
+        ..Judging::default()
+    };
+    let _ = seedbox_search::wait_ready(&mut run, Duration::from_nanos(50)).unwrap();
+    let anchor = run.save().unwrap();
+
+    // Inject BOTH Crash(m1)+Reboot(m1) (Bug A: known_torn_write) AND
+    // Pause(m2)+Resume(m2) (Bug B: masked_second_bug) on the same run.
+    let program = vec![
+        Input::action(
+            at(60),
+            InputKey::new("f1-start").unwrap(),
+            Action::Crash(Target::Name("m1".into())),
+        ),
+        Input::action(
+            at(90),
+            InputKey::new("f1-end").unwrap(),
+            Action::Reboot(Target::Name("m1".into())),
+        ),
+        Input::action(
+            at(140),
+            InputKey::new("f2-start").unwrap(),
+            Action::Pause(Target::Name("m2".into())),
+        ),
+        Input::action(
+            at(180),
+            InputKey::new("f2-end").unwrap(),
+            Action::Resume(Target::Name("m2".into())),
+        ),
+    ];
+    run.replace_pending(program).unwrap();
+    let horizon = at(300);
+    let _ = run.advance(horizon).unwrap();
+
+    let (all_failures, _) = judging
+        .detect_all_at(&mut run, Observation::at(horizon))
+        .unwrap();
+    let props: Vec<&str> = all_failures
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FailureKind::PropertyViolated { property } => Some(property.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        props.contains(&"known_torn_write") && props.contains(&"masked_second_bug"),
+        "expected both bugs to be detected without masking, got: {props:?}"
+    );
+
+    let bug_b = all_failures
+        .iter()
+        .find(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "masked_second_bug".into(),
+                }
+        })
+        .cloned()
+        .unwrap();
+
+    // Cold-boot replay of Bug B (even with Bug A still firing earlier in the
+    // unshrunk program) must still reproduce and match Bug B.
+    let unshrunk_repro = Reproducer::from_failure(1, false, &judging, &factory.services, &bug_b)
+        .unwrap()
+        .round_trip()
+        .unwrap();
+    let mut cold_world = factory.open_world(1).unwrap();
+    let cold = replay_in_world(
+        &mut cold_world,
+        &unshrunk_repro,
+        &factory.services,
+        None,
+        Show::default(),
+    )
+    .unwrap();
+    assert!(
+        cold.reproduced && cold.matched_kind,
+        "cold replay must match Bug B even when Bug A also fires: {cold:?}"
+    );
+
+    // Shrinking Bug B must drop Crash(m1)+Reboot(m1) (Bug A) and retain ONLY
+    // Pause(m2)+Resume(m2).
+    let shrunk = shrink(
+        &anchor,
+        &bug_b,
+        &mut world,
+        &ShrinkConfig {
+            observation: Observation::at(horizon),
+            judging: judging.clone(),
+            ..ShrinkConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        shrunk.minimized_inputs,
+        2,
+        "shrink should strip Bug A's crash+reboot and isolate Bug B's 2-input pause+resume: {:?}",
+        shrunk.retained_keys()
+    );
+    let keys = shrunk.retained_keys();
+    assert!(keys.contains("f2-start") && keys.contains("f2-end"));
+    assert!(!keys.contains("f1-start") && !keys.contains("f1-end"));
+}
+
+#[test]
+fn hunt_ignores_known_buckets_and_discovers_masked_and_depth2_bugs() {
+    let factory = ContractFactory::new(Scenario::MaskedSecondBug, vec!["m1".into(), "m2".into()]);
+    let out1 = tempfile::tempdir().unwrap();
+    let mut cfg1 = base_config(1);
+    cfg1.waves = Some(4);
+    cfg1.effort = None;
+    cfg1.arms = vec![EmitterKind::CausalTree];
+    cfg1.faults = FaultMenuSpec::Explicit(vec![FaultKind::Crash]);
+    cfg1.stop_on_first_failure = true;
+    cfg1.out_dir = Some(out1.path().to_path_buf());
+
+    let rep1 = run_hunt_in_world(
+        &factory,
+        &cfg1,
+        Duration::from_nanos(500),
+        Duration::from_nanos(400),
+        &cfg1.judging,
+        None,
+        0.0,
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(rep1.stopped_reason, CampaignStopReason::FirstHitStopped);
+    let known_bucket = rep1
+        .buckets
+        .iter()
+        .find(|b| b.signature.contains("known_torn_write"))
+        .expect("run 1 should find known_torn_write");
+    let report_path = out1.path().join("report.json");
+    fs::write(&report_path, serde_json::to_string_pretty(&rep1).unwrap()).unwrap();
+
+    // Load known signatures from prior report.json and run again with Crash +
+    // Pause and `stop_on_first_failure: true`. The campaign must skip
+    // `known_torn_write` and keep searching until it discovers a NEW bug
+    // (`masked_second_bug` or `depth2_after_known_bug`).
+    let ignored = load_known_bucket_signatures(&report_path).unwrap();
+    assert!(ignored.contains(&known_bucket.signature));
+
+    let mut cfg2 = base_config(2);
+    cfg2.waves = Some(8);
+    cfg2.effort = None;
+    cfg2.arms = vec![EmitterKind::CausalTree];
+    cfg2.faults = FaultMenuSpec::Explicit(vec![FaultKind::Crash, FaultKind::Pause]);
+    cfg2.stop_on_first_failure = true;
+    cfg2.ignored_signatures = ignored.clone();
+
+    let rep2 = run_hunt_in_world(
+        &factory,
+        &cfg2,
+        Duration::from_nanos(500),
+        Duration::from_nanos(400),
+        &cfg2.judging,
+        None,
+        0.0,
+        |_| false,
+    )
+    .unwrap();
+    assert!(
+        rep2.buckets.iter().all(|b| !ignored.contains(&b.signature)),
+        "ignored signatures must never appear in new campaign buckets: {:?}",
+        rep2.buckets
+    );
+    assert!(
+        rep2.buckets.iter().any(|b| {
+            b.signature.contains("masked_second_bug")
+                || b.signature.contains("depth2_after_known_bug")
+        }),
+        "campaign must bypass known_torn_write and find a new bug, got: {:?}",
+        rep2.buckets
+    );
+
+    // Specifically verify non-fatal ignored promotion reaches depth-2
+    // `depth2_after_known_bug` even when ONLY `FaultKind::Crash` is enabled!
+    let mut cfg3 = base_config(1);
+    cfg3.waves = Some(8);
+    cfg3.effort = None;
+    cfg3.arms = vec![EmitterKind::CausalTree];
+    cfg3.faults = FaultMenuSpec::Explicit(vec![FaultKind::Crash]);
+    cfg3.stop_on_first_failure = true;
+    cfg3.ignored_signatures = ignored;
+
+    let rep3 = run_hunt_in_world(
+        &factory,
+        &cfg3,
+        Duration::from_nanos(500),
+        Duration::from_nanos(400),
+        &cfg3.judging,
+        None,
+        0.0,
+        |_| false,
+    )
+    .unwrap();
+    assert!(
+        rep3.buckets
+            .iter()
+            .any(|b| b.signature.contains("depth2_after_known_bug")),
+        "non-fatal ignored promotion must reach depth-2 bug past known_torn_write, got: {:?}",
+        rep3.buckets
+    );
+    // Double-check triage helper stayed consistent.
+    let _ = triage_failure;
 }

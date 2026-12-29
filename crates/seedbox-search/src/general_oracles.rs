@@ -383,6 +383,12 @@ pub(crate) fn fatal_log_reason(line: &str) -> String {
 /// failures: unexpected non-zero exits (without a requested shutdown) or fatal
 /// panic/assertion/sanitizer output.
 pub fn check_service_health<M: World>(run: &mut Run<M>) -> Option<Failure> {
+    check_all_service_health(run).into_iter().next()
+}
+
+/// Like [`check_service_health`], collecting all distinct silent service
+/// failures across non-oracle machines, deduplicated by triage signature.
+pub fn check_all_service_health<M: World>(run: &mut Run<M>) -> Vec<Failure> {
     let mut shutdown_requested: BTreeSet<(usize, u64)> = BTreeSet::new();
     let names: Vec<String> = run
         .barrier(|b| b.world_footprint())
@@ -396,6 +402,10 @@ pub fn check_service_health<M: World>(run: &mut Run<M>) -> Option<Failure> {
             .cloned()
             .unwrap_or_else(|| format!("m{}", m.index()))
     };
+
+    let mut out = Vec::new();
+    let mut seen_sigs: BTreeSet<String> = BTreeSet::new();
+    let mut cached_diag: Option<crate::Diagnostics> = None;
 
     for record in run.trace().records() {
         let Some(machine) = record.machine else {
@@ -416,12 +426,13 @@ pub fn check_service_health<M: World>(run: &mut Run<M>) -> Option<Failure> {
                     continue;
                 }
                 let mname = name_of(machine);
-                let diagnostics = collect_diagnostics(run.trace());
+                let diagnostics =
+                    cached_diag.get_or_insert_with(|| collect_diagnostics(run.trace()));
                 let reason = format!(
                     "unexpected exit code {code} on boot {} without requested shutdown",
                     record.boot
                 );
-                return Some(Failure {
+                let failure = Failure {
                     at: record.at,
                     kind: FailureKind::ServiceUnhealthy {
                         machine: mname.clone(),
@@ -429,20 +440,25 @@ pub fn check_service_health<M: World>(run: &mut Run<M>) -> Option<Failure> {
                     },
                     program: run.program().clone(),
                     detail: format!("service `{mname}` unhealthy: {reason}"),
-                    oracle_tail: diagnostics.oracle_tail,
-                    service_alerts: diagnostics.service_alerts,
-                    oracle_class: diagnostics.oracle_class,
+                    oracle_tail: diagnostics.oracle_tail.clone(),
+                    service_alerts: diagnostics.service_alerts.clone(),
+                    oracle_class: diagnostics.oracle_class.clone(),
                     observed: Observation::at(run.now()),
-                });
+                };
+                let sig = crate::triage_failure(&failure).signature;
+                if seen_sigs.insert(sig) {
+                    out.push(failure);
+                }
             }
             Entry::Line { text, .. } => {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && is_fatal_service_log(trimmed) {
                     let mname = name_of(machine);
-                    let diagnostics = collect_diagnostics(run.trace());
+                    let diagnostics =
+                        cached_diag.get_or_insert_with(|| collect_diagnostics(run.trace()));
                     let reason = fatal_log_reason(trimmed);
                     let snippet: String = reason.chars().take(170).collect();
-                    return Some(Failure {
+                    let failure = Failure {
                         at: record.at,
                         kind: FailureKind::ServiceUnhealthy {
                             machine: mname.clone(),
@@ -450,17 +466,21 @@ pub fn check_service_health<M: World>(run: &mut Run<M>) -> Option<Failure> {
                         },
                         program: run.program().clone(),
                         detail: format!("service `{mname}` unhealthy: {snippet}"),
-                        oracle_tail: diagnostics.oracle_tail,
-                        service_alerts: diagnostics.service_alerts,
-                        oracle_class: diagnostics.oracle_class,
+                        oracle_tail: diagnostics.oracle_tail.clone(),
+                        service_alerts: diagnostics.service_alerts.clone(),
+                        oracle_class: diagnostics.oracle_class.clone(),
                         observed: Observation::at(run.now()),
-                    });
+                    };
+                    let sig = crate::triage_failure(&failure).signature;
+                    if seen_sigs.insert(sig) {
+                        out.push(failure);
+                    }
                 }
             }
             _ => {}
         }
     }
-    None
+    out
 }
 
 /// Evaluate all enabled run-wide general-purpose oracles on a completed (or
@@ -525,6 +545,83 @@ pub fn check_run_general_oracles<M: World>(
     ))
 }
 
+/// Like [`check_run_general_oracles`], collecting **all** distinct runtime
+/// oracle findings on `run` (service health, storms, and busy blowups) without
+/// stopping after the first finding.
+pub fn check_all_run_general_oracles<M: World>(
+    run: &mut Run<M>,
+    config: &GeneralOracleConfig,
+    baseline: Option<&CleanBaseline>,
+    ready: Option<&ReadyMark>,
+) -> Result<(Vec<Failure>, Coverage), seedbox_branch::Error<M::Error>> {
+    let mut coverage = Coverage::default();
+    if !config.any_enabled() {
+        return Ok((Vec::new(), coverage));
+    }
+
+    let mut out = Vec::new();
+    let mut seen_sigs: BTreeSet<String> = BTreeSet::new();
+    if config.check_service_health {
+        for f in check_all_service_health(run) {
+            let sig = crate::triage_failure(&f).signature;
+            if seen_sigs.insert(sig) {
+                out.push(f);
+            }
+        }
+    }
+
+    let fp = match run.barrier(|b| b.world_footprint()) {
+        Ok(fp) => fp,
+        Err(err) if out.is_empty() => return Err(err),
+        Err(_) => return Ok((out, coverage)),
+    };
+    if !config.needs_baseline() {
+        return Ok((out, coverage));
+    }
+    let (Some(base), Some(ready)) = (baseline, ready) else {
+        if out.is_empty() {
+            coverage.missing = Some(if baseline.is_none() {
+                "no clean control was measured, so the busy and storm checks had nothing to compare \
+                 against"
+                    .to_owned()
+            } else {
+                "this run never reported every service ready, so its post-ready window could not be \
+                 measured"
+                    .to_owned()
+            });
+        }
+        return Ok((out, coverage));
+    };
+
+    let mut uncompared = Vec::new();
+    let findings = run_wide_findings(&fp, ready, base, run.now(), config, &mut uncompared);
+    if out.is_empty() {
+        coverage.uncompared = uncompared;
+    }
+    if !findings.is_empty() {
+        let diagnostics = collect_diagnostics(run.trace());
+        let now = run.now();
+        let program = run.program().clone();
+        for (kind, detail) in findings {
+            let failure = Failure {
+                at: now,
+                kind,
+                program: program.clone(),
+                detail,
+                oracle_tail: diagnostics.oracle_tail.clone(),
+                service_alerts: diagnostics.service_alerts.clone(),
+                oracle_class: diagnostics.oracle_class.clone(),
+                observed: Observation::at(now),
+            };
+            let sig = crate::triage_failure(&failure).signature;
+            if seen_sigs.insert(sig) {
+                out.push(failure);
+            }
+        }
+    }
+    Ok((out, coverage))
+}
+
 /// What the run-wide checks concluded, and what they could not compare.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunWideVerdict {
@@ -565,6 +662,20 @@ fn run_wide_finding(
     config: &GeneralOracleConfig,
     uncompared: &mut Vec<String>,
 ) -> Option<(FailureKind, String)> {
+    run_wide_findings(fp, ready, base, now, config, uncompared)
+        .into_iter()
+        .next()
+}
+
+fn run_wide_findings(
+    fp: &WorldFootprint,
+    ready: &ReadyMark,
+    base: &CleanBaseline,
+    now: Timestamp,
+    config: &GeneralOracleConfig,
+    uncompared: &mut Vec<String>,
+) -> Vec<(FailureKind, String)> {
+    let mut findings = Vec::new();
     let run_ns = now.as_nanos().max(1);
     let since_ready_ns = run_ns.saturating_sub(ready.at_ns);
 
@@ -582,7 +693,7 @@ fn run_wide_finding(
             let total_limit = storm_limit(base.total_service_sent, 200, mult, duration_scale);
             if total_sent > total_limit {
                 let rate = total_sent as f64 / (window_ns as f64 / 1e9);
-                return Some((
+                findings.push((
                     FailureKind::NetworkStorm {
                         machine: "cluster".into(),
                         packets: total_sent,
@@ -612,7 +723,7 @@ fn run_wide_finding(
                 let limit = storm_limit(base_sent, 100, mult, duration_scale);
                 if sent > limit {
                     let rate = sent as f64 / (window_ns as f64 / 1e9);
-                    return Some((
+                    findings.push((
                         FailureKind::NetworkStorm {
                             machine: mname.clone(),
                             packets: sent,
@@ -659,7 +770,7 @@ fn run_wide_finding(
                     continue;
                 };
                 let window_ms = since_ready_ns / 1_000_000;
-                return Some((
+                findings.push((
                     FailureKind::BusySpin {
                         machine: mname.clone(),
                         busy_pct,
@@ -674,7 +785,7 @@ fn run_wide_finding(
         }
     }
 
-    None
+    findings
 }
 
 /// Packet ceiling for one post-`ready` window: `mult` times what the clean
@@ -1090,6 +1201,48 @@ pub fn detect_failure_with_oracles<M: World>(
         Some(failure) => Ok((Some(failure), Coverage::default())),
         None => check_run_general_oracles(run, oracles, baseline, ready),
     }
+}
+
+/// Evaluate a [`Run`] for **all** distinct failures across standard properties,
+/// oracle exit/tags, and enabled general-purpose runtime oracles, deduplicated
+/// by triage signature.
+///
+/// Preserves [`detect_failure_with_oracles`]'s ordering (index 0 matches) and
+/// coverage semantics while ensuring a known or earlier bug never masks a
+/// second distinct bug that also triggered on the same trace.
+pub fn detect_all_failures_with_oracles<M: World>(
+    run: &mut Run<M>,
+    oracles: &GeneralOracleConfig,
+    baseline: Option<&CleanBaseline>,
+    ready: Option<&ReadyMark>,
+) -> Result<(Vec<Failure>, Coverage), seedbox_branch::Error<M::Error>> {
+    let mut failures = crate::detect_all_failures(run);
+    let had_standard = !failures.is_empty();
+    if !oracles.any_enabled() {
+        return Ok((failures, Coverage::default()));
+    }
+    let (oracle_failures, oracle_coverage) =
+        match check_all_run_general_oracles(run, oracles, baseline, ready) {
+            Ok(v) => v,
+            Err(_) if had_standard => (Vec::new(), Coverage::default()),
+            Err(e) => return Err(e),
+        };
+    let mut seen_sigs: BTreeSet<String> = failures
+        .iter()
+        .map(|f| crate::triage_failure(f).signature)
+        .collect();
+    for f in oracle_failures {
+        let sig = crate::triage_failure(&f).signature;
+        if seen_sigs.insert(sig) {
+            failures.push(f);
+        }
+    }
+    let coverage = if had_standard {
+        Coverage::default()
+    } else {
+        oracle_coverage
+    };
+    Ok((failures, coverage))
 }
 
 #[cfg(test)]

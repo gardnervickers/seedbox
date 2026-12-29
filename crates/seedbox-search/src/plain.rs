@@ -265,8 +265,8 @@ pub(crate) fn execute_plain_slot<M: World>(
         }
     }
     if run.finished().is_some() {
-        let failure = judging.detect(&mut run)?.0;
-        let decided = failure.is_some() || finished_cleanly(&run);
+        let failures = judging.detect_all(&mut run)?.0;
+        let decided = !failures.is_empty() || finished_cleanly(&run);
         drop(run);
         return Ok((
             SlotOutcome {
@@ -283,7 +283,7 @@ pub(crate) fn execute_plain_slot<M: World>(
                 interaction: FaultInteraction::default(),
                 score: CounterfactualScore::default(),
                 child_cell: None,
-                failure,
+                failures,
                 primed_baseline: None,
                 previewed_modes: Vec::new(),
                 previewed_count: 0,
@@ -306,8 +306,8 @@ pub(crate) fn execute_plain_slot<M: World>(
         until: run.now(),
         judged: judging.judge_unfinished(&mut run)?,
     };
-    let failure = judging.detect_at(&mut run, obs)?.0;
-    let decided = failure.is_some() || finished_cleanly(&run);
+    let failures = judging.detect_all_at(&mut run, obs)?.0;
+    let decided = !failures.is_empty() || finished_cleanly(&run);
     let after_pairs = run.barrier(|b| b.network_pair_counts())?;
     let after_layers = run.barrier(|b| b.layer_match_counts())?;
     let after_fp = run.barrier(|b| b.world_footprint()).ok();
@@ -339,7 +339,7 @@ pub(crate) fn execute_plain_slot<M: World>(
             interaction,
             score: CounterfactualScore::default(),
             child_cell: None,
-            failure,
+            failures,
             primed_baseline: None,
             previewed_modes: Vec::new(),
             previewed_count: 0,

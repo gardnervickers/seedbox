@@ -163,6 +163,74 @@ impl FaultKind {
         )
     }
 
+    /// Whether `dominant` masks or renders redundant `subordinate` when both
+    /// are scheduled simultaneously on the **same** target machine.
+    ///
+    /// Used by compound (`k >= 2`) wave planning to steer dominated partners
+    /// onto a distinct running peer or orthogonal fault family rather than
+    /// wasting budget on masked same-node pairs (e.g. `Crash` + `DiskLatency`
+    /// or `Partition` + `PeerDelay` on the same machine), while preserving
+    /// synergistic same-node pairs such as `Partition` + `ClockSkew` or
+    /// `DiskLatency` + `PctPreempt`.
+    pub const fn dominates_on_same_target(dominant: Self, subordinate: Self) -> bool {
+        match dominant {
+            // Node-down / hard-stop faults silence every overlapping fault on
+            // the same target while the node is dead/stopped.
+            Self::Crash
+            | Self::CrashRecovery
+            | Self::CrashPrefix
+            | Self::CrashSuffix
+            | Self::CrashDropWindow
+            | Self::CrashTear4k
+            | Self::Stop => true,
+
+            // Hard VM/process suspension silences overlapping CPU scheduling,
+            // disk, clock, and fine network-shaping faults on the same target.
+            Self::Pause | Self::FreezeProcess => matches!(
+                subordinate,
+                Self::Pause
+                    | Self::FreezeProcess
+                    | Self::Throttle
+                    | Self::Preempt
+                    | Self::PctPreempt
+                    | Self::NetShape
+                    | Self::PeerDelay
+                    | Self::TcpReset
+                    | Self::DropConn
+                    | Self::DiskLatency
+                    | Self::DiskEio
+                    | Self::DiskCorrupt
+                    | Self::DiskFlushEio
+                    | Self::Drift
+                    | Self::ClockSkew
+            ),
+
+            // Full peer isolation masks finer network-layer perturbations on
+            // the same target while remaining compatible with clock/disk/CPU.
+            Self::Partition | Self::QuorumSplit => matches!(
+                subordinate,
+                Self::Partition
+                    | Self::QuorumSplit
+                    | Self::BridgePartition
+                    | Self::ClientMinority
+                    | Self::AsymPartition
+                    | Self::NetShape
+                    | Self::PeerDelay
+                    | Self::TcpReset
+                    | Self::DropConn
+            ),
+
+            _ => false,
+        }
+    }
+
+    /// Whether `a` and `b` can meaningfully co-occur on the **same** target
+    /// machine within one overlapping compound step without one masking the
+    /// other.
+    pub const fn same_target_compatible(a: Self, b: Self) -> bool {
+        !Self::dominates_on_same_target(a, b) && !Self::dominates_on_same_target(b, a)
+    }
+
     /// Parse a comma-separated list of fault names for CLI configuration.
     pub fn parse_list(spec: &str) -> Result<Vec<Self>, String> {
         let trimmed = spec.trim();
@@ -1312,5 +1380,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn same_target_dominance_blocks_masked_pairs_and_preserves_synergies() {
+        // Lethal / hard-stop faults mask every subtle fault on the same node.
+        for lethal in [
+            FaultKind::Crash,
+            FaultKind::CrashRecovery,
+            FaultKind::CrashTear4k,
+            FaultKind::Stop,
+        ] {
+            for subtle in [
+                FaultKind::DiskLatency,
+                FaultKind::PeerDelay,
+                FaultKind::ClockSkew,
+                FaultKind::Partition,
+                FaultKind::PctPreempt,
+                FaultKind::DropConn,
+            ] {
+                assert!(
+                    !FaultKind::same_target_compatible(lethal, subtle),
+                    "{lethal:?} + {subtle:?} should be incompatible on the same target"
+                );
+                assert!(
+                    !FaultKind::same_target_compatible(subtle, lethal),
+                    "same_target_compatible must be symmetric for {subtle:?} + {lethal:?}"
+                );
+            }
+        }
+
+        // Full isolation masks fine network faults on the same target,
+        // but keeps clock/disk/CPU synergies (e.g. Partition + ClockSkew) allowed.
+        for fine_net in [
+            FaultKind::PeerDelay,
+            FaultKind::NetShape,
+            FaultKind::DropConn,
+            FaultKind::TcpReset,
+        ] {
+            assert!(!FaultKind::same_target_compatible(
+                FaultKind::Partition,
+                fine_net
+            ));
+            assert!(!FaultKind::same_target_compatible(
+                FaultKind::QuorumSplit,
+                fine_net
+            ));
+        }
+        assert!(FaultKind::same_target_compatible(
+            FaultKind::Partition,
+            FaultKind::ClockSkew
+        ));
+        assert!(FaultKind::same_target_compatible(
+            FaultKind::Partition,
+            FaultKind::DiskLatency
+        ));
+        assert!(FaultKind::same_target_compatible(
+            FaultKind::DiskLatency,
+            FaultKind::PctPreempt
+        ));
+        assert!(FaultKind::same_target_compatible(
+            FaultKind::Pause,
+            FaultKind::Partition
+        ));
+        assert!(!FaultKind::same_target_compatible(
+            FaultKind::Pause,
+            FaultKind::PctPreempt
+        ));
     }
 }

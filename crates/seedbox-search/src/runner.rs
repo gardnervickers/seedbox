@@ -614,8 +614,8 @@ pub(crate) mod world {
             until,
             judged: repro.judge_invoked,
         };
-        let evaluation = judging
-            .observe(&mut run, observation)
+        let (evaluation, all_failures) = judging
+            .observe_all(&mut run, observation)
             .map_err(|e| format!("cold replay: {e}"))?;
         let dumped_logs = match show.logs {
             Some(filter) => collect_dumped_logs(run.trace(), services, filter),
@@ -623,11 +623,12 @@ pub(crate) mod world {
         };
         let frames = run.take_frames();
         let messages = describe_messages(&frames, services, run.now());
-        let reproduced = evaluation.failure.is_some();
-        let matched_kind = evaluation
-            .failure
-            .as_ref()
-            .is_some_and(|f| repro.matches(f));
+        let selected_failure = all_failures
+            .into_iter()
+            .find(|f| repro.matches(f))
+            .or(evaluation.failure);
+        let reproduced = selected_failure.is_some();
+        let matched_kind = selected_failure.as_ref().is_some_and(|f| repro.matches(f));
         drop(run);
         Ok(ReplayReport {
             prepare_wall: Duration::ZERO,
@@ -635,7 +636,7 @@ pub(crate) mod world {
             reproduced,
             matched_kind,
             unmeasured: evaluation.coverage.gap(),
-            failure: evaluation.failure,
+            failure: selected_failure,
             dumped_logs,
             messages,
         })

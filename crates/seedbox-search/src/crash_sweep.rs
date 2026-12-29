@@ -365,7 +365,7 @@ pub(crate) fn execute_crash_slot<M: World>(
                 },
                 score: CounterfactualScore::default(),
                 child_cell: None,
-                failure: None,
+                failures: Vec::new(),
                 primed_baseline: None,
                 previewed_modes: queued,
                 previewed_count,
@@ -529,8 +529,8 @@ pub(crate) fn execute_crash_slot<M: World>(
                 until: run.now(),
                 judged: judging.judge_unfinished(&mut run)?,
             };
-            let failure = judging.detect_at(&mut run, obs)?.0;
-            let decided = failure.is_some() || finished_cleanly(&run);
+            let failures = judging.detect_all_at(&mut run, obs)?.0;
+            let decided = !failures.is_empty() || finished_cleanly(&run);
             drop(run);
 
             Ok(SlotOutcome {
@@ -554,7 +554,7 @@ pub(crate) fn execute_crash_slot<M: World>(
                 },
                 score: CounterfactualScore::default(),
                 child_cell: None,
-                failure,
+                failures,
                 primed_baseline: None,
                 previewed_modes: Vec::new(),
                 previewed_count: 0,
@@ -716,7 +716,7 @@ pub fn crash_sweep<M: World>(
                 if out.decided {
                     decided += 1;
                 }
-                if let Some(failure) = out.failure {
+                for failure in out.failures {
                     probes[p_idx].failed = true;
                     let triage = triage_failure(&failure);
                     let lbl = if is_double {

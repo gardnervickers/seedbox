@@ -89,6 +89,11 @@ pub struct HuntConfig {
     pub max_faults_per_step: Option<usize>,
     pub stop_on_first_failure: bool,
     pub auto_shrink: bool,
+    /// Known triage signatures to ignore/avoid (e.g. from `--ignore-signature`
+    /// or `--known-buckets`). Ignored signatures are excluded from new buckets,
+    /// shrinking, and first-hit stops while steering search away from their
+    /// triggering regions.
+    pub ignored_signatures: BTreeSet<String>,
     pub judging: Judging,
 }
 
@@ -121,9 +126,34 @@ impl Default for HuntConfig {
             max_faults_per_step: None,
             stop_on_first_failure: false,
             auto_shrink: true,
+            ignored_signatures: BTreeSet::new(),
             judging: Judging::default(),
         }
     }
+}
+
+/// Load known failure signatures from a prior `seedbox-search hunt`
+/// `report.json` file (for `--known-buckets`).
+pub fn load_known_bucket_signatures(path: &std::path::Path) -> Result<BTreeSet<String>, String> {
+    #[derive(Deserialize)]
+    struct KnownBucketsFile {
+        buckets: Vec<KnownBucketEntry>,
+    }
+    #[derive(Deserialize)]
+    struct KnownBucketEntry {
+        signature: String,
+    }
+
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("read known buckets `{}`: {e}", path.display()))?;
+    let parsed: KnownBucketsFile = serde_json::from_str(&text)
+        .map_err(|e| format!("parse known buckets `{}`: {e}", path.display()))?;
+    Ok(parsed
+        .buckets
+        .into_iter()
+        .map(|b| b.signature)
+        .filter(|s| !s.is_empty())
+        .collect())
 }
 
 impl HuntConfig {
@@ -649,7 +679,8 @@ fn run_hunt_in_world_inner<F: HuntWorldFactory>(
         config.fault_duration_min,
         fault_duration_max,
         config.stop_on_first_failure,
-    );
+    )
+    .with_ignored_signatures(config.ignored_signatures.iter().cloned());
 
     // Reuse preflight's already-primed primary world + checkpoints when
     // available; otherwise prime `primary_seed` once before Wave 0.
@@ -684,22 +715,24 @@ fn run_hunt_in_world_inner<F: HuntWorldFactory>(
 
     if let Some(bf) = primed0.baseline_failure {
         let triage = triage_failure(&bf);
-        buckets.insert(
-            triage.signature.clone(),
-            BucketAccum {
-                triage,
-                discovered_wave: 0,
-                discovered_slot: 0,
-                representative_arm: config.arms[0],
-                representative_seed: primary_seed,
-                failure: bf,
-                count: 1,
-                found_by: BTreeSet::from([format!("baseline:s{primary_seed}")]),
-                shrunk_inputs: None,
-                cold_reproduced: None,
-                trigger_window: None,
-            },
-        );
+        if !config.ignored_signatures.contains(&triage.signature) {
+            buckets.insert(
+                triage.signature.clone(),
+                BucketAccum {
+                    triage,
+                    discovered_wave: 0,
+                    discovered_slot: 0,
+                    representative_arm: config.arms[0],
+                    representative_seed: primary_seed,
+                    failure: bf,
+                    count: 1,
+                    found_by: BTreeSet::from([format!("baseline:s{primary_seed}")]),
+                    shrunk_inputs: None,
+                    cold_reproduced: None,
+                    trigger_window: None,
+                },
+            );
+        }
     }
 
     planner.seed_preflight(primed0.baseline, primed0.root_cell);
@@ -1128,9 +1161,16 @@ fn run_hunt_in_world_inner<F: HuntWorldFactory>(
                 es.decided += 1;
             }
             es.wall_ms += out.wall_ms;
-            if let Some(ref f) = out.failure {
-                es.failed_attempts += 1;
+            let mut counted_failed_attempt = false;
+            for f in &out.failures {
                 let triage = triage_failure(f);
+                if config.ignored_signatures.contains(&triage.signature) {
+                    continue;
+                }
+                if !counted_failed_attempt {
+                    es.failed_attempts += 1;
+                    counted_failed_attempt = true;
+                }
                 let tag = format!("{}:s{}", out.emitter.as_str(), out.sim_seed);
                 let is_hit = triage.class != FailureClass::ExpectedFailStopOnEio;
                 if is_hit && es.first_hit_wave.is_none() {
@@ -1692,7 +1732,7 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                     interaction: Default::default(),
                     score: Default::default(),
                     child_cell: None,
-                    failure: None,
+                    failures: Vec::new(),
                     primed_baseline: primed,
                     previewed_modes: Vec::new(),
                     previewed_count: 0,
@@ -1819,6 +1859,7 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 judge_at_end,
                 probe_window,
                 probe_window,
+                &config.ignored_signatures,
                 &mut evict_one,
             )
             .map_err(|e| format!("tree slot r{} s{}: {e}", slot.round, slot.slot_id))?;

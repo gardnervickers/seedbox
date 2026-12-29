@@ -70,6 +70,16 @@ impl EdgeStats {
         }
     }
 
+    /// Record an avoided outcome (an ignored known signature or saturated
+    /// repeat of an already-captured bug), decaying hit #1's `max_reward`
+    /// hangover and immediately engaging EcoFuzz's exhaustion gate so PUCT
+    /// moves budget to unexplored actions.
+    pub fn record_avoid(&mut self) {
+        self.visits = self.visits.saturating_add(1);
+        self.max_reward *= 0.25;
+        self.consecutive_dry = self.consecutive_dry.saturating_add(1).max(2);
+    }
+
     pub fn puct_score(&self, parent_visits: u32, prior: f64, c_puct: f64) -> f64 {
         let q = if self.visits > 0 {
             let mean = self.reward_sum / f64::from(self.visits);

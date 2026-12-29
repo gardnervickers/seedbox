@@ -171,6 +171,18 @@ impl SharedHierTS {
         self.total_updates += 1;
     }
 
+    /// Damp accumulated optimism on `action` after hitting an ignored known
+    /// signature or saturated repeat bug so hit #1's `+1.0` reward does not
+    /// keep pulling future samples back into the same bug basin while keeping
+    /// untried sibling kinds in the same family eligible.
+    pub fn penalize_avoided(&mut self, action: &DiscreteActionKey, weight: f64) {
+        let w = weight.clamp(0.0, 2.0);
+        let leaf = self.leaves.entry(action.clone()).or_default();
+        leaf.reward_sum *= 0.55;
+        leaf.count += w;
+        self.total_updates += 1;
+    }
+
     /// Update the 35-dim Bayesian ridge model for a single- or multi-fault step.
     pub fn update_ridge(&mut self, kinds: &[FaultKind], reward: f64) {
         let x = ridge_features(kinds);

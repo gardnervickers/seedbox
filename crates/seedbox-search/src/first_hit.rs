@@ -1,6 +1,9 @@
 //! When a search first found something, for comparing how fast arms find it.
 use crate::{triage_failure, Failure, FailureClass};
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 /// The first failure that counts as a hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,24 +16,35 @@ pub struct FirstHit {
 
 /// Watches an arm's failures for its first hit.
 ///
-/// A service that stops on an injected I/O error is behaving correctly, so it
-/// is not a hit, and does not end a search that stops on the first failure.
+/// A service that stops on an injected I/O error — or a known signature
+/// explicitly listed in `ignored_signatures` — does not count as a hit and
+/// does not end a search that stops on the first failure.
 pub(crate) struct FirstHitClock {
     started: Instant,
     first: Option<FirstHit>,
+    ignored_signatures: BTreeSet<String>,
 }
 
 impl FirstHitClock {
     pub fn new(started: Instant) -> Self {
+        Self::with_ignored_signatures(started, BTreeSet::new())
+    }
+
+    pub fn with_ignored_signatures(started: Instant, ignored_signatures: BTreeSet<String>) -> Self {
         Self {
             started,
             first: None,
+            ignored_signatures,
         }
     }
 
     pub fn record(&mut self, step: usize, failure: &Failure) {
-        if self.first.is_none()
-            && triage_failure(failure).class != FailureClass::ExpectedFailStopOnEio
+        if self.first.is_some() {
+            return;
+        }
+        let triage = triage_failure(failure);
+        if triage.class != FailureClass::ExpectedFailStopOnEio
+            && !self.ignored_signatures.contains(&triage.signature)
         {
             self.first = Some(FirstHit {
                 step,

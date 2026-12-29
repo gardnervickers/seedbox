@@ -396,8 +396,8 @@ fn eval_candidate<M: World>(
     *evaluations += 1;
     let mut run = anchor.restore(world)?;
     run.replace_pending(candidate)?;
-    let evaluation = config.judging.observe(&mut run, config.observation)?;
-    let found = evaluation.failure.filter(|f| {
+    let (_evaluation, failures) = config.judging.observe_all(&mut run, config.observation)?;
+    let found = failures.into_iter().find(|f| {
         target_kind.is_none_or(|expected| matches_saved_failure(f, expected, target_tag))
     });
     drop(run);
