@@ -424,6 +424,28 @@ impl<S> Branch<S> {
         self.finished
     }
 
+    /// Transform each machine snapshot in parallel while preserving exact
+    /// branch timestamp, program, trace, and Driver state.
+    pub fn try_map_snapshots_parallel<U, E>(
+        &self,
+        f: impl Fn(&S) -> Result<U, E> + Sync,
+    ) -> Result<Branch<U>, E>
+    where
+        S: Sync,
+        U: Send,
+        E: Send,
+    {
+        Ok(Branch {
+            at: self.at,
+            checkpoint: self.checkpoint.try_map_snapshots_parallel(f)?,
+            program: self.program.clone(),
+            trace: self.trace.continued(),
+            missed: self.missed.clone(),
+            records_frames: self.records_frames,
+            finished: self.finished,
+        })
+    }
+
     /// A run continuing from this point with the inputs that were pending
     /// when it was saved.
     pub fn restore<M>(&self, world: &mut impl Restore<M>) -> Result<Run<M>, Error<M::Error>>

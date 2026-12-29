@@ -71,6 +71,76 @@ impl<S> Checkpoint<S> {
     pub fn machine_names(&self) -> impl ExactSizeIterator<Item = (MachineId, Option<&str>)> {
         self.control.machine_names()
     }
+
+    /// Transform each machine snapshot in parallel (preserving exact Driver state
+    /// and machine insertion order), e.g. to detach retained worker snapshots for
+    /// lock-free cross-lane restores.
+    pub fn try_map_snapshots_parallel<U, E>(
+        &self,
+        f: impl Fn(&S) -> Result<U, E> + Sync,
+    ) -> Result<Checkpoint<U>, E>
+    where
+        S: Sync,
+        U: Send,
+        E: Send,
+    {
+        let mapped: Vec<Result<U, E>> = if self.machines.len() <= 1 {
+            self.machines
+                .iter()
+                .map(|entry| f(entry.machine.as_ref().expect("validated snapshot")))
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let f = &f;
+                let mut entries = self.machines.iter();
+                let first = entries.next().expect("len > 1");
+                let handles: Vec<_> = entries
+                    .map(|entry| {
+                        scope.spawn(move || f(entry.machine.as_ref().expect("validated snapshot")))
+                    })
+                    .collect();
+                let first_res = f(first.machine.as_ref().expect("validated snapshot"));
+                let mut results = Vec::with_capacity(handles.len() + 1);
+                results.push(first_res);
+                for handle in handles {
+                    results.push(
+                        handle
+                            .join()
+                            .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+                    );
+                }
+                results
+            })
+        };
+        let mapped: Vec<U> = mapped.into_iter().collect::<Result<_, _>>()?;
+        let machines = self
+            .machines
+            .iter()
+            .zip(mapped)
+            .map(|(entry, snap)| entry.with_machine(snap))
+            .collect();
+        Ok(Checkpoint {
+            now: self.now,
+            rng: self.rng.clone(),
+            quantum_ns: self.quantum_ns,
+            origin: self.origin,
+            machines,
+            events: self.events.clone(),
+            boundary_index: self.boundary_index,
+            stopped: self.stopped,
+            playback: self.playback.clone(),
+            oracle: self.oracle,
+            needed: self.needed,
+            finishing: self.finishing,
+            finished: self.finished,
+            oracle_stops: self.oracle_stops.clone(),
+            control: self.control.clone(),
+            inputs: self.inputs.clone(),
+            definitions: self.definitions.clone(),
+            network: self.network.clone(),
+            properties: self.properties.clone(),
+        })
+    }
 }
 
 /// A failed streaming capture, preserving the machine or mapper error type.

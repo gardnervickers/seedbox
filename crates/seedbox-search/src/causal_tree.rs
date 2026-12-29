@@ -18,6 +18,7 @@ use crate::{
     effort::{CurriculumConfig, EffortLevel, FaultMenuSpec, SeedPoolSpec},
     faults::{all_service_targets, running_targets, FaultKind, FaultSpan},
     first_hit::FirstHitClock,
+    general_oracles::CleanBaseline,
     hier_ts::DiscreteActionKey,
     knowledge::{diff_wire_edges, CleanSpineBaseline, CounterfactualNovelty},
     links::LinkBook,
@@ -28,11 +29,11 @@ use crate::{
     signals::{extract_features, extract_metrics, Detector},
     symmetry::OrbitPartition,
     wave::{CampaignPlanner, EmitterKind, SlotOperation, SlotOutcome},
-    Failure, Observation, World,
+    Failure, Observation, Readiness, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Program, Restore, Run, Stop};
-use seedbox_driver::driver::{InputKey, MachineId};
-use seedbox_machine::machine::{DiskTelemetry, Timestamp};
+use seedbox_driver::driver::{FrameFact, InputKey, MachineId, WorldFootprint, WorldView};
+use seedbox_machine::machine::{DiskTelemetry, ExitReason, Timestamp};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
@@ -110,12 +111,15 @@ pub(crate) struct PrimedCleanSpine<S> {
 
 /// Run one step-windowed clean-spine rollout from a freshly booted `Run<M>`,
 /// capturing per-depth `B_d`, `W^clean`, `CausalGraph`, `DiskEpochTable`, and
-/// sparse clean checkpoints for reuse by all emitters.
+/// fine-grained clean checkpoints (every `checkpoint_interval`) for reuse by
+/// all emitters.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_clean_spine<M: World>(
     mut run: Run<M>,
     sim_seed: u64,
     horizon: Duration,
     step_window: Duration,
+    checkpoint_interval: Duration,
     detector: &Detector,
     judging: Judging,
     coverage: &CoverageConfig,
@@ -173,39 +177,72 @@ pub(crate) fn run_clean_spine<M: World>(
     let mut all_frames = run.take_frames();
 
     let step = step_window.max(Duration::from_nanos(1));
+    let cp_step = if checkpoint_interval.is_zero() {
+        step
+    } else {
+        checkpoint_interval.min(step).max(Duration::from_nanos(1))
+    };
     let horizon_end = add_duration(ready_at, horizon);
     let mut baseline_failure = judging.detect(&mut run)?.0;
 
     if baseline_failure.is_none() {
         let mut last_cp_at = ready_at;
+        let mut next_step_at = add_duration(ready_at, step).min(horizon_end);
+        let mut step_trace_from = run.trace().len();
+        let mut step_pcs: Vec<Pc> = Vec::new();
         while run.finished().is_none() && run.now() < horizon_end {
-            let trace_from = run.trace().len();
-            let next = add_duration(run.now(), step).min(horizon_end);
+            let next = add_duration(run.now(), cp_step)
+                .min(next_step_at)
+                .min(horizon_end);
             let stop = run.advance(next)?;
-            let (cur_view, cur_wire, cur_fp) =
-                run.barrier(|b| Ok((b.view()?, b.wire_edge_counts()?, b.world_footprint().ok())))?;
-            let wire_delta = diff_wire_edges(&prev_wire, &cur_wire);
-            prev_wire = cur_wire;
-            let pcs: Vec<Pc> = cov_tracker.observe(run.take_coverage()?).pcs;
+            let step_at = run.now();
+            step_pcs.extend(cov_tracker.observe(run.take_coverage()?).pcs);
             all_frames.extend(run.take_frames());
 
-            baseline.record_step(
-                run.trace(),
-                trace_from,
-                Some(&cur_view),
-                &wire_delta,
-                &pcs,
-                cur_fp.as_ref(),
-            );
+            let at_step_boundary = step_at >= next_step_at
+                || matches!(stop, Stop::Finished(_))
+                || step_at >= horizon_end;
+            let (cur_view, cur_wire, cur_fp) = if at_step_boundary {
+                let (v, w, fp) = run.barrier(|b| {
+                    Ok((b.view()?, b.wire_edge_counts()?, b.world_footprint().ok()))
+                })?;
+                (Some(v), Some(w), fp)
+            } else if has_disks {
+                let v = run.barrier(|b| b.view())?;
+                (Some(v), None, None)
+            } else {
+                (None, None, None)
+            };
+
             let cur_disks = if has_disks {
-                collect_disk_telemetry(&mut run, &cur_view)
+                if let Some(ref v) = cur_view {
+                    collect_disk_telemetry(&mut run, v)
+                } else {
+                    BTreeMap::new()
+                }
             } else {
                 BTreeMap::new()
             };
-            let step_at = run.now();
             for (m, dt) in &cur_disks {
                 let prev_f = flushes_at_cp.get(m).copied().unwrap_or(0);
                 baseline.record_disk_epochs(*m, dt, last_cp_at, prev_f, step_at);
+            }
+
+            if at_step_boundary {
+                let cur_wire = cur_wire.unwrap_or_default();
+                let wire_delta = diff_wire_edges(&prev_wire, &cur_wire);
+                prev_wire = cur_wire;
+                baseline.record_step(
+                    run.trace(),
+                    step_trace_from,
+                    cur_view.as_ref(),
+                    &wire_delta,
+                    &step_pcs,
+                    cur_fp.as_ref(),
+                );
+                step_trace_from = run.trace().len();
+                step_pcs.clear();
+                next_step_at = add_duration(next_step_at, step).min(horizon_end);
             }
 
             if let Some(fail) = judging.detect(&mut run)?.0 {
@@ -295,6 +332,363 @@ pub(crate) fn run_clean_spine<M: World>(
     })
 }
 
+/// Output of a single fused preflight + primary-seed clean-spine rollout.
+pub(crate) struct FusedPreflightPrime<S> {
+    pub readiness: Readiness,
+    pub ready_at: Timestamp,
+    pub finished_at: Timestamp,
+    pub exit: Option<ExitReason>,
+    pub failure: Option<Failure>,
+    pub clean_baseline: CleanBaseline,
+    pub auto_horizon_ms: u64,
+    pub auto_probe_window_ms: u64,
+    pub quiet_branch: Option<Branch<S>>,
+    pub primed: PrimedCleanSpine<S>,
+}
+
+/// Run preflight clean-control validation AND primary-seed clean-spine priming
+/// in **one** rollout (saving a full redundant clean simulation on startup),
+/// capturing fine-grained checkpoints (`0.5s` during boot warmup, then
+/// `checkpoint_interval`) and the quiet-window branch simultaneously.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_preflight_and_prime<M: World>(
+    mut run: Run<M>,
+    sim_seed: u64,
+    explicit_horizon: Option<Duration>,
+    checkpoint_interval: Duration,
+    max_run: Duration,
+    need_quiet_branch: bool,
+    detector: &Detector,
+    judging: Judging,
+    coverage: &CoverageConfig,
+) -> Result<FusedPreflightPrime<M::Snapshot>, BranchError<M::Error>> {
+    run.record_frames();
+    let mut local_judging = Judging {
+        baseline: None,
+        ..judging.clone()
+    };
+    let (readiness, ready_mark) = local_judging.acquire_ready(&mut run)?;
+    local_judging.ready = ready_mark.clone();
+    let ready_at = run.now();
+    let ready_footprint = run.barrier(|b| b.world_footprint())?;
+
+    let mut cov_tracker = CoverageTracker::new(coverage);
+    let _ = cov_tracker.observe(run.take_coverage()?);
+    cov_tracker.mark_boot_complete();
+
+    let root_branch = run.save()?;
+    let (root_view, root_pairs, root_cuts, root_conns, root_fp, root_min_lat) =
+        run.barrier(|b| {
+            Ok((
+                b.view()?,
+                b.network_pair_counts()?,
+                b.active_partition_cuts()?,
+                b.all_connections()?.to_vec(),
+                b.world_footprint().ok(),
+                b.network_latency_ns()?,
+            ))
+        })?;
+    let root_disks = collect_disk_telemetry(&mut run, &root_view);
+    let has_disks = !root_disks.is_empty();
+    let root_orbits = OrbitPartition::compute(
+        &root_view,
+        root_fp.as_ref(),
+        &root_pairs,
+        None,
+        &root_cuts,
+        run.trace(),
+        0,
+    );
+
+    let mut prev_wire = run.barrier(|b| b.wire_edge_counts())?;
+    let mut flushes_at_cp: BTreeMap<MachineId, u64> = root_disks
+        .iter()
+        .map(|(&m, dt)| (m, dt.total_flushes))
+        .collect();
+    let mut all_frames: Vec<FrameFact> = run.take_frames();
+    let mut checkpoints: Vec<Branch<M::Snapshot>> = vec![root_branch];
+
+    struct SliceSample {
+        at: Timestamp,
+        trace_from: usize,
+        view: WorldView,
+        wire: BTreeMap<u16, u8>,
+        pcs: Vec<Pc>,
+        fp: Option<WorldFootprint>,
+        disks: BTreeMap<MachineId, DiskTelemetry>,
+        cp_at_before: Timestamp,
+        flushes_before: BTreeMap<MachineId, u64>,
+    }
+    let mut slices: Vec<SliceSample> = Vec::new();
+
+    let max_until = add_duration(ready_at, max_run);
+    let cp_interval_ms = (checkpoint_interval.as_millis() as u64).clamp(250, 5_000);
+    let mut elapsed_ms: u64 = 0;
+    let mut last_cp_at = ready_at;
+    let mut quiet_prev: Option<Branch<M::Snapshot>> = None;
+    let mut quiet_latest: Option<Branch<M::Snapshot>> = None;
+    // Cap retained checkpoints during preflight so worker snapshot memory stays bounded.
+    const MAX_PREFLIGHT_CPS: usize = 16;
+
+    while run.finished().is_none() && run.now() < max_until {
+        let trace_from = run.trace().len();
+        let stride_ms = if elapsed_ms < 2_500 {
+            500.min(cp_interval_ms)
+        } else {
+            cp_interval_ms
+        };
+        elapsed_ms = elapsed_ms.saturating_add(stride_ms);
+        let next = add_duration(ready_at, Duration::from_millis(elapsed_ms)).min(max_until);
+        let _ = run.advance(next)?;
+        let step_at = run.now();
+
+        let (cur_view, cur_wire, cur_fp) =
+            run.barrier(|b| Ok((b.view()?, b.wire_edge_counts()?, b.world_footprint().ok())))?;
+        let pcs = cov_tracker.observe(run.take_coverage()?).pcs;
+        all_frames.extend(run.take_frames());
+        let cur_disks = if has_disks {
+            collect_disk_telemetry(&mut run, &cur_view)
+        } else {
+            BTreeMap::new()
+        };
+
+        slices.push(SliceSample {
+            at: step_at,
+            trace_from,
+            view: cur_view,
+            wire: cur_wire,
+            pcs,
+            fp: cur_fp,
+            disks: cur_disks.clone(),
+            cp_at_before: last_cp_at,
+            flushes_before: flushes_at_cp.clone(),
+        });
+
+        if run.finished().is_none() && step_at < max_until {
+            let keep_in_spine = checkpoints.len() < MAX_PREFLIGHT_CPS;
+            if keep_in_spine || need_quiet_branch {
+                if let Ok(cp) = run.save() {
+                    if keep_in_spine {
+                        last_cp_at = cp.at();
+                        for (m, dt) in &cur_disks {
+                            flushes_at_cp.insert(*m, dt.total_flushes);
+                        }
+                        if need_quiet_branch {
+                            drop(quiet_prev.take());
+                            quiet_prev = quiet_latest.take();
+                            // Will point to the saved checkpoint below if quiet_latest is None;
+                            // keep a separate rolling quiet handle only once spine is full.
+                        }
+                        checkpoints.push(cp);
+                    } else if need_quiet_branch {
+                        drop(quiet_prev.take());
+                        quiet_prev = quiet_latest.take();
+                        quiet_latest = Some(cp);
+                    }
+                }
+            }
+        }
+    }
+
+    let finished_at = run.now();
+    let exit = run.finished();
+    let obs = Observation {
+        until: finished_at,
+        judged: local_judging.judge_unfinished(&mut run)?,
+    };
+    let failure = local_judging.detect_at(&mut run, obs)?.0;
+    let finish_footprint = run.barrier(|b| b.world_footprint())?;
+    let clean_baseline =
+        CleanBaseline::measure(&ready_footprint, ready_at, &finish_footprint, finished_at);
+
+    let active_ns = finished_at.as_nanos().saturating_sub(ready_at.as_nanos());
+    let active_ms = (active_ns / 1_000_000).clamp(1500, 15_000);
+    let auto_horizon_ms = ((active_ms * 85) / 100).clamp(1500, 12_000);
+    let auto_probe_window_ms = active_ms.saturating_add(18_000).clamp(15_000, 45_000);
+
+    let horizon = explicit_horizon.unwrap_or_else(|| Duration::from_millis(auto_horizon_ms));
+    let step_window = if horizon >= Duration::from_millis(1_600) {
+        Duration::from_millis(((horizon.as_millis() as u64) / 4).clamp(400, 5_000))
+    } else {
+        (horizon / 4).max(Duration::from_nanos(1))
+    };
+    let horizon_end = add_duration(ready_at, horizon).min(finished_at);
+
+    // Choose the quiet-window branch (latest saved checkpoint strictly before `finished_at`).
+    let quiet_branch = if need_quiet_branch {
+        if let Some(b) = quiet_latest.take().filter(|b| b.at() < finished_at) {
+            drop(quiet_prev.take());
+            Some(b)
+        } else if let Some(b) = quiet_prev.take().filter(|b| b.at() < finished_at) {
+            Some(b)
+        } else if let Some(idx) = checkpoints.iter().rposition(|cp| cp.at() < finished_at) {
+            if idx > 0 && checkpoints[idx].at() > horizon_end {
+                Some(checkpoints.remove(idx))
+            } else {
+                // Keep all checkpoints <= horizon_end in `checkpoints`; we'll let caller
+                // borrow or pop after quiet probe. Clone isn't needed if we separate below.
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        drop(quiet_prev.take());
+        drop(quiet_latest.take());
+        None
+    };
+
+    // Trim spine checkpoints past `horizon_end` (always preserving root at index 0).
+    let mut trimmed_cps = Vec::with_capacity(checkpoints.len());
+    let mut fallback_quiet = None;
+    for (idx, cp) in checkpoints.into_iter().enumerate() {
+        if idx == 0 || cp.at() <= horizon_end {
+            trimmed_cps.push(cp);
+        } else if need_quiet_branch && quiet_branch.is_none() && cp.at() < finished_at {
+            fallback_quiet = Some(cp);
+        }
+    }
+    let quiet_branch = quiet_branch.or(fallback_quiet);
+
+    let mut baseline = CleanSpineBaseline {
+        sim_seed,
+        ready_at,
+        horizon_end: horizon_end.max(add_duration(ready_at, Duration::from_millis(1))),
+        ..Default::default()
+    };
+    for cp in &trimmed_cps {
+        baseline.checkpoint_times.push(cp.at());
+    }
+
+    // Aggregate slices up to `horizon_end` into `step_window` depth buckets for `B_d`.
+    let step = step_window.max(Duration::from_nanos(1));
+    let mut next_step_at = add_duration(ready_at, step).min(horizon_end);
+    let mut bucket_trace_from = slices.first().map_or(0, |s| s.trace_from);
+    let mut bucket_pcs: Vec<Pc> = Vec::new();
+    let mut last_in_horizon: Option<usize> = None;
+    for (i, s) in slices.iter().enumerate() {
+        if s.at > horizon_end && last_in_horizon.is_some() {
+            break;
+        }
+        last_in_horizon = Some(i);
+        for (m, dt) in &s.disks {
+            let prev_f = s.flushes_before.get(m).copied().unwrap_or(0);
+            baseline.record_disk_epochs(*m, dt, s.cp_at_before, prev_f, s.at);
+        }
+        bucket_pcs.extend_from_slice(&s.pcs);
+        let is_last =
+            i + 1 == slices.len() || slices.get(i + 1).is_some_and(|nx| nx.at > horizon_end);
+        if s.at >= next_step_at || is_last {
+            let wire_delta = diff_wire_edges(&prev_wire, &s.wire);
+            prev_wire = s.wire.clone();
+            baseline.record_step(
+                run.trace(),
+                bucket_trace_from,
+                Some(&s.view),
+                &wire_delta,
+                &bucket_pcs,
+                s.fp.as_ref(),
+            );
+            bucket_pcs.clear();
+            if let Some(nx) = slices.get(i + 1) {
+                bucket_trace_from = nx.trace_from;
+            }
+            next_step_at = add_duration(next_step_at, step).min(horizon_end);
+        }
+    }
+
+    let horizon_frames: Vec<FrameFact> = all_frames
+        .into_iter()
+        .filter(|f| f.position.at <= horizon_end)
+        .collect();
+    let events: Vec<_> = detector
+        .detect(run.trace(), 0)
+        .into_iter()
+        .filter(|e| e.at <= horizon_end)
+        .collect();
+    let causal_graph = CausalGraph::build(&horizon_frames, root_min_lat);
+    let graph_anchors = causal_graph.extract_anchors(&events, ready_at, 24);
+    let link_anchors =
+        CausalGraph::extract_link_anchors(run.trace(), 0, &horizon_frames, ready_at, 16);
+    let causal_anchors = CausalGraph::merge_anchors(link_anchors, graph_anchors, 32);
+    baseline.causal_graph = causal_graph;
+    baseline.causal_anchors = causal_anchors.clone();
+
+    let (root_key, topo_hash) = compute_residual_cell_key(&ResidualHashInput {
+        view: &root_view,
+        orbits: &root_orbits,
+        active_cuts: &root_cuts,
+        connections: &root_conns,
+        footprint: root_fp.as_ref(),
+        prev_footprint: None,
+        trace: run.trace(),
+        trace_scan_from: 0,
+        tail_since_ns: ready_at.as_nanos().saturating_sub(250_000_000),
+        clean_baseline_features: &baseline.union_features,
+        missing_baseline_ratio: 0.0,
+        metrics_before: &BTreeMap::new(),
+        metrics_after: &BTreeMap::new(),
+        disk_telemetry: &root_disks,
+        non_baseline_pcs: &[],
+    });
+
+    let root_cell = CellRecord {
+        key: root_key,
+        sim_seed,
+        topology_hash: topo_hash,
+        pinned_root: true,
+        program_prefix: Program::default(),
+        lineage_features: BTreeSet::new(),
+        scene: SceneSummary {
+            at: ready_at,
+            running: running_targets(&root_view),
+            peers: all_service_targets(&root_view),
+            connections: root_conns,
+            min_latency_ns: root_min_lat,
+            orbits: root_orbits,
+            causal_anchors,
+        },
+        depth: 0,
+        fault_spans: 0,
+        arrival_div: 0.0,
+        ema_yield: 0.5,
+        has_watermark_anomaly: false,
+        near_miss_timing: None,
+        times_seen: 1,
+        times_chosen: 0,
+        times_chosen_since_new: 0,
+        in_flight: 0,
+        children: BTreeMap::new(),
+    };
+    drop(run);
+
+    let primed_judging = Judging {
+        ready: ready_mark,
+        baseline: Some(clean_baseline.clone()),
+        ..judging
+    };
+
+    Ok(FusedPreflightPrime {
+        readiness,
+        ready_at,
+        finished_at,
+        exit,
+        failure: failure.clone(),
+        clean_baseline,
+        auto_horizon_ms,
+        auto_probe_window_ms,
+        quiet_branch,
+        primed: PrimedCleanSpine {
+            baseline,
+            root_cell,
+            checkpoints: trimmed_cps,
+            judging: primed_judging,
+            baseline_failure: failure,
+            coverage: cov_tracker,
+        },
+    })
+}
+
 /// Collect read-only disk telemetry across non-oracle machines (returning empty
 /// map on mock machines that do not report disk telemetry).
 pub(crate) fn collect_disk_telemetry<M: World>(
@@ -313,9 +707,39 @@ pub(crate) fn collect_disk_telemetry<M: World>(
     out
 }
 
+/// Branches opportunistically saved during [`execute_tree_slot`] for
+/// transparent per-lane memoization.
+pub(crate) struct SavedTreeBranches<S> {
+    /// Clean pre-fault checkpoint opportunistically saved on a `parent_depth == 0`
+    /// forward advance >= 1.5s so non-priming lanes accumulate local checkpoints
+    /// without needing detached jumps or wiping `lane_cell_cache`.
+    pub clean_advance_cp: Option<Branch<S>>,
+    /// Reconstructed `parent_cell` branch when `parent_depth > 0` missed the
+    /// lane cache and had to replay `program_prefix` up to `parent_at`.
+    pub replayed_parent: Option<Branch<S>>,
+    /// Newly discovered child branch at `saved_at`.
+    pub child: Option<(ResidualCellKey, Branch<S>)>,
+}
+
+fn save_with_eviction<M: World>(
+    run: &mut Run<M>,
+    evict_one: &mut dyn FnMut() -> bool,
+) -> Option<Branch<M::Snapshot>> {
+    loop {
+        match run.save() {
+            Ok(br) => return Some(br),
+            Err(_) => {
+                if !evict_one() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// Execute one `SlotOperation::TreeProbe`, optionally using a locally cached
 /// parent `Branch` (transparent memoization; falls back to prefix replay from
-/// `root_branch` if not cached).
+/// the closest clean checkpoint before the prefix's first fault if not cached).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn execute_tree_slot<M: World>(
     round: usize,
@@ -345,7 +769,8 @@ pub(crate) fn execute_tree_slot<M: World>(
     judge_at_end: bool,
     no_break_window: Duration,
     probe_window: Duration,
-) -> Result<(SlotOutcome, Option<(ResidualCellKey, Branch<M::Snapshot>)>), BranchError<M::Error>> {
+    evict_one: &mut dyn FnMut() -> bool,
+) -> Result<(SlotOutcome, SavedTreeBranches<M::Snapshot>), BranchError<M::Error>> {
     let started = Instant::now();
     let earliest_fault_at = spans.iter().map(|s| s.start.at).min().unwrap_or(parent_at);
     let last_fault_end = spans
@@ -353,6 +778,8 @@ pub(crate) fn execute_tree_slot<M: World>(
         .map(FaultSpan::ends_at)
         .max()
         .unwrap_or(earliest_fault_at);
+    let mut clean_advance_cp = None;
+    let mut replayed_parent = None;
     let mut run = if let Some(branch) = cached_parent {
         branch.restore(world)?
     } else if parent_depth == 0 {
@@ -361,15 +788,36 @@ pub(crate) fn execute_tree_slot<M: World>(
             .rev()
             .find(|cp| cp.at() <= earliest_fault_at)
             .unwrap_or(&clean_checkpoints[0]);
+        let anchor_at = anchor_cp.at();
         let mut r = anchor_cp.restore(world)?;
         if r.now() < earliest_fault_at && r.finished().is_none() {
             let _ = r.advance(earliest_fault_at)?;
+            if r.finished().is_none()
+                && clean_checkpoints.len() < 8
+                && r.now().as_nanos().saturating_sub(anchor_at.as_nanos()) >= 1_500_000_000
+            {
+                clean_advance_cp = save_with_eviction(&mut r, evict_one);
+            }
         }
         let _ = r.take_coverage();
         let _ = r.take_frames();
         r
     } else {
-        let mut r = clean_checkpoints[0].restore(world)?;
+        let earliest_prefix_at = program_prefix
+            .delivered()
+            .iter()
+            .chain(program_prefix.pending().iter())
+            .filter(|i| !crate::is_judge_input(i))
+            .map(|i| i.at)
+            .min()
+            .unwrap_or(parent_at)
+            .min(parent_at);
+        let anchor_cp = clean_checkpoints
+            .iter()
+            .rev()
+            .find(|cp| cp.at() <= earliest_prefix_at)
+            .unwrap_or(&clean_checkpoints[0]);
+        let mut r = anchor_cp.restore(world)?;
         let replay_inputs: Vec<_> = program_prefix
             .delivered()
             .iter()
@@ -382,6 +830,9 @@ pub(crate) fn execute_tree_slot<M: World>(
         }
         if r.now() < parent_at && r.finished().is_none() {
             let _ = r.advance(parent_at)?;
+        }
+        if r.finished().is_none() && r.now() == parent_at {
+            replayed_parent = save_with_eviction(&mut r, evict_one);
         }
         let _ = r.take_coverage();
         let _ = r.take_frames();
@@ -540,7 +991,7 @@ pub(crate) fn execute_tree_slot<M: World>(
             non_baseline_pcs: &non_baseline_pcs,
         });
 
-        let saved_branch = run.save().ok();
+        let saved_branch = save_with_eviction(&mut run, evict_one);
         let saved_at = saved_branch.as_ref().map_or(until, Branch::at);
         let trace_at_save = run.trace().len();
         let child_program = run.program().clone();
@@ -675,7 +1126,14 @@ pub(crate) fn execute_tree_slot<M: World>(
         calibrated_boot_flushes: None,
         wall_ms: started.elapsed().as_secs_f64() * 1e3,
     };
-    Ok((outcome, cached_child_branch))
+    Ok((
+        outcome,
+        SavedTreeBranches {
+            clean_advance_cp,
+            replayed_parent,
+            child: cached_child_branch,
+        },
+    ))
 }
 
 /// Run standalone `causal-tree` (also aliased by `explore`) using `CampaignPlanner`.
@@ -691,6 +1149,7 @@ pub fn run_causal_tree<M: World>(
         config.seed,
         config.horizon,
         config.step_window,
+        config.step_window.min(Duration::from_secs(1)),
         &config.detector,
         config.judging.clone(),
         &config.coverage,
@@ -822,7 +1281,7 @@ pub fn run_causal_tree<M: World>(
             } else {
                 None
             };
-            let (out, maybe_br) = execute_tree_slot(
+            let (out, saved_branches) = execute_tree_slot(
                 slot.round,
                 slot.slot_id,
                 slot.sim_seed,
@@ -850,6 +1309,7 @@ pub fn run_causal_tree<M: World>(
                 judge_at_end,
                 config.probe_window,
                 config.probe_window,
+                &mut || false,
             )?;
             if out.decided {
                 decided += 1;
@@ -861,9 +1321,19 @@ pub fn run_causal_tree<M: World>(
                 hits.record(attempts, f);
                 failures.push(f.clone());
             }
-            if let Some((key, br)) = maybe_br {
+            if let Some(pbr) = saved_branches.replayed_parent {
+                if p_depth > 0 && !branch_cache.contains_key(&parent_cell) {
+                    if branch_cache.len() >= 12 {
+                        if let Some(&evict_k) = branch_cache.keys().find(|&&k| k != parent_cell) {
+                            branch_cache.remove(&evict_k);
+                        }
+                    }
+                    branch_cache.insert(parent_cell, pbr);
+                }
+            }
+            if let Some((key, br)) = saved_branches.child {
                 if key != parent_cell && planner.kb.archive.get(slot.sim_seed, key).is_none() {
-                    if branch_cache.len() >= 6 {
+                    if branch_cache.len() >= 12 {
                         if let Some(&evict_k) =
                             branch_cache.keys().find(|&&k| k != parent_cell && k != key)
                         {

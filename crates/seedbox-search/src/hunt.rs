@@ -16,15 +16,14 @@
 //!    reproduction via `--waves <waves_completed>`.
 use crate::{
     archive::ResidualCellKey,
-    causal_tree::{execute_tree_slot, run_clean_spine, PrimedCleanSpine},
+    causal_tree::{execute_tree_slot, run_clean_spine, run_preflight_and_prime, PrimedCleanSpine},
     coverage::CoverageConfig,
     crash_sweep::execute_crash_slot,
     effort::{
         estimate_campaign_wall_ms, CurriculumConfig, EffortLevel, FaultMenuSpec, SeedPoolSpec,
     },
     general_oracles::{
-        advance_capturing_quiet_branch, probe_quiet_window, quiet_measurement_gap, CleanBaseline,
-        QuietWindowReport,
+        probe_quiet_window, quiet_measurement_gap, CleanBaseline, QuietWindowReport,
     },
     knowledge::{CleanSpineBaseline, CounterfactualNovelty},
     plain::execute_plain_slot,
@@ -386,7 +385,7 @@ pub fn format_hunt_summary(report: &HuntReport) -> String {
 /// real PV `PreparedProject` sessions and over deterministic in-memory
 /// `ScriptedWorld` test harnesses.
 pub trait HuntWorldFactory: Sync {
-    type Machine: World<Error: std::fmt::Display, Snapshot: Send>;
+    type Machine: World<Error: std::fmt::Display, Snapshot: Send + Sync>;
     type WorldHandle: BranchWorld<Machine = Self::Machine> + Restore<Self::Machine> + Send;
 
     fn open_world(&self, seed: u64) -> Result<Self::WorldHandle, String>;
@@ -399,6 +398,23 @@ pub trait HuntWorldFactory: Sync {
     /// by `--lanes * machines` regardless of how many seeds a campaign primes.
     fn max_cached_worlds_per_lane(&self) -> usize {
         4
+    }
+    /// Optionally export a retained branch once into a lock-free detached branch
+    /// so parallel lanes can restore independent workers concurrently without
+    /// re-running the full clean spine or contending on the source worker.
+    fn detach_branch(
+        &self,
+        _branch: &Branch<<Self::Machine as seedbox_machine::machine::Machine>::Snapshot>,
+    ) -> Result<
+        Option<Branch<<Self::Machine as seedbox_machine::machine::Machine>::Snapshot>>,
+        String,
+    > {
+        Ok(None)
+    }
+    /// Minimum priming wall time (ms) before detaching clean checkpoints for
+    /// cross-lane sharing.
+    fn detach_min_prime_wall_ms(&self) -> f64 {
+        DETACH_MIN_PRIME_WALL_MS
     }
 }
 
@@ -470,6 +486,17 @@ impl HuntWorldFactory for PvWorldFactory<'_> {
     fn max_cached_worlds_per_lane(&self) -> usize {
         1
     }
+
+    fn detach_branch(
+        &self,
+        branch: &Branch<seedbox_driver_execution::driver_world::branch::Snapshot>,
+    ) -> Result<Option<Branch<seedbox_driver_execution::driver_world::branch::Snapshot>>, String>
+    {
+        let dir = self.prepared.detach_dir();
+        branch
+            .try_map_snapshots_parallel(|snap| snap.detach(dir))
+            .map(Some)
+    }
 }
 
 struct BucketAccum {
@@ -486,6 +513,79 @@ struct BucketAccum {
     trigger_window: Option<TriggerWindowSummary>,
 }
 
+/// Pre-primed primary-seed world and clean spine handed from fused preflight
+/// directly into `run_hunt_in_world_inner` to eliminate a duplicate clean rollout.
+struct PrePrimedPrimary<F: HuntWorldFactory> {
+    world: F::WorldHandle,
+    primed: PrimedCleanSpine<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>,
+    prime_wall_ms: f64,
+}
+
+/// Minimum clean-spine wall time before detaching clean checkpoints for
+/// cross-lane sharing (avoids disk export overhead on fast sub-2s targets).
+const DETACH_MIN_PRIME_WALL_MS: f64 = 2_000.0;
+
+fn maybe_detach_checkpoints<F: HuntWorldFactory>(
+    factory: &F,
+    checkpoints: &[Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>],
+    prime_wall_ms: f64,
+    lanes: usize,
+    profile: bool,
+) -> Option<Vec<Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>>> {
+    if lanes <= 1 || prime_wall_ms < factory.detach_min_prime_wall_ms() || checkpoints.is_empty() {
+        return None;
+    }
+    // Select at most 4 strategic checkpoints to keep export fast (~3-5s) and
+    // disk footprint small (~2-3 GiB on 8 GiB JVM clusters) while still
+    // skipping cold boot/warmup and long clean prefixes on every lane:
+    //   1. `ready_at` (idx 0 — tiny, needed for early faults & shrinking)
+    //   2. post-warmup (~2.1s after ready — skips cold JVM/runtime startup)
+    //   3. mid-horizon (~55%)
+    //   4. late-horizon (~80%)
+    let ready_ns = checkpoints[0].at().as_nanos();
+    let last_ns = checkpoints.last().unwrap().at().as_nanos();
+    let span_ns = last_ns.saturating_sub(ready_ns);
+    let targets = [
+        ready_ns,
+        ready_ns.saturating_add(2_000_000_000).min(last_ns),
+        ready_ns.saturating_add(span_ns * 55 / 100),
+        ready_ns.saturating_add(span_ns * 80 / 100),
+    ];
+    let mut indices: Vec<usize> = Vec::new();
+    for target in targets {
+        let idx = checkpoints
+            .iter()
+            .rposition(|cp| cp.at().as_nanos() <= target)
+            .unwrap_or(0);
+        if !indices.contains(&idx) {
+            indices.push(idx);
+        }
+    }
+    indices.sort_unstable();
+
+    let mut detached = Vec::with_capacity(indices.len());
+    for idx in indices {
+        let cp = &checkpoints[idx];
+        match factory.detach_branch(cp) {
+            Ok(Some(d)) => detached.push(d),
+            Ok(None) => return None,
+            Err(e) => {
+                if profile {
+                    eprintln!(
+                        "[profile] detach_branch idx={idx} at={}ms failed: {e}",
+                        cp.at().as_nanos() / 1_000_000
+                    );
+                }
+            }
+        }
+    }
+    if detached.is_empty() {
+        None
+    } else {
+        Some(detached)
+    }
+}
+
 /// Generic deterministic wave-synchronized campaign engine testable directly on
 /// in-memory worlds (`ScriptedWorld`) as well as real PV `PreparedProject`s.
 ///
@@ -500,6 +600,31 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
     judging: &Judging,
     preflight_summary: Option<PreflightSummary>,
     prepare_wall_ms: f64,
+    stop_after_wave: impl Fn(usize) -> bool,
+) -> Result<HuntReport, String> {
+    run_hunt_in_world_inner(
+        factory,
+        config,
+        horizon,
+        probe_window,
+        judging,
+        preflight_summary,
+        prepare_wall_ms,
+        None,
+        stop_after_wave,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hunt_in_world_inner<F: HuntWorldFactory>(
+    factory: &F,
+    config: &HuntConfig,
+    horizon: Duration,
+    probe_window: Duration,
+    judging: &Judging,
+    preflight_summary: Option<PreflightSummary>,
+    prepare_wall_ms: f64,
+    pre_primed: Option<PrePrimedPrimary<F>>,
     stop_after_wave: impl Fn(usize) -> bool,
 ) -> Result<HuntReport, String> {
     let total_start = Instant::now();
@@ -526,20 +651,29 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
         config.stop_on_first_failure,
     );
 
-    // Prime the primary simulation seed once on the coordinator before Wave 0.
-    let mut primary_world = factory.open_world(primary_seed)?;
+    // Reuse preflight's already-primed primary world + checkpoints when
+    // available; otherwise prime `primary_seed` once before Wave 0.
+    let (primary_world, primed0, primary_prime_wall_ms) = match pre_primed {
+        Some(pre) => (pre.world, pre.primed, pre.prime_wall_ms),
+        None => {
+            let prime_started = Instant::now();
+            let mut w = factory.open_world(primary_seed)?;
+            let run = w.boot()?;
+            let primed = run_clean_spine(
+                run,
+                primary_seed,
+                horizon,
+                step_window,
+                config.checkpoint_interval,
+                &detector,
+                judging.clone(),
+                &config.coverage,
+            )
+            .map_err(|e| format!("clean spine seed {primary_seed}: {e}"))?;
+            (w, primed, prime_started.elapsed().as_secs_f64() * 1e3)
+        }
+    };
     let services = factory.service_names(&primary_world);
-    let primary_run = primary_world.boot()?;
-    let primed0 = run_clean_spine(
-        primary_run,
-        primary_seed,
-        horizon,
-        step_window,
-        &detector,
-        judging.clone(),
-        &config.coverage,
-    )
-    .map_err(|e| format!("clean spine seed {primary_seed}: {e}"))?;
     let active_judging = primed0.judging.clone();
 
     let mut buckets: BTreeMap<String, BucketAccum> = BTreeMap::new();
@@ -571,7 +705,30 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
     planner.seed_preflight(primed0.baseline, primed0.root_cell);
 
     let lanes = config.lanes.max(1);
-    let mut lane_states: Vec<LaneState<F>> = (0..lanes).map(|_| LaneState::new()).collect();
+    let profile = std::env::var_os("SEEDBOX_SEARCH_PROFILE").is_some();
+    let mut shared_detached: BTreeMap<
+        u64,
+        Vec<Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>>,
+    > = BTreeMap::new();
+    let detach_t0 = Instant::now();
+    if let Some(detached) = maybe_detach_checkpoints(
+        factory,
+        &primed0.checkpoints,
+        primary_prime_wall_ms,
+        lanes,
+        profile,
+    ) {
+        if profile {
+            eprintln!(
+                "[profile] detached seed={primary_seed} cps={} wall={:.1}ms",
+                detached.len(),
+                detach_t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        shared_detached.insert(primary_seed, detached);
+    }
+
+    let mut lane_states: Vec<LaneState<F>> = (0..lanes).map(LaneState::new).collect();
     // Seed Lane 0 with the already-primed primary world + checkpoints so Wave 0
     // avoids a redundant cold boot and open_world call.
     lane_states[0].worlds.insert(
@@ -633,18 +790,65 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
         let mut jobs: Vec<WaveJob> = plan.slots.into_iter().map(WaveJob::Slot).collect();
         jobs.extend(plan.aux_jobs.into_iter().map(WaveJob::Aux));
         let stage = plan.stage;
-        let active_lanes = lanes.min(jobs.len().max(1));
+        let wave_slots_n = jobs.len();
+        let active_lanes = lanes.min(wave_slots_n.max(1));
         let max_worlds_per_lane = factory.max_cached_worlds_per_lane().max(1);
 
+        let shared_detached_ref = &shared_detached;
         let queue = Mutex::new(std::collections::VecDeque::from(jobs));
         let slot_results: Mutex<Vec<SlotOutcome>> = Mutex::new(Vec::new());
+        type DetachedList<F> = Vec<(
+            u64,
+            Vec<Branch<<<F as HuntWorldFactory>::Machine as seedbox_machine::machine::Machine>::Snapshot>>,
+        )>;
+        let new_detached: Mutex<DetachedList<F>> = Mutex::new(Vec::new());
         let aux_results: Mutex<Vec<AuxOutcome>> = Mutex::new(Vec::new());
         let err_out: Mutex<Option<String>> = Mutex::new(None);
 
+        // Deterministic LPT (longest-processing-time-first) cost estimate to
+        // pack heavy probes at the start of each wave and shrink barrier tail
+        // idle time. Purely transparent to canonical `slot_id` commit order.
+        let job_cost = |job: &WaveJob| -> u64 {
+            match job {
+                WaveJob::Aux(_) => 1_000_000,
+                WaveJob::Slot(s) => match &s.operation {
+                    SlotOperation::PrimeCleanSeed { .. } => 950_000,
+                    SlotOperation::CrashEpochProbe(crate::wave::CrashEpochTask::RunMode(_)) => {
+                        700_000
+                    }
+                    SlotOperation::TreeProbe {
+                        parent_cell, spans, ..
+                    } => {
+                        let depth = archive_meta
+                            .get(&(s.sim_seed, *parent_cell))
+                            .map_or(0, |m| m.1);
+                        let earliest_ms = spans
+                            .iter()
+                            .map(|sp| sp.start.at.as_nanos() / 1_000_000)
+                            .min()
+                            .unwrap_or(0)
+                            .min(20_000);
+                        500_000 + (depth as u64).min(4) * 25_000 + (20_000 - earliest_ms)
+                    }
+                    SlotOperation::PlainProbe { fault_at, .. } => {
+                        let ms = (fault_at.as_nanos() / 1_000_000).min(20_000);
+                        300_000 + (20_000 - ms)
+                    }
+                    SlotOperation::CrashEpochProbe(crate::wave::CrashEpochTask::PreviewEpoch {
+                        ..
+                    }) => 100_000,
+                },
+            }
+        };
+
+        let wave_t0 = Instant::now();
+        let wave_round = plan.round;
         std::thread::scope(|scope| {
             for lane in lane_states.iter_mut().take(active_lanes) {
                 scope.spawn(|| {
+                    let lane_idx = lane.lane_id;
                     let LaneState {
+                        lane_id: _,
                         worlds: lane_worlds,
                         cell_cache: lane_cell_cache,
                         cell_cache_order: lane_cell_order,
@@ -656,39 +860,104 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
                         }
                         let next = {
                             let mut q = queue.lock().unwrap();
-                            // Affinity work-stealing: prefer (1) a warm cached-branch
-                            // TreeProbe, (2) any job whose sim_seed is already booted
-                            // in this lane, else (3) front of queue. Purely transparent
-                            // to wave outputs (canonicalized by slot_id at commit).
+                            // Affinity + LPT work-stealing: pick the heaviest
+                            // job among (3) warm cached-branch TreeProbes,
+                            // (2) jobs whose seed & desired checkpoint are
+                            // already covered locally without a detached jump,
+                            // (1) jobs whose sim_seed is loaded in this lane,
+                            // else (0) heaviest remaining job. Purely
+                            // transparent to wave outputs (canonicalized by
+                            // slot_id at commit).
                             let best_idx = q
                                 .iter()
-                                .position(|job| match job {
-                                    WaveJob::Slot(s) => match &s.operation {
-                                        SlotOperation::TreeProbe {
-                                            parent_cell,
-                                            program_prefix,
-                                            ..
-                                        } => {
-                                            let ph = program_prefix_hash(program_prefix);
-                                            lane_cell_cache.contains_key(&(
-                                                s.sim_seed,
-                                                *parent_cell,
-                                                ph,
-                                            ))
+                                .enumerate()
+                                .max_by_key(|(_, job)| {
+                                    let cache_hit = match job {
+                                        WaveJob::Slot(s) => match &s.operation {
+                                            SlotOperation::TreeProbe {
+                                                parent_cell,
+                                                program_prefix,
+                                                ..
+                                            } => {
+                                                let ph = program_prefix_hash(program_prefix);
+                                                lane_cell_cache.contains_key(&(
+                                                    s.sim_seed,
+                                                    *parent_cell,
+                                                    ph,
+                                                ))
+                                            }
+                                            _ => false,
+                                        },
+                                        WaveJob::Aux(_) => false,
+                                    };
+                                    let (seed, desired_at) = match job {
+                                        WaveJob::Slot(s) => {
+                                            let at = match &s.operation {
+                                                SlotOperation::TreeProbe {
+                                                    parent_cell,
+                                                    program_prefix,
+                                                    spans,
+                                                    ..
+                                                } => match archive_meta
+                                                    .get(&(s.sim_seed, *parent_cell))
+                                                    .copied()
+                                                {
+                                                    Some((p_at, p_depth, _, _)) if p_depth > 0 => {
+                                                        program_prefix
+                                                            .delivered()
+                                                            .iter()
+                                                            .chain(program_prefix.pending().iter())
+                                                            .filter(|i| !crate::is_judge_input(i))
+                                                            .map(|i| i.at)
+                                                            .min()
+                                                            .unwrap_or(p_at)
+                                                            .min(p_at)
+                                                    }
+                                                    _ => spans
+                                                        .iter()
+                                                        .map(|sp| sp.start.at)
+                                                        .min()
+                                                        .unwrap_or(Timestamp::from_nanos(0)),
+                                                },
+                                                SlotOperation::CrashEpochProbe(
+                                                    crate::wave::CrashEpochTask::PreviewEpoch {
+                                                        checkpoint_at_ns,
+                                                        ..
+                                                    },
+                                                ) => Timestamp::from_nanos(*checkpoint_at_ns),
+                                                SlotOperation::CrashEpochProbe(
+                                                    crate::wave::CrashEpochTask::RunMode(w),
+                                                ) => Timestamp::from_nanos(w.checkpoint_at_ns),
+                                                SlotOperation::PlainProbe { fault_at, .. } => {
+                                                    *fault_at
+                                                }
+                                                SlotOperation::PrimeCleanSeed { .. } => {
+                                                    Timestamp::from_nanos(0)
+                                                }
+                                            };
+                                            (s.sim_seed, at)
                                         }
-                                        _ => false,
-                                    },
-                                    WaveJob::Aux(_) => false,
+                                        WaveJob::Aux(a) => (a.sim_seed, Timestamp::from_nanos(0)),
+                                    };
+                                    let anchor_warm = lane_worlds.get(&seed).is_some_and(
+                                        |(_, local_cps, _)| {
+                                            let shared = shared_detached_ref.get(&seed);
+                                            !needs_detached_jump(local_cps, shared, desired_at)
+                                        },
+                                    );
+                                    let seed_warm = lane_worlds.contains_key(&seed);
+                                    let tier = if cache_hit {
+                                        3u8
+                                    } else if anchor_warm {
+                                        2u8
+                                    } else if seed_warm {
+                                        1u8
+                                    } else {
+                                        0u8
+                                    };
+                                    (tier, job_cost(job))
                                 })
-                                .or_else(|| {
-                                    q.iter().position(|job| {
-                                        let seed = match job {
-                                            WaveJob::Slot(s) => s.sim_seed,
-                                            WaveJob::Aux(a) => a.sim_seed,
-                                        };
-                                        lane_worlds.contains_key(&seed)
-                                    })
-                                });
+                                .map(|(idx, _)| idx);
                             match best_idx {
                                 Some(idx) => q.remove(idx),
                                 None => q.pop_front(),
@@ -698,6 +967,44 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
 
                         match job {
                             WaveJob::Slot(slot) => {
+                                let slot_t0 = Instant::now();
+                                let slot_desc = match &slot.operation {
+                                    SlotOperation::PrimeCleanSeed { sim_seed, .. } => {
+                                        format!("prime(s{sim_seed})")
+                                    }
+                                    SlotOperation::TreeProbe {
+                                        parent_cell,
+                                        spans,
+                                        ..
+                                    } => {
+                                        let depth = archive_meta
+                                            .get(&(slot.sim_seed, *parent_cell))
+                                            .map_or(0, |m| m.1);
+                                        let t0_ms = spans
+                                            .iter()
+                                            .map(|s| s.start.at.as_nanos() / 1_000_000)
+                                            .min()
+                                            .unwrap_or(0);
+                                        format!("tree(d{depth},@{t0_ms}ms)")
+                                    }
+                                    SlotOperation::CrashEpochProbe(
+                                        crate::wave::CrashEpochTask::PreviewEpoch {
+                                            checkpoint_at_ns,
+                                            ..
+                                        },
+                                    ) => format!("cs-preview(@{}ms)", checkpoint_at_ns / 1_000_000),
+                                    SlotOperation::CrashEpochProbe(
+                                        crate::wave::CrashEpochTask::RunMode(w),
+                                    ) => format!(
+                                        "cs-run(@{}ms,{:?})",
+                                        w.checkpoint_at_ns / 1_000_000,
+                                        w.mode
+                                    ),
+                                    SlotOperation::PlainProbe { fault_at, .. } => {
+                                        format!("plain(@{}ms)", fault_at.as_nanos() / 1_000_000)
+                                    }
+                                };
+                                let slot_id_log = slot.slot_id;
                                 let res = execute_wave_slot(
                                     factory,
                                     slot,
@@ -706,18 +1013,33 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
                                     boot_flushes_ref,
                                     novelty_ref,
                                     &archive_meta,
+                                    shared_detached_ref,
                                     &detector,
                                     &active_judging,
                                     config,
                                     horizon,
                                     probe_window,
+                                    lanes,
                                     max_worlds_per_lane,
                                     lane_worlds,
                                     lane_cell_cache,
                                     lane_cell_order,
                                 );
                                 match res {
-                                    Ok(out) => slot_results.lock().unwrap().push(out),
+                                    Ok((out, maybe_detached)) => {
+                                        if profile {
+                                            let total_ms = slot_t0.elapsed().as_secs_f64() * 1e3;
+                                            let anchor_ms = (total_ms - out.wall_ms).max(0.0);
+                                            eprintln!(
+                                                "[profile] w{wave_round} s{slot_id_log} lane={lane_idx} {slot_desc} anchor={anchor_ms:.0}ms exec={:.0}ms total={total_ms:.0}ms",
+                                                out.wall_ms
+                                            );
+                                        }
+                                        if let Some((seed, detached_cps)) = maybe_detached {
+                                            new_detached.lock().unwrap().push((seed, detached_cps));
+                                        }
+                                        slot_results.lock().unwrap().push(out);
+                                    }
                                     Err(e) => {
                                         let mut slot_err = err_out.lock().unwrap();
                                         if slot_err.is_none() {
@@ -732,6 +1054,7 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
                                     aux,
                                     horizon,
                                     step_window,
+                                    shared_detached_ref,
                                     &detector,
                                     &active_judging,
                                     config,
@@ -757,8 +1080,17 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
             }
         });
 
+        if profile {
+            eprintln!(
+                "[profile] wave={wave_round} slots={wave_slots_n} wave_wall={:.1}ms",
+                wave_t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
         if let Some(err) = err_out.into_inner().unwrap() {
             return Err(err);
+        }
+        for (seed, detached_cps) in new_detached.into_inner().unwrap() {
+            shared_detached.entry(seed).or_insert(detached_cps);
         }
 
         let mut outcomes = slot_results.into_inner().unwrap();
@@ -856,6 +1188,7 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
                 aux,
                 horizon,
                 step_window,
+                &shared_detached,
                 &detector,
                 &active_judging,
                 config,
@@ -957,12 +1290,176 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
     Ok(report)
 }
 
+/// Ensure `lane_worlds` holds a live worker & clean checkpoint at or shortly
+/// before `desired_at` for `sim_seed`.
+///
+/// When `shared_detached` holds pre-exported clean checkpoints for `sim_seed`
+/// (heavy targets where priming takes >= 2s), non-priming lanes bootstrap from
+/// the closest detached checkpoint `<= desired_at` in ~1–2s instead of
+/// re-running the entire clean spine from `t = 0` (~35–45s on Kafka), and then
+/// reuse that local checkpoint via ~100ms in-place rewinds.
+/// Whether a lane with `local_cps` should replace its worker by restoring from
+/// `shared_cps` (detached export) for `desired_at`, instead of rewinding in
+/// place and advancing locally.
+fn should_jump_ns(local_ns: &[u64], shared_ns: &[u64], desired_ns: u64) -> bool {
+    if shared_ns.is_empty() {
+        return false;
+    }
+    let best_shared = shared_ns
+        .iter()
+        .rev()
+        .copied()
+        .find(|&at| at <= desired_ns)
+        .unwrap_or(shared_ns[0]);
+    let best_local = local_ns.iter().rev().copied().find(|&at| at <= desired_ns);
+    let Some(local_cp) = best_local else {
+        return true;
+    };
+    if best_shared <= local_cp {
+        return false;
+    }
+    let ready_ns = shared_ns[0];
+    let warmup_end_ns = ready_ns.saturating_add(2_000_000_000);
+    let crosses_warmup = local_cp < warmup_end_ns && best_shared >= warmup_end_ns;
+    let gap_ns = best_shared.saturating_sub(local_cp);
+    crosses_warmup || gap_ns >= 4_500_000_000
+}
+
+fn needs_detached_jump<S>(
+    local_cps: &[Branch<S>],
+    shared_cps: Option<&Vec<Branch<S>>>,
+    desired_at: Timestamp,
+) -> bool {
+    let Some(shared) = shared_cps.filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let local_ns: Vec<u64> = local_cps.iter().map(|c| c.at().as_nanos()).collect();
+    let shared_ns: Vec<u64> = shared.iter().map(|c| c.at().as_nanos()).collect();
+    should_jump_ns(&local_ns, &shared_ns, desired_at.as_nanos())
+}
+
+fn insert_local_clean_cp<S>(local_cps: &mut Vec<Branch<S>>, cp: Branch<S>) {
+    if local_cps.len() >= 8 {
+        return;
+    }
+    let at = cp.at();
+    if local_cps.iter().any(|existing| existing.at() == at) {
+        return;
+    }
+    let pos = local_cps.partition_point(|existing| existing.at() < at);
+    local_cps.insert(pos, cp);
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn ensure_lane_anchor<'a, F: HuntWorldFactory>(
+    factory: &F,
+    sim_seed: u64,
+    desired_at: Timestamp,
+    horizon: Duration,
+    step_window: Duration,
+    checkpoint_interval: Duration,
+    shared_detached: &BTreeMap<
+        u64,
+        Vec<Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>>,
+    >,
+    detector: &Detector,
+    judging: &Judging,
+    coverage: &CoverageConfig,
+    max_worlds_per_lane: usize,
+    lane_worlds: &'a mut BTreeMap<
+        u64,
+        (
+            F::WorldHandle,
+            Vec<Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>>,
+            Judging,
+        ),
+    >,
+    lane_cell_cache: &mut BTreeMap<
+        (u64, ResidualCellKey, u64),
+        Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>,
+    >,
+    lane_cell_order: &mut std::collections::VecDeque<(u64, ResidualCellKey, u64)>,
+) -> Result<
+    (
+        &'a mut F::WorldHandle,
+        &'a Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>,
+        &'a [Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>],
+        &'a Judging,
+        Option<(CleanSpineBaseline, crate::archive::CellRecord)>,
+    ),
+    String,
+> {
+    if let Some(shared_cps) = shared_detached.get(&sim_seed).filter(|v| !v.is_empty()) {
+        let best_shared = shared_cps
+            .iter()
+            .rev()
+            .find(|cp| cp.at() <= desired_at)
+            .unwrap_or(&shared_cps[0]);
+        let need_jump = match lane_worlds.get(&sim_seed) {
+            None => true,
+            Some((_, local_cps, _)) => needs_detached_jump(local_cps, Some(shared_cps), desired_at),
+        };
+        if need_jump {
+            // Drop this lane's old checkpoints & cell-cache branches for the
+            // replaced worker FIRST so parked PV workers exit before spawning
+            // the new worker (keeps live HVF VMs bounded by lanes * machines).
+            if let Some((_, local_cps, _)) = lane_worlds.get_mut(&sim_seed) {
+                local_cps.clear();
+            }
+            lane_cell_cache.retain(|&(s, _, _), _| s != sim_seed);
+            lane_cell_order.retain(|&(s, _, _)| s != sim_seed);
+            if !lane_worlds.contains_key(&sim_seed) {
+                let cap = max_worlds_per_lane.max(1);
+                while lane_worlds.len() >= cap {
+                    let Some(&evict_seed) = lane_worlds.keys().next() else {
+                        break;
+                    };
+                    lane_worlds.remove(&evict_seed);
+                    lane_cell_cache.retain(|&(s, _, _), _| s != evict_seed);
+                    lane_cell_order.retain(|&(s, _, _)| s != evict_seed);
+                }
+                let w = factory.open_world(sim_seed)?;
+                lane_worlds.insert(sim_seed, (w, Vec::new(), judging.clone()));
+            }
+            let entry = lane_worlds.get_mut(&sim_seed).unwrap();
+            let mut run = best_shared
+                .restore(&mut entry.0)
+                .map_err(|e| format!("detached restore seed {sim_seed}: {e}"))?;
+            let local_cp = run
+                .save()
+                .map_err(|e| format!("detached local save seed {sim_seed}: {e}"))?;
+            drop(run);
+            entry.1.push(local_cp);
+            entry.2 = judging.clone();
+        }
+        let entry = lane_worlds.get_mut(&sim_seed).unwrap();
+        let root = &entry.1[0];
+        return Ok((&mut entry.0, root, &entry.1, &entry.2, None));
+    }
+
+    ensure_lane_seed(
+        factory,
+        sim_seed,
+        horizon,
+        step_window,
+        checkpoint_interval,
+        detector,
+        judging,
+        coverage,
+        max_worlds_per_lane,
+        lane_worlds,
+        lane_cell_cache,
+        lane_cell_order,
+    )
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn ensure_lane_seed<'a, F: HuntWorldFactory>(
     factory: &F,
     sim_seed: u64,
     horizon: Duration,
     step_window: Duration,
+    checkpoint_interval: Duration,
     detector: &Detector,
     judging: &Judging,
     coverage: &CoverageConfig,
@@ -1010,6 +1507,7 @@ fn ensure_lane_seed<'a, F: HuntWorldFactory>(
             sim_seed,
             horizon,
             step_window,
+            checkpoint_interval,
             detector,
             judging.clone(),
             coverage,
@@ -1027,6 +1525,7 @@ fn ensure_lane_seed<'a, F: HuntWorldFactory>(
 /// and prefix-hashed intermediate branches surviving across wave barriers.
 #[allow(clippy::type_complexity)]
 struct LaneState<F: HuntWorldFactory> {
+    lane_id: usize,
     worlds: BTreeMap<
         u64,
         (
@@ -1043,8 +1542,9 @@ struct LaneState<F: HuntWorldFactory> {
 }
 
 impl<F: HuntWorldFactory> LaneState<F> {
-    fn new() -> Self {
+    fn new(lane_id: usize) -> Self {
         Self {
+            lane_id,
             worlds: BTreeMap::new(),
             cell_cache: BTreeMap::new(),
             cell_cache_order: std::collections::VecDeque::new(),
@@ -1074,7 +1574,28 @@ fn program_prefix_hash(program: &seedbox_branch::Program) -> u64 {
     h
 }
 
-const LANE_CELL_CACHE_CAP: usize = 4;
+const LANE_CELL_CACHE_CAP: usize = 12;
+
+fn cache_insert_lru<S>(
+    cache: &mut BTreeMap<(u64, ResidualCellKey, u64), Branch<S>>,
+    order: &mut std::collections::VecDeque<(u64, ResidualCellKey, u64)>,
+    key: (u64, ResidualCellKey, u64),
+    branch: Branch<S>,
+) {
+    if cache.contains_key(&key) {
+        order.retain(|k| *k != key);
+    } else {
+        while cache.len() >= LANE_CELL_CACHE_CAP {
+            if let Some(old_k) = order.pop_front() {
+                cache.remove(&old_k);
+            } else {
+                break;
+            }
+        }
+    }
+    order.push_back(key);
+    cache.insert(key, branch);
+}
 
 fn step_window_for_horizon(horizon: Duration) -> Duration {
     if horizon >= Duration::from_millis(1_600) {
@@ -1093,11 +1614,16 @@ fn execute_wave_slot<F: HuntWorldFactory>(
     boot_flushes: &BTreeMap<(u64, seedbox_driver::driver::MachineId), u64>,
     novelty_ref: &CounterfactualNovelty,
     archive_meta: &BTreeMap<(u64, ResidualCellKey), (Timestamp, usize, usize, &BTreeSet<u64>)>,
+    shared_detached: &BTreeMap<
+        u64,
+        Vec<Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>>,
+    >,
     detector: &Detector,
     judging: &Judging,
     config: &HuntConfig,
     horizon: Duration,
     probe_window: Duration,
+    lanes: usize,
     max_worlds_per_lane: usize,
     lane_worlds: &mut BTreeMap<
         u64,
@@ -1112,7 +1638,16 @@ fn execute_wave_slot<F: HuntWorldFactory>(
         Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>,
     >,
     lane_cell_order: &mut std::collections::VecDeque<(u64, ResidualCellKey, u64)>,
-) -> Result<SlotOutcome, String> {
+) -> Result<
+    (
+        SlotOutcome,
+        Option<(
+            u64,
+            Vec<Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>>,
+        )>,
+    ),
+    String,
+> {
     let step_window = step_window_for_horizon(horizon);
     match slot.operation {
         SlotOperation::PrimeCleanSeed {
@@ -1121,11 +1656,12 @@ fn execute_wave_slot<F: HuntWorldFactory>(
             step_window: sw,
         } => {
             let started = Instant::now();
-            let (_, _, _, _, primed) = ensure_lane_seed(
+            let (_, _, checkpoints, _, primed) = ensure_lane_seed(
                 factory,
                 sim_seed,
                 h,
                 sw,
+                config.checkpoint_interval,
                 detector,
                 judging,
                 &config.coverage,
@@ -1134,28 +1670,38 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 lane_cell_cache,
                 lane_cell_order,
             )?;
-            Ok(SlotOutcome {
-                round: slot.round,
-                slot_id: slot.slot_id,
-                sim_seed,
-                emitter: slot.emitter,
-                parent_cell: None,
-                action_keys: Vec::new(),
-                timing_coords: Vec::new(),
-                fault_kinds: Vec::new(),
-                span_actions: Vec::new(),
-                decided: true,
-                interaction: Default::default(),
-                score: Default::default(),
-                child_cell: None,
-                failure: None,
-                primed_baseline: primed,
-                previewed_modes: Vec::new(),
-                previewed_count: 0,
-                previewed_epoch_key: None,
-                calibrated_boot_flushes: None,
-                wall_ms: started.elapsed().as_secs_f64() * 1e3,
-            })
+            let wall_ms = started.elapsed().as_secs_f64() * 1e3;
+            let detached = if !shared_detached.contains_key(&sim_seed) {
+                maybe_detach_checkpoints(factory, checkpoints, wall_ms, lanes, false)
+                    .map(|cps| (sim_seed, cps))
+            } else {
+                None
+            };
+            Ok((
+                SlotOutcome {
+                    round: slot.round,
+                    slot_id: slot.slot_id,
+                    sim_seed,
+                    emitter: slot.emitter,
+                    parent_cell: None,
+                    action_keys: Vec::new(),
+                    timing_coords: Vec::new(),
+                    fault_kinds: Vec::new(),
+                    span_actions: Vec::new(),
+                    decided: true,
+                    interaction: Default::default(),
+                    score: Default::default(),
+                    child_cell: None,
+                    failure: None,
+                    primed_baseline: primed,
+                    previewed_modes: Vec::new(),
+                    previewed_count: 0,
+                    previewed_epoch_key: None,
+                    calibrated_boot_flushes: None,
+                    wall_ms,
+                },
+                detached,
+            ))
         }
         SlotOperation::TreeProbe {
             parent_cell,
@@ -1170,33 +1716,82 @@ fn execute_wave_slot<F: HuntWorldFactory>(
             judge_at_end,
             ..
         } => {
-            let (world, root_branch, checkpoints, lane_judging, _) = ensure_lane_seed(
-                factory,
-                slot.sim_seed,
-                horizon,
-                step_window,
-                detector,
-                judging,
-                &config.coverage,
-                max_worlds_per_lane,
-                lane_worlds,
-                lane_cell_cache,
-                lane_cell_order,
-            )?;
             let empty_lineage = BTreeSet::new();
-            let (p_at, p_depth, p_spans, p_lineage) = archive_meta
-                .get(&(slot.sim_seed, parent_cell))
-                .copied()
-                .unwrap_or((root_branch.at(), 0, 0, &empty_lineage));
+            let meta = archive_meta.get(&(slot.sim_seed, parent_cell)).copied();
             let prefix_hash = program_prefix_hash(&program_prefix);
-            let cached = if p_depth > 0 {
-                lane_cell_cache
-                    .get(&(slot.sim_seed, parent_cell, prefix_hash))
-                    .filter(|b| b.at() == p_at)
+            let parent_cache_key = (slot.sim_seed, parent_cell, prefix_hash);
+            // Check local cell cache BEFORE calling `ensure_lane_anchor` so a
+            // warm Depth >= 1 hit rewinds in-place (~100ms) without replacing
+            // this lane's worker.
+            let cached_owned = if let Some((p_at, p_depth, _, _)) = meta {
+                if p_depth > 0 && lane_worlds.contains_key(&slot.sim_seed) {
+                    if lane_cell_cache
+                        .get(&parent_cache_key)
+                        .is_some_and(|b| b.at() == p_at)
+                    {
+                        lane_cell_order.retain(|k| *k != parent_cache_key);
+                        lane_cell_cache.remove(&parent_cache_key)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             };
-            let (outcome, maybe_child_br) = execute_tree_slot(
+
+            let (world, root_at, checkpoints, lane_judging) = if cached_owned.is_some() {
+                let entry = lane_worlds.get_mut(&slot.sim_seed).unwrap();
+                let root_at = entry.1[0].at();
+                (&mut entry.0, root_at, entry.1.as_slice(), &entry.2)
+            } else {
+                let desired_at = match meta {
+                    Some((p_at, p_depth, _, _)) if p_depth > 0 => program_prefix
+                        .delivered()
+                        .iter()
+                        .chain(program_prefix.pending().iter())
+                        .filter(|i| !crate::is_judge_input(i))
+                        .map(|i| i.at)
+                        .min()
+                        .unwrap_or(p_at)
+                        .min(p_at),
+                    _ => spans
+                        .iter()
+                        .map(|s| s.start.at)
+                        .min()
+                        .unwrap_or(Timestamp::from_nanos(0)),
+                };
+                let (w, root_br, cps, lj, _) = ensure_lane_anchor(
+                    factory,
+                    slot.sim_seed,
+                    desired_at,
+                    horizon,
+                    step_window,
+                    config.checkpoint_interval,
+                    shared_detached,
+                    detector,
+                    judging,
+                    &config.coverage,
+                    max_worlds_per_lane,
+                    lane_worlds,
+                    lane_cell_cache,
+                    lane_cell_order,
+                )?;
+                (w, root_br.at(), cps, lj)
+            };
+
+            let (p_at, p_depth, p_spans, p_lineage) =
+                meta.unwrap_or((root_at, 0, 0, &empty_lineage));
+            let mut evict_one = || {
+                while let Some(old_k) = lane_cell_order.pop_front() {
+                    if lane_cell_cache.remove(&old_k).is_some() {
+                        return true;
+                    }
+                }
+                false
+            };
+            let (outcome, saved_branches) = execute_tree_slot(
                 slot.round,
                 slot.slot_id,
                 slot.sim_seed,
@@ -1206,7 +1801,7 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 p_spans,
                 p_lineage,
                 &program_prefix,
-                cached,
+                cached_owned.as_ref(),
                 checkpoints,
                 world,
                 baselines.get(&slot.sim_seed),
@@ -1224,9 +1819,21 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 judge_at_end,
                 probe_window,
                 probe_window,
+                &mut evict_one,
             )
             .map_err(|e| format!("tree slot r{} s{}: {e}", slot.round, slot.slot_id))?;
-            if let Some((ck, br)) = maybe_child_br {
+
+            if let Some(clean_cp) = saved_branches.clean_advance_cp {
+                if let Some((_, local_cps, _)) = lane_worlds.get_mut(&slot.sim_seed) {
+                    insert_local_clean_cp(local_cps, clean_cp);
+                }
+            }
+            if let Some(pbr) = cached_owned.or(saved_branches.replayed_parent) {
+                if p_depth > 0 {
+                    cache_insert_lru(lane_cell_cache, lane_cell_order, parent_cache_key, pbr);
+                }
+            }
+            if let Some((ck, br)) = saved_branches.child {
                 if ck != parent_cell {
                     if let Some(child_rec) = outcome.child_cell.as_ref() {
                         let cache_key = (
@@ -1234,28 +1841,29 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                             ck,
                             program_prefix_hash(&child_rec.program_prefix),
                         );
-                        if !lane_cell_cache.contains_key(&cache_key) {
-                            while lane_cell_cache.len() >= LANE_CELL_CACHE_CAP {
-                                if let Some(old_k) = lane_cell_order.pop_front() {
-                                    lane_cell_cache.remove(&old_k);
-                                } else {
-                                    break;
-                                }
-                            }
-                            lane_cell_order.push_back(cache_key);
-                            lane_cell_cache.insert(cache_key, br);
-                        }
+                        cache_insert_lru(lane_cell_cache, lane_cell_order, cache_key, br);
                     }
                 }
             }
-            Ok(outcome)
+            Ok((outcome, None))
         }
         SlotOperation::CrashEpochProbe(task) => {
-            let (world, _, checkpoints, lane_judging, _) = ensure_lane_seed(
+            let desired_at = match &task {
+                crate::wave::CrashEpochTask::PreviewEpoch {
+                    checkpoint_at_ns, ..
+                } => Timestamp::from_nanos(*checkpoint_at_ns),
+                crate::wave::CrashEpochTask::RunMode(w) => {
+                    Timestamp::from_nanos(w.checkpoint_at_ns)
+                }
+            };
+            let (world, _, checkpoints, lane_judging, _) = ensure_lane_anchor(
                 factory,
                 slot.sim_seed,
+                desired_at,
                 horizon,
                 step_window,
+                config.checkpoint_interval,
+                shared_detached,
                 detector,
                 judging,
                 &config.coverage,
@@ -1272,7 +1880,7 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                     boot_flushes.get(&(slot.sim_seed, w.target)).copied()
                 }
             };
-            execute_crash_slot(
+            let out = execute_crash_slot(
                 slot.round,
                 slot.slot_id,
                 slot.sim_seed,
@@ -1285,7 +1893,8 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 stage.enable_double_crash,
                 target_bf,
             )
-            .map_err(|e| format!("crash slot r{} s{}: {e}", slot.round, slot.slot_id))
+            .map_err(|e| format!("crash slot r{} s{}: {e}", slot.round, slot.slot_id))?;
+            Ok((out, None))
         }
         SlotOperation::PlainProbe {
             fault_at,
@@ -1294,11 +1903,14 @@ fn execute_wave_slot<F: HuntWorldFactory>(
             span,
             probe_window: pw,
         } => {
-            let (world, _, checkpoints, lane_judging, _) = ensure_lane_seed(
+            let (world, _, checkpoints, lane_judging, _) = ensure_lane_anchor(
                 factory,
                 slot.sim_seed,
+                fault_at,
                 horizon,
                 step_window,
+                config.checkpoint_interval,
+                shared_detached,
                 detector,
                 judging,
                 &config.coverage,
@@ -1307,7 +1919,7 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 lane_cell_cache,
                 lane_cell_order,
             )?;
-            execute_plain_slot(
+            let (out, clean_cp) = execute_plain_slot(
                 slot.round,
                 slot.slot_id,
                 slot.sim_seed,
@@ -1320,7 +1932,13 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 span,
                 pw,
             )
-            .map_err(|e| format!("plain slot r{} s{}: {e}", slot.round, slot.slot_id))
+            .map_err(|e| format!("plain slot r{} s{}: {e}", slot.round, slot.slot_id))?;
+            if let Some(cp) = clean_cp {
+                if let Some((_, local_cps, _)) = lane_worlds.get_mut(&slot.sim_seed) {
+                    insert_local_clean_cp(local_cps, cp);
+                }
+            }
+            Ok((out, None))
         }
     }
 }
@@ -1331,6 +1949,10 @@ fn execute_shrink_aux<F: HuntWorldFactory>(
     aux: ShrinkAuxJob,
     horizon: Duration,
     step_window: Duration,
+    shared_detached: &BTreeMap<
+        u64,
+        Vec<Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>>,
+    >,
     detector: &Detector,
     judging: &Judging,
     config: &HuntConfig,
@@ -1352,11 +1974,14 @@ fn execute_shrink_aux<F: HuntWorldFactory>(
 ) -> Result<AuxOutcome, String> {
     // Reuse this lane's already-primed world & ready anchor whenever available
     // (avoiding a redundant `open_world` + cold Linux boot for auto-shrink).
-    let (world, root_branch, _, lane_judging, _) = ensure_lane_seed(
+    let (world, root_branch, _, lane_judging, _) = ensure_lane_anchor(
         factory,
         aux.sim_seed,
+        Timestamp::from_nanos(0),
         horizon,
         step_window,
+        config.checkpoint_interval,
+        shared_detached,
         detector,
         judging,
         &config.coverage,
@@ -1508,61 +2133,50 @@ pub fn evaluate_control<M: World<Error: std::fmt::Display>>(
     })
 }
 
-fn run_preflight(
-    prepared: &PreparedProject,
+fn run_preflight_fused<'a>(
+    prepared: &'a PreparedProject,
     base_inputs: &ProjectInputs,
     config: &HuntConfig,
-) -> Result<PreflightSummary, String> {
+) -> Result<(PreflightSummary, PrePrimedPrimary<PvWorldFactory<'a>>), String> {
     let started = Instant::now();
     let primary_seed = config.seeds.primary_seed();
-    let (mut session, _lane_dir) = prepared.open_session(primary_seed)?;
-    let mut run = boot_run(&session)?;
-    let mut quiet_branch = None;
-    let clean = evaluate_control(
-        &mut run,
-        &Judging {
-            baseline: None,
-            ..config.judging.clone()
-        },
-        config.judging.ready_timeout,
+    let (mut session, lane_dir) = prepared.open_session(primary_seed)?;
+    config.coverage.enable(&mut session)?;
+    let mut detector = Detector::default();
+    if let Some(kws) = &config.keywords {
+        detector.keywords = kws.clone();
+    }
+    let run = boot_run(&session)?;
+    let fused = run_preflight_and_prime(
+        run,
+        primary_seed,
+        config.horizon,
+        config.checkpoint_interval,
         CONTROL_MAX_RUN,
-        |run, ready_at, until| {
-            if config.judging.oracles.needs_quiet_probe() {
-                quiet_branch = advance_capturing_quiet_branch(run, ready_at, until, None)
-                    .map_err(|e| format!("clean control advance: {e}"))?;
-            } else {
-                let _ = run
-                    .advance(until)
-                    .map_err(|e| format!("clean control advance: {e}"))?;
-            }
-            Ok(())
-        },
-    )?;
-    drop(run);
+        config.judging.oracles.needs_quiet_probe(),
+        &detector,
+        config.judging.clone(),
+        &config.coverage,
+    )
+    .map_err(|e| format!("preflight clean spine: {e}"))?;
 
-    let ready_at = clean.ready_at;
-    let finished_at = clean.finished_at;
-    let exit = clean.exit;
-    let active_ns = finished_at.as_nanos().saturating_sub(ready_at.as_nanos());
-    let baseline = CleanBaseline::measure(
-        &clean.ready_footprint,
-        ready_at,
-        &clean.footprint,
-        finished_at,
-    );
+    let ready_at = fused.ready_at;
+    let finished_at = fused.finished_at;
+    let exit = fused.exit;
+    let baseline = fused.clean_baseline;
     let clean_passed =
-        clean.failure.is_none() && matches!(exit, Some(ExitReason::ProgramExit { code: 0 }));
+        fused.failure.is_none() && matches!(exit, Some(ExitReason::ProgramExit { code: 0 }));
 
-    if let Some(fail) = clean.failure {
+    if let Some(fail) = fused.failure {
         return Err(format!(
             "preflight clean control FAILED ({:?}): {}",
             fail.kind, fail.detail
         ));
     }
-    if config.judging.oracles.needs_baseline() && clean.readiness != Readiness::Ready {
+    if config.judging.oracles.needs_baseline() && fused.readiness != Readiness::Ready {
         return Err(format!(
             "preflight clean control never reported every service ready ({:?})",
-            clean.readiness
+            fused.readiness
         ));
     }
     if !clean_passed {
@@ -1572,30 +2186,38 @@ fn run_preflight(
         ));
     }
 
-    let quiet_window = if let Some(branch) = quiet_branch {
-        let mut restorer = SessionRestore(&mut session);
-        let mut qrun = branch
-            .restore(&mut restorer)
-            .map_err(|e| format!("preflight quiet restore: {e}"))?;
-        let (qreport, qfail) = probe_quiet_window(&mut qrun, &config.judging.oracles)?;
-        drop(qrun);
-        if let Some(f) = qfail {
-            return Err(format!(
-                "preflight quiet-window oracle FAILED ({:?}): {}",
-                f.kind, f.detail
-            ));
+    let quiet_window = if config.judging.oracles.needs_quiet_probe() {
+        let qbranch = fused.quiet_branch.as_ref().or_else(|| {
+            fused
+                .primed
+                .checkpoints
+                .last()
+                .filter(|cp| cp.at() < finished_at)
+        });
+        if let Some(branch) = qbranch {
+            let mut restorer = SessionRestore(&mut session);
+            let mut qrun = branch
+                .restore(&mut restorer)
+                .map_err(|e| format!("preflight quiet restore: {e}"))?;
+            let (qreport, qfail) = probe_quiet_window(&mut qrun, &config.judging.oracles)?;
+            drop(qrun);
+            if let Some(f) = qfail {
+                return Err(format!(
+                    "preflight quiet-window oracle FAILED ({:?}): {}",
+                    f.kind, f.detail
+                ));
+            }
+            Some(qreport)
+        } else {
+            None
         }
-        Some(qreport)
     } else {
         None
     };
+    drop(fused.quiet_branch);
     if let Some(gap) = quiet_measurement_gap(&config.judging.oracles, quiet_window.as_ref()) {
         return Err(format!("preflight quiet-window check incomplete: {gap}"));
     }
-
-    let active_ms = (active_ns / 1_000_000).clamp(1500, 15_000);
-    let auto_horizon_ms = ((active_ms * 85) / 100).clamp(1500, 12_000);
-    let auto_probe_window_ms = active_ms.saturating_add(18_000).clamp(15_000, 45_000);
 
     let damaged_caught = if let Some(dmg_path) = &config.damaged_project {
         let mut dmg_inputs = base_inputs.clone();
@@ -1632,17 +2254,27 @@ fn run_preflight(
         None
     };
 
-    Ok(PreflightSummary {
+    let clean_wall_ms = started.elapsed().as_secs_f64() * 1e3;
+    let summary = PreflightSummary {
         clean_passed,
         ready_at_ns: ready_at.as_nanos(),
         finished_at_ns: finished_at.as_nanos(),
-        clean_wall_ms: started.elapsed().as_secs_f64() * 1e3,
-        auto_horizon_ms,
-        auto_probe_window_ms,
+        clean_wall_ms,
+        auto_horizon_ms: fused.auto_horizon_ms,
+        auto_probe_window_ms: fused.auto_probe_window_ms,
         damaged_caught,
         baseline,
         quiet_window,
-    })
+    };
+    let pre_primed = PrePrimedPrimary {
+        world: HuntSessionWorld {
+            session,
+            _dir: lane_dir,
+        },
+        primed: fused.primed,
+        prime_wall_ms: clean_wall_ms,
+    };
+    Ok((summary, pre_primed))
 }
 
 /// Run an automated wave-synchronized multi-lane campaign against a real
@@ -1659,14 +2291,14 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
     let prepared = PreparedProject::prepare(base_inputs)?;
     let prepare_wall_ms = prepared.prepare_wall.as_secs_f64() * 1e3;
 
-    let (mut check_session, _dir) = prepared.open_session(config.seeds.primary_seed())?;
-    config.coverage.enable(&mut check_session)?;
-    drop(check_session);
-
-    let preflight = if config.skip_preflight {
-        None
+    let (preflight, pre_primed) = if config.skip_preflight {
+        let (mut check_session, _dir) = prepared.open_session(config.seeds.primary_seed())?;
+        config.coverage.enable(&mut check_session)?;
+        drop(check_session);
+        (None, None)
     } else {
-        Some(run_preflight(&prepared, base_inputs, config)?)
+        let (pf, pre) = run_preflight_fused(&prepared, base_inputs, config)?;
+        (Some(pf), Some(pre))
     };
     let judging = Judging {
         baseline: preflight.as_ref().map(|p| p.baseline.clone()),
@@ -1709,7 +2341,7 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
         torn_writes: base_inputs.torn_writes,
     };
     let time_budget = config.time_budget;
-    run_hunt_in_world(
+    run_hunt_in_world_inner(
         &factory,
         config,
         horizon,
@@ -1717,6 +2349,7 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
         &judging,
         preflight,
         prepare_wall_ms,
+        pre_primed,
         |_completed_waves| time_budget.is_some_and(|tb| campaign_start.elapsed() >= tb),
     )
 }
@@ -1740,5 +2373,38 @@ mod tests {
         assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
         assert!(parse_duration("0s").is_err());
         assert!(parse_duration("10x").is_err());
+    }
+
+    #[test]
+    fn detached_jump_decision_skips_warmup_and_avoids_churn_for_small_gaps() {
+        let ready = 100_000_000u64;
+        let shared = [
+            ready,
+            ready + 2_000_000_000,
+            ready + 5_000_000_000,
+            ready + 8_000_000_000,
+        ];
+        // Empty local checkpoints -> must jump.
+        assert!(should_jump_ns(&[], &shared, ready + 2_500_000_000));
+        // Local at ready (0.1s), target after warmup (2.5s) -> jump over warmup.
+        assert!(should_jump_ns(&[ready], &shared, ready + 2_500_000_000));
+        // Local at 2.1s, target at 5.2s (gap 3.0s < 4.5s) -> keep local worker & cache.
+        assert!(!should_jump_ns(
+            &[ready + 2_000_000_000],
+            &shared,
+            ready + 5_200_000_000
+        ));
+        // Local at 2.1s, target at 8.2s (gap 6.0s >= 4.5s) -> jump beats forward advance.
+        assert!(should_jump_ns(
+            &[ready + 2_000_000_000],
+            &shared,
+            ready + 8_200_000_000
+        ));
+        // Target earlier than earliest local checkpoint -> must jump back.
+        assert!(should_jump_ns(
+            &[ready + 2_000_000_000],
+            &shared,
+            ready + 500_000_000
+        ));
     }
 }

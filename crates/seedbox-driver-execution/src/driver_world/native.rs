@@ -345,6 +345,21 @@ impl Native {
     }
 }
 impl Snapshot {
+    /// Detach a PV retained snapshot to an immutable file beneath `dir` so
+    /// parallel lanes can restore independent workers concurrently without
+    /// contending on or stealing the source worker.
+    pub(super) fn detach(&self, dir: &Path) -> Result<Self, String> {
+        match self {
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            ))]
+            Self::Pv(snapshot) => snapshot.detach(dir).map(|s| Self::Pv(Box::new(s))),
+            Self::Tcg(_) | Self::Retained(_) => {
+                Err("only in-memory PV snapshots support detached cross-lane export".into())
+            }
+        }
+    }
     pub(super) fn write_to(&self, writer: &mut impl Write) -> Result<(), String> {
         match self {
             #[cfg(any(

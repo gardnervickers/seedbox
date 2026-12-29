@@ -133,12 +133,22 @@ enum Body {
     Image(Arc<Vec<u8>>),
     /// A live boot kept in its worker.
     Retained(Arc<Retained>),
+    /// A live boot exported once to an immutable snapshot file on disk so
+    /// parallel lanes can restore independent workers concurrently without
+    /// contending on or stealing the source worker.
+    Exported(Arc<Exported>),
 }
 /// The part of a snapshot that is outside any worker.
+#[derive(Clone)]
 struct Inputs {
     capture: Capture,
     kernel: Arc<Vec<u8>>,
     initrd: Initrd,
+}
+struct Exported {
+    inputs: Inputs,
+    _dir: TempDir,
+    path: PathBuf,
 }
 /// A machine's initramfs. Boot archives can be hundreds of MB, so neither
 /// form is ever copied in memory.
@@ -491,6 +501,31 @@ impl Snapshot {
             _ => None,
         }
     }
+    /// Export a retained snapshot once into an immutable file beneath `dir` so
+    /// other threads/lanes can restore independent workers concurrently without
+    /// copying boot archives into memory or contending on the source worker.
+    pub fn detach(&self, dir: &Path) -> Result<Snapshot, String> {
+        match &self.body {
+            Body::Retained(retained) => {
+                let tempdir = tempfile::Builder::new()
+                    .prefix("detached-")
+                    .tempdir_in(dir)
+                    .map_err(|e| format!("PV detached snapshot path: {e}"))?;
+                let path = tempdir.path().join("image");
+                retained.version.export(&path)?;
+                Ok(Snapshot {
+                    body: Body::Exported(Arc::new(Exported {
+                        inputs: retained.inputs.clone(),
+                        _dir: tempdir,
+                        path,
+                    })),
+                    aux: self.aux.clone(),
+                    disk: self.disk.clone(),
+                })
+            }
+            Body::Image(_) | Body::Exported(_) => Ok(self.clone()),
+        }
+    }
     /// The snapshot as one whole capture, which is what an encoded snapshot
     /// carries. A retained snapshot is copied out of its worker on each call.
     fn image(&self) -> Result<Arc<Vec<u8>>, String> {
@@ -506,6 +541,10 @@ impl Snapshot {
                 // The worker's image carries its disk's overlays.
                 let overlays = retained.inputs.capture.disk.map(|_| Vec::new());
                 assemble(&retained.inputs, Some(&image), overlays).map(Arc::new)
+            }
+            Body::Exported(exported) => {
+                let overlays = exported.inputs.capture.disk.map(|_| Vec::new());
+                assemble(&exported.inputs, Some(&exported.path), overlays).map(Arc::new)
             }
         }
     }
@@ -1616,6 +1655,14 @@ impl PVMachine {
                         machine.restored = Some(Restored::Exported);
                     }
                 }
+                Ok(machine)
+            }
+            Body::Exported(exported) => {
+                let mut machine =
+                    Self::from_inputs(executable, snapshot, &exported.inputs, scratch_root)?;
+                let capture = &exported.inputs.capture;
+                machine.boot_restore(capture.seed, capture.reached, Some(exported.path.clone()))?;
+                machine.restored = Some(Restored::Exported);
                 Ok(machine)
             }
         }

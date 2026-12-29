@@ -232,7 +232,7 @@ pub fn run_plain<M: World>(
 }
 
 /// Execute one `SlotOperation::PlainProbe` inside a cooperative `hunt` wave.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn execute_plain_slot<M: World>(
     round: usize,
     slot_id: usize,
@@ -245,43 +245,54 @@ pub(crate) fn execute_plain_slot<M: World>(
     kind: FaultKind,
     span: FaultSpan,
     probe_window: Duration,
-) -> Result<SlotOutcome, BranchError<M::Error>> {
+) -> Result<(SlotOutcome, Option<Branch<M::Snapshot>>), BranchError<M::Error>> {
     let started = Instant::now();
     let anchor = checkpoints
         .iter()
         .rev()
         .find(|cp| cp.at() <= fault_at)
         .unwrap_or(&checkpoints[0]);
+    let anchor_at = anchor.at();
     let mut run = anchor.restore(world)?;
+    let mut clean_advance_cp = None;
     if run.now() < fault_at {
         let _ = run.advance(fault_at)?;
+        if run.finished().is_none()
+            && checkpoints.len() < 8
+            && run.now().as_nanos().saturating_sub(anchor_at.as_nanos()) >= 1_500_000_000
+        {
+            clean_advance_cp = run.save().ok();
+        }
     }
     if run.finished().is_some() {
         let failure = judging.detect(&mut run)?.0;
         let decided = failure.is_some() || finished_cleanly(&run);
         drop(run);
-        return Ok(SlotOutcome {
-            round,
-            slot_id,
-            sim_seed,
-            emitter: EmitterKind::Plain,
-            parent_cell: None,
-            action_keys: Vec::new(),
-            timing_coords: Vec::new(),
-            fault_kinds: vec![kind],
-            span_actions: Vec::new(),
-            decided,
-            interaction: FaultInteraction::default(),
-            score: CounterfactualScore::default(),
-            child_cell: None,
-            failure,
-            primed_baseline: None,
-            previewed_modes: Vec::new(),
-            previewed_count: 0,
-            previewed_epoch_key: None,
-            calibrated_boot_flushes: None,
-            wall_ms: started.elapsed().as_secs_f64() * 1e3,
-        });
+        return Ok((
+            SlotOutcome {
+                round,
+                slot_id,
+                sim_seed,
+                emitter: EmitterKind::Plain,
+                parent_cell: None,
+                action_keys: Vec::new(),
+                timing_coords: Vec::new(),
+                fault_kinds: vec![kind],
+                span_actions: Vec::new(),
+                decided,
+                interaction: FaultInteraction::default(),
+                score: CounterfactualScore::default(),
+                child_cell: None,
+                failure,
+                primed_baseline: None,
+                previewed_modes: Vec::new(),
+                previewed_count: 0,
+                previewed_epoch_key: None,
+                calibrated_boot_flushes: None,
+                wall_ms: started.elapsed().as_secs_f64() * 1e3,
+            },
+            clean_advance_cp,
+        ));
     }
     let before_pairs = run.barrier(|b| b.network_pair_counts())?;
     let before_layers = run.barrier(|b| b.layer_match_counts())?;
@@ -313,26 +324,29 @@ pub(crate) fn execute_plain_slot<M: World>(
     );
     drop(run);
 
-    Ok(SlotOutcome {
-        round,
-        slot_id,
-        sim_seed,
-        emitter: EmitterKind::Plain,
-        parent_cell: None,
-        action_keys: Vec::new(),
-        timing_coords: Vec::new(),
-        fault_kinds: vec![kind],
-        span_actions: Vec::new(),
-        decided,
-        interaction,
-        score: CounterfactualScore::default(),
-        child_cell: None,
-        failure,
-        primed_baseline: None,
-        previewed_modes: Vec::new(),
-        previewed_count: 0,
-        previewed_epoch_key: None,
-        calibrated_boot_flushes: None,
-        wall_ms: started.elapsed().as_secs_f64() * 1e3,
-    })
+    Ok((
+        SlotOutcome {
+            round,
+            slot_id,
+            sim_seed,
+            emitter: EmitterKind::Plain,
+            parent_cell: None,
+            action_keys: Vec::new(),
+            timing_coords: Vec::new(),
+            fault_kinds: vec![kind],
+            span_actions: Vec::new(),
+            decided,
+            interaction,
+            score: CounterfactualScore::default(),
+            child_cell: None,
+            failure,
+            primed_baseline: None,
+            previewed_modes: Vec::new(),
+            previewed_count: 0,
+            previewed_epoch_key: None,
+            calibrated_boot_flushes: None,
+            wall_ms: started.elapsed().as_secs_f64() * 1e3,
+        },
+        clean_advance_cp,
+    ))
 }

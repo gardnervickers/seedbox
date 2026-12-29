@@ -1248,3 +1248,96 @@ fn benchmark_perf_and_search_quality() {
         );
     }
 }
+
+struct DetachingFactory {
+    inner: ContractFactory,
+    detach_calls: Arc<AtomicUsize>,
+}
+
+impl HuntWorldFactory for DetachingFactory {
+    type Machine = ContractNode;
+    type WorldHandle = ContractWorld;
+
+    fn open_world(&self, seed: u64) -> Result<ContractWorld, String> {
+        self.inner.open_world(seed)
+    }
+
+    fn service_names(&self, handle: &ContractWorld) -> Vec<String> {
+        self.inner.service_names(handle)
+    }
+
+    fn max_cached_worlds_per_lane(&self) -> usize {
+        1
+    }
+
+    fn detach_min_prime_wall_ms(&self) -> f64 {
+        0.0
+    }
+
+    fn detach_branch(
+        &self,
+        branch: &Branch<<Self::Machine as Machine>::Snapshot>,
+    ) -> Result<Option<Branch<<Self::Machine as Machine>::Snapshot>>, String> {
+        self.detach_calls.fetch_add(1, Ordering::Relaxed);
+        branch
+            .try_map_snapshots_parallel(|snap| Ok::<_, String>(snap.clone()))
+            .map(Some)
+    }
+}
+
+#[test]
+fn detached_cross_lane_checkpoints_preserve_exact_lane_invariance() {
+    let detach_calls = Arc::new(AtomicUsize::new(0));
+    let factory = DetachingFactory {
+        inner: ContractFactory::new(
+            Scenario::DeepCompoundAndRecovery,
+            vec!["m1".into(), "m2".into(), "m3".into()],
+        ),
+        detach_calls: detach_calls.clone(),
+    };
+
+    let mut cfg1 = base_config(1);
+    cfg1.effort = Some(EffortLevel::Medium);
+    cfg1.seeds = SeedPoolSpec::Explicit(vec![1, 2]);
+    let r1 = run_hunt_in_world(
+        &factory,
+        &cfg1,
+        Duration::from_nanos(500),
+        Duration::from_nanos(400),
+        &cfg1.judging,
+        None,
+        0.0,
+        |_| false,
+    )
+    .expect("1-lane hunt");
+    assert_eq!(
+        detach_calls.load(Ordering::Relaxed),
+        0,
+        "single-lane campaign should not pay detach overhead"
+    );
+
+    let mut cfg4 = base_config(4);
+    cfg4.effort = Some(EffortLevel::Medium);
+    cfg4.seeds = SeedPoolSpec::Explicit(vec![1, 2]);
+    let r4 = run_hunt_in_world(
+        &factory,
+        &cfg4,
+        Duration::from_nanos(500),
+        Duration::from_nanos(400),
+        &cfg4.judging,
+        None,
+        0.0,
+        |_| false,
+    )
+    .expect("4-lane hunt with detached checkpoints");
+
+    assert!(
+        detach_calls.load(Ordering::Relaxed) >= 2,
+        "4-lane campaign must exercise detached cross-lane checkpoints across active seeds"
+    );
+    assert_eq!(
+        canonicalize_report(&r1),
+        canonicalize_report(&r4),
+        "detached cross-lane checkpoints must preserve bit-for-bit lane invariance"
+    );
+}

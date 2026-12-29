@@ -74,9 +74,9 @@ struct CommonArgs {
     /// Simulation seed.
     #[arg(long, default_value_t = 1)]
     seed: u64,
-    /// Snapshot store memory limit per worker in MiB.
-    #[arg(long, default_value_t = 512)]
-    snapshot_limit_mib: u64,
+    /// Snapshot store memory limit per worker in MiB (omit to auto-size from machine RAM).
+    #[arg(long)]
+    snapshot_limit_mib: Option<u64>,
     /// Verify full RAM on every snapshot and rewind.
     #[arg(long)]
     verify_snapshots: bool,
@@ -97,7 +97,9 @@ impl CommonArgs {
                 std::env::var_os("HOME").map(PathBuf::from),
             )?,
             seed: self.seed,
-            snapshot_limit_bytes: self.snapshot_limit_mib.saturating_mul(1 << 20),
+            snapshot_limit_bytes: self
+                .snapshot_limit_mib
+                .map_or(0, |mib| mib.saturating_mul(1 << 20)),
             verify_snapshots: self.verify_snapshots,
             torn_writes: self.torn_writes,
         })

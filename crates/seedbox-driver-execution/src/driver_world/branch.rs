@@ -47,6 +47,17 @@ pub struct Snapshot {
     inner: native::Snapshot,
 }
 
+impl Snapshot {
+    /// Export a retained PV snapshot once to an immutable file beneath `dir` so
+    /// parallel lanes can restore independent workers concurrently.
+    pub fn detach(&self, dir: &Path) -> std::result::Result<Self, String> {
+        Ok(Self {
+            name: self.name.clone(),
+            inner: self.inner.detach(dir)?,
+        })
+    }
+}
+
 impl SplitRun<(), String> for Machine {
     fn start(
         &mut self,

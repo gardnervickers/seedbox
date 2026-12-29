@@ -20,7 +20,7 @@ use crate::{
 };
 use seedbox_application::{
     config,
-    execution::{CancellationToken, ExecutionBackend, PreparedInputs, WitnessMode},
+    execution::{CancellationToken, ExecutionBackend, WitnessMode},
     preparation::{OciPreparer, PreparationContext},
     store::ContentStore,
 };
@@ -112,11 +112,9 @@ pub struct RewindBenchReport {
 /// An OCI-prepared project that can cheaply materialize multiple isolated
 /// [`Session`]s in parallel across lanes without re-running Docker preparation.
 pub struct PreparedProject {
-    prepared_inputs: PreparedInputs,
+    template_prepared: seedbox_engine_protocol::driver_world::Prepared,
     driver_inputs: RuntimeDriverInputs,
-    control_service: Option<String>,
-    engine: PathBuf,
-    cache_dir: PathBuf,
+    detach_dir: PathBuf,
     snapshot_limit_bytes: u64,
     verify_snapshots: bool,
     pub prepare_wall: Duration,
@@ -193,35 +191,60 @@ impl PreparedProject {
         .map_err(|e| format!("retain preparation: {e}"))?;
 
         let control_service = simulation.control.as_ref().map(|c| c.service.clone());
+        let shared_inputs_dir = work.path().join("inputs");
+        let detach_dir = work.path().join("detached");
+        fs::create_dir_all(&detach_dir).map_err(|e| format!("detach dir: {e}"))?;
+        let template_prepared = retained::materialize_prepared(
+            &prepared_inputs,
+            &store,
+            &driver_inputs,
+            &inputs.engine,
+            inputs.seed,
+            control_service.as_deref(),
+            &shared_inputs_dir,
+        )
+        .map_err(|e| format!("materialize prepared: {e}"))?;
+        let max_machine_bytes = template_prepared
+            .machines
+            .iter()
+            .map(|m| m.memory_bytes)
+            .chain(std::iter::once(template_prepared.oracle.memory_bytes))
+            .max()
+            .unwrap_or(512 << 20);
+        let snapshot_limit_bytes = if inputs.snapshot_limit_bytes == 0 {
+            max_machine_bytes.saturating_mul(2).max(1024 << 20)
+        } else {
+            inputs.snapshot_limit_bytes
+        };
         Ok(Self {
-            prepared_inputs,
+            template_prepared,
             driver_inputs,
-            control_service,
-            engine: inputs.engine.clone(),
-            cache_dir: inputs.cache_dir.clone(),
-            snapshot_limit_bytes: inputs.snapshot_limit_bytes,
+            detach_dir,
+            snapshot_limit_bytes,
             verify_snapshots: inputs.verify_snapshots,
             prepare_wall: started.elapsed(),
             _work: work,
         })
     }
 
+    /// Directory owned by this prepared project for detached cross-lane
+    /// snapshot images (outlives every opened session).
+    pub fn detach_dir(&self) -> &Path {
+        &self.detach_dir
+    }
+
     /// Materialize an independent branching [`Session`] in its own temp directory
     /// for a given `seed`. Safe to call concurrently from parallel lane threads.
     pub fn open_session(&self, seed: u64) -> Result<(Session, tempfile::TempDir), String> {
         let lane_dir = tempfile::tempdir().map_err(|e| format!("lane tempdir: {e}"))?;
-        let inputs_dir = lane_dir.path().join("inputs");
-        let store = ContentStore::new(&self.cache_dir);
-        let prepared = retained::materialize_prepared(
-            &self.prepared_inputs,
-            &store,
-            &self.driver_inputs,
-            &self.engine,
-            seed,
-            self.control_service.as_deref(),
-            &inputs_dir,
-        )
-        .map_err(|e| format!("materialize prepared: {e}"))?;
+        let mut prepared = self.template_prepared.clone();
+        let policy = match &mut prepared.inventory {
+            seedbox_engine_protocol::driver_world::Inventory::Pv { policy, .. }
+            | seedbox_engine_protocol::driver_world::Inventory::Tcg { policy, .. } => policy,
+        };
+        if let Some(p) = policy.as_mut() {
+            p.seed = seed;
+        }
 
         let session_dir = lane_dir.path().join("session");
         fs::create_dir_all(&session_dir).map_err(|e| format!("session dir: {e}"))?;
