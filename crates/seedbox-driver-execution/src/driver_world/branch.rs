@@ -18,6 +18,7 @@ use seedbox_machine::machine::{
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -164,6 +165,10 @@ pub struct Session {
     seed: u64,
     scratch: PathBuf,
     retention: Option<Retention>,
+    /// Loaded once per session and shared across `boot()` and `restore()` so
+    /// every restore does not re-read the kernel, init, translator and mke2fs
+    /// assets from disk.
+    factory: Arc<Mutex<Factory>>,
     coverage: bool,
     last_restore: RestoreStats,
 }
@@ -204,12 +209,14 @@ impl Session {
         if let Some(binding) = binding {
             assets.inputs = Some(binding.retained_inputs());
         }
+        let factory = load_factory(&assets, &scratch, retention).map_err(bad)?;
         Ok(Self {
             prepared,
             assets,
             seed,
             scratch,
             retention,
+            factory: Arc::new(Mutex::new(factory)),
             coverage: false,
             last_restore: RestoreStats::default(),
         })
@@ -258,28 +265,9 @@ impl Session {
         self.last_restore
     }
 
-    fn load_factory(&self) -> std::result::Result<Factory, String> {
-        let factory = Factory::load(
-            &self.assets.inventory,
-            &self.assets.executable,
-            &self.assets.guest_assets,
-            self.assets.inputs.clone(),
-            &self.scratch,
-        )?;
-        #[cfg(any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
-        ))]
-        let factory = match self.retention {
-            Some(retention) => factory.with_retained_snapshots(retention),
-            None => factory,
-        };
-        Ok(factory)
-    }
-
     /// Boot a fresh Driver world from the prepared inputs.
     pub fn boot(&self) -> Result<Driver<Machine>> {
-        let mut factory = self.load_factory().map_err(bad)?;
+        let factory = Arc::clone(&self.factory);
         let (oracle, machines, spawned) = build::conversion::definitions(&self.prepared)?;
         let mut ahead: std::collections::BTreeSet<String> = std::iter::once(oracle.name.clone())
             .chain(machines.iter().map(|machine| machine.name.clone()))
@@ -329,7 +317,10 @@ impl Session {
             spawned,
             network,
             move |definition| {
-                let mut machine = factory.create(definition)?;
+                let mut machine = factory
+                    .lock()
+                    .map_err(|_| "branch factory poisoned".to_owned())?
+                    .create(definition)?;
                 if coverage {
                     machine.record_coverage()?;
                 }
@@ -356,24 +347,19 @@ impl Session {
         &mut self,
         checkpoint: &Checkpoint<Snapshot>,
     ) -> std::result::Result<Driver<Machine>, seedbox_driver::driver::Error<String>> {
-        let mut factory =
-            self.load_factory()
-                .map_err(|source| seedbox_driver::driver::Error::Machine {
-                    id: seedbox_driver::driver::MachineId::ORACLE,
-                    source,
-                })?;
+        let factory = Arc::clone(&self.factory);
         let limits =
             build::native_limits(0).map_err(|error| seedbox_driver::driver::Error::Machine {
                 id: seedbox_driver::driver::MachineId::ORACLE,
                 source: error.to_string(),
             })?;
-        let mut stats = RestoreStats::default();
+        let stats = std::sync::Mutex::new(RestoreStats::default());
         let inventory = &self.assets.inventory;
         let executable = &self.assets.executable;
         let scratch = &self.scratch;
         let retention = self.retention;
         let coverage = self.coverage;
-        let mut driver = Driver::<Machine>::from_checkpoint(
+        let mut driver = Driver::<Machine>::from_checkpoint_parallel(
             checkpoint,
             || Ok(()),
             |snapshot| {
@@ -391,6 +377,7 @@ impl Session {
                     all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
                 ))]
                 {
+                    let mut stats = stats.lock().expect("restore stats lock");
                     match native.restored() {
                         Some(Restored::Rewound { pages }) => {
                             stats.rewound += 1;
@@ -401,6 +388,7 @@ impl Session {
                         Some(Restored::Deferred) => stats.deferred += 1,
                         _ => {}
                     }
+                    drop(stats);
                     if let Some(retention) = retention {
                         native.retain_snapshots(retention);
                     }
@@ -416,7 +404,10 @@ impl Session {
                 Ok(Machine(native))
             },
             move |definition| {
-                let mut machine = factory.create(definition)?;
+                let mut machine = factory
+                    .lock()
+                    .map_err(|_| "branch factory poisoned".to_owned())?
+                    .create(definition)?;
                 if coverage {
                     machine.record_coverage()?;
                 }
@@ -424,7 +415,35 @@ impl Session {
             },
         )?;
         driver.set_engine(super::actions::engine(&self.prepared.inventory));
-        self.last_restore = stats;
+        self.last_restore = stats.into_inner().expect("restore stats lock");
         Ok(driver)
     }
+}
+
+fn load_factory(
+    assets: &build::Assets,
+    scratch: &Path,
+    retention: Option<Retention>,
+) -> std::result::Result<Factory, String> {
+    let factory = Factory::load(
+        &assets.inventory,
+        &assets.executable,
+        &assets.guest_assets,
+        assets.inputs.clone(),
+        scratch,
+    )?;
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    ))]
+    let factory = match retention {
+        Some(retention) => factory.with_retained_snapshots(retention),
+        None => factory,
+    };
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    )))]
+    let _ = retention;
+    Ok(factory)
 }

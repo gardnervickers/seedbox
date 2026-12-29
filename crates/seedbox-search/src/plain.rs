@@ -105,9 +105,33 @@ pub fn run_plain<M: World>(
     let root = run.save()?;
     let trace_base = root.trace().len();
     let horizon_at = add_duration(ready_at, config.horizon);
-    let _ = run.advance(horizon_at)?;
-    if let Some(failure) = search.judging.detect(&mut run)?.0 {
-        search.baseline_failure(failure);
+    // Capture sparse clean checkpoints along the clean baseline walk so probes
+    // restore the nearest prefix <= fault_at instead of re-advancing from boot.
+    let mut clean_cps: Vec<Branch<M::Snapshot>> = vec![root];
+    let cp_step = (config.horizon / 5).max(Duration::from_millis(500));
+    let mut next_cp = add_duration(ready_at, cp_step).min(horizon_at);
+    let mut baseline_failed = false;
+    while run.finished().is_none() && run.now() < horizon_at {
+        let stop = run.advance(next_cp)?;
+        if let Some(failure) = search.judging.detect(&mut run)?.0 {
+            search.baseline_failure(failure);
+            baseline_failed = true;
+            break;
+        }
+        if matches!(stop, seedbox_branch::Stop::Finished(_)) || run.now() >= horizon_at {
+            break;
+        }
+        if clean_cps.len() < 6 {
+            if let Ok(cp) = run.save() {
+                clean_cps.push(cp);
+            }
+        }
+        next_cp = add_duration(run.now(), cp_step).min(horizon_at);
+    }
+    if !baseline_failed {
+        if let Some(failure) = search.judging.detect(&mut run)?.0 {
+            search.baseline_failure(failure);
+        }
     }
     let scout_end = run.now();
     let baseline_decided = !search.failures.is_empty() || finished_cleanly(&run);
@@ -128,8 +152,15 @@ pub fn run_plain<M: World>(
         let started = Instant::now();
         let offset = Duration::from_nanos(rng.range_u64(0, last_offset_ns));
         let fault_at = add_duration(ready_at, offset);
-        let mut branch_run = root.restore(world)?;
-        let _ = branch_run.advance(fault_at)?;
+        let anchor_cp = clean_cps
+            .iter()
+            .rev()
+            .find(|cp| cp.at() <= fault_at)
+            .unwrap_or(&clean_cps[0]);
+        let mut branch_run = anchor_cp.restore(world)?;
+        if branch_run.now() < fault_at {
+            let _ = branch_run.advance(fault_at)?;
+        }
         if branch_run.finished().is_some() {
             let failure = search.judging.detect(&mut branch_run)?.0;
             let baseline = &mut search.probes[0].verdict;
@@ -187,7 +218,7 @@ pub fn run_plain<M: World>(
             fault_label,
             started,
         };
-        search.record(aim, judged, &root, world);
+        search.record(aim, judged, &clean_cps[0], world);
         if search.done() {
             break;
         }
@@ -206,7 +237,7 @@ pub(crate) fn execute_plain_slot<M: World>(
     round: usize,
     slot_id: usize,
     sim_seed: u64,
-    root: &Branch<M::Snapshot>,
+    checkpoints: &[Branch<M::Snapshot>],
     world: &mut impl Restore<M>,
     judging: &Judging,
     fault_at: Timestamp,
@@ -216,8 +247,15 @@ pub(crate) fn execute_plain_slot<M: World>(
     probe_window: Duration,
 ) -> Result<SlotOutcome, BranchError<M::Error>> {
     let started = Instant::now();
-    let mut run = root.restore(world)?;
-    let _ = run.advance(fault_at)?;
+    let anchor = checkpoints
+        .iter()
+        .rev()
+        .find(|cp| cp.at() <= fault_at)
+        .unwrap_or(&checkpoints[0]);
+    let mut run = anchor.restore(world)?;
+    if run.now() < fault_at {
+        let _ = run.advance(fault_at)?;
+    }
     if run.finished().is_some() {
         let failure = judging.detect(&mut run)?.0;
         let decided = failure.is_some() || finished_cleanly(&run);

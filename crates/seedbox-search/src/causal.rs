@@ -537,6 +537,131 @@ impl CausalGraph {
         deduped
     }
 
+    /// Extract rarity-weighted HTTP/1 and service-log link anchors from
+    /// `(trace, frames)` strictly at or after `earliest`. Rare message
+    /// templates (e.g. `POST /epoch/prepare`, `GET /sync_header`, `POST /vote`)
+    /// receive higher priority than repetitive heartbeats.
+    pub fn extract_link_anchors(
+        trace: &Trace,
+        trace_from: usize,
+        frames: &[FrameFact],
+        earliest: Timestamp,
+        max_anchors: usize,
+    ) -> Vec<CausalAnchor> {
+        if frames.is_empty() || max_anchors == 0 {
+            return Vec::new();
+        }
+        let links = crate::links::extract_links(trace, trace_from, frames);
+        if links.is_empty() {
+            return Vec::new();
+        }
+        let mut freq: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for l in &links {
+            let then_key = l
+                .then
+                .as_ref()
+                .map(|(w, _)| w.as_ref().to_owned())
+                .unwrap_or_else(|| "lost".to_owned());
+            *freq
+                .entry((l.said.as_ref().to_owned(), then_key))
+                .or_default() += 1;
+        }
+        let mut anchors = Vec::new();
+        for l in &links {
+            let then_key = l
+                .then
+                .as_ref()
+                .map(|(w, _)| w.as_ref().to_owned())
+                .unwrap_or_else(|| "lost".to_owned());
+            let count = freq
+                .get(&(l.said.as_ref().to_owned(), then_key.clone()))
+                .copied()
+                .unwrap_or(1);
+            // Rare exchanges (1..3 occurrences) outrank repetitive heartbeats.
+            let rarity_bonus = match count {
+                1 => 35u32,
+                2..=3 => 25,
+                4..=8 => 12,
+                _ => 0,
+            };
+            if l.sent >= earliest && l.from != MachineId::ORACLE {
+                anchors.push(CausalAnchor {
+                    phase: CausalPhase::EventMilestone,
+                    target: l.from,
+                    peer: (l.to != MachineId::ORACLE).then_some(l.to),
+                    at: l.sent,
+                    handler_span_ns: 40_000_000,
+                    observed_rtt_ns: 10_000_000,
+                    event_class: "link:sent".into(),
+                    priority: 85 + rarity_bonus,
+                });
+            }
+            if let Some((_, at)) = l.then {
+                if at >= earliest && l.to != MachineId::ORACLE {
+                    anchors.push(CausalAnchor {
+                        phase: CausalPhase::EventMilestone,
+                        target: l.to,
+                        peer: (l.from != MachineId::ORACLE).then_some(l.from),
+                        at,
+                        handler_span_ns: 40_000_000,
+                        observed_rtt_ns: 10_000_000,
+                        event_class: "link:acted".into(),
+                        priority: 88 + rarity_bonus,
+                    });
+                }
+            }
+        }
+        anchors.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.at.cmp(&b.at))
+                .then_with(|| a.target.cmp(&b.target))
+                .then_with(|| a.event_class.cmp(&b.event_class))
+        });
+        let mut out = Vec::new();
+        let mut seen: BTreeSet<(MachineId, u64, String)> = BTreeSet::new();
+        for a in anchors {
+            let bucket = a.at.as_nanos() / 30_000_000;
+            if seen.insert((a.target, bucket, a.event_class.clone())) {
+                out.push(a);
+                if out.len() >= max_anchors {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Merge two anchor lists, deduplicating by `(phase, target, 20ms bucket)`
+    /// while preserving highest-priority anchors first.
+    pub fn merge_anchors(
+        primary: Vec<CausalAnchor>,
+        secondary: Vec<CausalAnchor>,
+        max_anchors: usize,
+    ) -> Vec<CausalAnchor> {
+        let mut all = primary;
+        all.extend(secondary);
+        all.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.at.cmp(&b.at))
+                .then_with(|| a.target.cmp(&b.target))
+                .then_with(|| a.phase.cmp(&b.phase))
+        });
+        let mut out = Vec::new();
+        let mut seen: BTreeSet<(CausalPhase, MachineId, u64)> = BTreeSet::new();
+        for a in all {
+            let bucket = a.at.as_nanos() / 20_000_000;
+            if seen.insert((a.phase, a.target, bucket)) {
+                out.push(a);
+                if out.len() >= max_anchors {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// Pre-fork dead-window check: find whether any burst involving `target`
     /// (and optionally `peer`) occurred inside `[lo, hi]`, or return the
     /// nearest burst timestamp inside `[window_lo, window_hi]` to snap to.

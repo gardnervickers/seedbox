@@ -363,7 +363,7 @@ pub(crate) mod world {
     /// scripted cluster: what decides a candidate is then the code that decides it
     /// in production, not a hand-assembled copy of it.
     pub trait BranchWorld {
-        type Machine: Machine + Send + 'static;
+        type Machine: Machine<Snapshot: Send> + Send + 'static;
 
         /// Boot a fresh cluster at time zero.
         fn boot(&mut self) -> Result<Run<Self::Machine>, String>;
@@ -468,6 +468,7 @@ pub(crate) mod world {
         W: BranchWorld,
         <W::Machine as Machine>::Error: Send + std::fmt::Display + 'static,
         <W::Machine as Machine>::Context: 'static,
+        <W::Machine as Machine>::Snapshot: Send,
     {
         let mut run = world.boot()?;
         let (_, mark) = judging

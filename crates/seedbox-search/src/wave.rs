@@ -947,7 +947,7 @@ impl CampaignPlanner {
 
         for &kind in fault_menu {
             if !anchors.is_empty() {
-                for anchor in anchors.iter().take(8) {
+                for anchor in anchors.iter().take(6) {
                     if !parent.scene.running.contains(&anchor.target)
                         || !anchor.phase.matches_kind(kind)
                     {
@@ -1076,6 +1076,16 @@ impl CampaignPlanner {
 
             let base_at = parent.scene.at;
             let step_ns = self.step_window.as_nanos() as u64;
+            let clean_span_ns = baseline
+                .horizon_end
+                .as_nanos()
+                .saturating_sub(base_at.as_nanos())
+                .max(step_ns);
+            let unanchored_span_ns = if parent.depth == 0 {
+                (clean_span_ns * 3 / 4).max(step_ns / 2)
+            } else {
+                step_ns / 2
+            };
             let mut fault_at = if let Some(ref anc) = anchor {
                 CausalGraph::place_fault(action_key.kind, anc, z[0], base_at, step_ns)
             } else if let Some(t0) = earliest_fault_at {
@@ -1090,13 +1100,14 @@ impl CampaignPlanner {
                 };
                 Timestamp::from_nanos(ns.max(base_at.as_nanos()))
             } else {
-                let off = decode_log_offset_ns(z[0], 0, step_ns / 2);
+                let off = decode_log_offset_ns(z[0], 0, unanchored_span_ns);
                 Timestamp::from_nanos(base_at.as_nanos().saturating_add(off))
             };
             // Pre-fork dead-window snap on clean-spine root.
             if parent.depth == 0 {
                 let end_at = Timestamp::from_nanos(fault_at.as_nanos().saturating_add(dur_ns));
-                let win_hi = Timestamp::from_nanos(base_at.as_nanos().saturating_add(step_ns));
+                let win_hi =
+                    Timestamp::from_nanos(base_at.as_nanos().saturating_add(clean_span_ns));
                 if let Some(snapped) = baseline.causal_graph.snap_to_active_window(
                     target,
                     anchor.as_ref().and_then(|a| a.peer),
@@ -1152,9 +1163,12 @@ impl CampaignPlanner {
             .map(|t| t.min(parent.scene.at))
             .unwrap_or(parent.scene.at);
         let next_depth = parent.depth + 1;
-        let run_recovery_screen =
-            stage.stage >= EscalationStage::Stage2Medium && next_depth < stage.max_depth;
-        let judge_at_end = next_depth >= stage.max_depth || (seq + 1).is_multiple_of(2);
+        // Always run the post-save recovery screen on non-leaf cells (even in
+        // Stage 1 Low) and always judge every probe to completion so no late
+        // failure is cut off before heal and every healthy child harvests
+        // future-only recovery anchors.
+        let run_recovery_screen = next_depth < stage.max_depth;
+        let judge_at_end = true;
 
         Some(SlotSpec {
             round,

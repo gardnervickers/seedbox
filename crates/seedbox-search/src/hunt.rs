@@ -1075,7 +1075,7 @@ fn program_prefix_hash(program: &seedbox_branch::Program) -> u64 {
     h
 }
 
-const LANE_CELL_CACHE_CAP: usize = 24;
+const LANE_CELL_CACHE_CAP: usize = 4;
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn execute_wave_slot<F: HuntWorldFactory>(
@@ -1167,7 +1167,7 @@ fn execute_wave_slot<F: HuntWorldFactory>(
             judge_at_end,
             ..
         } => {
-            let (world, root_branch, _, lane_judging, _) = ensure_lane_seed(
+            let (world, root_branch, checkpoints, lane_judging, _) = ensure_lane_seed(
                 factory,
                 slot.sim_seed,
                 horizon,
@@ -1204,7 +1204,7 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 p_lineage,
                 &program_prefix,
                 cached,
-                root_branch,
+                checkpoints,
                 world,
                 baselines.get(&slot.sim_seed),
                 novelty_ref,
@@ -1291,7 +1291,7 @@ fn execute_wave_slot<F: HuntWorldFactory>(
             span,
             probe_window: pw,
         } => {
-            let (world, root_branch, _, lane_judging, _) = ensure_lane_seed(
+            let (world, _, checkpoints, lane_judging, _) = ensure_lane_seed(
                 factory,
                 slot.sim_seed,
                 horizon,
@@ -1308,7 +1308,7 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 slot.round,
                 slot.slot_id,
                 slot.sim_seed,
-                root_branch,
+                checkpoints,
                 world,
                 lane_judging,
                 fault_at,

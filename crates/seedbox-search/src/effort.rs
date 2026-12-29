@@ -149,7 +149,7 @@ impl WaveStage {
                 stage: EscalationStage::Stage1Low,
                 wave_width: 4,
                 archive_cap: 12,
-                max_depth: 2,
+                max_depth: 3,
                 pw_k: 1.5,
                 pw_alpha: 0.50,
                 max_arity: 1,

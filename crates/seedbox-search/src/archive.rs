@@ -582,14 +582,22 @@ impl SharedCellArchive {
             }
             let n_d = (*depth_counts.get(&c.depth).unwrap_or(&1)).max(1) as f64;
             let recovery_bonus = if c.depth > 0 && !c.scene.causal_anchors.is_empty() {
-                0.35
+                0.75
+            } else {
+                0.0
+            };
+            // Encourage rapid deepening of novel, unexpanded depth-1/2 trajectories
+            // (matching Atlas's depth-first trajectory escalation on small budgets).
+            let deepen_bonus = if c.depth > 0 && c.times_chosen == 0 && c.in_flight == 0 {
+                1.25 * (c.depth as f64) * (0.5 + c.arrival_div.min(1.5))
             } else {
                 0.0
             };
             let num = 1.0
                 + 2.0 * c.ema_yield
                 + if c.has_watermark_anomaly { 0.75 } else { 0.0 }
-                + recovery_bonus;
+                + recovery_bonus
+                + deepen_bonus;
             let denom = (1.0 + f64::from(c.times_seen)).sqrt()
                 * (1.0 + f64::from(c.times_chosen) + f64::from(c.in_flight)).sqrt()
                 * (1.0 + f64::from(c.times_chosen_since_new)).powf(1.5)

@@ -230,7 +230,9 @@ pub(crate) fn run_clean_spine<M: World>(
 
     let events = detector.detect(run.trace(), 0);
     let causal_graph = CausalGraph::build(&all_frames, root_min_lat);
-    let causal_anchors = causal_graph.extract_anchors(&events, ready_at, 32);
+    let graph_anchors = causal_graph.extract_anchors(&events, ready_at, 24);
+    let link_anchors = CausalGraph::extract_link_anchors(run.trace(), 0, &all_frames, ready_at, 16);
+    let causal_anchors = CausalGraph::merge_anchors(link_anchors, graph_anchors, 32);
     baseline.causal_graph = causal_graph;
     baseline.causal_anchors = causal_anchors.clone();
 
@@ -325,7 +327,7 @@ pub(crate) fn execute_tree_slot<M: World>(
     parent_lineage: &BTreeSet<u64>,
     program_prefix: &Program,
     cached_parent: Option<&Branch<M::Snapshot>>,
-    root_branch: &Branch<M::Snapshot>,
+    clean_checkpoints: &[Branch<M::Snapshot>],
     world: &mut impl Restore<M>,
     baseline: Option<&CleanSpineBaseline>,
     novelty: &CounterfactualNovelty,
@@ -344,27 +346,41 @@ pub(crate) fn execute_tree_slot<M: World>(
     probe_window: Duration,
 ) -> Result<(SlotOutcome, Option<(ResidualCellKey, Branch<M::Snapshot>)>), BranchError<M::Error>> {
     let started = Instant::now();
+    let earliest_fault_at = spans.iter().map(|s| s.start.at).min().unwrap_or(parent_at);
+    let last_fault_end = spans
+        .iter()
+        .map(FaultSpan::ends_at)
+        .max()
+        .unwrap_or(earliest_fault_at);
     let mut run = if let Some(branch) = cached_parent {
         branch.restore(world)?
+    } else if parent_depth == 0 {
+        let anchor_cp = clean_checkpoints
+            .iter()
+            .rev()
+            .find(|cp| cp.at() <= earliest_fault_at)
+            .unwrap_or(&clean_checkpoints[0]);
+        let mut r = anchor_cp.restore(world)?;
+        if r.now() < earliest_fault_at && r.finished().is_none() {
+            let _ = r.advance(earliest_fault_at)?;
+        }
+        let _ = r.take_coverage();
+        let _ = r.take_frames();
+        r
     } else {
-        let mut r = root_branch.restore(world)?;
+        let mut r = clean_checkpoints[0].restore(world)?;
         let replay_inputs: Vec<_> = program_prefix
             .delivered()
             .iter()
+            .chain(program_prefix.pending().iter())
             .filter(|i| !crate::is_judge_input(i) && i.at >= r.now())
             .cloned()
             .collect();
-        let target_at = replay_inputs
-            .iter()
-            .map(|i| i.at)
-            .max()
-            .unwrap_or(parent_at)
-            .max(parent_at);
         if !replay_inputs.is_empty() {
             r.extend_pending(replay_inputs)?;
         }
-        if r.now() < target_at && r.finished().is_none() {
-            let _ = r.advance(target_at)?;
+        if r.now() < parent_at && r.finished().is_none() {
+            let _ = r.advance(parent_at)?;
         }
         let _ = r.take_coverage();
         let _ = r.take_frames();
@@ -386,7 +402,6 @@ pub(crate) fn execute_tree_slot<M: World>(
     let _ = run.take_frames();
     let _ = run.take_coverage()?;
 
-    let last_fault_end = spans.iter().map(FaultSpan::ends_at).max().unwrap_or(now);
     let inputs: Vec<_> = spans
         .into_iter()
         .flat_map(FaultSpan::into_inputs)
@@ -397,8 +412,27 @@ pub(crate) fn execute_tree_slot<M: World>(
         run.extend_pending(inputs)?;
     }
 
-    let settle_pad = (step_window / 4).min(Duration::from_millis(200));
-    let until = add_duration(now, step_window).max(add_duration(last_fault_end, settle_pad));
+    // Align the child checkpoint directly to the fault's transition boundary
+    // instead of stepping past recovery by a coarse `step_window`:
+    //   - Even slots save right as recovery begins (`last_fault_end + 25ms`).
+    //   - Odd slots with longer faults save mid-fault (degraded state) so
+    //     Depth-2/3 can inject overlapping cross-family/concurrent faults.
+    let fault_span_ns = last_fault_end
+        .as_nanos()
+        .saturating_sub(earliest_fault_at.as_nanos());
+    let mid_fault_save = (round + slot_id) % 2 == 1 && fault_span_ns >= 80_000_000;
+    let until = if mid_fault_save {
+        Timestamp::from_nanos(
+            earliest_fault_at
+                .as_nanos()
+                .saturating_add(fault_span_ns / 2),
+        )
+        .max(Timestamp::from_nanos(now.as_nanos().saturating_add(1)))
+    } else {
+        let settle_pad = (step_window / 8).min(Duration::from_millis(25));
+        add_duration(last_fault_end, settle_pad)
+            .max(Timestamp::from_nanos(now.as_nanos().saturating_add(1)))
+    };
     let _ = run.advance(until)?;
 
     let (
@@ -519,7 +553,7 @@ pub(crate) fn execute_tree_slot<M: World>(
         let mut ran_screen = false;
         if run_recovery_screen && saved_branch.is_some() {
             ran_screen = true;
-            let screen_until = add_duration(run.now(), probe_window.min(Duration::from_secs(4)));
+            let screen_until = add_duration(last_fault_end.max(run.now()), probe_window);
             let _ = run.advance(screen_until)?;
             screen_frames = run.take_frames();
             let screen_obs = Observation {
@@ -539,7 +573,15 @@ pub(crate) fn execute_tree_slot<M: World>(
             let child_anchors = if ran_screen {
                 let child_events = detector.detect(run.trace(), trace_at_save);
                 let child_graph = CausalGraph::build(&screen_frames, min_lat);
-                child_graph.extract_anchors(&child_events, saved_at, 16)
+                let graph_anc = child_graph.extract_anchors(&child_events, saved_at, 12);
+                let link_anc = CausalGraph::extract_link_anchors(
+                    run.trace(),
+                    trace_at_save,
+                    &screen_frames,
+                    saved_at,
+                    12,
+                );
+                CausalGraph::merge_anchors(link_anc, graph_anc, 20)
             } else {
                 Vec::new()
             };
@@ -585,12 +627,13 @@ pub(crate) fn execute_tree_slot<M: World>(
         }
     }
 
-    // Judge unfinished leaf or periodic steps (skipping if recovery screen ran or no-op).
+    // Judge unfinished leaf or mid-fault steps (skipping only if recovery screen
+    // already judged or a completed post-fault step was a proven no-op).
     if failure.is_none()
         && run.finished().is_none()
         && judge_at_end
         && !run_recovery_screen
-        && interaction.interacted
+        && (interaction.interacted || mid_fault_save)
     {
         if judging.finish_break.is_some() {
             obs = Observation {
@@ -599,7 +642,8 @@ pub(crate) fn execute_tree_slot<M: World>(
             };
             failure = judging.detect_at(&mut run, obs)?.0;
         } else if !no_break_window.is_zero() {
-            let _ = run.advance(add_duration(run.now(), no_break_window))?;
+            let judge_until = add_duration(last_fault_end.max(run.now()), no_break_window);
+            let _ = run.advance(judge_until)?;
             obs = Observation::at(run.now());
             failure = judging.detect_at(&mut run, obs)?.0;
         }
@@ -685,12 +729,8 @@ pub fn run_causal_tree<M: World>(
         config.fault_duration_max,
         config.stop_on_first_failure,
     );
-    let root_branch = primed
-        .checkpoints
-        .into_iter()
-        .next()
-        .expect("clean spine always captures root checkpoint");
-    let ready_at = root_branch.at();
+    let clean_checkpoints = primed.checkpoints;
+    let ready_at = clean_checkpoints[0].at();
     let judging = primed.judging;
     let mut branch_cache: BTreeMap<ResidualCellKey, Branch<M::Snapshot>> = BTreeMap::new();
     planner.seed_preflight(primed.baseline, primed.root_cell);
@@ -719,7 +759,7 @@ pub fn run_causal_tree<M: World>(
                     judging: judging.clone(),
                     ..ShrinkConfig::default()
                 };
-                if let Ok(rep) = shrink(&root_branch, &aux.failure, world, &scfg) {
+                if let Ok(rep) = shrink(&clean_checkpoints[0], &aux.failure, world, &scfg) {
                     retained_keys = rep.retained_keys();
                     shrunk_inputs = Some(rep.minimized_inputs);
                     shrunk_failure = Some(rep.failure.clone());
@@ -792,7 +832,7 @@ pub fn run_causal_tree<M: World>(
                 &p_lineage,
                 &program_prefix,
                 cached,
-                &root_branch,
+                &clean_checkpoints,
                 world,
                 baseline.as_ref(),
                 &planner.kb.novelty,
@@ -822,7 +862,7 @@ pub fn run_causal_tree<M: World>(
             }
             if let Some((key, br)) = maybe_br {
                 if key != parent_cell && planner.kb.archive.get(slot.sim_seed, key).is_none() {
-                    if branch_cache.len() >= 14 {
+                    if branch_cache.len() >= 6 {
                         if let Some(&evict_k) =
                             branch_cache.keys().find(|&&k| k != parent_cell && k != key)
                         {
@@ -848,7 +888,7 @@ pub fn run_causal_tree<M: World>(
                 judging: judging.clone(),
                 ..ShrinkConfig::default()
             };
-            if let Ok(rep) = shrink(&root_branch, &aux.failure, world, &scfg) {
+            if let Ok(rep) = shrink(&clean_checkpoints[0], &aux.failure, world, &scfg) {
                 shrunk.push(rep);
             }
         }
