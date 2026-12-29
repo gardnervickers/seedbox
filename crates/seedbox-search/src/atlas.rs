@@ -788,7 +788,9 @@ fn is_compatible(
     if !kind.hits_target() && role != TargetRole::EventSelf {
         return false;
     }
-    if role == TargetRole::PeerReplica && (trig.machine.is_none() || max_peers < 2) {
+    if role == TargetRole::PeerReplica
+        && (trig.exact_point || trig.machine.is_none() || max_peers < 2)
+    {
         return false;
     }
     true
@@ -829,8 +831,26 @@ fn score_candidate(
         .get(&(cand.traj_id, cand.trig_idx))
         .copied()
         .unwrap_or(0) as f64;
-    let n_abs = posterior.abstract_visits(cand.traj_abs_state) as f64;
-    let n_fault = fault_stats.pulls as f64;
+    let n_abs = if cand.traj_depth == 0 {
+        0.0
+    } else {
+        posterior.abstract_visits(cand.traj_abs_state) as f64
+    };
+    let n_fault = if is_structured_crash_disk(cand.kind) {
+        // Pool exploration across the 4 structured `CrashDiskMode` fault kinds
+        // so they share one fault-family exploration budget instead of 4x pulls.
+        [
+            FaultKind::CrashPrefix,
+            FaultKind::CrashSuffix,
+            FaultKind::CrashDropWindow,
+            FaultKind::CrashTear4k,
+        ]
+        .into_iter()
+        .map(|k| posterior.fault(k).pulls)
+        .sum::<usize>() as f64
+    } else {
+        fault_stats.pulls as f64
+    };
     let n_cell = local
         .exact_pulls
         .get(&(cand.traj_id, cand.trig_idx, cand.kind, cand.role))
@@ -1360,38 +1380,81 @@ fn extract_causal_triggers(
 }
 
 /// Select up to 2 representative mid-workload dirty-disk epochs per stateful
-/// machine so early boot is not flooded while write-active phases are covered.
+/// machine, preferring write-active log/link moments (`trig.at + 1ms`, while
+/// unflushed WAL/journal pages are in flight before `fsync`) and falling back
+/// to checkpoint-diff timestamps or `mid` when a stateful machine has no
+/// write/link triggers.
 fn select_representative_dirty_epochs(
+    write_candidates: &[CausalTrigger],
     raw_dirty: &[(Timestamp, MachineId)],
     stateful_with_disk: &BTreeSet<MachineId>,
     saw_any_evidence: bool,
     service_ids: &[MachineId],
     ready_at: Timestamp,
     spine_end: Timestamp,
-    crash_modes_enabled: bool,
 ) -> Vec<(Timestamp, MachineId)> {
-    if !crash_modes_enabled || spine_end <= ready_at {
+    if spine_end <= ready_at {
         return Vec::new();
     }
+    let mut active_by_machine: BTreeMap<MachineId, Vec<Timestamp>> = BTreeMap::new();
+    for trig in write_candidates {
+        let Some(m) = trig.machine else {
+            continue;
+        };
+        if m == MachineId::ORACLE || (saw_any_evidence && !stateful_with_disk.contains(&m)) {
+            continue;
+        }
+        let is_write_like = match &trig.source {
+            TriggerSource::LogMilestone { keyword } => matches!(
+                keyword.as_str(),
+                "commit" | "wal" | "compact" | "snapshot" | "sync" | "apply" | "flush"
+            ),
+            TriggerSource::ServiceLink { kind, .. } => {
+                let lower = kind.to_ascii_lowercase();
+                lower.contains("`put ") || lower.contains("`post ")
+            }
+            _ => false,
+        };
+        if is_write_like {
+            let at = add_duration(trig.at, Duration::from_millis(1));
+            if at >= ready_at && at < spine_end {
+                active_by_machine.entry(m).or_default().push(at);
+            }
+        }
+    }
+
     let mut by_machine: BTreeMap<MachineId, Vec<Timestamp>> = BTreeMap::new();
+    for (m, mut times) in active_by_machine {
+        times.sort();
+        times.dedup();
+        if !times.is_empty() {
+            by_machine.insert(m, times);
+        }
+    }
     for &(at, m) in raw_dirty {
-        if m != MachineId::ORACLE && at >= ready_at && at < spine_end {
+        if m != MachineId::ORACLE
+            && at >= ready_at
+            && at < spine_end
+            && !by_machine.contains_key(&m)
+        {
             by_machine.entry(m).or_default().push(at);
         }
     }
 
     let mut out = Vec::new();
-    for (m, times) in &by_machine {
-        if times.len() == 1 {
-            out.push((times[0], *m));
-        } else if times.len() >= 2 {
-            let idx1 = times.len() / 3;
-            let idx2 = (times.len() * 2) / 3;
-            out.push((times[idx1], *m));
-            if idx2 != idx1 {
-                out.push((times[idx2], *m));
-            }
+    for (idx, (m, times)) in by_machine.iter().enumerate() {
+        if times.is_empty() {
+            continue;
         }
+        // Pick one representative mid-workload write instant per stateful replica
+        // (staggering across 1/3 and 2/3 quantiles across replicas so peers sample
+        // distinct write batches without flooding the trigger table).
+        let pick = if idx % 2 == 0 {
+            times[times.len() / 2]
+        } else {
+            times[(times.len() * 2) / 3]
+        };
+        out.push((pick, *m));
     }
 
     let mid = Timestamp::from_nanos(
@@ -1723,35 +1786,53 @@ pub fn run_atlas<M: World>(
     let checkpoints_taken = spine_cps.len();
     let (spine_program, spine_trace) = run.into_parts();
 
-    let has_structured_faults = config
-        .faults
-        .iter()
-        .any(|&f| is_structured_crash_disk(f) || f == FaultKind::CrashRecovery);
-    let dirty_epochs = select_representative_dirty_epochs(
-        &raw_dirty_epochs,
-        &lane_local.stateful_machines,
-        saw_any_evidence,
-        &service_ids,
-        search.ready_at,
-        spine_end,
-        !config.crash_modes.is_empty() && has_structured_faults,
-    );
-
     let after_ns = config.detector.after_ns.max(search.ready_at.as_nanos());
     let horizon_ns = spine_end
         .as_nanos()
         .saturating_sub(search.ready_at.as_nanos());
-    let mut spine_triggers = extract_causal_triggers(
+    let base_spine_triggers = extract_causal_triggers(
         &spine_trace,
         0,
         &spine_links,
         &spine_bursts,
-        &dirty_epochs,
+        &[],
         &names,
         after_ns,
         horizon_ns,
         &config.detector,
     );
+    let has_structured_faults = config
+        .faults
+        .iter()
+        .any(|&f| is_structured_crash_disk(f) || f == FaultKind::CrashRecovery);
+    let dirty_epochs = if !config.crash_modes.is_empty() && has_structured_faults {
+        select_representative_dirty_epochs(
+            &base_spine_triggers,
+            &raw_dirty_epochs,
+            &lane_local.stateful_machines,
+            saw_any_evidence,
+            &service_ids,
+            search.ready_at,
+            spine_end,
+        )
+    } else {
+        Vec::new()
+    };
+    let mut spine_triggers = if dirty_epochs.is_empty() {
+        base_spine_triggers
+    } else {
+        extract_causal_triggers(
+            &spine_trace,
+            0,
+            &spine_links,
+            &spine_bursts,
+            &dirty_epochs,
+            &names,
+            after_ns,
+            horizon_ns,
+            &config.detector,
+        )
+    };
     if spine_triggers.is_empty() && spine_end > search.ready_at && !service_ids.is_empty() {
         let mid = Timestamp::from_nanos(search.ready_at.as_nanos().saturating_add(horizon_ns / 2));
         spine_triggers.push(CausalTrigger {
@@ -2158,12 +2239,22 @@ pub fn run_atlas<M: World>(
             ));
         }
 
-        // Capture frames and pre-judge observational snapshot before `judge_unfinished`.
+        // Capture frames, pre-judge history (`Program`, `Trace`), end timestamp,
+        // and observational snapshot STRICTLY BEFORE `judge_unfinished` mutates
+        // the program/trace with `judge-*` recovery and finish-breakpoint inputs!
         let prefix_frames = branch_run.take_frames();
         let child_links = extract_links(branch_run.trace(), trace_base, &prefix_frames);
         let (pre_view, pre_fp) = branch_run.barrier(|b| Ok((b.view()?, b.world_footprint()?)))?;
         let slice_features = extract_features(branch_run.trace(), trace_base, Some(&pre_view));
         let delta_wire = compute_delta_wire(&pre_fp, &parent_fp);
+        let child_max_peers = all_service_targets(&pre_view).len();
+        let child_end = branch_run.now();
+        let (child_program, child_trace) = if can_promote && !child_cps.is_empty() {
+            let (p, t) = branch_run.fork_history();
+            (Some(p), Some(t))
+        } else {
+            (None, None)
+        };
 
         // Always-judge in-place before dropping `branch_run`.
         let mut judged = search.judge_with_context(
@@ -2181,29 +2272,33 @@ pub fn run_atlas<M: World>(
             &judged.scored.linked.all,
             &delta_wire,
         );
-        let child_max_peers = all_service_targets(&pre_view).len();
-        let child_end = branch_run.now();
 
-        let child_triggers = if can_promote && judged.failure.is_none() && !child_cps.is_empty() {
-            let rec_det = recovery_detector(&config.detector, t_deg.as_nanos());
-            let child_span = child_end.as_nanos().saturating_sub(t_deg.as_nanos());
-            extract_causal_triggers(
-                branch_run.trace(),
-                trace_base,
-                &child_links,
-                &recovery_bursts,
-                &[],
-                &names,
-                t_deg.as_nanos(),
-                child_span,
-                &rec_det,
-            )
+        let mut child_triggers = if can_promote && judged.failure.is_none() && !child_cps.is_empty()
+        {
+            if let Some(ref trace) = child_trace {
+                let rec_det = recovery_detector(&config.detector, t_deg.as_nanos());
+                let child_span = child_end.as_nanos().saturating_sub(t_deg.as_nanos());
+                extract_causal_triggers(
+                    trace,
+                    trace_base,
+                    &child_links,
+                    &recovery_bursts,
+                    &[],
+                    &names,
+                    t_deg.as_nanos(),
+                    child_span,
+                    &rec_det,
+                )
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
+        child_triggers.retain(|t| t.at < child_end);
 
         // Drop `branch_run` before shrinking or restoring so PV workers park cleanly.
-        let (child_program, child_trace) = branch_run.into_parts();
+        drop(branch_run);
 
         // Compute branch-delta net novelty and reward.
         let guided_score = judged.scored.guided.score;
@@ -2304,27 +2399,29 @@ pub fn run_atlas<M: World>(
                     break;
                 }
             }
-            if trajectories.len() < max_trajectories {
-                triggers_extracted += child_triggers.len();
-                trajectories_promoted += 1;
-                trajectories.push(TrajectoryNode {
-                    id: next_traj_id,
-                    checkpoints: child_cps,
-                    program: child_program,
-                    trace: child_trace,
-                    triggers: child_triggers,
-                    depth: traj_depth + 1,
-                    parent_step: step,
-                    abs_state,
-                    fault_prefix_label: fault_label,
-                    pending_tail: child_pending_tail,
-                    max_peers: child_max_peers,
-                    cache_visits: BTreeMap::new(),
-                    net_novelty: delta_net,
-                    visits: 0,
-                    end: child_end,
-                });
-                next_traj_id += 1;
+            if let (Some(child_program), Some(child_trace)) = (child_program, child_trace) {
+                if trajectories.len() < max_trajectories {
+                    triggers_extracted += child_triggers.len();
+                    trajectories_promoted += 1;
+                    trajectories.push(TrajectoryNode {
+                        id: next_traj_id,
+                        checkpoints: child_cps,
+                        program: child_program,
+                        trace: child_trace,
+                        triggers: child_triggers,
+                        depth: traj_depth + 1,
+                        parent_step: step,
+                        abs_state,
+                        fault_prefix_label: fault_label,
+                        pending_tail: child_pending_tail,
+                        max_peers: child_max_peers,
+                        cache_visits: BTreeMap::new(),
+                        net_novelty: delta_net,
+                        visits: 0,
+                        end: child_end,
+                    });
+                    next_traj_id += 1;
+                }
             }
         }
 

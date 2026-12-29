@@ -112,6 +112,13 @@ where
         self.finished
     }
 
+    /// Fork an independent `(Program, Trace)` history snapshot at the current
+    /// simulated time in O(1) before an in-place [`Self::judge`] mutates the
+    /// program and trace.
+    pub fn fork_history(&mut self) -> (Program, Trace) {
+        (self.program.clone(), self.trace.fork())
+    }
+
     /// The property findings so far.
     pub fn properties(&self) -> Option<Assessment> {
         self.driver.properties()
