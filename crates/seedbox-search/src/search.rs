@@ -44,6 +44,15 @@ pub(crate) fn is_store_full<E: std::fmt::Display>(err: &BranchError<E>) -> bool 
     text.contains("quota") || text.contains("store is full") || text.contains("snapshot store")
 }
 
+/// Whether a speculative checkpoint save was refused because a machine is
+/// transiently suspended at a guest breakpoint or held block request.
+pub(crate) fn is_transient_invalid_checkpoint<E>(err: &BranchError<E>) -> bool {
+    matches!(
+        err,
+        BranchError::Driver(seedbox_driver::driver::Error::InvalidCheckpoint(_))
+    )
+}
+
 /// Drop every second intermediate checkpoint (preserving `checkpoints[0]` and
 /// keeping evenly spread coverage across the timeline) to reclaim CoW pages.
 pub(crate) fn thin_checkpoints<S>(checkpoints: &mut Vec<Branch<S>>) -> bool {
@@ -707,11 +716,17 @@ impl Search {
             if run.now() < horizon_at {
                 let saved = match run.save() {
                     Ok(cp) => Some(cp),
+                    Err(err) if is_transient_invalid_checkpoint(&err) => None,
                     Err(err) if is_store_full(&err) => {
                         if thin_checkpoints(&mut checkpoints) {
                             match run.save() {
                                 Ok(cp) => Some(cp),
-                                Err(err) if is_store_full(&err) => None,
+                                Err(err)
+                                    if is_store_full(&err)
+                                        || is_transient_invalid_checkpoint(&err) =>
+                                {
+                                    None
+                                }
                                 Err(err) => return Err(err),
                             }
                         } else {

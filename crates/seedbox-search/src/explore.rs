@@ -13,7 +13,10 @@ use crate::{
     faults::{FaultKind, FaultSpan},
     outcome::Outcome,
     repro::Judging,
-    search::{finished_cleanly, is_store_full, Aim, Judged, Scene, Search, Shrink},
+    search::{
+        finished_cleanly, is_store_full, is_transient_invalid_checkpoint, Aim, Judged, Scene,
+        Search, Shrink,
+    },
     signals::{extract_features, InterestingEvent, NoveltyScore},
     Observation, Rng, World,
 };
@@ -401,6 +404,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
                         let base_fp = state_fingerprint(&mut run, slice_start)?;
                         spine_branches.push((branch, spine_state_hash(base_fp, spine_idx)));
                     }
+                    Err(err) if is_transient_invalid_checkpoint(&err) => {}
                     Err(err) if is_store_full(&err) => {
                         store_full = true;
                     }
@@ -524,7 +528,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
                         let fp = state_fingerprint(&mut candidate, trace_start)?;
                         mid_saved = Some((branch, fp));
                     }
-                    Err(err) if is_store_full(&err) => {}
+                    Err(err) if is_store_full(&err) || is_transient_invalid_checkpoint(&err) => {}
                     Err(err) => return Err(err),
                 }
             }
@@ -598,6 +602,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
                 loop {
                     match candidate.save() {
                         Ok(branch) => break Some((branch, child_state)),
+                        Err(err) if is_transient_invalid_checkpoint(&err) => break None,
                         Err(err) if is_store_full(&err) && evictions < 3 => {
                             if evict_coldest(&mut frontier, &state_visits) {
                                 branches_evicted += 1;
