@@ -1330,7 +1330,8 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     print_shrunk(s)?;
                 }
                 print_cold(cold.as_ref())?;
-                write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
+                write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)?;
+                r.error.map_or(Ok(()), |e| Err(format!("atlas stopped early: {e}")))
             })
         }),
         Command::Explore {

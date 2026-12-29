@@ -2484,6 +2484,7 @@ fn crash_sweep_forks_every_mode_at_every_sampled_point() {
         double_crash: false,
         modes: modes.clone(),
         judging: ready_within(Duration::from_micros(50)),
+        ..CrashSweepConfig::default()
     };
 
     let report = crash_sweep(run, &mut restore_driver, &cfg).unwrap();
@@ -6173,6 +6174,7 @@ fn crash_sweep_deduplicates_identical_surviving_disk_digests_and_skips_stateless
         double_crash: false,
         modes: default_crash_modes(), // 8 modes
         judging: ready_within(Duration::from_millis(100)),
+        ..CrashSweepConfig::default()
     };
 
     let report = crash_sweep(run, &mut restore_crash_sweep_test_driver, &cfg).unwrap();
@@ -6224,6 +6226,7 @@ fn crash_sweep_targets_active_write_burst_over_idle_tail() {
         double_crash: false,
         modes: vec![CrashDiskMode::AllLost],
         judging: ready_within(Duration::from_millis(100)),
+        ..CrashSweepConfig::default()
     };
 
     let report = crash_sweep(run, &mut restore_crash_sweep_test_driver, &cfg).unwrap();
@@ -6268,6 +6271,7 @@ fn crash_sweep_calibrates_double_crash_to_post_ready_wal_recovery() {
         double_crash: true,
         modes: vec![CrashDiskMode::AllLost],
         judging: ready_within(Duration::from_millis(300)),
+        ..CrashSweepConfig::default()
     };
 
     let report = crash_sweep(run, &mut restore_crash_sweep_test_driver, &cfg).unwrap();
@@ -6928,6 +6932,248 @@ fn atlas_shared_multi_lane_runs_deterministically_across_threads() {
     );
 }
 
+/// `--lanes` decides how many of a group run at once, not what they try.
+#[test]
+fn atlas_shared_probes_do_not_depend_on_lanes() {
+    use seedbox_search::atlas::{run_atlas, AtlasConfig, Lanes, SharedCampaignMemory};
+    let campaign = |lanes: usize| {
+        let out = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let lanes = Arc::new(Lanes::new(lanes));
+        let shared = Arc::new(SharedCampaignMemory::new(3).sharing(Arc::clone(&lanes)));
+        std::thread::scope(|scope| {
+            for (slot, seed) in [11u64, 22, 33].into_iter().enumerate() {
+                let (shared, lanes, out) = (Arc::clone(&shared), &lanes, &out);
+                scope.spawn(move || {
+                    let _place = lanes.enter();
+                    let cfg = AtlasConfig {
+                        seed,
+                        horizon: Duration::from_millis(400),
+                        checkpoint_interval: Duration::from_millis(200),
+                        lead_time: Duration::from_millis(30),
+                        fault_duration: Duration::from_millis(400),
+                        probe_window: Duration::from_millis(700),
+                        max_probes: 8,
+                        faults: vec![FaultKind::FreezeProcess, FaultKind::Pause],
+                        stop_on_first_failure: false,
+                        auto_shrink: false,
+                        shared: Some(shared),
+                        lane_slot: slot,
+                        judging: ready_within(Duration::from_millis(100)),
+                        ..AtlasConfig::default()
+                    };
+                    let run = Run::new(
+                        make_tree_search_driver(
+                            TreeSearchScenario::DegradedQuorumOverlap,
+                            ["n1", "n2"],
+                            None,
+                        ),
+                        Program::default(),
+                    )
+                    .unwrap();
+                    let r = run_atlas(run, &mut restore_tree_search_driver, &cfg).unwrap();
+                    let probes: Vec<_> = (r.outcome.probes.iter())
+                        .map(|p| {
+                            format!(
+                                "{}@{} {:?}",
+                                p.fault_label,
+                                p.rewind_to.as_nanos(),
+                                p.verdict.failure
+                            )
+                        })
+                        .collect();
+                    out.lock().unwrap().insert(seed, probes);
+                });
+            }
+        });
+        out.into_inner().unwrap()
+    };
+    let three = campaign(3);
+    for lanes in [1, 2, 3] {
+        assert_eq!(three, campaign(lanes), "lanes {lanes}");
+    }
+}
+
+/// Every finding of a deep search must reproduce from a cold boot.
+#[test]
+fn every_deep_atlas_finding_replays_cold() {
+    use seedbox_search::{
+        atlas::{run_atlas, AtlasConfig},
+        repro::Reproducer,
+        test_support::{replay_in_world, BranchWorld},
+    };
+    struct Tree(TreeSearchScenario, [&'static str; 2]);
+    impl BranchWorld for Tree {
+        type Machine = TreeSearchNode;
+        fn boot(&mut self) -> Result<Run<Self::Machine>, String> {
+            Run::new(
+                make_tree_search_driver(self.0, self.1, None),
+                Program::default(),
+            )
+            .map_err(|e| e.to_string())
+        }
+        fn service_names(&self) -> Vec<String> {
+            self.1.map(str::to_owned).to_vec()
+        }
+        fn restore(
+            &mut self,
+            branch: &seedbox_branch::Branch<TreeSearchSnapshot>,
+        ) -> Result<Run<Self::Machine>, String> {
+            branch
+                .restore(&mut restore_tree_search_driver)
+                .map_err(|e| e.to_string())
+        }
+    }
+    let (mut total, mut deep) = (0, 0);
+    for (scenario, names) in [
+        (TreeSearchScenario::DegradedQuorumOverlap, ["n1", "n2"]),
+        (TreeSearchScenario::LateCleanPhase, ["n1", "n2"]),
+        (TreeSearchScenario::EarlyRecoveryShortFault, ["n1", "n2"]),
+        (TreeSearchScenario::SilentHttpLinkRecovery, ["n1", "s3"]),
+    ] {
+        for seed in 1..=6 {
+            let cfg = AtlasConfig {
+                seed,
+                horizon: Duration::from_millis(400),
+                checkpoint_interval: Duration::from_millis(200),
+                lead_time: Duration::from_millis(30),
+                fault_duration: Duration::from_millis(200),
+                probe_window: Duration::from_millis(700),
+                max_probes: 24,
+                faults: vec![
+                    FaultKind::Crash,
+                    FaultKind::Pause,
+                    FaultKind::FreezeProcess,
+                    FaultKind::CrashRecovery,
+                    FaultKind::Partition,
+                ],
+                stop_on_first_failure: false,
+                auto_shrink: true,
+                judging: ready_within(Duration::from_millis(100)),
+                ..AtlasConfig::default()
+            };
+            let mut world = Tree(scenario, names);
+            let r =
+                run_atlas(world.boot().unwrap(), &mut restore_tree_search_driver, &cfg).unwrap();
+            deep += r
+                .outcome
+                .probes
+                .iter()
+                .filter(|p| p.depth > 1 && p.failed())
+                .count();
+            let services = world.service_names();
+            for f in r
+                .outcome
+                .failures
+                .iter()
+                .chain(r.outcome.shrunk.iter().map(|s| &s.failure))
+            {
+                total += 1;
+                let repro = Reproducer::from_failure(seed, false, &cfg.judging, &services, f)
+                    .unwrap()
+                    .round_trip()
+                    .unwrap();
+                let cold = replay_in_world(
+                    &mut world,
+                    &repro,
+                    &services,
+                    None,
+                    seedbox_search::runner::Show::default(),
+                )
+                .unwrap();
+                assert!(
+                    cold.reproduced && cold.matched_kind,
+                    "{names:?} seed {seed}: {f:?} {cold:?}"
+                );
+            }
+        }
+    }
+    assert!(deep > 0 && total > deep, "{deep} of {total}");
+}
+
+/// A lane that dies after sharing a finding must not take the finding with it.
+#[test]
+fn a_lane_that_errors_keeps_what_it_found() {
+    use seedbox_search::atlas::{run_atlas, AtlasConfig, SharedCampaignMemory};
+    let shared = Arc::new(SharedCampaignMemory::new(1));
+    let cfg = AtlasConfig {
+        seed: 9,
+        horizon: Duration::from_millis(500),
+        checkpoint_interval: Duration::from_millis(100),
+        lead_time: Duration::from_millis(20),
+        fault_duration: Duration::from_millis(40),
+        probe_window: Duration::from_millis(200),
+        max_probes: 32,
+        faults: vec![FaultKind::FreezeProcess],
+        stop_on_first_failure: false,
+        sync_epoch_probes: 1,
+        shared: Some(Arc::clone(&shared)),
+        judging: ready_within(Duration::from_millis(100)),
+        ..AtlasConfig::default()
+    };
+    let mem = Arc::clone(&shared);
+    let mut restore = move |cp: &Checkpoint<TreeSearchSnapshot>| {
+        if mem.snapshot().shrunk_signatures.is_empty() {
+            restore_tree_search_driver(cp)
+        } else {
+            Err(seedbox_driver::driver::Error::Failed)
+        }
+    };
+    let run = Run::new(
+        make_tree_search_driver(TreeSearchScenario::LateCleanPhase, ["n1", "n2"], None),
+        Program::default(),
+    )
+    .unwrap();
+    let report = run_atlas(run, &mut restore, &cfg).unwrap();
+    assert!(report.error.is_some(), "the lane did not error");
+    assert!(!shared.snapshot().shrunk_signatures.is_empty());
+    assert!(!report.outcome.failures.is_empty());
+}
+
+/// A capped sweep spreads its forks over the points and the modes.
+#[test]
+fn crash_sweep_shares_a_budget_between_points_and_modes() {
+    use seedbox_search::crash_sweep::{crash_sweep, CrashSweepConfig};
+    let sweep = |max_probes, stop_on_first_failure| {
+        let run = Run::new(
+            make_driver_with_slice(BugMode::CrashDiskRecovery, None, Duration::from_micros(10)),
+            Program::default(),
+        )
+        .unwrap();
+        let cfg = CrashSweepConfig {
+            horizon: Duration::from_micros(400),
+            probe_window: Duration::from_millis(2),
+            checkpoint_interval: Duration::from_micros(40),
+            crash_points: 4,
+            crash_duration: Duration::from_micros(20),
+            double_crash: false,
+            judging: ready_within(Duration::from_micros(50)),
+            max_probes,
+            stop_on_first_failure,
+            ..CrashSweepConfig::default()
+        };
+        crash_sweep(run, &mut restore_driver, &cfg).unwrap()
+    };
+    let all = sweep(None, false);
+    assert_eq!(all.probes_run, 4 * 8);
+
+    let capped = sweep(Some(10), false);
+    assert_eq!(capped.probes_run, 10);
+    let points: std::collections::BTreeSet<_> = capped.probes.iter().map(|p| p.at).collect();
+    assert_eq!(points.len(), 4);
+    let modes: std::collections::BTreeSet<_> = capped
+        .probes
+        .iter()
+        .map(|p| format!("{:?}", p.mode))
+        .collect();
+    assert_eq!(modes.len(), 8, "{modes:?}");
+
+    let first = sweep(None, true);
+    assert_eq!(first.unique_hits.len(), 1);
+    let hit = first.first_hit.expect("the sweep hit");
+    assert_eq!(hit.step, first.probes_run);
+    assert!(first.probes.last().unwrap().failed);
+}
+
 /// Where a fault lands when its machine is held at a breakpoint, crashes twice
 /// or fails without one.
 mod fault_aiming {
@@ -7239,6 +7485,7 @@ mod fault_aiming {
                     CrashDiskMode::Tear4k { keep_upper: true },
                 ],
                 judging: ready_within(Duration::from_millis(100)),
+                ..CrashSweepConfig::default()
             },
         );
         let report = report.expect("a held breakpoint must not abort the sweep");
@@ -7272,6 +7519,7 @@ mod fault_aiming {
                     CrashDiskMode::Tear4k { keep_upper: false },
                 ],
                 judging: ready_within(Duration::from_millis(100)),
+                ..CrashSweepConfig::default()
             },
         )
         .unwrap();
@@ -7311,6 +7559,7 @@ mod fault_aiming {
                 double_crash: true,
                 modes: vec![CrashDiskMode::SuffixPermille { permille: 500 }],
                 judging: ready_within(Duration::from_millis(100)),
+                ..CrashSweepConfig::default()
             },
         )
         .unwrap();

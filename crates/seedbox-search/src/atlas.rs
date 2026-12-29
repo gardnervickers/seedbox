@@ -182,6 +182,9 @@ impl Default for AtlasConfig {
 #[derive(Debug)]
 pub struct AtlasReport {
     pub outcome: Outcome,
+    /// Why the search stopped early, if it did after finding something. With
+    /// nothing found, [`run_atlas`] returns the error itself.
+    pub error: Option<String>,
     pub spine_end: Timestamp,
     pub checkpoints_taken: usize,
     pub triggers_extracted: usize,
@@ -430,10 +433,60 @@ pub struct EpochDelta {
     pub pulls: usize,
 }
 
+/// How many `Atlas-Shared` lanes learn from each other. It is fixed, because it
+/// decides what each lane knows and so what it tries: `--lanes` may only decide
+/// how many of them run at once.
+pub const ATLAS_SHARED_GROUP: usize = 3;
+
+/// How many worlds may run at once. A lane waiting for its siblings gives its
+/// place up, so a group larger than `--lanes` still finishes.
+pub struct Lanes {
+    free: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl Lanes {
+    pub fn new(lanes: usize) -> Self {
+        Self {
+            free: Mutex::new(lanes.max(1)),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Hold a place until the guard drops.
+    pub fn enter(&self) -> LaneGuard<'_> {
+        self.take();
+        LaneGuard(self)
+    }
+
+    fn take(&self) {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            free = self.cv.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= 1;
+    }
+
+    fn give_up(&self) {
+        *self.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.cv.notify_one();
+    }
+}
+
+pub struct LaneGuard<'a>(&'a Lanes);
+
+impl Drop for LaneGuard<'_> {
+    fn drop(&mut self) {
+        self.0.give_up();
+    }
+}
+
 /// Deterministic epoch-batched shared memory for `Atlas-Shared` multi-lane campaigns.
 pub struct SharedCampaignMemory {
     state: Mutex<SyncState>,
     cv: Condvar,
+    /// Where each lane holds a place while it is not waiting here.
+    lanes: Option<Arc<Lanes>>,
 }
 
 struct SyncState {
@@ -479,6 +532,16 @@ impl SharedCampaignMemory {
                 snapshots: vec![Arc::new(initial)],
             }),
             cv: Condvar::new(),
+            lanes: None,
+        }
+    }
+
+    /// Give a lane's place in `lanes` up while it waits for its siblings. Every
+    /// lane has to hold one, from [`Lanes::enter`].
+    pub fn sharing(self, lanes: Arc<Lanes>) -> Self {
+        Self {
+            lanes: Some(lanes),
+            ..self
         }
     }
 
@@ -536,8 +599,19 @@ impl SharedCampaignMemory {
         if try_commit_epoch(&mut state) {
             self.cv.notify_all();
         }
-        while state.epoch < target_epoch {
-            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        if state.epoch < target_epoch {
+            if let Some(lanes) = &self.lanes {
+                lanes.give_up();
+            }
+            while state.epoch < target_epoch {
+                state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(lanes) = &self.lanes {
+                // Siblings still have to reach `state` to depart.
+                drop(state);
+                lanes.take();
+                state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            }
         }
         Arc::clone(&state.snapshots[target_epoch])
     }
@@ -767,13 +841,14 @@ pub(crate) fn is_structured_crash_disk(kind: FaultKind) -> bool {
 /// Compute a canonical 64-bit observational abstract protocol-state ID strictly
 /// from non-oracle `WorldView` machine states, capped active fault handles,
 /// top-8 divergent normalized features vs the clean baseline (collapsing
-/// quiescent post-heal slices when no divergent features exist), service-link
-/// kind IDs, and branch-delta wire edge IDs.
+/// quiescent post-heal slices when no divergent features exist), the text of
+/// service links the clean run did not make, and branch-delta wire edge IDs.
+/// Lanes share these IDs, so nothing here may depend on one lane's history.
 pub(crate) fn compute_abstract_state_id(
     view: &WorldView,
     slice_features: &BTreeSet<u64>,
     clean_features: &BTreeSet<u64>,
-    slice_links: &BTreeSet<usize>,
+    new_links: &BTreeSet<&str>,
     delta_wire: &[(u16, u8)],
 ) -> AbstractStateId {
     let mut h = Sha256::new();
@@ -820,9 +895,10 @@ pub(crate) fn compute_abstract_state_id(
         h.update([0u8]);
     }
 
-    // 4. Top-6 canonical service-link kind IDs observed on this branch.
-    for &link_id in slice_links.iter().take(6) {
-        h.update((link_id as u32).to_le_bytes());
+    // 4. Six of the service links observed on this branch but not the clean run.
+    for link in new_links.iter().take(6) {
+        h.update(link.as_bytes());
+        h.update([0u8]);
     }
 
     // 5. Top-6 branch-delta wire edge IDs (edge topology only, excluding raw counts).
@@ -1038,79 +1114,6 @@ impl ProbeScorer {
     }
 }
 
-/// One candidate `(trajectory, trigger, fault, target_role)` tuple scored by PUCT.
-#[cfg(test)]
-struct CandidateRef<'a> {
-    traj_id: usize,
-    traj_depth: usize,
-    traj_abs_state: AbstractStateId,
-    trig_idx: usize,
-    trig: &'a CausalTrigger,
-    kind: FaultKind,
-    role: TargetRole,
-}
-
-/// Factorized marginal PUCT objective combining Empirical-Bayes value estimate
-/// and 4-term marginal exploration bonuses.
-#[cfg(test)]
-fn score_candidate(
-    posterior: &PosteriorView<'_>,
-    local: &LaneLocalState,
-    cand: &CandidateRef<'_>,
-) -> f64 {
-    let tmpl_stats = posterior.template(&cand.trig.template);
-    let fault_stats = posterior.fault(cand.kind);
-    let role_stats = posterior.role(cand.role);
-
-    let depth_bonus = if cand.traj_depth == 1 { 0.45 } else { 0.0 };
-    let q = 0.45 * tmpl_stats.shrunk_mean()
-        + 0.40 * fault_stats.shrunk_mean()
-        + 0.15 * role_stats.shrunk_mean()
-        + depth_bonus;
-
-    let ln_n = ((posterior.total_pulls() + 2) as f64).ln();
-    let n_tmpl = tmpl_stats.pulls as f64;
-    let n_trig = local
-        .trig_pulls
-        .get(&(cand.traj_id, cand.trig_idx))
-        .copied()
-        .unwrap_or(0) as f64;
-    let n_abs = if cand.traj_depth == 0 {
-        0.0
-    } else {
-        posterior.abstract_visits(cand.traj_abs_state) as f64
-    };
-    let n_fault = if is_structured_crash_disk(cand.kind) {
-        // Pool exploration across the 4 structured `CrashDiskMode` fault kinds
-        // so they share one fault-family exploration budget instead of 4x pulls.
-        [
-            FaultKind::CrashPrefix,
-            FaultKind::CrashSuffix,
-            FaultKind::CrashDropWindow,
-            FaultKind::CrashTear4k,
-        ]
-        .into_iter()
-        .map(|k| posterior.fault(k).pulls)
-        .sum::<usize>() as f64
-    } else {
-        fault_stats.pulls as f64
-    };
-    let n_cell = local
-        .exact_pulls
-        .get(&(cand.traj_id, cand.trig_idx, cand.kind, cand.role))
-        .copied()
-        .unwrap_or(0) as f64;
-
-    let prior =
-        (0.40 + 0.60 * cand.trig.rarity_weight) * if cand.trig.exact_point { 1.15 } else { 1.0 };
-    let u_tmpl = 1.35 * prior * (ln_n / (1.0 + n_tmpl)).sqrt();
-    let u_trig = 0.85 * prior * (ln_n / (1.0 + n_trig + 0.5 * n_abs)).sqrt();
-    let u_fault = 0.75 * (ln_n / (1.0 + n_fault)).sqrt();
-    let u_cell = 0.35 * (ln_n / (1.0 + n_cell)).sqrt();
-
-    q + u_tmpl + u_trig + u_fault + u_cell
-}
-
 /// Compute log-compressed per-fault reward with EIO suppression and signature
 /// deflation. Returns `(reward, optional_bug_signature_if_non_eio, is_expected_eio)`.
 fn compute_probe_reward(
@@ -1222,25 +1225,35 @@ fn draw_physics_offset_ns(
     ) {
         return 0;
     }
+    // A machine held at a breakpoint refuses this fault, so it goes before.
+    let before_hit =
+        matches!(trig.source, TriggerSource::Breakpoint { .. }) && !kind.reaches_held_machine();
     if let Some((_, best)) = best_offset_ns {
         let min_spread = 4_000_000u64.min(lead_ns.max(1));
         let spread = (lead_ns / 3).max(min_spread);
         let spread_i = spread.min(i64::MAX as u64) as i64;
         let delta = rng.range_u64(0, spread.saturating_mul(2)) as i64 - spread_i;
-        return best.saturating_add(delta);
+        let offset = best.saturating_add(delta);
+        return if before_hit {
+            offset.min(-((lead_ns / 4).clamp(1, i64::MAX as u64) as i64))
+        } else {
+            offset
+        };
     }
-    if matches!(
-        trig.source,
-        TriggerSource::Breakpoint { .. }
-            | TriggerSource::ServiceLink {
-                phase: LinkPhase::Acted,
-                ..
-            }
-    ) {
+    if !before_hit
+        && matches!(
+            trig.source,
+            TriggerSource::Breakpoint { .. }
+                | TriggerSource::ServiceLink {
+                    phase: LinkPhase::Acted,
+                    ..
+                }
+        )
+    {
         let hi = 15_000_000u64.min((lead_ns / 3).max(1));
         return rng.range_u64(0, hi).min(i64::MAX as u64) as i64;
     }
-    if is_point_or_freeze_fault(kind) {
+    if !before_hit && is_point_or_freeze_fault(kind) {
         // Point/kill/freeze faults strike at or into the active phase:
         // `[-4ms, +65ms]` at `lead_time = 50ms`, scaling smoothly on short timelines.
         let before = 4_000_000u64.min((lead_ns / 4).max(1));
@@ -1803,7 +1816,8 @@ fn prune_checkpoints_for_triggers<S>(
     let mut keep = vec![false; checkpoints.len()];
     keep[0] = true;
     for trig in triggers {
-        let earliest = if trig.exact_point {
+        let held = matches!(trig.source, TriggerSource::Breakpoint { .. });
+        let earliest = if trig.exact_point && !held {
             trig.at
         } else {
             sub_duration(trig.at, max_before)
@@ -2006,6 +2020,52 @@ pub fn run_atlas<M: World>(
         shrink_mode,
     )?;
 
+    let ready_at = search.ready_at;
+    let searched = search_atlas(run, world, config, &mut search, &mut slot_guard);
+    let (stats, error) = match searched {
+        Ok(stats) => (stats, None),
+        // Sibling lanes may already be steering away from what this one found.
+        Err(error) if !search.failures.is_empty() => {
+            (AtlasStats::default(), Some(error.to_string()))
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(AtlasReport {
+        outcome: search.finish(),
+        error,
+        spine_end: stats.spine_end.unwrap_or(ready_at),
+        checkpoints_taken: stats.checkpoints_taken,
+        triggers_extracted: stats.triggers_extracted,
+        trajectories_promoted: stats.trajectories_promoted,
+        trajectories_evicted: stats.trajectories_evicted,
+        abstract_states_seen: stats.abstract_states_seen,
+        crash_modes_deduped: stats.crash_modes_deduped,
+        scout_wall: stats.scout_wall,
+        search_wall: stats.search_wall,
+    })
+}
+
+/// What [`AtlasReport`] says beside what was found.
+#[derive(Default)]
+struct AtlasStats {
+    spine_end: Option<Timestamp>,
+    checkpoints_taken: usize,
+    triggers_extracted: usize,
+    trajectories_promoted: usize,
+    trajectories_evicted: usize,
+    abstract_states_seen: usize,
+    crash_modes_deduped: usize,
+    scout_wall: Duration,
+    search_wall: Duration,
+}
+
+fn search_atlas<M: World>(
+    mut run: Run<M>,
+    world: &mut impl Restore<M>,
+    config: &AtlasConfig,
+    search: &mut Search,
+    slot_guard: &mut SlotGuard,
+) -> Result<AtlasStats, BranchError<M::Error>> {
     let mut lane_local = LaneLocalState::default();
     // Record per-service clean boot latency from `Entry::Ready`.
     for rec in run.trace().records() {
@@ -2027,17 +2087,10 @@ pub fn run_atlas<M: World>(
             let _ = shared.sync_epoch(config.lane_slot, 0, EpochDelta::default(), true);
             slot_guard.mark_departed();
         }
-        return Ok(AtlasReport {
-            outcome: search.finish(),
-            spine_end,
-            checkpoints_taken: 0,
-            triggers_extracted: 0,
-            trajectories_promoted: 0,
-            trajectories_evicted: 0,
-            abstract_states_seen: 0,
-            crash_modes_deduped: 0,
+        return Ok(AtlasStats {
+            spine_end: Some(spine_end),
             scout_wall,
-            search_wall: Duration::ZERO,
+            ..AtlasStats::default()
         });
     }
 
@@ -2148,6 +2201,7 @@ pub fn run_atlas<M: World>(
     let spine_view = primed.view;
     let spine_links = primed.links;
     let clean_features = primed.features;
+    let clean_links = search.links().known();
     let clean_pcs = search.coverage.seen().clone();
     let spine_end = run.now();
     let spine_max_peers = all_service_targets(&spine_view).len();
@@ -2648,7 +2702,9 @@ pub fn run_atlas<M: World>(
             &pre_view,
             &slice_features,
             &clean_features,
-            &judged.scored.linked.all,
+            &search
+                .links()
+                .texts_from(clean_links, &judged.scored.linked.all),
             &delta_wire,
         );
 
@@ -2862,9 +2918,8 @@ pub fn run_atlas<M: World>(
         None => standalone_posterior.abstract_state_visits.len(),
     };
     let search_wall = search.started.elapsed().saturating_sub(scout_wall);
-    Ok(AtlasReport {
-        outcome: search.finish(),
-        spine_end,
+    Ok(AtlasStats {
+        spine_end: Some(spine_end),
         checkpoints_taken,
         triggers_extracted,
         trajectories_promoted,
@@ -3027,6 +3082,23 @@ mod tests {
             FaultKind::ClockSkew,
             FaultKind::TcpReset,
         ];
+        let spine = [TrajectoryNode::<()> {
+            id: 0,
+            checkpoints: Vec::new(),
+            program: Program::default(),
+            trace: Trace::default(),
+            triggers: triggers.to_vec(),
+            depth: 0,
+            parent_step: 0,
+            abs_state: AbstractStateId(1),
+            fault_prefix_label: String::new(),
+            pending_tail: Vec::new(),
+            max_peers: 2,
+            cache_visits: BTreeMap::new(),
+            net_novelty: 1.0,
+            visits: 0,
+            end: Timestamp::from_nanos(500),
+        }];
         let mut rng = Rng::new(42);
         let mut visited_triggers = BTreeSet::new();
         let mut visited_faults = BTreeSet::new();
@@ -3037,29 +3109,10 @@ mod tests {
                 base: &posterior,
                 local: &empty,
             };
-            let mut best: Option<(usize, FaultKind, f64)> = None;
-            for (ti, trig) in triggers.iter().enumerate() {
-                for &kind in &faults {
-                    let jitter = (rng.next_u64() & 0xffff) as f64 / 65536.0 * 0.06;
-                    let s = score_candidate(
-                        &pv,
-                        &local,
-                        &CandidateRef {
-                            traj_id: 0,
-                            traj_depth: 0,
-                            traj_abs_state: AbstractStateId(1),
-                            trig_idx: ti,
-                            trig,
-                            kind,
-                            role: TargetRole::EventSelf,
-                        },
-                    ) + jitter;
-                    if best.is_none_or(|b| s > b.2) {
-                        best = Some((ti, kind, s));
-                    }
-                }
-            }
-            let (ti, kind, _) = best.unwrap();
+            let scorer = ProbeScorer::new(&pv, &faults, None);
+            let (_, ti, kind, _) = scorer
+                .select(&spine, 1, &pv, &local, &mut rng)
+                .expect("untried probes are left");
             visited_triggers.insert(ti);
             visited_faults.insert(kind);
             let mut delta = EpochDelta::default();
@@ -3196,7 +3249,7 @@ mod tests {
         assert_ne!(id_early, id_deg);
 
         // New service link or branch-delta wire edge diverges.
-        let new_links: BTreeSet<usize> = [2].into_iter().collect();
+        let new_links = BTreeSet::from(["n -> s3: put /b"]);
         let id_link =
             compute_abstract_state_id(&clean_view, &slice_early, &clean_features, &new_links, &[]);
         let id_wire = compute_abstract_state_id(
@@ -3516,5 +3569,71 @@ mod tests {
         };
         assert_eq!(summarize(&r1), summarize(&r2));
         assert!(r1.outcome.probes.len() > 1);
+    }
+
+    fn link(said: &str) -> Link {
+        Link {
+            from: MachineId::at(1),
+            said: said.into(),
+            sent: Timestamp::from_nanos(10),
+            to: MachineId::at(2),
+            then: None,
+        }
+    }
+
+    /// A lane that made `clean` links without a fault and then `branch`.
+    fn state_after(clean: &[&str], branch: &[&str]) -> AbstractStateId {
+        let names = ["oracle", "n1", "s3"].map(str::to_owned);
+        let view = world_view(&[(0, MachineState::Running), (1, MachineState::Running)], 0);
+        let none = BTreeSet::new();
+        let mut book = crate::links::LinkBook::default();
+        for said in clean {
+            book.observe(&[link(said)], &names);
+        }
+        let known = book.known();
+        let branch: Vec<Link> = branch.iter().map(|said| link(said)).collect();
+        let all = book.observe(&branch, &names).all;
+        compute_abstract_state_id(&view, &none, &none, &book.texts_from(known, &all), &[])
+    }
+
+    #[test]
+    fn state_ids_mean_the_same_in_every_lane() {
+        let a = state_after(&["get /a"], &["put /b"]);
+        assert_eq!(a, state_after(&["get /c", "get /a"], &["put /b"]));
+        assert_ne!(a, state_after(&["get /a"], &["put /d"]));
+    }
+
+    #[test]
+    fn a_new_link_is_a_new_state_however_many_clean_ones_repeat() {
+        let clean = ["get /a", "get /b", "get /c", "get /d", "get /e", "get /f"];
+        let mut faulted = clean.to_vec();
+        faulted.push("put /never-seen");
+        assert_ne!(state_after(&clean, &clean), state_after(&clean, &faulted));
+    }
+
+    #[test]
+    fn a_fault_a_held_machine_refuses_starts_before_the_breakpoint() {
+        let mut trig = make_trigger(1_000_000_000, "break:fence", true, 1.0);
+        trig.source = TriggerSource::Breakpoint {
+            name: "fence".into(),
+        };
+        let mut rng = Rng::new(3);
+        for best in [None, Some((5.0, 0)), Some((5.0, 9_000_000))] {
+            for _ in 0..16 {
+                let mut offset = |kind| {
+                    draw_physics_offset_ns(&trig, kind, best, Duration::from_millis(50), &mut rng)
+                };
+                assert!(offset(FaultKind::Pause) < 0);
+                assert!(offset(FaultKind::DiskEio) < 0);
+            }
+        }
+        let crash = draw_physics_offset_ns(
+            &trig,
+            FaultKind::Crash,
+            None,
+            Duration::from_millis(50),
+            &mut rng,
+        );
+        assert!(crash >= 0);
     }
 }

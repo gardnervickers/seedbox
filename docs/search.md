@@ -71,12 +71,17 @@ crash and network faults, so any other fault aimed at a hit starts before it.
 | `explore` | No scout. It keeps a frontier of checkpoints scored by novelty and visits, injects faults into the best one and extends it by `--step-ms`, and evicts cold ones at `--max-frontier` or when the snapshot store fills. |
 | `crash-sweep` | No detector and no randomness. At times when services are active it crashes one of them under each disk-loss mode (what a power cut may leave of unsynced writes). For three of the modes it also crashes the machine again during recovery, unless `--no-double-crash`. A mode that leaves the same disk as an earlier one at the same crash is skipped and not counted; a double crash has to match after both. It refuses a workload that already fails without a crash. |
 | `atlas` | Unified causal state-abstracted branching search. Walks one clean spine with full signal priming, extracts rarity-weighted breakpoints, log milestones, multi-epoch HTTP/1 links, PC bursts and dirty-disk anchors, selects `(trajectory, trigger, fault, role)` via factorized marginal PUCT with fault-physics timing and post-crash disk-digest dedup, always judges every probe in place, and promotes healthy novel trajectories (degraded-quorum and post-heal anchors) up to `--max-depth`. |
-| `atlas-shared` | Deterministic multi-lane `atlas` inside `hunt`: synchronizes semantic factorized posteriors and shrunk signatures across lanes at fixed `--sync-epoch-probes` barriers, reducing deltas in canonical slot order so results never depend on thread scheduling. Preset `--arms atlas-portfolio` runs three `atlas-shared` lanes alongside `crash-sweep`. |
+| `atlas-shared` | Deterministic multi-lane `atlas` inside `hunt`: synchronizes semantic factorized posteriors and shrunk signatures across lanes at fixed `--sync-epoch-probes` barriers, reducing deltas in canonical slot order so results never depend on thread scheduling. Tasks share in groups of three, whatever `--lanes` is; it only limits how many run at once, though a group keeps up to three worlds open. Preset `--arms atlas-portfolio` is three `atlas-shared` tasks and a `crash-sweep` for each seed. |
 
 `chain` promotes up to `--max-stage1-roots` stage-1 branches that did not fail
 and left a recovery to aim into, even if their screen reached no verdict. The
 screen exists to reject a branch that is already broken; demanding a verdict
 would stop promotion for any workload whose oracle does not finish inside it.
+
+In `hunt`, `crash-sweep` tries `--probes-per-task` crashes and the disk-loss
+modes that `--faults` names, or all of them when it names only `crash` or
+`crash-recovery`, as the default does. It does not shrink what it finds, which
+already is a single crash span.
 
 `hunt` runs a campaign: a preflight, then `(arm, seed)` tasks across `--lanes`
 threads, then deduplication. Its default arms are `reallocate`, `chain`,

@@ -684,6 +684,10 @@ impl Search {
         });
     }
 
+    pub fn links(&self) -> &LinkBook {
+        &self.links
+    }
+
     /// Count how this run without a fault has linked its services as seen.
     pub fn clean_links<M: World>(&mut self, run: &mut Run<M>) -> Vec<Link> {
         let frames = run.take_frames();

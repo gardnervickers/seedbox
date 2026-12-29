@@ -402,6 +402,21 @@ impl LinkBook {
         }
     }
 
+    /// How many distinct links have been seen, which is the next one's number.
+    pub(crate) fn known(&self) -> usize {
+        self.kinds.len()
+    }
+
+    /// The text of those of `links` numbered `first` or later. A search numbers
+    /// links as it meets them, so only their text means the same in another.
+    pub(crate) fn texts_from(&self, first: usize, links: &BTreeSet<usize>) -> BTreeSet<&str> {
+        self.kinds
+            .iter()
+            .filter(|(_, number)| **number >= first && links.contains(number))
+            .map(|(text, _)| text.as_str())
+            .collect()
+    }
+
     /// Each distinct link by number: between kinds of service, and between the
     /// members it was first seen between.
     pub fn listed(&self) -> Vec<(&str, &str)> {
