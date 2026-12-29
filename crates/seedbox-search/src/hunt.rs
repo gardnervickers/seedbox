@@ -394,6 +394,12 @@ pub trait HuntWorldFactory: Sync {
     fn torn_writes(&self) -> bool {
         false
     }
+    /// Maximum live world sessions retained per worker lane across waves.
+    /// Real hypervisor backends cap this to `1` so concurrent VMs stay bounded
+    /// by `--lanes * machines` regardless of how many seeds a campaign primes.
+    fn max_cached_worlds_per_lane(&self) -> usize {
+        4
+    }
 }
 
 struct HuntSessionWorld {
@@ -459,6 +465,10 @@ impl HuntWorldFactory for PvWorldFactory<'_> {
 
     fn torn_writes(&self) -> bool {
         self.torn_writes
+    }
+
+    fn max_cached_worlds_per_lane(&self) -> usize {
+        1
     }
 }
 
@@ -625,6 +635,7 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
         jobs.extend(plan.aux_jobs.into_iter().map(WaveJob::Aux));
         let stage = plan.stage;
         let active_lanes = lanes.min(jobs.len().max(1));
+        let max_worlds_per_lane = factory.max_cached_worlds_per_lane().max(1);
 
         let queue = Mutex::new(std::collections::VecDeque::from(jobs));
         let slot_results: Mutex<Vec<SlotOutcome>> = Mutex::new(Vec::new());
@@ -701,6 +712,7 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
                                     config,
                                     horizon,
                                     probe_window,
+                                    max_worlds_per_lane,
                                     lane_worlds,
                                     lane_cell_cache,
                                     lane_cell_order,
@@ -725,7 +737,10 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
                                     &active_judging,
                                     config,
                                     &services,
+                                    max_worlds_per_lane,
                                     lane_worlds,
+                                    lane_cell_cache,
+                                    lane_cell_order,
                                 );
                                 match res {
                                     Ok(out) => aux_results.lock().unwrap().push(out),
@@ -835,6 +850,7 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
     // Drain any remaining Wave-R AuxJobs deterministically before writing report.
     if planner.has_pending_aux() {
         let trailing_aux = planner.take_pending_aux();
+        let lane0 = &mut lane_states[0];
         for aux in trailing_aux {
             let out = execute_shrink_aux(
                 factory,
@@ -845,7 +861,10 @@ pub fn run_hunt_in_world<F: HuntWorldFactory>(
                 &active_judging,
                 config,
                 &services,
-                &mut lane_states[0].worlds,
+                1,
+                &mut lane0.worlds,
+                &mut lane0.cell_cache,
+                &mut lane0.cell_cache_order,
             )?;
             if let Some(b) = buckets.get_mut(&out.bucket_signature) {
                 if let Some(sf) = out.shrunk_failure {
@@ -948,6 +967,7 @@ fn ensure_lane_seed<'a, F: HuntWorldFactory>(
     detector: &Detector,
     judging: &Judging,
     coverage: &CoverageConfig,
+    max_worlds_per_lane: usize,
     lane_worlds: &'a mut BTreeMap<
         u64,
         (
@@ -956,6 +976,11 @@ fn ensure_lane_seed<'a, F: HuntWorldFactory>(
             Judging,
         ),
     >,
+    lane_cell_cache: &mut BTreeMap<
+        (u64, ResidualCellKey, u64),
+        Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>,
+    >,
+    lane_cell_order: &mut std::collections::VecDeque<(u64, ResidualCellKey, u64)>,
 ) -> Result<
     (
         &'a mut F::WorldHandle,
@@ -967,7 +992,18 @@ fn ensure_lane_seed<'a, F: HuntWorldFactory>(
     String,
 > {
     let mut primed_data = None;
-    if let std::collections::btree_map::Entry::Vacant(e) = lane_worlds.entry(sim_seed) {
+    if !lane_worlds.contains_key(&sim_seed) {
+        // Bound concurrent live sessions per lane so multi-seed waves never
+        // exhaust host hypervisor VM limits (e.g. macOS HVF `HV_NO_RESOURCES`).
+        let cap = max_worlds_per_lane.max(1);
+        while lane_worlds.len() >= cap {
+            let Some(&evict_seed) = lane_worlds.keys().next() else {
+                break;
+            };
+            lane_worlds.remove(&evict_seed);
+            lane_cell_cache.retain(|&(s, _, _), _| s != evict_seed);
+            lane_cell_order.retain(|&(s, _, _)| s != evict_seed);
+        }
         let mut w = factory.open_world(sim_seed)?;
         let run = w.boot()?;
         let primed: PrimedCleanSpine<_> = run_clean_spine(
@@ -981,7 +1017,7 @@ fn ensure_lane_seed<'a, F: HuntWorldFactory>(
         )
         .map_err(|e| format!("lane prime seed {sim_seed}: {e}"))?;
         primed_data = Some((primed.baseline, primed.root_cell));
-        e.insert((w, primed.checkpoints, primed.judging));
+        lane_worlds.insert(sim_seed, (w, primed.checkpoints, primed.judging));
     }
     let entry = lane_worlds.get_mut(&sim_seed).unwrap();
     let root = &entry.1[0];
@@ -1055,6 +1091,7 @@ fn execute_wave_slot<F: HuntWorldFactory>(
     config: &HuntConfig,
     horizon: Duration,
     probe_window: Duration,
+    max_worlds_per_lane: usize,
     lane_worlds: &mut BTreeMap<
         u64,
         (
@@ -1089,7 +1126,10 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 detector,
                 judging,
                 &config.coverage,
+                max_worlds_per_lane,
                 lane_worlds,
+                lane_cell_cache,
+                lane_cell_order,
             )?;
             Ok(SlotOutcome {
                 round: slot.round,
@@ -1135,7 +1175,10 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 detector,
                 judging,
                 &config.coverage,
+                max_worlds_per_lane,
                 lane_worlds,
+                lane_cell_cache,
+                lane_cell_order,
             )?;
             let empty_lineage = BTreeSet::new();
             let (p_at, p_depth, p_spans, p_lineage) = archive_meta
@@ -1213,7 +1256,10 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 detector,
                 judging,
                 &config.coverage,
+                max_worlds_per_lane,
                 lane_worlds,
+                lane_cell_cache,
+                lane_cell_order,
             )?;
             let target_bf = match &task {
                 crate::wave::CrashEpochTask::PreviewEpoch { target, .. } => {
@@ -1253,7 +1299,10 @@ fn execute_wave_slot<F: HuntWorldFactory>(
                 detector,
                 judging,
                 &config.coverage,
+                max_worlds_per_lane,
                 lane_worlds,
+                lane_cell_cache,
+                lane_cell_order,
             )?;
             execute_plain_slot(
                 slot.round,
@@ -1283,6 +1332,7 @@ fn execute_shrink_aux<F: HuntWorldFactory>(
     judging: &Judging,
     config: &HuntConfig,
     services: &[String],
+    max_worlds_per_lane: usize,
     lane_worlds: &mut BTreeMap<
         u64,
         (
@@ -1291,6 +1341,11 @@ fn execute_shrink_aux<F: HuntWorldFactory>(
             Judging,
         ),
     >,
+    lane_cell_cache: &mut BTreeMap<
+        (u64, ResidualCellKey, u64),
+        Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>,
+    >,
+    lane_cell_order: &mut std::collections::VecDeque<(u64, ResidualCellKey, u64)>,
 ) -> Result<AuxOutcome, String> {
     // Reuse this lane's already-primed world & ready anchor whenever available
     // (avoiding a redundant `open_world` + cold Linux boot for auto-shrink).
@@ -1302,7 +1357,10 @@ fn execute_shrink_aux<F: HuntWorldFactory>(
         detector,
         judging,
         &config.coverage,
+        max_worlds_per_lane,
         lane_worlds,
+        lane_cell_cache,
+        lane_cell_order,
     )?;
     let mut shrunk_failure = None;
     let mut shrunk_inputs = None;
