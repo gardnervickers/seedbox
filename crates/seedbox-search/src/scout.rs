@@ -357,7 +357,7 @@ pub fn run_scout<M: World>(
         let mut back = if config.reallocate {
             walk.rewind_for_event_offset(&event, offset_ns, max_lead_ns, world)?
         } else {
-            walk.rewind_for_event(&event, lead_ns, max_lead_ns, world)?
+            walk.rewind_for_event(&event, kind, lead_ns, max_lead_ns, world)?
         };
         if back.run.finished().is_some() {
             cells.remove(cell);

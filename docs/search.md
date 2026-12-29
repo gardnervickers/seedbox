@@ -53,19 +53,23 @@ Most arms begin with a *scout*: boot, wait for every service to report ready,
 then advance a clean run for `--horizon-s`, taking a checkpoint every
 `--checkpoint-interval-ms`. A detector reads the scout's trace for *moments*
 worth aiming at (breakpoint hits, lifecycle transitions, exits, log lines
-matching `--keywords`) without perturbing the run. A *probe* rewinds to shortly
-before one moment, schedules one fault span, advances `--probe-window-ms` and
+matching `--keywords`) without perturbing the run. A *probe* rewinds to around
+one moment, schedules one fault span, advances `--probe-window-ms` and
 looks for a failure. Run on its own, every arm but `crash-sweep` stops at its
 first failure unless given `--keep-going`.
+
+A machine held at a breakpoint
+[refuses](breakpoints.md#what-the-oracle-may-do-to-a-suspended-machine) all but a
+crash and network faults, so any other fault aimed at a hit starts before it.
 
 | Arm | Where it aims |
 | --- | --- |
 | `plain` | No scout. From one checkpoint after boot, each probe places one fault at a uniformly random time before the horizon or the workload's end. It is the baseline the others have to beat. |
 | `scout` | Each `(moment, fault kind)` pair once, `--lead-ms` before the moment, up to `--max-probes`. The seed shuffles the order. The defaults, 12 probes and 20 kinds, cannot try everything in one run, so use several seeds or a larger budget. |
-| `reallocate` | The same pairs in the same shuffled order. After a warm-up of a third of the budget a UCB1 bandit takes over: it tries untried pairs first, then returns to those that produced failures or [new behaviour](../crates/seedbox-search/src/signals.rs) and narrows the lead-time window around what worked. |
+| `reallocate` | The same pairs, chosen by a bandit. It shares what it learns between pairs with the same kind of moment, fault or target, so it need not try every pair, and prefers rare moments. It returns to what produced failures or [new behaviour](../crates/seedbox-search/src/signals.rs) and narrows the timing around what worked. A crash, stop, pause, freeze or dropped connection may land shortly after its moment; other faults start before it. |
 | `chain` | Two faults. Stage 1 injects the first, watches its recovery for moments, and screens the branch for `--probe-window-ms` with no further faults. Stage 2 aims a second fault into the recoveries it promoted, with the same bandit. |
 | `explore` | No scout. It keeps a frontier of checkpoints scored by novelty and visits, injects faults into the best one and extends it by `--step-ms`, and evicts cold ones at `--max-frontier` or when the snapshot store fills. |
-| `crash-sweep` | No detector and no randomness. At evenly spaced times it crashes one machine, in rotation, under each disk-loss mode (what a power cut may leave of unsynced writes). For three of the modes it also crashes the machine again during recovery, unless `--no-double-crash`. It refuses a workload that already fails without a crash. |
+| `crash-sweep` | No detector and no randomness. At times when services are active it crashes one of them under each disk-loss mode (what a power cut may leave of unsynced writes). For three of the modes it also crashes the machine again during recovery, unless `--no-double-crash`. A mode that leaves the same disk as an earlier one at the same crash is skipped and not counted; a double crash has to match after both. It refuses a workload that already fails without a crash. |
 | `atlas` | Unified causal state-abstracted branching search. Walks one clean spine with full signal priming, extracts rarity-weighted breakpoints, log milestones, multi-epoch HTTP/1 links, PC bursts and dirty-disk anchors, selects `(trajectory, trigger, fault, role)` via factorized marginal PUCT with fault-physics timing and post-crash disk-digest dedup, always judges every probe in place, and promotes healthy novel trajectories (degraded-quorum and post-heal anchors) up to `--max-depth`. |
 | `atlas-shared` | Deterministic multi-lane `atlas` inside `hunt`: synchronizes semantic factorized posteriors and shrunk signatures across lanes at fixed `--sync-epoch-probes` barriers, reducing deltas in canonical slot order so results never depend on thread scheduling. Preset `--arms atlas-portfolio` runs three `atlas-shared` lanes alongside `crash-sweep`. |
 
@@ -84,7 +88,7 @@ threads, then deduplication. Its default arms are `reallocate`, `chain`,
   oracles compare against. With `--damaged-project` it also runs a control that
   must fail, which shows the oracle can see a failure at all.
 - **Deduplication.** A lane shrinks its first probe failure (`explore` shrinks
-  every one). Findings are then bucketed, and each bucket's representative is
+  the first with each signature). Findings are then bucketed, and each bucket's representative is
   chosen by a fixed order (shrunk before unshrunk, fewest inputs, then arm,
   seed and failure time), so lane completion order never changes the output.
   The representative is verified from a cold boot.

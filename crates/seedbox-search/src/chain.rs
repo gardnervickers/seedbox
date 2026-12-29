@@ -261,7 +261,8 @@ fn spread_indices(indices: &[usize]) -> Vec<usize> {
 
 /// Stratify and cap Stage-2 events per promoted root by reason rarity so one
 /// chatty root with dozens of repeated log lines cannot starve a concise root
-/// with a single critical snapshot or HTTP link event.
+/// with a single critical snapshot or HTTP link event. The cap is the root's
+/// share of the events the budget can try with every fault.
 fn balanced_stage2_events(
     root_events: &[&[InterestingEvent]],
     stage2_probes: usize,
@@ -272,16 +273,11 @@ fn balanced_stage2_events(
     if num_roots == 0 {
         return Vec::new();
     }
+    let affordable = stage2_probes.div_ceil(fault_count.max(1));
     let per_root_cap = if num_roots > 1 {
-        let min_events = root_events
-            .iter()
-            .map(|events| events.len())
-            .filter(|&len| len > 0)
-            .min()
-            .unwrap_or(1);
-        min_events.saturating_mul(2).max(2)
+        affordable.div_ceil(num_roots).max(2)
     } else {
-        stage2_probes.div_ceil(fault_count.max(1)).clamp(4, 12)
+        affordable.clamp(4, 12)
     };
 
     let mut selected = Vec::new();
@@ -449,7 +445,7 @@ pub fn run_chain<M: World>(
             continue;
         }
         let event = clean.events[event_idx].clone();
-        let mut back = clean.rewind_for_event(&event, lead_ns, lead_ns, world)?;
+        let mut back = clean.rewind_for_event(&event, kind, lead_ns, lead_ns, world)?;
         let Some(target) = back.scene.target(event.machine, &mut rng) else {
             continue;
         };
@@ -574,7 +570,8 @@ pub fn run_chain<M: World>(
                 cache_visits: std::collections::BTreeMap::new(),
                 end,
             };
-            recovery.prune_for_events(Duration::from_nanos(lead_ns.saturating_mul(2)));
+            let reach = Duration::from_nanos(lead_ns.saturating_mul(2));
+            recovery.prune_for_window(reach, reach);
             let net_novelty = (score.score - score.repeated).max(0.0) + (score.brand_new as f64);
             promoted.push(PromotedRoot {
                 step,
@@ -642,16 +639,9 @@ pub fn run_chain<M: World>(
                 continue;
             }
             let event = promoted[from_idx].recovery.events[event_idx].clone();
-            let probe_lead_ns = if event.exact {
-                0
-            } else if offset_ns < 0 {
-                offset_ns.unsigned_abs()
-            } else {
-                lead_ns / 2
-            };
-            let mut back = promoted[from_idx].recovery.rewind_for_event(
+            let mut back = promoted[from_idx].recovery.rewind_for_event_offset(
                 &event,
-                probe_lead_ns,
+                offset_ns,
                 stage2_max_lead_ns,
                 world,
             )?;
@@ -675,7 +665,7 @@ pub fn run_chain<M: World>(
                         ..event.clone()
                     };
                     drop(back);
-                    back = promoted[from_idx].recovery.rewind_for_event(
+                    back = promoted[from_idx].recovery.rewind_for_event_offset(
                         &post_heal,
                         0,
                         stage2_max_lead_ns,
@@ -728,7 +718,7 @@ pub fn run_chain<M: World>(
             cells.credit_factorized(
                 cell,
                 role,
-                -(probe_lead_ns.min(i64::MAX as u64) as i64),
+                offset_ns,
                 &judged.scored.guided.score,
                 judged.failure.as_ref(),
                 &mut search.seen_signatures,
@@ -873,5 +863,23 @@ mod tests {
             "{}",
             events[1].reason
         );
+    }
+
+    #[test]
+    fn a_quiet_root_does_not_hide_the_other_roots_events() {
+        let make = |ns, reason: &str| InterestingEvent {
+            at: Timestamp::from_nanos(ns),
+            machine: Some(MachineId::at(1)),
+            reason: reason.to_owned(),
+            exact: false,
+        };
+        // Ten different recovery moments beside a root with one.
+        let rich: Vec<_> = (0..10)
+            .map(|i| make(100 + i, &format!("log:kind{i}")))
+            .collect();
+        let quiet = vec![make(100, "log:elect")];
+        let kept = balanced_stage2_events(&[&rich, &quiet], 1_000, 4);
+        let rich_kept = kept.iter().filter(|(root, _)| *root == 0).count();
+        assert_eq!(rich_kept, 10, "1000 probes, 4 faults, and only {rich_kept} of 10 distinct events can ever be aimed at");
     }
 }

@@ -5,6 +5,7 @@
 use crate::{
     coverage::{Guidance, Pc},
     events::{happenings, What},
+    faults::FaultKind,
 };
 use seedbox_branch::Trace;
 use seedbox_driver::driver::{MachineId, WorldView};
@@ -481,15 +482,20 @@ impl NoveltyScore {
     }
 }
 
-/// How far apart the busiest and quietest services' sent packets are, as a
-/// power of two so that tiny jitter does not spam watermarks.
+/// How many times as many packets the busiest service sent as the quietest, as
+/// a power of two so that tiny jitter does not spam watermarks. A ratio, so that
+/// a short branch compares with the long clean run that primed the watermark.
 fn tx_imbalance_log2(fp: &seedbox_driver::driver::WorldFootprint) -> i64 {
     // The oracle is first.
     let services = fp.per_machine_sent.get(1..).unwrap_or_default();
-    let (Some(min), Some(max)) = (services.iter().min(), services.iter().max()) else {
+    imbalance_log2(services.iter().copied())
+}
+
+fn imbalance_log2(sent: impl Iterator<Item = u64> + Clone) -> i64 {
+    let (Some(min), Some(max)) = (sent.clone().min(), sent.max()) else {
         return 0;
     };
-    i64::from(u64::BITS - (max - min).leading_zeros())
+    i64::from((max.saturating_add(1) / min.saturating_add(1)).ilog2())
 }
 
 /// Branch-delta TX imbalance across non-oracle services relative to `parent`.
@@ -499,18 +505,11 @@ fn delta_tx_imbalance_log2(
 ) -> i64 {
     let services = fp.per_machine_sent.get(1..).unwrap_or_default();
     let parent_services = parent.per_machine_sent.get(1..).unwrap_or_default();
-    if services.is_empty() {
-        return 0;
-    }
-    let mut min = u64::MAX;
-    let mut max = 0u64;
-    for (idx, &sent) in services.iter().enumerate() {
-        let prev = parent_services.get(idx).copied().unwrap_or(0);
-        let delta = sent.saturating_sub(prev);
-        min = min.min(delta);
-        max = max.max(delta);
-    }
-    i64::from(u64::BITS - (max - min).leading_zeros())
+    imbalance_log2(
+        services.iter().enumerate().map(|(idx, &sent)| {
+            sent.saturating_sub(parent_services.get(idx).copied().unwrap_or(0))
+        }),
+    )
 }
 
 /// An interesting moment observed on a scout run that warrants rewinding to
@@ -522,6 +521,19 @@ pub struct InterestingEvent {
     pub reason: String,
     /// Whether a fault belongs at this very moment, not some time before it.
     pub exact: bool,
+}
+
+impl InterestingEvent {
+    /// Whether a machine is held at a breakpoint from this moment on.
+    pub(crate) fn is_break(&self) -> bool {
+        self.reason.starts_with("break:")
+    }
+
+    /// Whether `kind` belongs at this very moment. One that a held machine
+    /// refuses has to land before the breakpoint it is aimed at.
+    pub(crate) fn exact_for(&self, kind: FaultKind) -> bool {
+        self.exact && (!self.is_break() || kind.reaches_held_machine())
+    }
 }
 
 /// Configurable detector for interesting events in a [`Trace`].

@@ -300,6 +300,8 @@ fn draw_offset_ns(
     if meta.exact && !meta.template.starts_with("break:") {
         return 0;
     }
+    // A machine held at a breakpoint refuses this fault, so it goes before.
+    let before_hit = meta.exact && kind.is_some_and(|k| !k.reaches_held_machine());
     // Once a cell has a genuine hit, focus tightly around `best_offset_ns`.
     // Before any hit, only center on the best-novelty offset half the time so
     // an unremarkable first pull cannot lock out the rest of the timing window.
@@ -314,19 +316,22 @@ fn draw_offset_ns(
             let span = spread.saturating_mul(2);
             let delta = rng.range_u64(0, span) as i64 - spread_i;
             let candidate = best.saturating_add(delta);
-            return if meta.exact {
+            return if before_hit {
+                let latest = (base_lead_ns / 4).clamp(1, i64::MAX as u64) as i64;
+                candidate.min(-latest)
+            } else if meta.exact {
                 candidate.max(0)
             } else {
                 candidate
             };
         }
     }
-    if meta.exact {
+    if meta.exact && !before_hit {
         // Guest breakpoint (`break:*`): strike right at or shortly into the handler.
         let hi = base_lead_ns / 3;
         return rng.range_u64(0, hi).min(i64::MAX as u64) as i64;
     }
-    if kind.is_some_and(is_point_or_freeze_fault) {
+    if !before_hit && kind.is_some_and(is_point_or_freeze_fault) {
         // Point/kill/freeze faults strike at or into the active transition
         // window `[-(base_lead / 2), +(base_lead * 4 / 3)]`, scaling cleanly
         // from nanosecond unit tests to 50ms real workloads.
@@ -977,16 +982,26 @@ mod tests {
         let bp = CellMeta {
             event_id: 1,
             template: "break:apply_fence".into(),
-            fault: Some(FaultKind::Pause),
+            fault: Some(FaultKind::Crash),
             exact: true,
             has_machine: true,
         };
         for _ in 0..16 {
-            let off = draw_offset_ns(&bp, Some(FaultKind::Pause), None, 0, 50_000_000, &mut rng);
+            let off = draw_offset_ns(&bp, Some(FaultKind::Crash), None, 0, 50_000_000, &mut rng);
             assert!(
                 (0..=17_000_000).contains(&off),
                 "breakpoint offset should stay in [0, lead/3], got {off}"
             );
+            // A held machine refuses these, wherever the last good offset was.
+            for kind in [FaultKind::Pause, FaultKind::DiskEio, FaultKind::CrashPrefix] {
+                for (best, hits) in [(None, 0), (Some(0), 0), (Some(5_000_000), 1)] {
+                    let off = draw_offset_ns(&bp, Some(kind), best, hits, 50_000_000, &mut rng);
+                    assert!(
+                        off < 0,
+                        "{kind:?} must start before the breakpoint, got {off}"
+                    );
+                }
+            }
         }
     }
 }
