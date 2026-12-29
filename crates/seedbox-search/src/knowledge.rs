@@ -560,14 +560,20 @@ fn hash_wire_delta(edge_id: u16, bucket: u8) -> u64 {
 pub struct GlobalBugTabu {
     /// Campaign-wide hit count per normalized triage signature.
     sig_hits: BTreeMap<String, usize>,
-    /// Repeat hit counts per exact `(cell, action)` region: `(count, is_specific)`.
+    /// Repeat/avoidance hit counts per exact `(cell, action)` region: `(count, is_specific)`.
     region_hits: BTreeMap<(ResidualCellKey, DiscreteActionKey), (u32, bool)>,
+    /// Known signatures explicitly ignored/tabooed from the start of a campaign
+    /// (e.g. via `--ignore-signature` or `--known-buckets`).
+    ignored_signatures: BTreeSet<String>,
+    /// Count of probes that hit an explicitly ignored signature.
+    ignored_hits: usize,
 }
 
 /// Outcome of recording a failure against `GlobalBugTabu`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BugNovelty {
     ExpectedEio,
+    Ignored,
     BrandNew,
     Repeat {
         hit_number: usize,
@@ -575,9 +581,79 @@ pub enum BugNovelty {
     },
 }
 
+impl BugNovelty {
+    /// Whether this outcome should actively steer the search away from its
+    /// triggering `(cell, action)` basin (an explicitly ignored known bug or a
+    /// saturated repeat of an already-captured signature).
+    pub const fn is_avoided(self) -> bool {
+        matches!(
+            self,
+            Self::Ignored
+                | Self::Repeat {
+                    is_specific: true,
+                    ..
+                }
+                | Self::Repeat {
+                    hit_number: 3..,
+                    is_specific: false,
+                }
+        )
+    }
+
+    /// Priority ordering when aggregating multiple distinct failures from one
+    /// probe: `BrandNew` always wins over repeats/ignored findings so a known
+    /// bug on the same trace never masks reward for a newly discovered bug.
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::ExpectedEio => 0,
+            Self::Ignored => 1,
+            Self::Repeat {
+                is_specific: true, ..
+            }
+            | Self::Repeat {
+                hit_number: 3..,
+                is_specific: false,
+            } => 2,
+            Self::Repeat { .. } => 3,
+            Self::BrandNew => 4,
+        }
+    }
+}
+
 impl GlobalBugTabu {
     pub fn unique_signatures(&self) -> usize {
         self.sig_hits.len()
+    }
+
+    /// Add one normalized triage signature to the campaign's ignore/avoid list.
+    pub fn add_ignored(&mut self, signature: impl Into<String>) {
+        let sig = signature.into();
+        if !sig.is_empty() {
+            self.ignored_signatures.insert(sig);
+        }
+    }
+
+    /// Add multiple normalized triage signatures to the ignore/avoid list.
+    pub fn extend_ignored<I, S>(&mut self, signatures: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for s in signatures {
+            self.add_ignored(s);
+        }
+    }
+
+    pub fn is_ignored(&self, signature: &str) -> bool {
+        self.ignored_signatures.contains(signature)
+    }
+
+    pub fn ignored_signatures(&self) -> &BTreeSet<String> {
+        &self.ignored_signatures
+    }
+
+    pub fn ignored_hits(&self) -> usize {
+        self.ignored_hits
     }
 
     pub fn is_specific(kind: &FailureKind, triage: &FailureTriage) -> bool {
@@ -593,6 +669,26 @@ impl GlobalBugTabu {
             )
     }
 
+    /// Record region avoidance hits across all actions in a triggering step
+    /// (including `k >= 2` compound partners).
+    pub fn record_region_avoidance(
+        &mut self,
+        cell: ResidualCellKey,
+        actions: &[DiscreteActionKey],
+        is_specific: bool,
+        weight: u32,
+    ) {
+        let w = weight.max(1);
+        for action in actions {
+            let entry = self
+                .region_hits
+                .entry((cell, action.clone()))
+                .or_insert((0, is_specific));
+            entry.0 = entry.0.saturating_add(w);
+            entry.1 |= is_specific;
+        }
+    }
+
     /// Record a failure signature and optional triggering `(cell, action)` region.
     pub fn record(
         &mut self,
@@ -604,11 +700,20 @@ impl GlobalBugTabu {
         if triage.class == FailureClass::ExpectedFailStopOnEio {
             return BugNovelty::ExpectedEio;
         }
+        if self.ignored_signatures.contains(&triage.signature) {
+            self.ignored_hits = self.ignored_hits.saturating_add(1);
+            if let Some(reg) = region {
+                let entry = self.region_hits.entry(reg).or_insert((0, true));
+                entry.0 = entry.0.saturating_add(2);
+                entry.1 = true;
+            }
+            return BugNovelty::Ignored;
+        }
         let is_specific = Self::is_specific(kind, triage);
         let count = self.sig_hits.entry(triage.signature.clone()).or_insert(0);
         *count += 1;
         let hit_number = *count;
-        if hit_number > 1 && !found_new_non_bug_features {
+        if hit_number > 1 && (is_specific || !found_new_non_bug_features) {
             if let Some(reg) = region {
                 let entry = self.region_hits.entry(reg).or_insert((0, is_specific));
                 entry.0 = entry.0.saturating_add(1);
@@ -688,15 +793,14 @@ pub fn compute_step_reward(
 ) -> f64 {
     if let Some(b) = bug {
         return match b {
-            BugNovelty::ExpectedEio => 0.0,
+            BugNovelty::ExpectedEio | BugNovelty::Ignored => 0.0,
             BugNovelty::BrandNew => 1.0,
             BugNovelty::Repeat {
                 hit_number,
                 is_specific,
             } => {
-                if hit_number <= 2 {
-                    let g: f64 = if is_specific { 0.25 } else { 0.65 };
-                    0.35 * g.powi((hit_number - 1) as i32)
+                if !is_specific && hit_number == 2 {
+                    0.20
                 } else {
                     0.0
                 }
@@ -842,5 +946,78 @@ mod tests {
             );
         }
         assert!(tabu.region_multiplier(cell2, &action) < 0.05);
+    }
+
+    #[test]
+    fn ignored_signatures_deflate_immediately_and_yield_zero_reward() {
+        let mut tabu = GlobalBugTabu::default();
+        let cell = ResidualCellKey(11);
+        let action = DiscreteActionKey::new(FaultKind::Crash, OrbitRole::Primary, "ev");
+        let known_sig = "prop(known_torn_write)::-::-";
+        tabu.add_ignored(known_sig);
+        assert!(tabu.is_ignored(known_sig));
+
+        let known_triage = FailureTriage {
+            class: FailureClass::PropertyViolation,
+            oracle_tag: None,
+            alert_template: None,
+            injected_eio: false,
+            signature: known_sig.into(),
+        };
+        let kind = FailureKind::PropertyViolated {
+            property: "known_torn_write".into(),
+        };
+        let novelty = tabu.record(&kind, &known_triage, Some((cell, action.clone())), true);
+        assert_eq!(novelty, BugNovelty::Ignored);
+        assert!(novelty.is_avoided());
+        assert_eq!(tabu.ignored_hits(), 1);
+        assert_eq!(tabu.unique_signatures(), 0);
+        // Immediate strong deflation (0.25^2 = 0.0625) on first ignored hit.
+        assert!(tabu.region_multiplier(cell, &action) <= 0.0625 + 1e-9);
+        assert_eq!(
+            compute_step_reward(Some(novelty), &CounterfactualScore::default(), false, true),
+            0.0
+        );
+        // BrandNew always outranks Ignored and Repeat in multi-failure aggregation.
+        assert!(BugNovelty::BrandNew.priority() > BugNovelty::Ignored.priority());
+        assert!(
+            BugNovelty::BrandNew.priority()
+                > BugNovelty::Repeat {
+                    hit_number: 2,
+                    is_specific: false,
+                }
+                .priority()
+        );
+    }
+
+    #[test]
+    fn specific_repeat_yields_zero_reward_while_coarse_gets_one_retry() {
+        let score = CounterfactualScore::default();
+        let spec_rep = BugNovelty::Repeat {
+            hit_number: 2,
+            is_specific: true,
+        };
+        assert!(spec_rep.is_avoided());
+        assert_eq!(
+            compute_step_reward(Some(spec_rep), &score, false, true),
+            0.0
+        );
+
+        let coarse_rep2 = BugNovelty::Repeat {
+            hit_number: 2,
+            is_specific: false,
+        };
+        assert!(!coarse_rep2.is_avoided());
+        assert!(compute_step_reward(Some(coarse_rep2), &score, false, true) > 0.0);
+
+        let coarse_rep3 = BugNovelty::Repeat {
+            hit_number: 3,
+            is_specific: false,
+        };
+        assert!(coarse_rep3.is_avoided());
+        assert_eq!(
+            compute_step_reward(Some(coarse_rep3), &score, false, true),
+            0.0
+        );
     }
 }

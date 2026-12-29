@@ -201,7 +201,10 @@ pub struct SlotOutcome {
     pub interaction: FaultInteraction,
     pub score: CounterfactualScore,
     pub child_cell: Option<CellRecord>,
-    pub failure: Option<Failure>,
+    /// All distinct failures detected in this slot (deduplicated by triage
+    /// signature), so a known or earlier bug never masks a second distinct bug
+    /// on the same trace.
+    pub failures: Vec<Failure>,
     pub primed_baseline: Option<(CleanSpineBaseline, CellRecord)>,
     /// Modes previewed by `CrashEpochTask::PreviewEpoch`.
     pub previewed_modes: Vec<PendingCrashWork>,
@@ -316,6 +319,16 @@ impl CampaignPlanner {
             stop_on_first_failure,
             first_hit_seen: false,
         }
+    }
+
+    /// Configure known triage signatures to ignore/avoid from Wave 0 onward.
+    pub fn with_ignored_signatures<I, S>(mut self, signatures: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.kb.bug_tabu.extend_ignored(signatures);
+        self
     }
 
     /// Seed the planner with the preflight clean-spine baseline & root cell so
@@ -538,14 +551,19 @@ impl CampaignPlanner {
                 self.kb.hierts.clear_in_flight(action);
             }
 
-            if !out.interaction.interacted && out.failure.is_none() {
+            if !out.interaction.interacted && out.failures.is_empty() {
                 noops_pruned += 1;
                 self.kb.total_noops_pruned += 1;
             }
 
-            // Process failure & Igor-aware soft tabu.
-            let mut bug_novelty = None;
-            if let Some(failure) = &out.failure {
+            // Process every distinct failure detected on this slot against
+            // Igor-aware soft tabu so an ignored/known bug never masks a
+            // newly discovered bug on the same trace.
+            let mut bug_novelty: Option<BugNovelty> = None;
+            let mut has_unignored_failure = false;
+            let mut saw_avoided_specific = false;
+            let mut saw_ignored = false;
+            for failure in &out.failures {
                 let triage = triage_failure(failure);
                 let region = out
                     .parent_cell
@@ -573,12 +591,49 @@ impl CampaignPlanner {
                         characterize_window: stage.characterize_window,
                     });
                 }
-                bug_novelty = Some(bn);
+                if !matches!(bn, BugNovelty::ExpectedEio | BugNovelty::Ignored) {
+                    has_unignored_failure = true;
+                }
+                if bn == BugNovelty::Ignored {
+                    saw_ignored = true;
+                }
+                if bn.is_avoided() {
+                    saw_avoided_specific |= matches!(
+                        bn,
+                        BugNovelty::Ignored
+                            | BugNovelty::Repeat {
+                                is_specific: true,
+                                ..
+                            }
+                    );
+                }
+                bug_novelty = match bug_novelty {
+                    Some(prev) if prev.priority() >= bn.priority() => Some(prev),
+                    _ => Some(bn),
+                };
             }
 
-            // Admit healthy, interacting child cell into Go-Explore archive.
+            let is_avoided_slot = bug_novelty.is_some_and(BugNovelty::is_avoided);
+            if is_avoided_slot {
+                // Also deflate compound (`k >= 2`) partner actions beyond index 0.
+                if let Some(parent_key) = out.parent_cell {
+                    if out.action_keys.len() > 1 {
+                        let weight = if saw_ignored { 2 } else { 1 };
+                        self.kb.bug_tabu.record_region_avoidance(
+                            parent_key,
+                            &out.action_keys[1..],
+                            saw_avoided_specific,
+                            weight,
+                        );
+                    }
+                }
+            }
+
+            // Admit healthy (or non-fatal ignored-only) interacting child cell
+            // into Go-Explore archive so depth-2/3 exploration can proceed past
+            // non-fatal known issues.
             let mut admitted_new = false;
-            if out.failure.is_none() && out.interaction.interacted {
+            if !has_unignored_failure && out.interaction.interacted {
                 if let Some(child) = out.child_cell {
                     self.kb.novelty.merge_committed_step(
                         child.depth,
@@ -603,22 +658,31 @@ impl CampaignPlanner {
                 admitted_new,
                 out.interaction.interacted,
             );
-            let found_new = admitted_new
-                || out.score.unseen_div_features > 0
-                || bug_novelty == Some(BugNovelty::BrandNew);
+            let found_new = !is_avoided_slot
+                && (admitted_new
+                    || out.score.unseen_div_features > 0
+                    || bug_novelty == Some(BugNovelty::BrandNew));
 
             if let Some(parent_key) = out.parent_cell {
                 self.kb.archive.credit_parent(
                     out.sim_seed,
                     parent_key,
-                    out.score.normalized_divergence,
+                    if is_avoided_slot {
+                        0.0
+                    } else {
+                        out.score.normalized_divergence
+                    },
                     found_new,
                 );
                 if let Some(parent) = self.kb.archive.get_mut(out.sim_seed, parent_key) {
                     for action in &out.action_keys {
                         let edge = parent.children.entry(action.clone()).or_default();
                         edge.in_flight = edge.in_flight.saturating_sub(1);
-                        edge.record(reward, found_new);
+                        if is_avoided_slot {
+                            edge.record_avoid();
+                        } else {
+                            edge.record(reward, found_new);
+                        }
                     }
                 }
             }
@@ -626,7 +690,11 @@ impl CampaignPlanner {
             if !out.action_keys.is_empty() {
                 let weight = 1.0 / out.action_keys.len() as f64;
                 for action in &out.action_keys {
-                    self.kb.hierts.update_leaf(action, weight, reward);
+                    if is_avoided_slot {
+                        self.kb.hierts.penalize_avoided(action, weight);
+                    } else {
+                        self.kb.hierts.update_leaf(action, weight, reward);
+                    }
                 }
                 if !out.fault_kinds.is_empty() {
                     self.kb.hierts.update_ridge(&out.fault_kinds, reward);
@@ -1055,22 +1123,78 @@ impl CampaignPlanner {
         let mut chosen_spans = Vec::new();
         let mut chosen_kinds = Vec::new();
         let mut span_actions = Vec::new();
-        // Prevent duplicate `(FaultFamily, MachineId)` within one compound step
-        // while allowing cross-family combinations on the same target (e.g.
-        // ClockSkew + Partition on the leader).
-        let mut used_family_targets: BTreeSet<(crate::hier_ts::FaultFamily, MachineId)> =
-            BTreeSet::new();
+        // Prevent duplicate `(FaultFamily, MachineId)` AND dominated same-target
+        // fault pairs (e.g. `Crash` + `DiskLatency` or `Partition` + `PeerDelay`
+        // on the same node) within one compound step, steering conflicted
+        // partners onto distinct running peers while still allowing synergistic
+        // same-node combos (e.g. `ClockSkew + Partition` on the leader).
+        let mut chosen_kind_targets: Vec<(FaultKind, MachineId)> = Vec::new();
         let mut snapped_any = false;
         let mut earliest_fault_at: Option<Timestamp> = None;
+        let any_disk_activity = baseline.has_any_disk_activity();
+
+        let conflicts_with_chosen =
+            |kind: FaultKind, target: MachineId, chosen: &[(FaultKind, MachineId)]| -> bool {
+                let fam = crate::hier_ts::FaultFamily::of(kind);
+                chosen.iter().any(|&(prev_kind, prev_target)| {
+                    prev_target == target
+                        && (crate::hier_ts::FaultFamily::of(prev_kind) == fam
+                            || !FaultKind::same_target_compatible(prev_kind, kind))
+                })
+            };
 
         for k_idx in 0..arity {
-            let filt: Vec<(DiscreteActionKey, MachineId, Option<CausalAnchor>)> = candidates
-                .iter()
-                .filter(|(k, m, _)| {
-                    !used_family_targets.contains(&(crate::hier_ts::FaultFamily::of(k.kind), *m))
-                })
-                .cloned()
-                .collect();
+            let mut filt: Vec<(DiscreteActionKey, MachineId, Option<CausalAnchor>)> = Vec::new();
+            let mut seen_keys: BTreeSet<(DiscreteActionKey, MachineId)> = BTreeSet::new();
+            let running = &parent.scene.running;
+
+            for (k, m, anc) in &candidates {
+                if !conflicts_with_chosen(k.kind, *m, &chosen_kind_targets) {
+                    if seen_keys.insert((k.clone(), *m)) {
+                        filt.push((k.clone(), *m, anc.clone()));
+                    }
+                    continue;
+                }
+                // Candidate conflicts on `*m` (same family or dominated pair):
+                // steer it onto a distinct running peer so compound steps explore
+                // multi-node interactions (e.g. `Crash(m1) + DiskLatency(m2)`)
+                // even on symmetric clusters with one unary orbit representative.
+                if running.len() > 1 {
+                    let start = rotation.wrapping_add(k_idx) % running.len();
+                    let eligible = |cand_m: MachineId| -> bool {
+                        cand_m != *m
+                            && !conflicts_with_chosen(k.kind, cand_m, &chosen_kind_targets)
+                            && (!any_disk_activity
+                                || !k.kind.is_disk_only()
+                                || baseline.machine_has_disk_activity(cand_m))
+                    };
+                    // Prefer a distinct peer in the same orbit role first, then any running peer.
+                    let mut alt = None;
+                    for off in 0..running.len() {
+                        let cand_m = running[(start + off) % running.len()];
+                        if eligible(cand_m) && parent.scene.orbits.role_of(cand_m) == k.role {
+                            alt = Some(cand_m);
+                            break;
+                        }
+                    }
+                    if alt.is_none() {
+                        for off in 0..running.len() {
+                            let cand_m = running[(start + off) % running.len()];
+                            if eligible(cand_m) {
+                                alt = Some(cand_m);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(alt_m) = alt {
+                        let alt_role = parent.scene.orbits.role_of(alt_m);
+                        let alt_key = DiscreteActionKey::new(k.kind, alt_role, "scene:orbit");
+                        if seen_keys.insert((alt_key.clone(), alt_m)) {
+                            filt.push((alt_key, alt_m, None));
+                        }
+                    }
+                }
+            }
             if filt.is_empty() {
                 break;
             }
@@ -1211,8 +1335,7 @@ impl CampaignPlanner {
                 &id,
                 rng,
             ) {
-                used_family_targets
-                    .insert((crate::hier_ts::FaultFamily::of(action_key.kind), target));
+                chosen_kind_targets.push((action_key.kind, target));
                 self.kb.hierts.mark_in_flight(&action_key);
                 if let Some(p_mut) = self.kb.archive.get_mut(sim_seed, parent_key) {
                     p_mut
@@ -1408,7 +1531,7 @@ mod tests {
                         },
                         score: CounterfactualScore::default(),
                         child_cell: None,
-                        failure: None,
+                        failures: Vec::new(),
                         primed_baseline: None,
                         previewed_modes: Vec::new(),
                         previewed_count: 0,
@@ -1523,5 +1646,345 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compound_planning_steers_dominated_faults_to_distinct_peers() {
+        use seedbox_branch::What;
+        use seedbox_driver::driver::{Action, Target};
+
+        let cur = CurriculumConfig {
+            max_waves: Some(12),
+            fixed_wave_size: Some(8),
+            seeds: crate::effort::SeedPoolSpec::Explicit(vec![1]),
+            faults: crate::effort::FaultMenuSpec::Explicit(vec![
+                FaultKind::Crash,
+                FaultKind::DiskLatency,
+                FaultKind::Partition,
+                FaultKind::PeerDelay,
+            ]),
+            max_faults_per_step_cap: Some(2),
+        };
+        let mut planner = CampaignPlanner::new(
+            7,
+            cur,
+            vec![EmitterKind::CausalTree],
+            Duration::from_secs(6),
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+            false,
+        );
+        // Symmetric 3-node cluster where all 3 nodes share one ActivePeer orbit
+        // (so `unary_representatives` only returns 1 machine per wave slot).
+        let mut base = CleanSpineBaseline {
+            sim_seed: 1,
+            ready_at: Timestamp::from_nanos(0),
+            horizon_end: Timestamp::from_nanos(6_000_000_000),
+            ..Default::default()
+        };
+        for idx in 1..=3 {
+            base.disk_totals.insert(MachineId::at(idx), (10, 2));
+        }
+        let mut orbits = OrbitPartition::default();
+        orbits.orbits.push(crate::symmetry::Orbit {
+            signature: crate::symmetry::MachineSignature {
+                tier: "svc".into(),
+                state: 0,
+                active_fault_count_bucket: 0,
+                cut_deg_bucket: 0,
+                role: OrbitRole::ActivePeer,
+                tx_log2_bucket: 2,
+                log_hint: crate::symmetry::LogRoleHint::None,
+            },
+            members: vec![MachineId::at(1), MachineId::at(2), MachineId::at(3)],
+        });
+        for idx in 1..=3 {
+            orbits
+                .roles
+                .insert(MachineId::at(idx), OrbitRole::ActivePeer);
+        }
+        let root = CellRecord {
+            key: ResidualCellKey(1),
+            sim_seed: 1,
+            topology_hash: 1,
+            pinned_root: true,
+            program_prefix: Program::default(),
+            lineage_features: BTreeSet::new(),
+            scene: SceneSummary {
+                at: Timestamp::from_nanos(1_000_000_000),
+                running: vec![MachineId::at(1), MachineId::at(2), MachineId::at(3)],
+                peers: vec![MachineId::at(1), MachineId::at(2), MachineId::at(3)],
+                connections: Vec::new(),
+                min_latency_ns: 1_000_000,
+                orbits,
+                causal_anchors: Vec::new(),
+            },
+            depth: 0,
+            fault_spans: 0,
+            arrival_div: 0.0,
+            ema_yield: 0.5,
+            has_watermark_anomaly: false,
+            near_miss_timing: None,
+            times_seen: 1,
+            times_chosen: 0,
+            times_chosen_since_new: 0,
+            in_flight: 0,
+            children: BTreeMap::new(),
+        };
+        planner.seed_preflight(base, root);
+
+        let target_of = |span: &FaultSpan| -> Option<MachineId> {
+            let What::Action { action, .. } = &span.start.what else {
+                return None;
+            };
+            match action {
+                Action::Crash(Target::Machine(m))
+                | Action::Pause(Target::Machine(m))
+                | Action::Stop {
+                    target: Target::Machine(m),
+                    ..
+                }
+                | Action::DeviceFault {
+                    target: Target::Machine(m),
+                    ..
+                } => Some(*m),
+                Action::Partition { left, .. } => match left.first() {
+                    Some(Target::Machine(m)) => Some(*m),
+                    _ => None,
+                },
+                Action::Shape { from, .. } => match from.first() {
+                    Some(Target::Machine(m)) => Some(*m),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+
+        let mut compound_seen = 0usize;
+        let mut distinct_peer_compounds = 0usize;
+        // Advance past Stage 1 (waves 0..6) into Stage 2 (max_arity = 2).
+        for _ in 0..10 {
+            let plan = planner.plan_wave();
+            for slot in &plan.slots {
+                if let SlotOperation::TreeProbe {
+                    fault_kinds, spans, ..
+                } = &slot.operation
+                {
+                    if fault_kinds.len() >= 2 {
+                        compound_seen += 1;
+                        let t0 = target_of(&spans[0]);
+                        let t1 = target_of(&spans[1]);
+                        if let (Some(a), Some(b)) = (t0, t1) {
+                            if a == b {
+                                assert!(
+                                    FaultKind::same_target_compatible(
+                                        fault_kinds[0],
+                                        fault_kinds[1]
+                                    ),
+                                    "dominated same-target pair planned on {a:?}: {:?}",
+                                    fault_kinds
+                                );
+                            } else {
+                                distinct_peer_compounds += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let outcomes: Vec<SlotOutcome> = plan
+                .slots
+                .iter()
+                .map(|s| SlotOutcome {
+                    round: s.round,
+                    slot_id: s.slot_id,
+                    sim_seed: s.sim_seed,
+                    emitter: s.emitter,
+                    parent_cell: Some(ResidualCellKey(1)),
+                    action_keys: Vec::new(),
+                    timing_coords: Vec::new(),
+                    fault_kinds: Vec::new(),
+                    span_actions: Vec::new(),
+                    decided: true,
+                    interaction: FaultInteraction {
+                        interacted: true,
+                        ..Default::default()
+                    },
+                    score: CounterfactualScore::default(),
+                    child_cell: None,
+                    failures: Vec::new(),
+                    primed_baseline: None,
+                    previewed_modes: Vec::new(),
+                    previewed_count: 0,
+                    previewed_epoch_key: None,
+                    calibrated_boot_flushes: None,
+                    wall_ms: 0.0,
+                })
+                .collect();
+            planner.commit_wave(outcomes, Vec::new());
+        }
+        assert!(compound_seen > 0, "expected Stage 2 compound probes");
+        assert!(
+            distinct_peer_compounds > 0,
+            "expected compound dominance guard to steer conflicted pairs onto distinct peers"
+        );
+    }
+
+    #[test]
+    fn commit_wave_unmasks_brand_new_bug_alongside_ignored_and_admits_nonfatal_child() {
+        use crate::{FailureKind, Observation};
+
+        let known_failure = Failure {
+            at: Timestamp::from_nanos(100),
+            kind: FailureKind::PropertyViolated {
+                property: "known_torn_write".into(),
+            },
+            program: Program::default(),
+            detail: "known".into(),
+            oracle_tail: Vec::new(),
+            service_alerts: Vec::new(),
+            oracle_class: None,
+            observed: Observation::at(Timestamp::from_nanos(100)),
+        };
+        let new_failure = Failure {
+            at: Timestamp::from_nanos(120),
+            kind: FailureKind::PropertyViolated {
+                property: "masked_second_bug".into(),
+            },
+            program: Program::default(),
+            detail: "new".into(),
+            oracle_tail: Vec::new(),
+            service_alerts: Vec::new(),
+            oracle_class: None,
+            observed: Observation::at(Timestamp::from_nanos(120)),
+        };
+        let known_sig = triage_failure(&known_failure).signature;
+        let new_sig = triage_failure(&new_failure).signature;
+
+        let mut planner =
+            seeded_planner(EffortLevel::Low).with_ignored_signatures([known_sig.clone()]);
+        let act = DiscreteActionKey::new(FaultKind::Crash, OrbitRole::Primary, "scene:orbit");
+
+        // Slot 0 hits BOTH ignored Bug A and brand-new Bug B: Bug B must be
+        // surfaced as a brand-new bucket & scheduled for shrink, while Bug A is not.
+        let out_both = SlotOutcome {
+            round: 0,
+            slot_id: 0,
+            sim_seed: 1,
+            emitter: EmitterKind::CausalTree,
+            parent_cell: Some(ResidualCellKey(1)),
+            action_keys: vec![act.clone()],
+            timing_coords: vec![[0.5, 0.5]],
+            fault_kinds: vec![FaultKind::Crash],
+            span_actions: Vec::new(),
+            decided: true,
+            interaction: FaultInteraction {
+                interacted: true,
+                ..Default::default()
+            },
+            score: CounterfactualScore::default(),
+            child_cell: None,
+            failures: vec![known_failure.clone(), new_failure],
+            primed_baseline: None,
+            previewed_modes: Vec::new(),
+            previewed_count: 0,
+            previewed_epoch_key: None,
+            calibrated_boot_flushes: None,
+            wall_ms: 0.0,
+        };
+        let summary1 = planner.commit_wave(vec![out_both], Vec::new());
+        assert_eq!(summary1.new_buckets, 1);
+        assert!(planner.first_hit_seen);
+        let aux = planner.take_pending_aux();
+        assert_eq!(aux.len(), 1);
+        assert_eq!(aux[0].bucket_signature, new_sig);
+
+        // Slot 1 hits ONLY ignored non-fatal Bug A and produces a live child cell:
+        // child cell must be admitted, no new bucket or shrink scheduled, and
+        // edge/HierTS avoidance must damp hit #1's reward hangover.
+        let mean_before = planner
+            .kb
+            .hierts
+            .posterior_means(std::slice::from_ref(&act))[0];
+        let child = CellRecord {
+            key: ResidualCellKey(99),
+            sim_seed: 1,
+            topology_hash: 2,
+            pinned_root: false,
+            program_prefix: Program::default(),
+            lineage_features: BTreeSet::from([1234]),
+            scene: SceneSummary::default(),
+            depth: 1,
+            fault_spans: 1,
+            arrival_div: 0.8,
+            ema_yield: 0.5,
+            has_watermark_anomaly: false,
+            near_miss_timing: None,
+            times_seen: 1,
+            times_chosen: 0,
+            times_chosen_since_new: 0,
+            in_flight: 0,
+            children: BTreeMap::new(),
+        };
+        let out_ignored = SlotOutcome {
+            round: 1,
+            slot_id: 0,
+            sim_seed: 1,
+            emitter: EmitterKind::CausalTree,
+            parent_cell: Some(ResidualCellKey(1)),
+            action_keys: vec![act.clone()],
+            timing_coords: vec![[0.5, 0.5]],
+            fault_kinds: vec![FaultKind::Crash],
+            span_actions: Vec::new(),
+            decided: true,
+            interaction: FaultInteraction {
+                interacted: true,
+                ..Default::default()
+            },
+            score: CounterfactualScore::default(),
+            child_cell: Some(child),
+            failures: vec![known_failure],
+            primed_baseline: None,
+            previewed_modes: Vec::new(),
+            previewed_count: 0,
+            previewed_epoch_key: None,
+            calibrated_boot_flushes: None,
+            wall_ms: 0.0,
+        };
+        let summary2 = planner.commit_wave(vec![out_ignored], Vec::new());
+        assert_eq!(summary2.new_buckets, 0);
+        assert_eq!(
+            summary2.new_cells, 1,
+            "non-fatal ignored child must be admitted"
+        );
+        assert!(planner.kb.archive.get(1, ResidualCellKey(99)).is_some());
+        assert!(!planner.has_pending_aux());
+
+        let mean_after = planner
+            .kb
+            .hierts
+            .posterior_means(std::slice::from_ref(&act))[0];
+        assert!(
+            mean_after < mean_before,
+            "avoided hit must damp HierTS posterior ({mean_after} < {mean_before})"
+        );
+        let edge = planner
+            .kb
+            .archive
+            .get(1, ResidualCellKey(1))
+            .unwrap()
+            .children
+            .get(&act)
+            .unwrap();
+        assert!(
+            edge.consecutive_dry >= 2,
+            "avoided hit must engage EcoFuzz exhaustion gate"
+        );
+        assert!(
+            edge.max_reward < 0.5,
+            "avoided hit must decay hit #1 max_reward hangover: {}",
+            edge.max_reward
+        );
     }
 }

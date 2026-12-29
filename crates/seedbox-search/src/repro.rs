@@ -551,6 +551,16 @@ impl Judging {
         self.detect_with_ready(run, observation, self.ready.as_ref())
     }
 
+    /// Detect **all** distinct failures on `run` (properties, oracle tags, and
+    /// enabled runtime oracles), deduplicated by triage signature.
+    pub fn detect_all_at<M: World>(
+        &self,
+        run: &mut seedbox_branch::Run<M>,
+        observation: Observation,
+    ) -> Result<(Vec<Failure>, Coverage), seedbox_branch::Error<M::Error>> {
+        self.detect_all_with_ready(run, observation, self.ready.as_ref())
+    }
+
     fn detect_with_ready<M: World>(
         &self,
         run: &mut seedbox_branch::Run<M>,
@@ -569,6 +579,24 @@ impl Judging {
         Ok((found, coverage))
     }
 
+    fn detect_all_with_ready<M: World>(
+        &self,
+        run: &mut seedbox_branch::Run<M>,
+        observation: Observation,
+        ready: Option<&ReadyMark>,
+    ) -> Result<(Vec<Failure>, Coverage), seedbox_branch::Error<M::Error>> {
+        let (mut found, coverage) = crate::general_oracles::detect_all_failures_with_oracles(
+            run,
+            &self.oracles,
+            self.baseline.as_ref(),
+            ready,
+        )?;
+        for failure in &mut found {
+            failure.observed = observation;
+        }
+        Ok((found, coverage))
+    }
+
     /// Detect at the run's current position, with no judge recorded.
     pub fn detect<M: World>(
         &self,
@@ -576,6 +604,15 @@ impl Judging {
     ) -> Result<(Option<Failure>, Coverage), seedbox_branch::Error<M::Error>> {
         let observation = Observation::at(run.now());
         self.detect_at(run, observation)
+    }
+
+    /// Detect all distinct failures at the run's current position, with no judge recorded.
+    pub fn detect_all<M: World>(
+        &self,
+        run: &mut seedbox_branch::Run<M>,
+    ) -> Result<(Vec<Failure>, Coverage), seedbox_branch::Error<M::Error>> {
+        let observation = Observation::at(run.now());
+        self.detect_all_at(run, observation)
     }
 
     /// Judge `run` at the finish break if it has not finished, reporting
@@ -732,6 +769,18 @@ impl Judging {
         run: &mut seedbox_branch::Run<M>,
         observation: Observation,
     ) -> Result<Evaluation, seedbox_branch::Error<M::Error>> {
+        let (evaluation, _) = self.observe_all(run, observation)?;
+        Ok(evaluation)
+    }
+
+    /// Like [`Self::observe`], also returning **all** distinct failures
+    /// detected at `observation` so signature-targeted shrinking and replay can
+    /// match a specific finding even when another bug also fired on the trace.
+    pub fn observe_all<M: World>(
+        &self,
+        run: &mut seedbox_branch::Run<M>,
+        observation: Observation,
+    ) -> Result<(Evaluation, Vec<Failure>), seedbox_branch::Error<M::Error>> {
         // A run that already stands past the horizon it has to be judged at
         // cannot be judged there. Extending the horizon instead answers a
         // different question: the saved finding was observed at that point, and
@@ -749,14 +798,19 @@ impl Judging {
         if observation.judged {
             let _ = self.judge_unfinished(run)?;
         }
-        let (failure, coverage) = self.detect_with_ready(run, observation, self.ready.as_ref())?;
-        Ok(Evaluation {
-            completed: crate::search::finished_cleanly(run),
-            failure,
-            coverage,
-            ran_to: run.now(),
-            allowance_used: Duration::ZERO,
-        })
+        let (failures, coverage) =
+            self.detect_all_with_ready(run, observation, self.ready.as_ref())?;
+        let failure = failures.first().cloned();
+        Ok((
+            Evaluation {
+                completed: crate::search::finished_cleanly(run),
+                failure,
+                coverage,
+                ran_to: run.now(),
+                allowance_used: Duration::ZERO,
+            },
+            failures,
+        ))
     }
 
     /// Evaluate at the saved horizon and then, only if that left the run still

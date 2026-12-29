@@ -12,8 +12,8 @@ use seedbox_search::{
         DEFAULT_QUIET_MAX_PACKETS_PER_SEC, DEFAULT_QUIET_WINDOW_MS, DEFAULT_STORM_MULTIPLIER,
     },
     hunt::{
-        format_hunt_summary, parse_duration, parse_seeds, run_hunt, validate_hunt_coverage,
-        HuntConfig,
+        format_hunt_summary, load_known_bucket_signatures, parse_duration, parse_seeds, run_hunt,
+        validate_hunt_coverage, HuntConfig,
     },
     plain::{PlainConfig, PlainReport},
     repro::{Judging, SweepParam},
@@ -517,6 +517,12 @@ struct CausalTreeArgs {
     finish_break: Option<String>,
     #[arg(long)]
     reproducer: Option<PathBuf>,
+    /// Repeatable normalized triage signature to ignore/avoid (e.g. a known bug).
+    #[arg(long = "ignore-signature")]
+    ignore_signature: Vec<String>,
+    /// Repeatable path to a prior `hunt` report.json whose bucket signatures should be ignored/avoided.
+    #[arg(long = "known-buckets")]
+    known_buckets: Vec<PathBuf>,
     #[command(flatten)]
     coverage: CoverageArgs,
     /// Write the application code the search ran as JSON.
@@ -532,12 +538,32 @@ fn parse_fault_menu_spec(spec: &str) -> Result<FaultMenuSpec, String> {
     }
 }
 
+fn resolve_ignored_signatures(
+    explicit: &[String],
+    known_bucket_files: &[PathBuf],
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut ignored = std::collections::BTreeSet::new();
+    for sig in explicit {
+        let trimmed = sig.trim();
+        if trimmed.is_empty() {
+            return Err("--ignore-signature cannot be empty".into());
+        }
+        ignored.insert(trimmed.to_owned());
+    }
+    for path in known_bucket_files {
+        ignored.extend(load_known_bucket_signatures(path)?);
+    }
+    Ok(ignored)
+}
+
 impl CausalTreeArgs {
     fn to_config(&self, cmd_name: &'static str) -> Result<CausalTreeConfig, String> {
         let faults = parse_fault_menu_spec(&self.faults)?;
         if self.max_faults_per_step == Some(0) {
             return Err("--max-faults-per-step must be at least 1".into());
         }
+        let ignored_signatures =
+            resolve_ignored_signatures(&self.ignore_signature, &self.known_buckets)?;
         let coverage = (self.coverage.clone()).config(0, false, self.coverage_out.is_some())?;
         let general_oracles = self.oracles.config_without_baseline(cmd_name)?;
         let mut detector = Detector::default();
@@ -562,6 +588,7 @@ impl CausalTreeArgs {
             detector,
             stop_on_first_failure: !self.keep_going,
             auto_shrink: !self.no_auto_shrink,
+            ignored_signatures,
             coverage,
             judging: Judging {
                 ready_timeout: Duration::from_secs(self.ready_timeout_s),
@@ -668,6 +695,12 @@ enum Command {
         /// Disable automatic deferred 1x delta-debugging shrinkage.
         #[arg(long)]
         no_auto_shrink: bool,
+        /// Repeatable normalized triage signature to ignore/avoid (e.g. a known bug).
+        #[arg(long = "ignore-signature")]
+        ignore_signature: Vec<String>,
+        /// Repeatable path to a prior `hunt` report.json whose bucket signatures should be ignored/avoided.
+        #[arg(long = "known-buckets")]
+        known_buckets: Vec<PathBuf>,
         #[command(flatten)]
         oracles: OracleArgs,
     },
@@ -1232,6 +1265,8 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             max_faults_per_step,
             stop_on_first_failure,
             no_auto_shrink,
+            ignore_signature,
+            known_buckets,
             oracles,
         } => EmitterKind::parse_list(&arms)
             .and_then(|arm_list| {
@@ -1239,6 +1274,8 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 let fault_spec = parse_fault_menu_spec(&faults)?;
                 let checkpoint_interval =
                     require_positive_checkpoint_interval(checkpoint_interval_ms)?;
+                let ignored_signatures =
+                    resolve_ignored_signatures(&ignore_signature, &known_buckets)?;
                 if waves == Some(0) {
                     return Err("--waves must be at least 1".into());
                 }
@@ -1312,6 +1349,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     max_faults_per_step,
                     stop_on_first_failure,
                     auto_shrink: !no_auto_shrink,
+                    ignored_signatures,
                     judging: Judging {
                         ready_timeout: Duration::from_secs(ready_timeout_s),
                         finish_break,
@@ -2339,6 +2377,69 @@ mod tests {
         assert!(
             err.contains("--checkpoint-interval-ms"),
             "bisect: unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn ignore_signature_and_known_buckets_flags_parse_and_validate_before_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let report_path = dir.path().join("prior-report.json");
+        std::fs::write(
+            &report_path,
+            r#"{"buckets":[{"signature":"prop(known_torn_write)::-::-"},{"signature":"oracle(1)::STALE_READ::-"}]}"#,
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from([
+            "seedbox-search",
+            "hunt",
+            "proj",
+            "--engine",
+            "bin",
+            "--runtime",
+            "rt.tar.gz",
+            "--ignore-signature",
+            "prop(extra_known)::-::-",
+            "--known-buckets",
+            report_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Hunt {
+                ignore_signature,
+                known_buckets,
+                ..
+            } => {
+                let resolved =
+                    resolve_ignored_signatures(&ignore_signature, &known_buckets).unwrap();
+                assert_eq!(resolved.len(), 3);
+                assert!(resolved.contains("prop(known_torn_write)::-::-"));
+                assert!(resolved.contains("oracle(1)::STALE_READ::-"));
+                assert!(resolved.contains("prop(extra_known)::-::-"));
+            }
+            _ => panic!("expected Command::Hunt"),
+        }
+
+        // Missing --known-buckets file fails before preparation.
+        let bad_cli = Cli::try_parse_from([
+            "seedbox-search",
+            "causal-tree",
+            "nonexistent-project",
+            "--engine",
+            "engine",
+            "--runtime",
+            "runtime.tar.gz",
+            "--cache",
+            "cache",
+            "--known-buckets",
+            dir.path().join("missing.json").to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut exit = EXIT_OK;
+        let err = run(bad_cli.command, &mut exit).expect_err("missing known-buckets must fail");
+        assert!(
+            err.contains("read known buckets"),
+            "unexpected error: {err}"
         );
     }
 }

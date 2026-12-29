@@ -86,7 +86,7 @@ use seedbox_driver::{
     driver::{Action, MachineId},
     pv::DeviceFault,
 };
-use seedbox_engine_protocol::{control::DiskEffect, property::Assessment};
+use seedbox_engine_protocol::control::DiskEffect;
 use seedbox_machine::machine::{ExitReason, Machine, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -432,15 +432,19 @@ pub struct Failure {
 }
 
 /// What one run's output says about it: the oracle's trailing lines, the
-/// services' alert lines, and the class the oracle reported.
+/// services' alert lines, and the class(es) the oracle reported.
 pub(crate) struct Diagnostics {
     pub oracle_tail: Vec<String>,
     pub service_alerts: Vec<String>,
     pub oracle_class: Option<String>,
+    /// All distinct `RESULT fail <CLASS>` tokens seen across the oracle trace,
+    /// in first-seen order.
+    pub oracle_classes: Vec<String>,
 }
 
 pub(crate) fn collect_diagnostics(trace: &seedbox_branch::Trace) -> Diagnostics {
     let mut oracle_class = None;
+    let mut oracle_classes: Vec<String> = Vec::new();
     let mut oracle_lines = Vec::new();
     let mut alerts = Vec::new();
     let mut alerted_machines = std::collections::BTreeSet::new();
@@ -466,6 +470,9 @@ pub(crate) fn collect_diagnostics(trace: &seedbox_branch::Trace) -> Diagnostics 
         }
         if record.machine == Some(seedbox_driver::driver::MachineId::ORACLE) {
             if let Some(class) = result_fail_class(trimmed) {
+                if !oracle_classes.contains(&class) {
+                    oracle_classes.push(class.clone());
+                }
                 oracle_class = Some(class);
             }
             oracle_lines.push(format!(
@@ -523,7 +530,21 @@ pub(crate) fn collect_diagnostics(trace: &seedbox_branch::Trace) -> Diagnostics 
         oracle_tail: oracle_lines,
         service_alerts: alerts,
         oracle_class,
+        oracle_classes,
     }
+}
+
+/// Whether `failure` is non-fatal (the run is still live and neither the oracle
+/// nor any service exited/panicked), so search may safely continue exploring
+/// downstream of an ignored/known occurrence.
+pub fn is_non_fatal_failure(failure: &Failure, run_finished: bool) -> bool {
+    !run_finished
+        && !matches!(
+            failure.kind,
+            FailureKind::OracleFailed { .. }
+                | FailureKind::OracleExited(_)
+                | FailureKind::ServiceUnhealthy { .. }
+        )
 }
 
 /// Inspect a [`Run`]'s exit status and property assessment for a concrete failure.
@@ -531,86 +552,124 @@ pub(crate) fn collect_diagnostics(trace: &seedbox_branch::Trace) -> Diagnostics 
 /// Oracle exit code `3` (incomplete) is not treated as a failure unless a
 /// property violation is also recorded.
 pub fn detect_failure<M: World>(run: &Run<M>) -> Option<Failure> {
+    detect_all_failures(run).into_iter().next()
+}
+
+/// Inspect a [`Run`]'s property assessment and exit status for **all** distinct
+/// failures present on the trace, deduplicated by [`FailureTriage::signature`].
+///
+/// The first returned failure matches [`detect_failure`] so callers that only
+/// consume one verdict see identical ordering, while multi-failure search and
+/// signature-targeted shrinking can still observe Bug B even when Bug A also
+/// occurred earlier on the same trace.
+pub fn detect_all_failures<M: World>(run: &Run<M>) -> Vec<Failure> {
+    let mut out: Vec<Failure> = Vec::new();
+    let mut seen_sigs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut push_unique = |f: Failure| {
+        let sig = triage_failure(&f).signature;
+        if seen_sigs.insert(sig) {
+            out.push(f);
+        }
+    };
+
+    let mut cached_diag: Option<Diagnostics> = None;
+
     if let Some(assessment) = run.properties() {
-        if let Some(failure) = failure_from_properties(run, &assessment) {
-            return Some(failure);
+        for v in &assessment.violations {
+            let diagnostics = cached_diag.get_or_insert_with(|| collect_diagnostics(run.trace()));
+            push_unique(Failure {
+                at: Timestamp::from_nanos(v.example.origin.time_ns),
+                kind: FailureKind::PropertyViolated {
+                    property: v.id.clone(),
+                },
+                program: run.program().clone(),
+                detail: format!(
+                    "property `{}` violated on {} at {}ns: {}",
+                    v.id,
+                    v.example.origin.machine,
+                    v.example.origin.time_ns,
+                    v.example
+                        .details
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "(no details)".into())
+                ),
+                oracle_tail: diagnostics.oracle_tail.clone(),
+                service_alerts: diagnostics.service_alerts.clone(),
+                oracle_class: diagnostics.oracle_class.clone(),
+                observed: Observation::at(run.now()),
+            });
+        }
+        if run.finished().is_some() {
+            for id in &assessment.unmet_requirements {
+                let diagnostics =
+                    cached_diag.get_or_insert_with(|| collect_diagnostics(run.trace()));
+                push_unique(Failure {
+                    at: run.now(),
+                    kind: FailureKind::RequirementUnmet {
+                        property: id.clone(),
+                    },
+                    program: run.program().clone(),
+                    detail: format!("required property `{id}` was never evaluated"),
+                    oracle_tail: diagnostics.oracle_tail.clone(),
+                    service_alerts: diagnostics.service_alerts.clone(),
+                    oracle_class: diagnostics.oracle_class.clone(),
+                    observed: Observation::at(run.now()),
+                });
+            }
         }
     }
+
     match run.finished() {
         Some(ExitReason::ProgramExit { code }) if code != 0 && code != 3 => {
-            let diagnostics = collect_diagnostics(run.trace());
-            Some(Failure {
+            let diagnostics = cached_diag.get_or_insert_with(|| collect_diagnostics(run.trace()));
+            let primary_class = diagnostics.oracle_class.clone();
+            push_unique(Failure {
                 at: run.now(),
                 kind: FailureKind::OracleFailed { code },
                 program: run.program().clone(),
                 detail: format!("oracle exited with code {code}"),
-                oracle_tail: diagnostics.oracle_tail,
-                service_alerts: diagnostics.service_alerts,
-                oracle_class: diagnostics.oracle_class,
+                oracle_tail: diagnostics.oracle_tail.clone(),
+                service_alerts: diagnostics.service_alerts.clone(),
+                oracle_class: primary_class.clone(),
                 observed: Observation::at(run.now()),
-            })
+            });
+            // If the oracle logged additional distinct `RESULT fail <CLASS>`
+            // tags before exiting, surface each one as a distinct finding so
+            // an earlier or later tag never masks another bug class.
+            for class in &diagnostics.oracle_classes {
+                if primary_class.as_deref() == Some(class.as_str()) {
+                    continue;
+                }
+                push_unique(Failure {
+                    at: run.now(),
+                    kind: FailureKind::OracleFailed { code },
+                    program: run.program().clone(),
+                    detail: format!("oracle exited with code {code} ({class})"),
+                    oracle_tail: diagnostics.oracle_tail.clone(),
+                    service_alerts: diagnostics.service_alerts.clone(),
+                    oracle_class: Some(class.clone()),
+                    observed: Observation::at(run.now()),
+                });
+            }
         }
         Some(ExitReason::Crashed) => {
-            let diagnostics = collect_diagnostics(run.trace());
-            Some(Failure {
+            let diagnostics = cached_diag.get_or_insert_with(|| collect_diagnostics(run.trace()));
+            push_unique(Failure {
                 at: run.now(),
                 kind: FailureKind::OracleExited("crashed".into()),
                 program: run.program().clone(),
                 detail: "oracle machine crashed".into(),
-                oracle_tail: diagnostics.oracle_tail,
-                service_alerts: diagnostics.service_alerts,
-                oracle_class: diagnostics.oracle_class,
-                observed: Observation::at(run.now()),
-            })
-        }
-        _ => None,
-    }
-}
-
-fn failure_from_properties<M: World>(run: &Run<M>, assessment: &Assessment) -> Option<Failure> {
-    if let Some(v) = assessment.violations.first() {
-        let diagnostics = collect_diagnostics(run.trace());
-        return Some(Failure {
-            at: Timestamp::from_nanos(v.example.origin.time_ns),
-            kind: FailureKind::PropertyViolated {
-                property: v.id.clone(),
-            },
-            program: run.program().clone(),
-            detail: format!(
-                "property `{}` violated on {} at {}ns: {}",
-                v.id,
-                v.example.origin.machine,
-                v.example.origin.time_ns,
-                v.example
-                    .details
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "(no details)".into())
-            ),
-            oracle_tail: diagnostics.oracle_tail,
-            service_alerts: diagnostics.service_alerts,
-            oracle_class: diagnostics.oracle_class,
-            observed: Observation::at(run.now()),
-        });
-    }
-    if run.finished().is_some() {
-        if let Some(id) = assessment.unmet_requirements.first() {
-            let diagnostics = collect_diagnostics(run.trace());
-            return Some(Failure {
-                at: run.now(),
-                kind: FailureKind::RequirementUnmet {
-                    property: id.clone(),
-                },
-                program: run.program().clone(),
-                detail: format!("required property `{id}` was never evaluated"),
-                oracle_tail: diagnostics.oracle_tail,
-                service_alerts: diagnostics.service_alerts,
-                oracle_class: diagnostics.oracle_class,
+                oracle_tail: diagnostics.oracle_tail.clone(),
+                service_alerts: diagnostics.service_alerts.clone(),
+                oracle_class: diagnostics.oracle_class.clone(),
                 observed: Observation::at(run.now()),
             });
         }
+        _ => {}
     }
-    None
+
+    out
 }
 
 /// Polling stride for readiness waits. One stride for every arm and every tool,

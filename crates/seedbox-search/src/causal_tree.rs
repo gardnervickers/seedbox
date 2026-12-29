@@ -56,6 +56,10 @@ pub struct CausalTreeConfig {
     pub detector: Detector,
     pub stop_on_first_failure: bool,
     pub auto_shrink: bool,
+    /// Known triage signatures to ignore/avoid (e.g. from `--ignore-signature`
+    /// or `--known-buckets`). Ignored signatures never trip first-hit stop,
+    /// shrinking, or positive bandit reward.
+    pub ignored_signatures: BTreeSet<String>,
     pub coverage: CoverageConfig,
     pub judging: Judging,
 }
@@ -76,6 +80,7 @@ impl Default for CausalTreeConfig {
             detector: Detector::default(),
             stop_on_first_failure: true,
             auto_shrink: true,
+            ignored_signatures: BTreeSet::new(),
             coverage: CoverageConfig::default(),
             judging: Judging {
                 ready_timeout: Duration::from_secs(10),
@@ -769,6 +774,7 @@ pub(crate) fn execute_tree_slot<M: World>(
     judge_at_end: bool,
     no_break_window: Duration,
     probe_window: Duration,
+    ignored_signatures: &BTreeSet<String>,
     evict_one: &mut dyn FnMut() -> bool,
 ) -> Result<(SlotOutcome, SavedTreeBranches<M::Snapshot>), BranchError<M::Error>> {
     let started = Instant::now();
@@ -945,7 +951,25 @@ pub(crate) fn execute_tree_slot<M: World>(
     );
 
     let mut obs = Observation::at(run.now());
-    let mut failure = judging.detect_at(&mut run, obs)?.0;
+    let mut detected_failures = judging.detect_all_at(&mut run, obs)?.0;
+    let merge_unique_failures = |dst: &mut Vec<Failure>, extra: Vec<Failure>| {
+        let mut seen: BTreeSet<String> = dst
+            .iter()
+            .map(|f| crate::triage_failure(f).signature)
+            .collect();
+        for f in extra {
+            let sig = crate::triage_failure(&f).signature;
+            if seen.insert(sig) {
+                dst.push(f);
+            }
+        }
+    };
+    let all_non_fatal_ignored = |list: &[Failure], finished: bool| -> bool {
+        list.iter().all(|f| {
+            crate::is_non_fatal_failure(f, finished)
+                && ignored_signatures.contains(&crate::triage_failure(f).signature)
+        })
+    };
 
     let orbits = OrbitPartition::compute(
         &after_view,
@@ -957,10 +981,15 @@ pub(crate) fn execute_tree_slot<M: World>(
         trace_before,
     );
 
-    // Build child ResidualCellKey & CellRecord if live, healthy, and interacting.
+    // Build child ResidualCellKey & CellRecord if live, interacting, and either
+    // clean or only showing non-fatal ignored signatures so depth-2/3 faults
+    // can still explore downstream of a known non-fatal issue.
     let mut child_cell = None;
     let mut cached_child_branch = None;
-    if failure.is_none() && run.finished().is_none() && interaction.interacted {
+    if all_non_fatal_ignored(&detected_failures, run.finished().is_some())
+        && run.finished().is_none()
+        && interaction.interacted
+    {
         let tail_since_ns = run.now().as_nanos().saturating_sub(250_000_000);
         let non_baseline_pcs: Vec<Pc> = pcs
             .iter()
@@ -1012,9 +1041,15 @@ pub(crate) fn execute_tree_slot<M: World>(
                 until: run.now(),
                 judged: judging.judge_unfinished(&mut run)?,
             };
-            if let Some(f) = judging.detect_at(&mut run, screen_obs)?.0 {
-                failure = Some(f);
-                screen_failed = true;
+            let screen_failures = judging.detect_all_at(&mut run, screen_obs)?.0;
+            if !screen_failures.is_empty() {
+                let has_unignored = screen_failures
+                    .iter()
+                    .any(|f| !ignored_signatures.contains(&crate::triage_failure(f).signature));
+                merge_unique_failures(&mut detected_failures, screen_failures);
+                if has_unignored {
+                    screen_failed = true;
+                }
             }
         }
 
@@ -1081,7 +1116,10 @@ pub(crate) fn execute_tree_slot<M: World>(
 
     // Judge unfinished leaf or mid-fault steps (skipping only if recovery screen
     // already judged or a completed post-fault step was a proven no-op).
-    if failure.is_none()
+    let has_unignored_so_far = detected_failures
+        .iter()
+        .any(|f| !ignored_signatures.contains(&crate::triage_failure(f).signature));
+    if !has_unignored_so_far
         && run.finished().is_none()
         && judge_at_end
         && !run_recovery_screen
@@ -1092,16 +1130,22 @@ pub(crate) fn execute_tree_slot<M: World>(
                 until: run.now(),
                 judged: judging.judge_unfinished(&mut run)?,
             };
-            failure = judging.detect_at(&mut run, obs)?.0;
+            merge_unique_failures(
+                &mut detected_failures,
+                judging.detect_all_at(&mut run, obs)?.0,
+            );
         } else if !no_break_window.is_zero() {
             let judge_until = add_duration(last_fault_end.max(run.now()), no_break_window);
             let _ = run.advance(judge_until)?;
             obs = Observation::at(run.now());
-            failure = judging.detect_at(&mut run, obs)?.0;
+            merge_unique_failures(
+                &mut detected_failures,
+                judging.detect_all_at(&mut run, obs)?.0,
+            );
         }
     }
 
-    let decided = failure.is_some() || finished_cleanly(&run);
+    let decided = !detected_failures.is_empty() || finished_cleanly(&run);
     drop(run);
 
     let outcome = SlotOutcome {
@@ -1118,7 +1162,7 @@ pub(crate) fn execute_tree_slot<M: World>(
         interaction,
         score,
         child_cell,
-        failure,
+        failures: detected_failures,
         primed_baseline: None,
         previewed_modes: Vec::new(),
         previewed_count: 0,
@@ -1143,7 +1187,8 @@ pub fn run_causal_tree<M: World>(
     config: &CausalTreeConfig,
 ) -> Result<CausalTreeReport, BranchError<M::Error>> {
     let started = Instant::now();
-    let mut hits = FirstHitClock::new(started);
+    let mut hits =
+        FirstHitClock::with_ignored_signatures(started, config.ignored_signatures.clone());
     let primed = run_clean_spine(
         run,
         config.seed,
@@ -1158,8 +1203,11 @@ pub fn run_causal_tree<M: World>(
     let mut attempts = 0usize;
     let mut decided = 0usize;
     if let Some(bf) = primed.baseline_failure {
-        hits.record(0, &bf);
-        failures.push(bf);
+        let sig = crate::triage_failure(&bf).signature;
+        if !config.ignored_signatures.contains(&sig) {
+            hits.record(0, &bf);
+            failures.push(bf);
+        }
         attempts = 1;
         decided = 1;
     }
@@ -1188,7 +1236,8 @@ pub fn run_causal_tree<M: World>(
         config.fault_duration_min,
         config.fault_duration_max,
         config.stop_on_first_failure,
-    );
+    )
+    .with_ignored_signatures(config.ignored_signatures.iter().cloned());
     let clean_checkpoints = primed.checkpoints;
     let ready_at = clean_checkpoints[0].at();
     let judging = primed.judging;
@@ -1309,6 +1358,7 @@ pub fn run_causal_tree<M: World>(
                 judge_at_end,
                 config.probe_window,
                 config.probe_window,
+                &config.ignored_signatures,
                 &mut || false,
             )?;
             if out.decided {
@@ -1317,9 +1367,12 @@ pub fn run_causal_tree<M: World>(
             if let Some(ref c) = out.child_cell {
                 max_depth_reached = max_depth_reached.max(c.depth);
             }
-            if let Some(ref f) = out.failure {
-                hits.record(attempts, f);
-                failures.push(f.clone());
+            for f in &out.failures {
+                let sig = crate::triage_failure(f).signature;
+                if !config.ignored_signatures.contains(&sig) {
+                    hits.record(attempts, f);
+                    failures.push(f.clone());
+                }
             }
             if let Some(pbr) = saved_branches.replayed_parent {
                 if p_depth > 0 && !branch_cache.contains_key(&parent_cell) {
