@@ -150,6 +150,12 @@ pub struct Link {
 
 /// The kind of service `name` is one of: its name without the number or letter
 /// that tells members apart.
+pub(crate) fn service_kind(name: &str) -> &str {
+    kind(name)
+}
+
+/// The kind of service `name` is one of: its name without the number or letter
+/// that tells members apart.
 fn kind(name: &str) -> &str {
     let separators = ['-', '_', '.'];
     let numbered = name.trim_end_matches(|c: char| c.is_ascii_digit());

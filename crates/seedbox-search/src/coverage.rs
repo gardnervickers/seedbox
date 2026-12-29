@@ -376,6 +376,7 @@ fn bursts(ran: Vec<Ran>, threshold: usize, reason: &str) -> Vec<InterestingEvent
 
 /// Add `more` to the moments a detector found, by time. The detector's own
 /// order is not quite that, and stays as it is when there are none.
+#[cfg(test)]
 pub(crate) fn add_events(events: &mut Vec<InterestingEvent>, more: Vec<InterestingEvent>) {
     if !more.is_empty() {
         events.extend(more);

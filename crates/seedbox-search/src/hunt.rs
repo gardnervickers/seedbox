@@ -1,134 +1,156 @@
-//! Automated multi-lane campaign runner (`seedbox-search hunt`):
+//! Wave-synchronized, effort-scaled multi-lane campaign runner (`seedbox-search hunt`):
 //!
 //! 1. **Preflight**: verifies clean 0-fault control exits 0, measures workload
-//!    duration to auto-size `horizon` and `probe_window` when unset, and
-//!    optionally verifies a `--damaged-project` control fails.
-//! 2. **Parallel Multi-Lane Execution (`--lanes N`)**: prepares OCI layers once
-//!    via [`PreparedProject`] and fans out `(arm, seed)` tasks across `N` OS
-//!    threads, each with its own parked PV workers and isolated temp workspace.
-//! 3. **Deduplication, Auto-Triage & Cold-Boot Verification**: buckets all
-//!    discovered failures by normalized [`FailureTriage::signature`], separates
-//!    expected EIO fail-stop from genuine bugs, verifies one shrunk
-//!    representative per distinct bucket from cold boot, and writes replayable
-//!    `bucket-*.json` reproducers plus `report.json`.
+//!    duration to auto-size `horizon` and `probe_window`, and simultaneously
+//!    captures the step-windowed `CleanSpineBaseline` (`B_d`, `W^clean`,
+//!    `CausalGraph`, `DiskEpochTable`) so Stage I (`Effort::Low`) pays 0 extra
+//!    clean rollouts.
+//! 2. **Wave-Decoupled Parallel Execution (`--effort` / `--waves` / `--time-budget`,
+//!    `--wave-size W` independent of `--lanes L`)**: `CampaignPlanner` emits
+//!    deterministic waves of `W_r` slots plus wave-(r-1) `ShrinkAuxJob`s across
+//!    `L` parked worker threads, then commits outcomes in canonical `slot_id`
+//!    order so `--lanes 1` and `--lanes 16` produce bit-for-bit identical
+//!    results.
+//! 3. **Anytime Wall-Time Bounding (`--time-budget`)**: Checked strictly
+//!    between committed waves; `report.json` records `waves_completed` for exact
+//!    reproduction via `--waves <waves_completed>`.
 use crate::{
-    add_duration,
-    chain::{run_chain, ChainConfig},
+    archive::ResidualCellKey,
+    causal_tree::{execute_tree_slot, run_clean_spine, PrimedCleanSpine},
     coverage::CoverageConfig,
-    explore::{explore, ExploreConfig},
-    faults::FaultKind,
+    crash_sweep::execute_crash_slot,
+    effort::{
+        estimate_campaign_wall_ms, CurriculumConfig, EffortLevel, FaultMenuSpec, SeedPoolSpec,
+    },
     general_oracles::{
         advance_capturing_quiet_branch, probe_quiet_window, quiet_measurement_gap, CleanBaseline,
-        QuietWindowReport, ReadyMark,
+        QuietWindowReport,
     },
-    outcome::{FaultTally, Outcome},
-    repro::{Judging, Reproducer},
-    runner::{boot_run, verify_cold_replay, PreparedProject, ProjectInputs, SessionRestore},
-    scout::{run_plain, run_scout, ScoutConfig},
-    shrink::ShrinkReport,
+    knowledge::{CleanSpineBaseline, CounterfactualNovelty},
+    plain::execute_plain_slot,
+    repro::{Judging, Reproducer, SweepParam},
+    runner::{
+        boot_run,
+        world::{replay_in_world, sweep_in_world, BranchWorld},
+        PreparedProject, ProjectInputs, SessionRestore,
+    },
+    shrink::{shrink, ShrinkConfig},
     signals::Detector,
-    triage_failure, wait_ready, Failure, FailureClass, FailureTriage, Observation, Readiness,
-    World,
+    triage_failure,
+    wave::{
+        AuxOutcome, CampaignPlanner, EmitterKind, ShrinkAuxJob, SlotOperation, SlotOutcome,
+        TriggerWindowSummary, WaveSummary,
+    },
+    Failure, FailureClass, FailureTriage, Observation, Readiness, World,
 };
-use seedbox_branch::{Program, Run};
+use seedbox_branch::{Branch, Restore, Run};
 use seedbox_driver::driver::WorldFootprint;
 use seedbox_machine::machine::{ExitReason, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
     sync::Mutex,
     time::{Duration, Instant},
 };
 
-/// Search arm available in a [`HuntConfig`] portfolio.
+/// Why a wave campaign stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum HuntArm {
-    Plain,
-    Scout,
-    Reallocate,
-    Chain,
-    Explore,
-    ExplorePcBandit,
+pub enum CampaignStopReason {
+    WavesCompleted,
+    TimeBudgetReached,
+    FirstHitStopped,
+    NoWorkRemaining,
 }
 
-impl HuntArm {
-    pub fn parse_list(spec: &str) -> Result<Vec<Self>, String> {
-        let trimmed = spec.trim();
-        if trimmed.eq_ignore_ascii_case("portfolio") || trimmed.eq_ignore_ascii_case("all") {
-            return Ok(vec![
-                Self::Reallocate,
-                Self::Chain,
-                Self::Explore,
-                Self::Plain,
-            ]);
-        }
-        let mut out = Vec::new();
-        for tok in trimmed.split(',') {
-            let arm = match tok.trim().to_ascii_lowercase().as_str() {
-                "" => continue,
-                "plain" => Self::Plain,
-                "scout" => Self::Scout,
-                "reallocate" | "realloc" => Self::Reallocate,
-                "chain" | "depth2" | "lookback-tree" => Self::Chain,
-                "explore" | "explore-random" | "tree" => Self::Explore,
-                "explore-pc-bandit" | "pc-bandit" => Self::ExplorePcBandit,
-                other => return Err(format!("unknown hunt arm `{other}`")),
-            };
-            out.push(arm);
-        }
-        if out.is_empty() {
-            return Err("hunt arms list cannot be empty".into());
-        }
-        Ok(out)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Plain => "plain",
-            Self::Scout => "scout",
-            Self::Reallocate => "reallocate",
-            Self::Chain => "chain",
-            Self::Explore => "explore",
-            Self::ExplorePcBandit => "explore-pc-bandit",
-        }
-    }
-}
-
-/// Configuration for an automated multi-lane campaign.
+/// Configuration for a wave-synchronized, effort-scaled campaign.
 #[derive(Clone, Debug)]
 pub struct HuntConfig {
-    pub arms: Vec<HuntArm>,
-    pub seeds: Vec<u64>,
+    pub arms: Vec<EmitterKind>,
+    pub effort: Option<EffortLevel>,
+    pub waves: Option<usize>,
+    pub wave_size: Option<usize>,
+    pub time_budget: Option<Duration>,
+    pub seeds: SeedPoolSpec,
     pub lanes: usize,
-    pub faults: Vec<FaultKind>,
+    pub faults: FaultMenuSpec,
     pub keywords: Option<Vec<String>>,
-    /// Optional explicit scout/fault horizon; if `None`, auto-sized from preflight.
     pub horizon: Option<Duration>,
-    /// Optional explicit post-fault probe window; if `None`, auto-sized from preflight.
     pub probe_window: Option<Duration>,
     pub checkpoint_interval: Duration,
-    pub lead_time: Duration,
-    pub fault_duration: Duration,
-    pub probes_per_task: usize,
+    pub fault_duration_min: Duration,
+    pub fault_duration_max: Duration,
     pub skip_preflight: bool,
     pub damaged_project: Option<PathBuf>,
     pub verify_cold: bool,
     pub out_dir: Option<PathBuf>,
-    /// With `dump`, each task writes its coverage to `out_dir`.
     pub coverage: CoverageConfig,
-    /// Maximum faults injected per step in `explore`-family arms.
-    pub max_faults_per_step: usize,
-    /// Stop each task on its first [hit](crate::first_hit).
+    pub max_faults_per_step: Option<usize>,
     pub stop_on_first_failure: bool,
-    /// Automatically minimize discovered failures within each task.
     pub auto_shrink: bool,
-    /// How every lane, the preflight controls and the bucket verification reach
-    /// a verdict. The clean control fills in the baseline, so a campaign that
-    /// skips preflight has no baseline-backed oracle.
     pub judging: Judging,
+}
+
+impl Default for HuntConfig {
+    fn default() -> Self {
+        Self {
+            arms: vec![
+                EmitterKind::CausalTree,
+                EmitterKind::CrashSweep,
+                EmitterKind::Plain,
+            ],
+            effort: Some(EffortLevel::Medium),
+            waves: None,
+            wave_size: None,
+            time_budget: None,
+            seeds: SeedPoolSpec::Auto { base_seed: 1 },
+            lanes: 4,
+            faults: FaultMenuSpec::Auto,
+            keywords: None,
+            horizon: None,
+            probe_window: None,
+            checkpoint_interval: Duration::from_secs(1),
+            fault_duration_min: Duration::from_millis(150),
+            fault_duration_max: Duration::from_millis(1200),
+            skip_preflight: false,
+            damaged_project: None,
+            verify_cold: true,
+            out_dir: None,
+            coverage: CoverageConfig::default(),
+            max_faults_per_step: None,
+            stop_on_first_failure: false,
+            auto_shrink: true,
+            judging: Judging::default(),
+        }
+    }
+}
+
+impl HuntConfig {
+    /// Resolve target wave count from `--waves`, `--effort`, and `--time-budget`.
+    pub fn resolved_max_waves(&self) -> Option<usize> {
+        if let Some(w) = self.waves {
+            return Some(w);
+        }
+        if let Some(eff) = self.effort {
+            return Some(eff.target_waves());
+        }
+        if self.time_budget.is_some() {
+            return None; // Escalate along C(r) until time budget stops wave dispatch.
+        }
+        Some(EffortLevel::Medium.target_waves())
+    }
+
+    pub fn curriculum(&self) -> CurriculumConfig {
+        CurriculumConfig {
+            fixed_wave_size: self.wave_size,
+            max_waves: self.resolved_max_waves(),
+            faults: self.faults.clone(),
+            seeds: self.seeds.clone(),
+            max_faults_per_step_cap: self.max_faults_per_step,
+        }
+    }
 }
 
 /// Measured clean (and optional damaged) preflight check.
@@ -145,58 +167,20 @@ pub struct PreflightSummary {
     pub quiet_window: Option<QuietWindowReport>,
 }
 
-/// Per-(arm, seed) execution metrics inside a [`HuntReport`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TaskSummary {
-    pub arm: HuntArm,
-    pub seed: u64,
+/// Per-emitter aggregate statistics inside [`HuntReport`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EmitterSummary {
     pub attempts: usize,
     pub decided: usize,
-    /// Attempts that failed. One attempt can produce more than one finding —
-    /// a baseline walk that sees a sick service and then a failing oracle is
-    /// two findings from one evaluated world — so this is not `findings`.
     pub failed_attempts: usize,
-    /// Attempts with a fault that showed anything no earlier one had.
-    pub found_new: usize,
-    /// How many attempts made each kind of fault, and how many of those failed.
-    pub faults: BTreeMap<FaultKind, FaultTally>,
-    /// Distinct findings this task reported, after deduplicating what the
-    /// baseline walk re-detects.
-    pub findings: usize,
-    pub unique_features: usize,
-    /// Distinct pairs of doings in two services that a message connected.
-    pub unique_links: usize,
+    pub unique_buckets: usize,
+    pub cells_contributed: usize,
     pub wall_ms: f64,
-    /// Host time from the start of the arm to its first hit, before shrinking.
-    /// `None` when nothing it found counts as a [hit](crate::first_hit).
-    pub first_hit_wall_ms: Option<f64>,
-    /// Which attempt that was; zero is the run before any fault.
-    pub first_hit_step: Option<usize>,
-    pub error: Option<String>,
+    pub first_hit_wave: Option<usize>,
+    pub first_hit_probe: Option<usize>,
 }
 
-impl TaskSummary {
-    fn new(arm: HuntArm, seed: u64) -> Self {
-        Self {
-            arm,
-            seed,
-            attempts: 0,
-            decided: 0,
-            failed_attempts: 0,
-            found_new: 0,
-            faults: BTreeMap::new(),
-            findings: 0,
-            unique_features: 0,
-            unique_links: 0,
-            wall_ms: 0.0,
-            first_hit_wall_ms: None,
-            first_hit_step: None,
-            error: None,
-        }
-    }
-}
-
-/// Deduplicated failure bucket across all arms and lanes.
+/// Deduplicated failure bucket across all waves and emitters.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FailureBucket {
     pub bucket_id: usize,
@@ -206,146 +190,1148 @@ pub struct FailureBucket {
     pub alert_template: Option<String>,
     pub count: usize,
     pub found_by: Vec<String>,
-    pub representative_arm: HuntArm,
+    pub representative_arm: EmitterKind,
     pub representative_seed: u64,
+    pub discovered_wave: usize,
     pub shrunk_inputs: Option<usize>,
     pub cold_reproduced: Option<bool>,
     pub reproducer_path: Option<String>,
+    pub trigger_window: Option<TriggerWindowSummary>,
     pub detail: String,
 }
 
-/// Complete structured campaign report.
+/// Complete structured campaign report (`report.json` v2).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HuntReport {
+    pub effort: Option<EffortLevel>,
+    pub waves_planned: Option<usize>,
+    pub waves_completed: usize,
+    pub stopped_reason: CampaignStopReason,
     pub prepare_wall_ms: f64,
     pub total_wall_ms: f64,
     pub lanes: usize,
+    pub total_probes: usize,
+    pub noops_pruned: usize,
+    pub pre_fork_snaps: usize,
+    pub residual_cells_discovered: usize,
+    pub crash_modes_previewed: usize,
+    pub crash_boots_deduped: usize,
     pub preflight: Option<PreflightSummary>,
-    pub tasks: Vec<TaskSummary>,
+    pub emitters: BTreeMap<EmitterKind, EmitterSummary>,
+    pub waves: Vec<WaveSummary>,
     pub buckets: Vec<FailureBucket>,
 }
 
-struct FoundItem {
-    arm: HuntArm,
-    seed: u64,
-    triage: FailureTriage,
-    failure: Failure,
-    shrunk_inputs: Option<usize>,
-    /// How the arm that found this failure reached its verdict. The saved
-    /// reproducer carries this, not the campaign defaults, so a lane sized
-    /// differently from the campaign still writes a file that replays.
-    judging: Judging,
-}
-
-/// Group discovered failures into deduplicated buckets by triage signature,
-/// each bucket's best representative first.
-///
-/// Lanes finish in host scheduling order, so the items arrive in an order the
-/// campaign cannot reproduce. Ordering them by `(arm, seed, failure time)`
-/// first, and breaking the representative tie on the same keys, means the same
-/// command emits the same `bucket-NN.json` for the same representative every
-/// time. A shrunk representative with the fewest inputs still wins.
-fn bucket_failures(found: Vec<FoundItem>) -> Vec<(String, Vec<FoundItem>)> {
-    let mut bucket_map: BTreeMap<String, Vec<FoundItem>> = BTreeMap::new();
-    for item in found {
-        bucket_map
-            .entry(item.triage.signature.clone())
-            .or_default()
-            .push(item);
+/// Parse `--seeds` specification (`auto`, comma-separated `1,2`, or range `1..=4`).
+pub fn parse_seeds(spec: &str, base_seed: u64) -> Result<SeedPoolSpec, String> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(SeedPoolSpec::Auto { base_seed });
     }
-    bucket_map
-        .into_iter()
-        .map(|(sig, mut items)| {
-            items.sort_by(|a, b| {
-                let key = |i: &FoundItem| {
-                    (
-                        i.shrunk_inputs.is_none(),
-                        i.shrunk_inputs.unwrap_or(usize::MAX),
-                        i.arm.as_str(),
-                        i.seed,
-                        i.failure.at.as_nanos(),
-                    )
-                };
-                key(a).cmp(&key(b))
-            });
-            (sig, items)
-        })
-        .collect()
+    let mut seeds = Vec::new();
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once("..=") {
+            let start: u64 = a
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid seed range start `{a}`"))?;
+            let end: u64 = b
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid seed range end `{b}`"))?;
+            if end < start {
+                return Err(format!("seed range `{p}` has end < start"));
+            }
+            if end - start > 64 {
+                return Err(format!("seed range `{p}` exceeds 64 seeds"));
+            }
+            for s in start..=end {
+                if !seeds.contains(&s) {
+                    seeds.push(s);
+                }
+            }
+        } else {
+            let s: u64 = p
+                .parse()
+                .map_err(|_| format!("invalid seed `{p}` (expected u64 or start..=end)"))?;
+            if !seeds.contains(&s) {
+                seeds.push(s);
+            }
+        }
+    }
+    if seeds.is_empty() {
+        return Err("seeds list cannot be empty".into());
+    }
+    Ok(SeedPoolSpec::Explicit(seeds))
 }
 
-/// Polling stride for readiness waits, so a control and a replay of the same
-/// world take their `ready` mark at the same simulated point.
-pub const READY_STRIDE: Duration = Duration::from_millis(50);
+/// Parse a human duration (`90s`, `10m`, `1h`, `500ms`) for `--time-budget`.
+pub fn parse_duration(spec: &str) -> Result<Duration, String> {
+    let s = spec.trim().to_ascii_lowercase();
+    if let Some(ms) = s.strip_suffix("ms") {
+        let v: u64 = ms
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid duration `{spec}`"))?;
+        if v == 0 {
+            return Err("duration must be positive".into());
+        }
+        return Ok(Duration::from_millis(v));
+    }
+    if let Some(secs) = s.strip_suffix('s') {
+        let v: u64 = secs
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid duration `{spec}`"))?;
+        if v == 0 {
+            return Err("duration must be positive".into());
+        }
+        return Ok(Duration::from_secs(v));
+    }
+    if let Some(mins) = s.strip_suffix('m') {
+        let v: u64 = mins
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid duration `{spec}`"))?;
+        if v == 0 {
+            return Err("duration must be positive".into());
+        }
+        return Ok(Duration::from_secs(v.saturating_mul(60)));
+    }
+    if let Some(hrs) = s.strip_suffix('h') {
+        let v: u64 = hrs
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid duration `{spec}`"))?;
+        if v == 0 {
+            return Err("duration must be positive".into());
+        }
+        return Ok(Duration::from_secs(v.saturating_mul(3600)));
+    }
+    Err(format!(
+        "invalid duration `{spec}` (expected suffix ms, s, m, or h, e.g. `90s` or `10m`)"
+    ))
+}
 
-/// What one preflight control run showed.
-#[derive(Debug)]
+/// Validate coverage settings against the selected emitters before preparation.
+pub fn validate_hunt_coverage(
+    _arms: &[EmitterKind],
+    coverage: &CoverageConfig,
+) -> Result<(), String> {
+    coverage.check()
+}
+
+/// Format a concise human-readable campaign summary.
+pub fn format_hunt_summary(report: &HuntReport) -> String {
+    let mut out = String::new();
+    let eff = report.effort.map_or("custom", EffortLevel::as_str);
+    out.push_str(&format!(
+        "HUNT SUMMARY  effort={eff}  waves={}  probes={}  lanes={}  cells={}  noops_pruned={}  crash_deduped={}  buckets={}  wall={:.1}s  stop={:?}\n",
+        report.waves_completed,
+        report.total_probes,
+        report.lanes,
+        report.residual_cells_discovered,
+        report.noops_pruned,
+        report.crash_boots_deduped,
+        report.buckets.len(),
+        report.total_wall_ms / 1e3,
+        report.stopped_reason,
+    ));
+    for (emitter, st) in &report.emitters {
+        out.push_str(&format!(
+            "  emitter={:<12} probes={:<4} decided={:<4} failed={:<3} buckets={:<2} cells={:<3} first_hit_wave={}\n",
+            emitter.as_str(),
+            st.attempts,
+            st.decided,
+            st.failed_attempts,
+            st.unique_buckets,
+            st.cells_contributed,
+            st.first_hit_wave
+                .map_or_else(|| "-".to_owned(), |w| w.to_string()),
+        ));
+    }
+    for b in &report.buckets {
+        let tw = b
+            .trigger_window
+            .as_ref()
+            .map(|t| {
+                format!(
+                    " window={}({}/{})",
+                    t.classification, t.reproduced_count, t.total_tested
+                )
+            })
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "  bucket #{:02} [{:?}] wave={} arm={} seed={} hits={} shrunk={:?} cold={:?}{}  sig={}\n",
+            b.bucket_id,
+            b.class,
+            b.discovered_wave,
+            b.representative_arm.as_str(),
+            b.representative_seed,
+            b.count,
+            b.shrunk_inputs,
+            b.cold_reproduced,
+            tw,
+            b.signature,
+        ));
+    }
+    out
+}
+
+/// Abstract world factory so the exact same wave coordinator runs both over
+/// real PV `PreparedProject` sessions and over deterministic in-memory
+/// `ScriptedWorld` test harnesses.
+pub trait HuntWorldFactory: Sync {
+    type Machine: World<Error: std::fmt::Display>;
+    type WorldHandle: BranchWorld<Machine = Self::Machine> + Restore<Self::Machine>;
+
+    fn open_world(&self, seed: u64) -> Result<Self::WorldHandle, String>;
+    fn service_names(&self, handle: &Self::WorldHandle) -> Vec<String>;
+    fn torn_writes(&self) -> bool {
+        false
+    }
+}
+
+struct HuntSessionWorld {
+    session: seedbox_driver_execution::driver_world::branch::Session,
+    _dir: tempfile::TempDir,
+}
+
+impl BranchWorld for HuntSessionWorld {
+    type Machine = seedbox_driver_execution::driver_world::branch::Machine;
+
+    fn boot(&mut self) -> Result<Run<Self::Machine>, String> {
+        boot_run(&self.session)
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        self.session.service_names()
+    }
+
+    fn restore(
+        &mut self,
+        branch: &Branch<seedbox_driver_execution::driver_world::branch::Snapshot>,
+    ) -> Result<Run<Self::Machine>, String> {
+        let mut restorer = SessionRestore(&mut self.session);
+        branch
+            .restore(&mut restorer)
+            .map_err(|e| format!("restore: {e}"))
+    }
+}
+
+impl Restore<seedbox_driver_execution::driver_world::branch::Machine> for HuntSessionWorld {
+    fn restore(
+        &mut self,
+        checkpoint: &seedbox_driver::driver::Checkpoint<
+            seedbox_driver_execution::driver_world::branch::Snapshot,
+        >,
+    ) -> Result<
+        seedbox_driver::driver::Driver<seedbox_driver_execution::driver_world::branch::Machine>,
+        seedbox_driver::driver::Error<String>,
+    > {
+        self.session.restore(checkpoint)
+    }
+}
+
+struct PvWorldFactory<'a> {
+    prepared: &'a PreparedProject,
+    coverage: &'a CoverageConfig,
+    torn_writes: bool,
+}
+
+impl HuntWorldFactory for PvWorldFactory<'_> {
+    type Machine = seedbox_driver_execution::driver_world::branch::Machine;
+    type WorldHandle = HuntSessionWorld;
+
+    fn open_world(&self, seed: u64) -> Result<HuntSessionWorld, String> {
+        let (mut session, dir) = self.prepared.open_session(seed)?;
+        self.coverage.enable(&mut session)?;
+        Ok(HuntSessionWorld { session, _dir: dir })
+    }
+
+    fn service_names(&self, handle: &HuntSessionWorld) -> Vec<String> {
+        handle.session.service_names()
+    }
+
+    fn torn_writes(&self) -> bool {
+        self.torn_writes
+    }
+}
+
+struct BucketAccum {
+    triage: FailureTriage,
+    discovered_wave: usize,
+    discovered_slot: usize,
+    representative_arm: EmitterKind,
+    representative_seed: u64,
+    failure: Failure,
+    count: usize,
+    found_by: BTreeSet<String>,
+    shrunk_inputs: Option<usize>,
+    cold_reproduced: Option<bool>,
+    trigger_window: Option<TriggerWindowSummary>,
+}
+
+/// Generic deterministic wave-synchronized campaign engine testable directly on
+/// in-memory worlds (`ScriptedWorld`) as well as real PV `PreparedProject`s.
+///
+/// `stop_after_wave`: optional wave-boundary stop predicate (for `--time-budget`
+/// or deterministic test hooks); checked strictly *between* committed waves.
+#[allow(clippy::too_many_arguments)]
+pub fn run_hunt_in_world<F: HuntWorldFactory>(
+    factory: &F,
+    config: &HuntConfig,
+    horizon: Duration,
+    probe_window: Duration,
+    judging: &Judging,
+    preflight_summary: Option<PreflightSummary>,
+    prepare_wall_ms: f64,
+    stop_after_wave: impl Fn(usize) -> bool,
+) -> Result<HuntReport, String> {
+    let total_start = Instant::now();
+    let step_window = if horizon >= Duration::from_millis(1_600) {
+        Duration::from_millis(((horizon.as_millis() as u64) / 4).clamp(400, 2_000))
+    } else {
+        (horizon / 4).max(Duration::from_nanos(1))
+    };
+    let mut detector = Detector::default();
+    if let Some(kws) = &config.keywords {
+        detector.keywords = kws.clone();
+    }
+
+    let curriculum = config.curriculum();
+    let primary_seed = curriculum.seeds.primary_seed();
+    let mut planner = CampaignPlanner::new(
+        primary_seed,
+        curriculum,
+        config.arms.clone(),
+        horizon,
+        step_window,
+        probe_window,
+        config.fault_duration_min,
+        config.fault_duration_max,
+        config.stop_on_first_failure,
+    );
+
+    // Prime the primary simulation seed once on the coordinator before Wave 0.
+    let mut primary_world = factory.open_world(primary_seed)?;
+    let services = factory.service_names(&primary_world);
+    let primary_run = primary_world.boot()?;
+    let primed0 = run_clean_spine(
+        primary_run,
+        primary_seed,
+        horizon,
+        step_window,
+        &detector,
+        judging.clone(),
+        &config.coverage,
+    )
+    .map_err(|e| format!("clean spine seed {primary_seed}: {e}"))?;
+    let active_judging = primed0.judging.clone();
+
+    let mut buckets: BTreeMap<String, BucketAccum> = BTreeMap::new();
+    let mut emitters: BTreeMap<EmitterKind, EmitterSummary> = BTreeMap::new();
+    for &e in &config.arms {
+        emitters.insert(e, EmitterSummary::default());
+    }
+
+    if let Some(bf) = primed0.baseline_failure {
+        let triage = triage_failure(&bf);
+        buckets.insert(
+            triage.signature.clone(),
+            BucketAccum {
+                triage,
+                discovered_wave: 0,
+                discovered_slot: 0,
+                representative_arm: config.arms[0],
+                representative_seed: primary_seed,
+                failure: bf,
+                count: 1,
+                found_by: BTreeSet::from([format!("baseline:s{primary_seed}")]),
+                shrunk_inputs: None,
+                cold_reproduced: None,
+                trigger_window: None,
+            },
+        );
+    }
+
+    planner.seed_preflight(primed0.baseline, primed0.root_cell);
+    drop(primary_world);
+
+    let lanes = config.lanes.max(1);
+    let mut waves_log: Vec<WaveSummary> = Vec::new();
+    let mut total_probes = 0usize;
+    let stopped_reason;
+
+    // Track per-seed clean baselines snapshot for read-only worker access.
+    loop {
+        if planner.is_done() {
+            stopped_reason = if planner.stop_on_first_failure && planner.first_hit_seen {
+                CampaignStopReason::FirstHitStopped
+            } else {
+                CampaignStopReason::WavesCompleted
+            };
+            break;
+        }
+        if planner.round > 0 && stop_after_wave(planner.round) {
+            stopped_reason = CampaignStopReason::TimeBudgetReached;
+            break;
+        }
+
+        let plan = planner.plan_wave();
+        if plan.slots.is_empty() && plan.aux_jobs.is_empty() {
+            stopped_reason = CampaignStopReason::NoWorkRemaining;
+            break;
+        }
+
+        // Snapshot read-only views for parallel wave execution.
+        let baselines_snap = planner.kb.baselines.clone();
+        let boot_flushes_snap = planner.kb.boot_flush_baseline.clone();
+        let novelty_snap = planner.kb.novelty.clone();
+        #[allow(clippy::type_complexity)]
+        let archive_meta: BTreeMap<
+            (u64, ResidualCellKey),
+            (Timestamp, usize, usize, BTreeSet<u64>),
+        > = planner
+            .kb
+            .archive
+            .values()
+            .map(|c| {
+                (
+                    (c.sim_seed, c.key),
+                    (
+                        c.scene.at,
+                        c.depth,
+                        c.fault_spans,
+                        c.lineage_features.clone(),
+                    ),
+                )
+            })
+            .collect();
+
+        #[allow(clippy::large_enum_variant)]
+        enum WaveJob {
+            Slot(crate::wave::SlotSpec),
+            Aux(ShrinkAuxJob),
+        }
+        let mut jobs: Vec<WaveJob> = plan.slots.into_iter().map(WaveJob::Slot).collect();
+        jobs.extend(plan.aux_jobs.into_iter().map(WaveJob::Aux));
+        let stage = plan.stage;
+        let active_lanes = lanes.min(jobs.len().max(1));
+
+        let queue = Mutex::new(std::collections::VecDeque::from(jobs));
+        let slot_results: Mutex<Vec<SlotOutcome>> = Mutex::new(Vec::new());
+        let aux_results: Mutex<Vec<AuxOutcome>> = Mutex::new(Vec::new());
+        let err_out: Mutex<Option<String>> = Mutex::new(None);
+
+        std::thread::scope(|scope| {
+            for _ in 0..active_lanes {
+                scope.spawn(|| {
+                    // Per-lane private worlds & local root/checkpoint cache
+                    // (pure transparent memoization — never alters decisions).
+                    #[allow(clippy::type_complexity)]
+                    let mut lane_worlds: BTreeMap<
+                        u64,
+                        (
+                            F::WorldHandle,
+                            Vec<
+                                Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>,
+                            >,
+                            Judging,
+                        ),
+                    > = BTreeMap::new();
+                    let mut lane_cell_cache: BTreeMap<
+                        (u64, ResidualCellKey),
+                        Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>,
+                    > = BTreeMap::new();
+
+                    loop {
+                        if err_out.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let next = queue.lock().unwrap().pop_front();
+                        let Some(job) = next else { break };
+
+                        match job {
+                            WaveJob::Slot(slot) => {
+                                let res = execute_wave_slot(
+                                    factory,
+                                    slot,
+                                    &stage,
+                                    &baselines_snap,
+                                    &boot_flushes_snap,
+                                    &novelty_snap,
+                                    &archive_meta,
+                                    &detector,
+                                    &active_judging,
+                                    config,
+                                    horizon,
+                                    probe_window,
+                                    &mut lane_worlds,
+                                    &mut lane_cell_cache,
+                                );
+                                match res {
+                                    Ok(out) => slot_results.lock().unwrap().push(out),
+                                    Err(e) => {
+                                        let mut slot_err = err_out.lock().unwrap();
+                                        if slot_err.is_none() {
+                                            *slot_err = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+                            WaveJob::Aux(aux) => {
+                                let res = execute_shrink_aux(
+                                    factory,
+                                    aux,
+                                    &active_judging,
+                                    config,
+                                    &services,
+                                    &mut lane_worlds,
+                                );
+                                match res {
+                                    Ok(out) => aux_results.lock().unwrap().push(out),
+                                    Err(e) => {
+                                        let mut slot_err = err_out.lock().unwrap();
+                                        if slot_err.is_none() {
+                                            *slot_err = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = err_out.into_inner().unwrap() {
+            return Err(err);
+        }
+
+        let mut outcomes = slot_results.into_inner().unwrap();
+        let mut aux_outcomes = aux_results.into_inner().unwrap();
+        outcomes.sort_by_key(|o| o.slot_id);
+        aux_outcomes.sort_by_key(|a| (a.discovered_round, a.discovered_slot));
+
+        // Update bucket shrink/verify/window metadata from canonical AuxOutcomes.
+        for aux in &aux_outcomes {
+            if let Some(b) = buckets.get_mut(&aux.bucket_signature) {
+                if let Some(ref sf) = aux.shrunk_failure {
+                    b.failure = sf.clone();
+                }
+                if aux.shrunk_inputs.is_some() {
+                    b.shrunk_inputs = aux.shrunk_inputs;
+                }
+                if aux.cold_reproduced.is_some() {
+                    b.cold_reproduced = aux.cold_reproduced;
+                }
+                if aux.trigger_window.is_some() {
+                    b.trigger_window = aux.trigger_window.clone();
+                }
+            }
+        }
+
+        // Update emitter tallies & bucket accumulators in canonical slot_id order.
+        for out in &outcomes {
+            if out.primed_baseline.is_some() || out.previewed_epoch_key.is_some() {
+                continue;
+            }
+            total_probes += 1;
+            let es = emitters.entry(out.emitter).or_default();
+            es.attempts += 1;
+            if out.decided {
+                es.decided += 1;
+            }
+            es.wall_ms += out.wall_ms;
+            if let Some(ref f) = out.failure {
+                es.failed_attempts += 1;
+                let triage = triage_failure(f);
+                let tag = format!("{}:s{}", out.emitter.as_str(), out.sim_seed);
+                let is_hit = triage.class != FailureClass::ExpectedFailStopOnEio;
+                if is_hit && es.first_hit_wave.is_none() {
+                    es.first_hit_wave = Some(out.round);
+                    es.first_hit_probe = Some(total_probes);
+                }
+                match buckets.get_mut(&triage.signature) {
+                    Some(existing) => {
+                        existing.count += 1;
+                        existing.found_by.insert(tag);
+                    }
+                    None => {
+                        if is_hit {
+                            es.unique_buckets += 1;
+                        }
+                        buckets.insert(
+                            triage.signature.clone(),
+                            BucketAccum {
+                                triage,
+                                discovered_wave: out.round,
+                                discovered_slot: out.slot_id,
+                                representative_arm: out.emitter,
+                                representative_seed: out.sim_seed,
+                                failure: f.clone(),
+                                count: 1,
+                                found_by: BTreeSet::from([tag]),
+                                shrunk_inputs: None,
+                                cold_reproduced: None,
+                                trigger_window: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let summary = planner.commit_wave(outcomes, aux_outcomes);
+        for (&e, &cnt) in &summary.emitter_slots {
+            let _ = cnt;
+            emitters.entry(e).or_default();
+        }
+        waves_log.push(summary);
+    }
+
+    // Drain any remaining Wave-R AuxJobs deterministically before writing report.
+    if planner.has_pending_aux() {
+        let trailing_aux = planner.take_pending_aux();
+        let mut drain_worlds = BTreeMap::new();
+        for aux in trailing_aux {
+            let out = execute_shrink_aux(
+                factory,
+                aux,
+                &active_judging,
+                config,
+                &services,
+                &mut drain_worlds,
+            )?;
+            if let Some(b) = buckets.get_mut(&out.bucket_signature) {
+                if let Some(sf) = out.shrunk_failure {
+                    b.failure = sf;
+                }
+                if out.shrunk_inputs.is_some() {
+                    b.shrunk_inputs = out.shrunk_inputs;
+                }
+                if out.cold_reproduced.is_some() {
+                    b.cold_reproduced = out.cold_reproduced;
+                }
+                if out.trigger_window.is_some() {
+                    b.trigger_window = out.trigger_window;
+                }
+            }
+        }
+    }
+
+    // Finalize buckets in deterministic order: priority class, then earliest discovery.
+    let mut bucket_list: Vec<BucketAccum> = buckets.into_values().collect();
+    bucket_list.sort_by(|a, b| {
+        a.triage
+            .class
+            .cmp(&b.triage.class)
+            .then_with(|| a.discovered_wave.cmp(&b.discovered_wave))
+            .then_with(|| a.discovered_slot.cmp(&b.discovered_slot))
+            .then_with(|| a.triage.signature.cmp(&b.triage.signature))
+    });
+
+    let mut final_buckets = Vec::with_capacity(bucket_list.len());
+    for (idx, acc) in bucket_list.into_iter().enumerate() {
+        let bucket_id = idx + 1;
+        let mut repro_path_str = None;
+        if let Some(dir) = &config.out_dir {
+            let repro = Reproducer::from_failure(
+                acc.representative_seed,
+                factory.torn_writes(),
+                &active_judging,
+                &services,
+                &acc.failure,
+            )?;
+            let p = dir.join(format!("bucket-{bucket_id:02}.json"));
+            repro.write_json(&p)?;
+            repro_path_str = Some(p.display().to_string());
+        }
+        final_buckets.push(FailureBucket {
+            bucket_id,
+            class: acc.triage.class,
+            signature: acc.triage.signature,
+            oracle_tag: acc.triage.oracle_tag,
+            alert_template: acc.triage.alert_template,
+            count: acc.count,
+            found_by: acc.found_by.into_iter().collect(),
+            representative_arm: acc.representative_arm,
+            representative_seed: acc.representative_seed,
+            discovered_wave: acc.discovered_wave,
+            shrunk_inputs: acc.shrunk_inputs,
+            cold_reproduced: acc.cold_reproduced,
+            reproducer_path: repro_path_str,
+            trigger_window: acc.trigger_window,
+            detail: acc.failure.detail,
+        });
+    }
+
+    let report = HuntReport {
+        effort: config.effort,
+        waves_planned: config.resolved_max_waves(),
+        waves_completed: planner.round,
+        stopped_reason,
+        prepare_wall_ms,
+        total_wall_ms: total_start.elapsed().as_secs_f64() * 1e3,
+        lanes,
+        total_probes,
+        noops_pruned: planner.kb.total_noops_pruned,
+        pre_fork_snaps: planner.kb.total_pre_fork_snaps,
+        residual_cells_discovered: planner.kb.archive.unique_cells_ever(),
+        crash_modes_previewed: planner.kb.total_crash_modes_previewed,
+        crash_boots_deduped: planner.kb.total_crash_boots_deduped,
+        preflight: preflight_summary,
+        emitters,
+        waves: waves_log,
+        buckets: final_buckets,
+    };
+
+    if let Some(dir) = &config.out_dir {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("serialize hunt report: {e}"))?;
+        fs::write(dir.join("report.json"), json).map_err(|e| format!("write report.json: {e}"))?;
+    }
+
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn ensure_lane_seed<'a, F: HuntWorldFactory>(
+    factory: &F,
+    sim_seed: u64,
+    horizon: Duration,
+    step_window: Duration,
+    detector: &Detector,
+    judging: &Judging,
+    coverage: &CoverageConfig,
+    lane_worlds: &'a mut BTreeMap<
+        u64,
+        (
+            F::WorldHandle,
+            Vec<Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>>,
+            Judging,
+        ),
+    >,
+) -> Result<
+    (
+        &'a mut F::WorldHandle,
+        &'a Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>,
+        &'a [Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>],
+        &'a Judging,
+        Option<(CleanSpineBaseline, crate::archive::CellRecord)>,
+    ),
+    String,
+> {
+    let mut primed_data = None;
+    if let std::collections::btree_map::Entry::Vacant(e) = lane_worlds.entry(sim_seed) {
+        let mut w = factory.open_world(sim_seed)?;
+        let run = w.boot()?;
+        let primed: PrimedCleanSpine<_> = run_clean_spine(
+            run,
+            sim_seed,
+            horizon,
+            step_window,
+            detector,
+            judging.clone(),
+            coverage,
+        )
+        .map_err(|e| format!("lane prime seed {sim_seed}: {e}"))?;
+        primed_data = Some((primed.baseline, primed.root_cell));
+        e.insert((w, primed.checkpoints, primed.judging));
+    }
+    let entry = lane_worlds.get_mut(&sim_seed).unwrap();
+    let root = &entry.1[0];
+    Ok((&mut entry.0, root, &entry.1, &entry.2, primed_data))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn execute_wave_slot<F: HuntWorldFactory>(
+    factory: &F,
+    slot: crate::wave::SlotSpec,
+    stage: &crate::effort::WaveStage,
+    baselines: &BTreeMap<u64, CleanSpineBaseline>,
+    boot_flushes: &BTreeMap<(u64, seedbox_driver::driver::MachineId), u64>,
+    novelty_snap: &CounterfactualNovelty,
+    archive_meta: &BTreeMap<(u64, ResidualCellKey), (Timestamp, usize, usize, BTreeSet<u64>)>,
+    detector: &Detector,
+    judging: &Judging,
+    config: &HuntConfig,
+    horizon: Duration,
+    probe_window: Duration,
+    lane_worlds: &mut BTreeMap<
+        u64,
+        (
+            F::WorldHandle,
+            Vec<Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>>,
+            Judging,
+        ),
+    >,
+    lane_cell_cache: &mut BTreeMap<
+        (u64, ResidualCellKey),
+        Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>,
+    >,
+) -> Result<SlotOutcome, String> {
+    let step_window = if horizon >= Duration::from_millis(1_600) {
+        Duration::from_millis(((horizon.as_millis() as u64) / 4).clamp(400, 2_000))
+    } else {
+        (horizon / 4).max(Duration::from_nanos(1))
+    };
+    match slot.operation {
+        SlotOperation::PrimeCleanSeed {
+            sim_seed,
+            horizon: h,
+            step_window: sw,
+        } => {
+            let started = Instant::now();
+            let (_, _, _, _, primed) = ensure_lane_seed(
+                factory,
+                sim_seed,
+                h,
+                sw,
+                detector,
+                judging,
+                &config.coverage,
+                lane_worlds,
+            )?;
+            Ok(SlotOutcome {
+                round: slot.round,
+                slot_id: slot.slot_id,
+                sim_seed,
+                emitter: slot.emitter,
+                parent_cell: None,
+                action_keys: Vec::new(),
+                timing_coords: Vec::new(),
+                fault_kinds: Vec::new(),
+                span_actions: Vec::new(),
+                decided: true,
+                interaction: Default::default(),
+                score: Default::default(),
+                child_cell: None,
+                failure: None,
+                primed_baseline: primed,
+                previewed_modes: Vec::new(),
+                previewed_count: 0,
+                previewed_epoch_key: None,
+                calibrated_boot_flushes: None,
+                wall_ms: started.elapsed().as_secs_f64() * 1e3,
+            })
+        }
+        SlotOperation::TreeProbe {
+            parent_cell,
+            program_prefix,
+            action_keys,
+            timing_coords,
+            spans,
+            fault_kinds,
+            span_actions,
+            step_window: sw,
+            run_recovery_screen,
+            judge_at_end,
+            ..
+        } => {
+            let (world, root_branch, _, lane_judging, _) = ensure_lane_seed(
+                factory,
+                slot.sim_seed,
+                horizon,
+                step_window,
+                detector,
+                judging,
+                &config.coverage,
+                lane_worlds,
+            )?;
+            let (p_at, p_depth, p_spans, p_lineage) = archive_meta
+                .get(&(slot.sim_seed, parent_cell))
+                .cloned()
+                .unwrap_or((root_branch.at(), 0, 0, BTreeSet::new()));
+            let mut local_nov = novelty_snap.clone();
+            let cached = if p_depth > 0 {
+                lane_cell_cache
+                    .get(&(slot.sim_seed, parent_cell))
+                    .filter(|b| b.at() == p_at)
+            } else {
+                None
+            };
+            let (outcome, maybe_child_br) = execute_tree_slot(
+                slot.round,
+                slot.slot_id,
+                slot.sim_seed,
+                parent_cell,
+                p_at,
+                p_depth,
+                p_spans,
+                &p_lineage,
+                &program_prefix,
+                cached,
+                root_branch,
+                world,
+                baselines.get(&slot.sim_seed),
+                &mut local_nov,
+                lane_judging,
+                &config.coverage,
+                detector,
+                action_keys,
+                timing_coords,
+                spans,
+                fault_kinds,
+                span_actions,
+                sw,
+                run_recovery_screen,
+                judge_at_end,
+                probe_window,
+                probe_window,
+            )
+            .map_err(|e| format!("tree slot r{} s{}: {e}", slot.round, slot.slot_id))?;
+            if let Some((ck, br)) = maybe_child_br {
+                if ck != parent_cell && !archive_meta.contains_key(&(slot.sim_seed, ck)) {
+                    if lane_cell_cache.len() >= 12 {
+                        if let Some(&old_k) = lane_cell_cache.keys().next() {
+                            lane_cell_cache.remove(&old_k);
+                        }
+                    }
+                    lane_cell_cache.insert((slot.sim_seed, ck), br);
+                }
+            }
+            Ok(outcome)
+        }
+        SlotOperation::CrashEpochProbe(task) => {
+            let (world, _, checkpoints, lane_judging, _) = ensure_lane_seed(
+                factory,
+                slot.sim_seed,
+                horizon,
+                step_window,
+                detector,
+                judging,
+                &config.coverage,
+                lane_worlds,
+            )?;
+            let target_bf = match &task {
+                crate::wave::CrashEpochTask::PreviewEpoch { target, .. } => {
+                    boot_flushes.get(&(slot.sim_seed, *target)).copied()
+                }
+                crate::wave::CrashEpochTask::RunMode(w) => {
+                    boot_flushes.get(&(slot.sim_seed, w.target)).copied()
+                }
+            };
+            execute_crash_slot(
+                slot.round,
+                slot.slot_id,
+                slot.sim_seed,
+                task,
+                checkpoints,
+                world,
+                lane_judging,
+                probe_window,
+                Duration::from_millis(40),
+                stage.enable_double_crash,
+                target_bf,
+            )
+            .map_err(|e| format!("crash slot r{} s{}: {e}", slot.round, slot.slot_id))
+        }
+        SlotOperation::PlainProbe {
+            fault_at,
+            target,
+            kind,
+            span,
+            probe_window: pw,
+        } => {
+            let (world, root_branch, _, lane_judging, _) = ensure_lane_seed(
+                factory,
+                slot.sim_seed,
+                horizon,
+                step_window,
+                detector,
+                judging,
+                &config.coverage,
+                lane_worlds,
+            )?;
+            execute_plain_slot(
+                slot.round,
+                slot.slot_id,
+                slot.sim_seed,
+                root_branch,
+                world,
+                lane_judging,
+                fault_at,
+                target,
+                kind,
+                span,
+                pw,
+            )
+            .map_err(|e| format!("plain slot r{} s{}: {e}", slot.round, slot.slot_id))
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn execute_shrink_aux<F: HuntWorldFactory>(
+    factory: &F,
+    aux: ShrinkAuxJob,
+    judging: &Judging,
+    config: &HuntConfig,
+    services: &[String],
+    lane_worlds: &mut BTreeMap<
+        u64,
+        (
+            F::WorldHandle,
+            Vec<Branch<<F::Machine as seedbox_machine::machine::Machine>::Snapshot>>,
+            Judging,
+        ),
+    >,
+) -> Result<AuxOutcome, String> {
+    let mut world = factory.open_world(aux.sim_seed)?;
+    let mut shrunk_failure = None;
+    let mut shrunk_inputs = None;
+    let mut retained_keys = BTreeSet::new();
+
+    if config.auto_shrink {
+        let mut run = world.boot()?;
+        let (j_ready, _) = crate::search::judging_at_ready(&mut run, judging.clone())
+            .map_err(|e| format!("aux shrink ready: {e}"))?;
+        let anchor = run.save().map_err(|e| format!("aux shrink anchor: {e}"))?;
+        drop(run);
+        let scfg = ShrinkConfig {
+            observation: aux.failure.observed,
+            judging: j_ready,
+            ..ShrinkConfig::default()
+        };
+        if let Ok(rep) = shrink(&anchor, &aux.failure, &mut world, &scfg) {
+            retained_keys = rep.retained_keys();
+            shrunk_inputs = Some(rep.minimized_inputs);
+            shrunk_failure = Some(rep.failure);
+        }
+    }
+
+    let rep_failure = shrunk_failure.as_ref().unwrap_or(&aux.failure);
+    let mut cold_reproduced = None;
+    let mut trigger_window = None;
+
+    if config.verify_cold || aux.characterize_window {
+        if let Ok(repro) = Reproducer::from_failure(
+            aux.sim_seed,
+            factory.torn_writes(),
+            judging,
+            services,
+            rep_failure,
+        ) {
+            if let Ok(decoded) = repro.round_trip() {
+                if config.verify_cold {
+                    if let Ok(res) = replay_in_world(
+                        &mut world,
+                        &decoded,
+                        services,
+                        None,
+                        crate::runner::Show::default(),
+                    ) {
+                        cold_reproduced = Some(res.reproduced && res.matched_kind);
+                    }
+                }
+                if aux.characterize_window {
+                    let offsets = vec![-50i64, -10, 10, 50];
+                    if let Ok(pts) = sweep_in_world(
+                        &mut world,
+                        &decoded,
+                        services,
+                        SweepParam::OffsetMs,
+                        0,
+                        &offsets,
+                        Duration::ZERO,
+                    ) {
+                        let repro_cnt = pts.points.iter().filter(|p| p.failed && p.matched).count();
+                        let class = if repro_cnt >= 3 {
+                            "wide-structural"
+                        } else if repro_cnt >= 1 {
+                            "medium-window"
+                        } else {
+                            "point-race"
+                        };
+                        trigger_window = Some(TriggerWindowSummary {
+                            offsets_ms: offsets,
+                            reproduced_count: repro_cnt,
+                            total_tested: pts.points.len(),
+                            classification: class.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = lane_worlds;
+    Ok(AuxOutcome {
+        bucket_signature: aux.bucket_signature,
+        discovered_round: aux.discovered_round,
+        discovered_slot: aux.discovered_slot,
+        emitter: aux.emitter,
+        sim_seed: aux.sim_seed,
+        original_span_actions: aux.original_span_actions,
+        shrunk_failure,
+        shrunk_inputs,
+        retained_keys,
+        cold_reproduced,
+        trigger_window,
+    })
+}
+
+const CONTROL_MAX_RUN: Duration = Duration::from_secs(60);
+
 pub struct ControlOutcome {
-    /// How the wait for this control's services ended.
     pub readiness: Readiness,
     pub ready_at: Timestamp,
-    /// The world's counters at `ready_at`, which is both the baseline's
-    /// measurement start and this run's own measurement boundary.
-    pub ready_footprint: WorldFootprint,
     pub finished_at: Timestamp,
     pub exit: Option<ExitReason>,
     pub failure: Option<Failure>,
-    /// What a required check could not measure on this control.
     pub unmeasured: Option<String>,
+    pub ready_footprint: WorldFootprint,
+    pub footprint: WorldFootprint,
 }
 
-/// Evaluate one preflight control run the way an attempt is evaluated: wait for
-/// its own readiness, take its own `ready` mark, run its window with `advance`,
-/// invoke the finish-break judge whenever one is configured, and detect.
-///
-/// Both controls go through this. The damaged control stopped invoking the
-/// judge when it moved to the shared observation path, so a workload whose
-/// oracle only reports its verdict at the breakpoint was reported as one the
-/// campaign is blind to; one helper is how that cannot happen to one control
-/// and not the other.
 pub fn evaluate_control<M: World<Error: std::fmt::Display>>(
     run: &mut Run<M>,
     judging: &Judging,
     ready_timeout: Duration,
     max_run: Duration,
-    mut advance: impl FnMut(&mut Run<M>, Timestamp, Timestamp) -> Result<(), String>,
+    mut advance_fn: impl FnMut(&mut Run<M>, Timestamp, Timestamp) -> Result<(), String>,
 ) -> Result<ControlOutcome, String> {
-    let readiness =
-        wait_ready(run, ready_timeout).map_err(|e| format!("control wait_ready: {e}"))?;
+    let mut local_judging = judging.clone();
+    local_judging.ready_timeout = ready_timeout;
+    let (readiness, ready_mark) = local_judging
+        .acquire_ready(run)
+        .map_err(|e| format!("control ready: {e}"))?;
+    local_judging.ready = ready_mark;
     let ready_at = run.now();
     let ready_footprint = run
         .barrier(|b| b.world_footprint())
         .map_err(|e| format!("control ready footprint: {e}"))?;
-    let until = add_duration(ready_at, max_run);
-    advance(run, ready_at, until)?;
-
-    let judging = Judging {
-        ready: (readiness == Readiness::Ready)
-            .then(|| ReadyMark::from_footprint(&ready_footprint, ready_at)),
-        ..judging.clone()
+    let until = crate::add_duration(ready_at, max_run);
+    advance_fn(run, ready_at, until)?;
+    let obs = Observation {
+        until: run.now(),
+        judged: local_judging
+            .judge_unfinished(run)
+            .map_err(|e| format!("control judge: {e}"))?,
     };
-    let observation = Observation {
-        until,
-        // A control is judged at the breakpoint whenever one is configured, for
-        // the same reason an attempt is: that is where its oracle's verdict is.
-        judged: judging.finish_break.is_some(),
-    };
-    let evaluation = judging
-        .observe(run, observation)
-        .map_err(|e| format!("control: {e}"))?;
+    let (failure, coverage) = local_judging
+        .detect_at(run, obs)
+        .map_err(|e| format!("control detect: {e}"))?;
+    let footprint = run
+        .barrier(|b| b.world_footprint())
+        .map_err(|e| format!("control footprint: {e}"))?;
     Ok(ControlOutcome {
         readiness,
         ready_at,
-        ready_footprint,
         finished_at: run.now(),
         exit: run.finished(),
-        unmeasured: evaluation.coverage.gap(),
-        failure: evaluation.failure,
+        failure,
+        unmeasured: coverage.gap(),
+        ready_footprint,
+        footprint,
     })
 }
-
-/// Simulated time a preflight control runs after `ready` before the campaign
-/// gives up waiting for the workload to conclude.
-const CONTROL_MAX_RUN: Duration = Duration::from_secs(45);
 
 fn run_preflight(
     prepared: &PreparedProject,
@@ -353,76 +1339,64 @@ fn run_preflight(
     config: &HuntConfig,
 ) -> Result<PreflightSummary, String> {
     let started = Instant::now();
-    let (mut session, _lane_dir) = prepared.open_session(base_inputs.seed)?;
-    let driver = session.boot().map_err(|e| format!("preflight boot: {e}"))?;
-    let mut run =
-        Run::new(driver, Program::default()).map_err(|e| format!("preflight run: {e}"))?;
-    // If a quiet-window probe is requested, capture a rolling late-workload
-    // checkpoint during the clean control run so we can fork it and pause the
-    // oracle without perturbing the clean run.
+    let primary_seed = config.seeds.primary_seed();
+    let (mut session, _lane_dir) = prepared.open_session(primary_seed)?;
+    let mut run = boot_run(&session)?;
     let mut quiet_branch = None;
-    // The clean control is judged with the campaign's own oracles, minus the
-    // baseline it is itself measuring.
     let clean = evaluate_control(
         &mut run,
-        &config.judging,
+        &Judging {
+            baseline: None,
+            ..config.judging.clone()
+        },
         config.judging.ready_timeout,
         CONTROL_MAX_RUN,
         |run, ready_at, until| {
-            quiet_branch = if config.judging.oracles.needs_quiet_probe() {
-                advance_capturing_quiet_branch(run, ready_at, until, None)?
+            if config.judging.oracles.needs_quiet_probe() {
+                quiet_branch = advance_capturing_quiet_branch(run, ready_at, until, None)
+                    .map_err(|e| format!("clean control advance: {e}"))?;
             } else {
                 let _ = run
                     .advance(until)
-                    .map_err(|e| format!("preflight advance: {e}"))?;
-                None
-            };
+                    .map_err(|e| format!("clean control advance: {e}"))?;
+            }
             Ok(())
         },
     )?;
-    let ready_at = clean.ready_at;
-    let finished_at = clean.finished_at;
-    let active_ns = finished_at.as_nanos().saturating_sub(ready_at.as_nanos());
-    let fp = run
-        .barrier(|b| b.world_footprint())
-        .map_err(|e| format!("preflight footprint: {e}"))?;
-    let baseline = CleanBaseline::measure(&clean.ready_footprint, ready_at, &fp, finished_at);
-    let failure = clean.failure;
-    let exit = clean.exit;
-    let clean_passed =
-        failure.is_none() && matches!(exit, Some(ExitReason::ProgramExit { code: 0 }));
     drop(run);
 
-    if let Some(f) = failure {
+    let ready_at = clean.ready_at;
+    let finished_at = clean.finished_at;
+    let exit = clean.exit;
+    let active_ns = finished_at.as_nanos().saturating_sub(ready_at.as_nanos());
+    let baseline = CleanBaseline::measure(
+        &clean.ready_footprint,
+        ready_at,
+        &clean.footprint,
+        finished_at,
+    );
+    let clean_passed =
+        clean.failure.is_none() && matches!(exit, Some(ExitReason::ProgramExit { code: 0 }));
+
+    if let Some(fail) = clean.failure {
         return Err(format!(
-            "preflight clean control FAILED ({:?}): {} | tail={:?}",
-            f.kind, f.detail, f.oracle_tail
+            "preflight clean control FAILED ({:?}): {}",
+            fail.kind, fail.detail
         ));
     }
     if config.judging.oracles.needs_baseline() && clean.readiness != Readiness::Ready {
-        // The busy and storm checks measure from the point every service
-        // reported ready. Without that point there is no window to compare, so
-        // the campaign would run with checks that can never fire.
         return Err(format!(
-            "preflight clean control never reported every service ready ({:?}), which is where \
-             the busy and storm checks measure from",
+            "preflight clean control never reported every service ready ({:?})",
             clean.readiness
         ));
     }
     if !clean_passed {
-        // A control that never concluded has not shown the workload works, and
-        // its duration is what sizes the campaign's windows. Calibrating from
-        // an undecided control sizes every lane from a workload nobody saw
-        // finish.
         return Err(format!(
-            "preflight clean control did not reach a clean exit within {}s of simulated time \
-             after ready (ended as {exit:?}); give the workload a shorter run or set \
-             --finish-break so its oracle reaches a verdict",
+            "preflight clean control did not reach a clean exit within {}s of simulated time after ready (ended as {exit:?})",
             CONTROL_MAX_RUN.as_secs()
         ));
     }
 
-    // Run quiet-window quiescence check on the forked mid-workload checkpoint.
     let quiet_window = if let Some(branch) = quiet_branch {
         let mut restorer = SessionRestore(&mut session);
         let mut qrun = branch
@@ -441,14 +1415,9 @@ fn run_preflight(
         None
     };
     if let Some(gap) = quiet_measurement_gap(&config.judging.oracles, quiet_window.as_ref()) {
-        // The campaign asked for a quiet check and the control could not
-        // measure one, so the baseline it would compare against was never
-        // established. Calibrating anyway hands every lane a check that cannot
-        // fire.
         return Err(format!("preflight quiet-window check incomplete: {gap}"));
     }
 
-    // Derive sensible horizon & probe_window from observed clean workload runtime.
     let active_ms = (active_ns / 1_000_000).clamp(1500, 15_000);
     let auto_horizon_ms = ((active_ms * 85) / 100).clamp(1500, 12_000);
     let auto_probe_window_ms = active_ms.saturating_add(18_000).clamp(15_000, 45_000);
@@ -457,15 +1426,8 @@ fn run_preflight(
         let mut dmg_inputs = base_inputs.clone();
         dmg_inputs.project = dmg_path.clone();
         let dmg_prep = PreparedProject::prepare(&dmg_inputs)?;
-        let (dmg_session, _dmg_dir) = dmg_prep.open_session(base_inputs.seed)?;
-        let d_drv = dmg_session
-            .boot()
-            .map_err(|e| format!("damaged control boot: {e}"))?;
-        let mut d_run =
-            Run::new(d_drv, Program::default()).map_err(|e| format!("damaged control run: {e}"))?;
-        // Judged exactly as a real attempt is: its own readiness and `ready`
-        // mark, its own window, the finish-break judge where one is configured,
-        // and the clean control's measurements to compare against.
+        let (dmg_session, _dmg_dir) = dmg_prep.open_session(primary_seed)?;
+        let mut d_run = boot_run(&dmg_session)?;
         let damaged = evaluate_control(
             &mut d_run,
             &Judging {
@@ -481,15 +1443,11 @@ fn run_preflight(
                 Ok(())
             },
         )?;
-        let caught = damaged.failure.is_some();
         drop(d_run);
-        if !caught {
-            // A control nothing could be measured on has not shown the oracle
-            // is blind — it has shown the check could not run here.
+        if damaged.failure.is_none() {
             return Err(match damaged.unmeasured {
                 Some(gap) => format!(
-                    "preflight damaged control DID NOT FAIL, and a check it needed could not be \
-                     measured: {gap}"
+                    "preflight damaged control DID NOT FAIL, and a check it needed could not be measured: {gap}"
                 ),
                 None => "preflight damaged control DID NOT FAIL — oracle may be blind".to_owned(),
             });
@@ -512,41 +1470,23 @@ fn run_preflight(
     })
 }
 
-/// Validate coverage settings against the selected arms before preparation.
-pub fn validate_hunt_coverage(arms: &[HuntArm], coverage: &CoverageConfig) -> Result<(), String> {
-    if !coverage.machines.is_empty()
-        && !arms
-            .iter()
-            .any(|&arm| task_coverage(coverage, arm).records())
-    {
-        coverage.check()?;
-    }
-    for &arm in arms {
-        task_coverage(coverage, arm).check()?;
-    }
-    Ok(())
-}
-
-/// Run an automated multi-lane campaign with preflight, deduplication,
-/// auto-triage, cold-boot verification, and structured report output.
+/// Run an automated wave-synchronized multi-lane campaign against a real
+/// `seedbox.yaml` project.
 pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<HuntReport, String> {
-    let total_start = Instant::now();
+    let campaign_start = Instant::now();
     if config.checkpoint_interval.is_zero() {
         return Err("checkpoint_interval must be positive".into());
     }
     validate_hunt_coverage(&config.arms, &config.coverage)?;
-    // Tasks write here as they finish.
     if let Some(dir) = &config.out_dir {
         fs::create_dir_all(dir).map_err(|e| format!("create out dir: {e}"))?;
     }
     let prepared = PreparedProject::prepare(base_inputs)?;
     let prepare_wall_ms = prepared.prepare_wall.as_secs_f64() * 1e3;
-    // Every task would fail the same way, so refuse the campaign instead.
-    let (mut session, _dir) = prepared.open_session(base_inputs.seed)?;
-    for &arm in &config.arms {
-        task_coverage(&config.coverage, arm).enable(&mut session)?;
-    }
-    drop(session);
+
+    let (mut check_session, _dir) = prepared.open_session(config.seeds.primary_seed())?;
+    config.coverage.enable(&mut check_session)?;
+    drop(check_session);
 
     let preflight = if config.skip_preflight {
         None
@@ -557,7 +1497,6 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
         baseline: preflight.as_ref().map(|p| p.baseline.clone()),
         ..config.judging.clone()
     };
-
     let horizon = config.horizon.unwrap_or_else(|| {
         preflight
             .as_ref()
@@ -571,872 +1510,60 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
             .unwrap_or_else(|| Duration::from_secs(25))
     });
 
-    let mut detector = Detector::default();
-    if let Some(kws) = &config.keywords {
-        detector.keywords = kws.clone();
+    // Display-only wall estimate on stderr (never enters CampaignPlanner!).
+    if let (Some(pf), Some(target_waves)) = (&preflight, config.resolved_max_waves()) {
+        let est_ms = estimate_campaign_wall_ms(
+            pf.clean_wall_ms,
+            target_waves,
+            config.wave_size,
+            config.lanes.max(1),
+        );
+        eprintln!(
+            "seedbox-search hunt: effort={} waves={} lanes={} est_wall={:.1}s (clean={:.1}s)",
+            config.effort.map_or("custom", EffortLevel::as_str),
+            target_waves,
+            config.lanes.max(1),
+            est_ms / 1e3,
+            pf.clean_wall_ms / 1e3,
+        );
     }
 
-    // Build work queue of (arm, seed) tasks.
-    let mut queue: Vec<(HuntArm, u64)> = Vec::new();
-    for &seed in &config.seeds {
-        for &arm in &config.arms {
-            queue.push((arm, seed));
-        }
-    }
-
-    let lanes = config.lanes.max(1).min(queue.len().max(1));
-    let work_queue = Mutex::new(std::collections::VecDeque::from(queue));
-    let tasks_out: Mutex<Vec<TaskSummary>> = Mutex::new(Vec::new());
-    let found_out: Mutex<Vec<FoundItem>> = Mutex::new(Vec::new());
-
-    std::thread::scope(|scope| {
-        for _ in 0..lanes {
-            scope.spawn(|| loop {
-                let next = {
-                    let mut q = work_queue.lock().unwrap();
-                    q.pop_front()
-                };
-                let Some((arm, seed)) = next else { break };
-                let task_start = Instant::now();
-                let res = run_single_task(
-                    &prepared,
-                    arm,
-                    seed,
-                    horizon,
-                    probe_window,
-                    &detector,
-                    config,
-                    &judging,
-                );
-                match res {
-                    Ok((summary, items)) => {
-                        tasks_out.lock().unwrap().push(summary);
-                        found_out.lock().unwrap().extend(items);
-                    }
-                    Err(err) => {
-                        tasks_out.lock().unwrap().push(TaskSummary {
-                            wall_ms: task_start.elapsed().as_secs_f64() * 1e3,
-                            error: Some(err),
-                            ..TaskSummary::new(arm, seed)
-                        });
-                    }
-                }
-            });
-        }
-    });
-
-    let mut tasks = tasks_out.into_inner().unwrap();
-    tasks.sort_by_key(|t| (t.seed, t.arm.as_str()));
-    let found = found_out.into_inner().unwrap();
-
-    let mut buckets = Vec::new();
-    for (idx, (sig, items)) in bucket_failures(found).into_iter().enumerate() {
-        let bucket_id = idx + 1;
-        let count = items.len();
-        let mut found_by: Vec<String> = items
-            .iter()
-            .map(|i| format!("{}:s{}", i.arm.as_str(), i.seed))
-            .collect();
-        found_by.sort();
-        found_by.dedup();
-        let rep = &items[0];
-
-        let mut repro_path_str = None;
-        let mut cold_reproduced = None;
-
-        // Open a session with rep.seed to resolve service names & optionally cold-verify.
-        let (mut session, _lane_dir) = prepared.open_session(rep.seed)?;
-        let services = session.service_names();
-
-        // Build the reproducer first: the cold verification then runs to the
-        // horizon the saved file names, so `hunt`'s verdict and a later
-        // `replay` of the same file deliver the same inputs.
-        let repro = Reproducer::from_failure(
-            rep.seed,
-            base_inputs.torn_writes,
-            &rep.judging,
-            &services,
-            &rep.failure,
-        )?;
-        if let Some(dir) = &config.out_dir {
-            let p = dir.join(format!("bucket-{bucket_id:02}.json"));
-            repro.write_json(&p)?;
-            repro_path_str = Some(p.display().to_string());
-        }
-
-        if config.verify_cold {
-            // Verify the saved document, decoded again, rather than the
-            // in-memory finding: a bucket is only verified if the file written
-            // for it resolves and reproduces.
-            let decoded = repro.round_trip()?;
-            let cold = verify_cold_replay(&mut session, &decoded, &services)?;
-            cold_reproduced = Some(cold.reproduced && cold.matched_kind);
-        }
-
-        buckets.push(FailureBucket {
-            bucket_id,
-            class: rep.triage.class,
-            signature: sig,
-            oracle_tag: rep.triage.oracle_tag.clone(),
-            alert_template: rep.triage.alert_template.clone(),
-            count,
-            found_by,
-            representative_arm: rep.arm,
-            representative_seed: rep.seed,
-            shrunk_inputs: rep.shrunk_inputs,
-            cold_reproduced,
-            reproducer_path: repro_path_str,
-            detail: rep.failure.detail.clone(),
-        });
-    }
-
-    // Sort buckets so highest-priority bugs (ConsistencyOrDataLoss, PropertyViolation,
-    // ZeroEioCrashOrUnavailable) appear before ExpectedFailStopOnEio.
-    buckets.sort_by_key(|b| (b.class, std::cmp::Reverse(b.count)));
-
-    let report = HuntReport {
-        prepare_wall_ms,
-        total_wall_ms: total_start.elapsed().as_secs_f64() * 1e3,
-        lanes,
-        preflight,
-        tasks,
-        buckets,
+    let factory = PvWorldFactory {
+        prepared: &prepared,
+        coverage: &config.coverage,
+        torn_writes: base_inputs.torn_writes,
     };
-
-    if let Some(dir) = &config.out_dir {
-        let report_path = dir.join("report.json");
-        let json = serde_json::to_string_pretty(&report)
-            .map_err(|e| format!("serialize hunt report: {e}"))?;
-        fs::write(&report_path, json)
-            .map_err(|e| format!("write {}: {e}", report_path.display()))?;
-    }
-
-    Ok(report)
-}
-
-/// Per-lane sizing shared by every arm's configuration.
-#[derive(Clone, Copy)]
-struct LaneSizing {
-    seed: u64,
-    horizon: Duration,
-    probe_window: Duration,
-}
-
-/// Build the scout-family configuration for one lane.
-///
-/// Every arm's configuration is a pure function of the campaign plus this
-/// sizing, and its judging is the campaign's: a lane that judged
-/// differently from the file it writes is a lane whose findings cannot be
-/// replayed.
-fn scout_arm_config(
-    config: &HuntConfig,
-    arm: HuntArm,
-    lane: LaneSizing,
-    detector: &Detector,
-    judging: &Judging,
-) -> ScoutConfig {
-    ScoutConfig {
-        seed: lane.seed,
-        horizon: lane.horizon,
-        checkpoint_interval: config.checkpoint_interval,
-        lead_time: config.lead_time,
-        fault_duration: config.fault_duration,
-        probe_window: lane.probe_window,
-        max_probes: config.probes_per_task,
-        faults: config.faults.clone(),
-        detector: detector.clone(),
-        stop_on_first_failure: config.stop_on_first_failure,
-        auto_shrink: config.auto_shrink,
-        reallocate: arm == HuntArm::Reallocate,
-        judging: judging.clone(),
-        coverage: task_coverage(&config.coverage, arm),
-    }
-}
-
-/// Build the depth-2 chain configuration for one lane.
-fn chain_arm_config(
-    config: &HuntConfig,
-    lane: LaneSizing,
-    detector: &Detector,
-    judging: &Judging,
-) -> ChainConfig {
-    let stage1 = (config.probes_per_task / 3).clamp(3, 8);
-    ChainConfig {
-        seed: lane.seed,
-        horizon: lane.horizon,
-        checkpoint_interval: config.checkpoint_interval,
-        lead_time: config.lead_time,
-        fault_duration: config.fault_duration,
-        recovery_window: Duration::from_secs(3).min(lane.horizon),
-        probe_window: lane.probe_window,
-        stage1_candidates: stage1,
-        max_stage1_roots: 4,
-        stage2_probes: config.probes_per_task.saturating_sub(stage1).max(4),
-        faults: config.faults.clone(),
-        detector: detector.clone(),
-        stop_on_first_failure: config.stop_on_first_failure,
-        auto_shrink: config.auto_shrink,
-        judging: judging.clone(),
-        coverage: task_coverage(&config.coverage, HuntArm::Chain),
-    }
-}
-
-/// Scope coverage recording per arm so non-PC arms do not pay ARM64
-/// PC-coverage SMCCC overhead when run alongside `explore-pc-bandit`.
-fn task_coverage(coverage: &CoverageConfig, arm: HuntArm) -> CoverageConfig {
-    let mut cov = coverage.clone();
-    if arm == HuntArm::ExplorePcBandit {
-        cov.bandit = true;
-    }
-    if !cov.records() {
-        cov.machines.clear();
-    }
-    cov
-}
-
-/// Build the multiverse-explore configuration for one lane.
-///
-/// The probe window is explore's no-breakpoint advancement window, which is a
-/// different thing from the patience the finish-break judge waits with: the
-/// latter is the campaign's, because it is what a saved finding is re-judged
-/// with.
-fn explore_arm_config(
-    config: &HuntConfig,
-    arm: HuntArm,
-    lane: LaneSizing,
-    judging: &Judging,
-) -> ExploreConfig {
-    let step_ms = ((lane.horizon.as_millis() as u64) / 4).clamp(600, 2000);
-    ExploreConfig {
-        seed: lane.seed,
-        budget: config.probes_per_task,
-        max_depth: 5,
-        max_frontier: 8,
-        step_window: Duration::from_millis(step_ms),
-        fault_duration_min: config.fault_duration / 3,
-        fault_duration_max: config.fault_duration.saturating_mul(2),
-        max_faults_per_step: config.max_faults_per_step,
-        faults: config.faults.clone(),
-        stop_on_first_failure: config.stop_on_first_failure,
-        auto_shrink: config.auto_shrink,
-        judge_every: 2,
-        no_break_window: lane.probe_window,
-        judging: judging.clone(),
-        coverage: task_coverage(&config.coverage, arm),
-    }
-}
-
-/// Turn one arm's failures and shrink results into campaign findings, each
-/// carrying the judging the arm found it under.
-fn found_items(
-    arm: HuntArm,
-    seed: u64,
-    judging: &Judging,
-    failures: Vec<Failure>,
-    shrunk: &[ShrinkReport],
-) -> Vec<FoundItem> {
-    failures
-        .into_iter()
-        .enumerate()
-        .map(|(idx, f)| {
-            // A shrink result belongs to the failure it minimized. Substituting
-            // the first one for the first failure dropped a distinct finding
-            // whenever they were not the same failure, and kept the original of
-            // the one it did minimize as a second hit.
-            let minimized = shrunk.iter().find(|s| s.source_index == Some(idx));
-            let (failure, shrunk_inputs) = match minimized {
-                Some(s) => (s.failure.clone(), Some(s.minimized_inputs)),
-                None => (f, None),
-            };
-            FoundItem {
-                arm,
-                seed,
-                triage: triage_failure(&failure),
-                failure,
-                shrunk_inputs,
-                judging: judging.clone(),
-            }
-        })
-        .collect()
-}
-
-fn write_task_files(
-    config: &HuntConfig,
-    arm: HuntArm,
-    seed: u64,
-    outcome: &Outcome,
-    services: &[String],
-) -> Result<(), String> {
-    let Some(dir) = &config.out_dir else {
-        return Ok(());
-    };
-    let name = |kind, extension| dir.join(format!("{kind}-{}-s{seed}.{extension}", arm.as_str()));
-    outcome.write_probes(&name("probes", "jsonl"), services)?;
-    outcome.write_links(&name("links", "jsonl"))?;
-    if config.coverage.dump {
-        outcome.coverage.write_json(&name("cov", "json"))?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_single_task(
-    prepared: &PreparedProject,
-    arm: HuntArm,
-    seed: u64,
-    horizon: Duration,
-    probe_window: Duration,
-    detector: &Detector,
-    config: &HuntConfig,
-    judging: &Judging,
-) -> Result<(TaskSummary, Vec<FoundItem>), String> {
-    let started = Instant::now();
-    let (mut session, _lane_dir) = prepared.open_session(seed)?;
-    task_coverage(&config.coverage, arm).enable(&mut session)?;
-    let run = boot_run(&session)?;
-    let services = session.service_names();
-    let mut restorer = SessionRestore(&mut session);
-    let lane = LaneSizing {
-        seed,
+    let time_budget = config.time_budget;
+    run_hunt_in_world(
+        &factory,
+        config,
         horizon,
         probe_window,
-    };
-
-    let world = &mut restorer;
-    let outcome: Outcome = match arm {
-        HuntArm::Plain => {
-            let cfg = scout_arm_config(config, arm, lane, detector, judging);
-            run_plain(run, world, &cfg).map(|report| report.outcome)
-        }
-        HuntArm::Scout | HuntArm::Reallocate => {
-            let cfg = scout_arm_config(config, arm, lane, detector, judging);
-            run_scout(run, world, &cfg).map(|report| report.outcome)
-        }
-        HuntArm::Chain => {
-            let cfg = chain_arm_config(config, lane, detector, judging);
-            run_chain(run, world, &cfg).map(|report| report.outcome)
-        }
-        HuntArm::Explore | HuntArm::ExplorePcBandit => {
-            let cfg = explore_arm_config(config, arm, lane, judging);
-            explore(run, world, &cfg).map(|report| report.outcome)
-        }
-    }
-    .map_err(|e| format!("{}: {e}", arm.as_str()))?;
-    // The findings stand even if these cannot be written.
-    let error = write_task_files(config, arm, seed, &outcome, &services).err();
-    let mut summary = TaskSummary {
-        attempts: outcome.probes.len(),
-        decided: outcome.decided(),
-        failed_attempts: outcome.failed(),
-        found_new: outcome.found_new(),
-        faults: outcome.faults(),
-        unique_features: outcome.unique_features,
-        unique_links: outcome.links.listed().len(),
-        wall_ms: started.elapsed().as_secs_f64() * 1e3,
-        first_hit_wall_ms: outcome.first_hit.map(|hit| hit.wall.as_secs_f64() * 1e3),
-        first_hit_step: outcome.first_hit.map(|hit| hit.step),
-        error,
-        ..TaskSummary::new(arm, seed)
-    };
-    let found = found_items(arm, seed, judging, outcome.failures, &outcome.shrunk);
-    summary.findings = found.len();
-    Ok((summary, found))
-}
-
-/// Format a crisp human-readable summary of a [`HuntReport`].
-pub fn format_hunt_summary(report: &HuntReport) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "hunt complete: lanes={} prepare={:.1}ms total_wall={:.1}ms tasks={} unique_buckets={}\n",
-        report.lanes,
-        report.prepare_wall_ms,
-        report.total_wall_ms,
-        report.tasks.len(),
-        report.buckets.len()
-    ));
-    if let Some(pf) = &report.preflight {
-        out.push_str(&format!(
-            "  preflight: clean_pass={} ready={:.3}s finish={:.3}s wall={:.1}ms auto_horizon={}ms auto_probe_window={}ms damaged_caught={:?}\n",
-            pf.clean_passed,
-            pf.ready_at_ns as f64 / 1e9,
-            pf.finished_at_ns as f64 / 1e9,
-            pf.clean_wall_ms,
-            pf.auto_horizon_ms,
-            pf.auto_probe_window_ms,
-            pf.damaged_caught
-        ));
-    }
-    out.push_str("  per-task summary:\n");
-    for t in &report.tasks {
-        let rate = if t.wall_ms > 0.0 {
-            (t.findings as f64) * 3_600_000.0 / t.wall_ms
-        } else {
-            0.0
-        };
-        if let Some(err) = &t.error {
-            out.push_str(&format!(
-                "    arm={:<10} seed={} ERROR: {err}\n",
-                t.arm.as_str(),
-                t.seed
-            ));
-        } else {
-            out.push_str(&format!(
-                "    arm={:<10} seed={} attempts={:<3} decided={:<3} failed={:<3} findings={:<2} features={:<4} wall={:.1}ms findings/lane-hr={:.1}\n",
-                t.arm.as_str(),
-                t.seed,
-                t.attempts,
-                t.decided,
-                t.failed_attempts,
-                t.findings,
-                t.unique_features,
-                t.wall_ms,
-                rate
-            ));
-        }
-    }
-    if !report.buckets.is_empty() {
-        out.push_str("  deduplicated failure buckets:\n");
-        for b in &report.buckets {
-            out.push_str(&format!(
-                "    bucket #{:02} [{:?}] count={} found_by={:?} shrunk_inputs={:?} cold_verified={:?}\n",
-                b.bucket_id, b.class, b.count, b.found_by, b.shrunk_inputs, b.cold_reproduced
-            ));
-            out.push_str(&format!("      sig: {}\n", b.signature));
-            if let Some(p) = &b.reproducer_path {
-                out.push_str(&format!("      repro: {p}\n"));
-            }
-        }
-    }
-    out
-}
-
-/// Parse a comma-separated list of seeds (or `1..=3` / `1..4` range).
-pub fn parse_seeds(spec: &str) -> Result<Vec<u64>, String> {
-    let trimmed = spec.trim();
-    if let Some((a, b)) = trimmed.split_once("..=") {
-        let lo: u64 = a
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid seed `{a}`"))?;
-        let hi: u64 = b
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid seed `{b}`"))?;
-        if hi < lo {
-            return Err("seed range upper bound < lower bound".into());
-        }
-        return Ok((lo..=hi).collect());
-    }
-    if let Some((a, b)) = trimmed.split_once("..") {
-        let lo: u64 = a
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid seed `{a}`"))?;
-        let hi: u64 = b
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid seed `{b}`"))?;
-        if hi <= lo {
-            return Err("seed range upper bound <= lower bound".into());
-        }
-        return Ok((lo..hi).collect());
-    }
-    let mut out = Vec::new();
-    for tok in trimmed.split(',') {
-        let s = tok.trim();
-        if s.is_empty() {
-            continue;
-        }
-        out.push(s.parse().map_err(|_| format!("invalid seed `{s}`"))?);
-    }
-    if out.is_empty() {
-        return Err("seed list cannot be empty".into());
-    }
-    Ok(out)
+        &judging,
+        preflight,
+        prepare_wall_ms,
+        |_completed_waves| time_budget.is_some_and(|tb| campaign_start.elapsed() >= tb),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FailureKind, FailureTriage};
-    use seedbox_machine::machine::Timestamp;
-
-    fn found(arm: HuntArm, seed: u64, at_ns: u64, sig: &str, shrunk: Option<usize>) -> FoundItem {
-        FoundItem {
-            arm,
-            seed,
-            triage: FailureTriage {
-                class: FailureClass::ZeroEioCrashOrUnavailable,
-                oracle_tag: None,
-                alert_template: None,
-                injected_eio: false,
-                signature: sig.to_owned(),
-            },
-            failure: Failure {
-                at: Timestamp::from_nanos(at_ns),
-                kind: FailureKind::OracleFailed { code: 1 },
-                program: Program::default(),
-                detail: format!("{} s{seed}", arm.as_str()),
-                oracle_tail: Vec::new(),
-                service_alerts: Vec::new(),
-                oracle_class: None,
-                observed: crate::Observation::at(Timestamp::from_nanos(at_ns)),
-            },
-            shrunk_inputs: shrunk,
-            judging: Judging::default(),
-        }
-    }
-
-    fn representatives(items: Vec<FoundItem>) -> Vec<(String, String)> {
-        bucket_failures(items)
-            .into_iter()
-            .map(|(sig, items)| (sig, items[0].failure.detail.clone()))
-            .collect()
-    }
 
     #[test]
-    fn bucket_representatives_do_not_depend_on_lane_completion_order() {
-        let items = || {
-            vec![
-                found(HuntArm::Scout, 2, 500, "sig-a", Some(2)),
-                found(HuntArm::Chain, 7, 100, "sig-b", None),
-                found(HuntArm::Plain, 1, 900, "sig-a", Some(2)),
-                found(HuntArm::Explore, 3, 400, "sig-a", Some(4)),
-                found(HuntArm::Chain, 1, 100, "sig-b", Some(6)),
-            ]
-        };
-        let forward = representatives(items());
-        let mut reversed: Vec<FoundItem> = items();
-        reversed.reverse();
-        assert_eq!(forward, representatives(reversed));
+    fn parse_seeds_and_duration_handle_ranges_and_units() {
         assert_eq!(
-            forward,
-            vec![
-                // Fewest shrunk inputs wins; the (arm, seed) order breaks the tie
-                // between the two 2-input hits.
-                ("sig-a".to_owned(), "plain s1".to_owned()),
-                // A shrunk hit beats an unshrunk one from another lane.
-                ("sig-b".to_owned(), "chain s1".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_shrink_result_replaces_only_the_failure_it_minimized() {
-        let failures = vec![
-            found(HuntArm::Scout, 1, 10, "sig-a", None).failure,
-            found(HuntArm::Scout, 1, 20, "sig-b", None).failure,
-        ];
-        let mut minimized = found(HuntArm::Scout, 1, 20, "sig-b", None).failure;
-        minimized.detail = "minimized".into();
-        let shrunk = vec![ShrinkReport {
-            original_inputs: 6,
-            minimized_inputs: 2,
-            evaluations: 4,
-            failure: minimized,
-            elapsed: Duration::ZERO,
-            source_index: Some(1),
-        }];
-
-        let items = found_items(HuntArm::Scout, 1, &Judging::default(), failures, &shrunk);
-        assert_eq!(items[0].shrunk_inputs, None);
-        assert_eq!(items[0].failure.detail, "scout s1");
-        assert_eq!(items[1].shrunk_inputs, Some(2));
-        assert_eq!(items[1].failure.detail, "minimized");
-    }
-
-    #[test]
-    fn bucket_counts_every_hit_and_keeps_signatures_apart() {
-        let buckets = bucket_failures(vec![
-            found(HuntArm::Scout, 1, 10, "sig-a", None),
-            found(HuntArm::Scout, 2, 20, "sig-a", None),
-            found(HuntArm::Scout, 3, 30, "sig-b", None),
-        ]);
-        assert_eq!(buckets.len(), 2);
-        assert_eq!(buckets[0].1.len(), 2);
-        assert_eq!(buckets[1].1.len(), 1);
-    }
-
-    fn campaign() -> HuntConfig {
-        HuntConfig {
-            arms: vec![HuntArm::Scout, HuntArm::Chain, HuntArm::Explore],
-            seeds: vec![1],
-            lanes: 1,
-            faults: Vec::new(),
-            keywords: None,
-            horizon: None,
-            probe_window: None,
-            checkpoint_interval: Duration::from_millis(500),
-            lead_time: Duration::from_millis(30),
-            fault_duration: Duration::from_millis(600),
-            probes_per_task: 16,
-            skip_preflight: false,
-            damaged_project: None,
-            verify_cold: true,
-            out_dir: None,
-            coverage: CoverageConfig::default(),
-            max_faults_per_step: 2,
-            stop_on_first_failure: false,
-            auto_shrink: true,
-            judging: Judging {
-                ready_timeout: Duration::from_secs(15),
-                finish_break: Some("done".into()),
-                settle: Duration::from_millis(200),
-                patience: Duration::from_secs(5),
-                ..Judging::default()
-            },
-        }
-    }
-
-    #[test]
-    fn every_arm_judges_a_lane_the_way_its_reproducer_will_be_judged() {
-        let mut config = campaign();
-        config.max_faults_per_step = 1;
-        config.stop_on_first_failure = true;
-        config.auto_shrink = false;
-        let lane = LaneSizing {
-            seed: 3,
-            horizon: Duration::from_secs(8),
-            probe_window: Duration::from_secs(20),
-        };
-        let detector = Detector::default();
-
-        let scout = scout_arm_config(&config, HuntArm::Scout, lane, &detector, &config.judging);
-        assert_eq!(scout.judging, config.judging);
-        assert!(scout.stop_on_first_failure);
-        assert!(!scout.auto_shrink);
-
-        let chain = chain_arm_config(&config, lane, &detector, &config.judging);
-        assert_eq!(chain.judging, config.judging);
-        assert!(chain.stop_on_first_failure);
-        assert!(!chain.auto_shrink);
-
-        // Explore's long advancement window is not the judge's patience: a
-        // reproducer saved with a five-second patience has to have been found
-        // with one.
-        let explore = explore_arm_config(&config, HuntArm::Explore, lane, &config.judging);
-        assert_eq!(explore.judging, config.judging);
-        assert_eq!(explore.judging.patience, config.judging.patience);
-        assert_eq!(explore.no_break_window, lane.probe_window);
-        assert_eq!(explore.max_faults_per_step, 1);
-        assert!(explore.stop_on_first_failure);
-        assert!(!explore.auto_shrink);
-        assert!(!explore.coverage.records());
-
-        let pc_bandit =
-            explore_arm_config(&config, HuntArm::ExplorePcBandit, lane, &config.judging);
-        assert_eq!(pc_bandit.judging, config.judging);
-        assert!(pc_bandit.coverage.bandit);
-        assert!(pc_bandit.coverage.records());
-    }
-
-    #[test]
-    fn task_coverage_scopes_pc_overhead_to_pc_arms_only() {
-        let base = CoverageConfig {
-            machines: vec!["n1".into()],
-            ..CoverageConfig::default()
-        };
-        let explore_cov = task_coverage(&base, HuntArm::Explore);
-        assert!(!explore_cov.bandit);
-        assert!(!explore_cov.records());
-        assert!(explore_cov.machines.is_empty());
-
-        let bandit_cov = task_coverage(&base, HuntArm::ExplorePcBandit);
-        assert!(bandit_cov.bandit);
-        assert!(bandit_cov.records());
-        assert_eq!(bandit_cov.machines, vec!["n1"]);
-
-        // `--cov-machines` without any coverage-recording arm is rejected.
-        assert!(validate_hunt_coverage(&[HuntArm::Explore], &base).is_err());
-        // With `ExplorePcBandit` included, validation passes on ARM64 and
-        // fails with the ARM64 requirement elsewhere.
-        let mixed = validate_hunt_coverage(&[HuntArm::Explore, HuntArm::ExplorePcBandit], &base);
-        assert_eq!(mixed.is_ok(), cfg!(target_arch = "aarch64"));
-    }
-
-    #[test]
-    fn seed_lists_and_ranges_parse_or_report_why_not() {
-        assert_eq!(parse_seeds("1,2,3").unwrap(), vec![1, 2, 3]);
-        assert_eq!(parse_seeds(" 4 , 5 ").unwrap(), vec![4, 5]);
-        assert_eq!(parse_seeds("1..=3").unwrap(), vec![1, 2, 3]);
-        assert_eq!(parse_seeds("1..4").unwrap(), vec![1, 2, 3]);
-        assert_eq!(parse_seeds("7").unwrap(), vec![7]);
-        assert!(parse_seeds("").is_err());
-        assert!(parse_seeds(",,").is_err());
-        assert!(parse_seeds("3..=1").is_err());
-        assert!(parse_seeds("3..3").is_err());
-        assert!(parse_seeds("a,2").is_err());
-    }
-
-    #[test]
-    fn arm_lists_parse_aliases_and_reject_unknown_names() {
-        assert_eq!(
-            HuntArm::parse_list("portfolio").unwrap(),
-            vec![
-                HuntArm::Reallocate,
-                HuntArm::Chain,
-                HuntArm::Explore,
-                HuntArm::Plain
-            ]
+            parse_seeds("auto", 7).unwrap(),
+            SeedPoolSpec::Auto { base_seed: 7 }
         );
         assert_eq!(
-            HuntArm::parse_list("all").unwrap(),
-            HuntArm::parse_list("portfolio").unwrap()
+            parse_seeds("1..=3,5", 1).unwrap(),
+            SeedPoolSpec::Explicit(vec![1, 2, 3, 5])
         );
-        assert_eq!(
-            HuntArm::parse_list(
-                "realloc,depth2,tree,scout,explore-random,explore-pc-bandit,pc-bandit"
-            )
-            .unwrap(),
-            vec![
-                HuntArm::Reallocate,
-                HuntArm::Chain,
-                HuntArm::Explore,
-                HuntArm::Scout,
-                HuntArm::Explore,
-                HuntArm::ExplorePcBandit,
-                HuntArm::ExplorePcBandit,
-            ]
-        );
-        // A report names an arm the way `--arms` does.
-        for arm in [HuntArm::Explore, HuntArm::ExplorePcBandit] {
-            assert_eq!(serde_json::to_value(arm).unwrap(), arm.as_str());
-            assert_eq!(HuntArm::parse_list(arm.as_str()).unwrap(), vec![arm]);
-        }
-        assert!(HuntArm::parse_list("").is_err());
-        let err = HuntArm::parse_list("plain,wander").unwrap_err();
-        assert!(err.contains("wander"), "{err}");
-    }
-
-    #[test]
-    fn evaluate_control_reports_unmeasured_when_services_never_report_ready() {
-        use crate::general_oracles::{GeneralOracleConfig, MachineCounters};
-        use seedbox_driver::{
-            driver::Driver,
-            pv::{Output, Response},
-            test_support::{definition, floor},
-        };
-        use seedbox_machine::machine::{Machine, RunContext, StopReason};
-
-        #[derive(Clone)]
-        struct ControlNode {
-            exit_at_ns: Option<u64>,
-            exited: bool,
-        }
-        impl Machine for ControlNode {
-            type Context = ();
-            type Error = std::io::Error;
-            type Snapshot = Self;
-            fn run(
-                &mut self,
-                context: &mut RunContext<'_, ()>,
-                upto: Timestamp,
-            ) -> Result<StopReason, Self::Error> {
-                let now = context.clock.now();
-                if let Some(exit_at) = self.exit_at_ns {
-                    if !self.exited && upto.as_nanos() >= exit_at {
-                        self.exited = true;
-                        let at = Timestamp::from_nanos(exit_at.max(now));
-                        context
-                            .outbox
-                            .emit(Output {
-                                at,
-                                payload: Response::ApplicationOutcome { code: 0 },
-                            })
-                            .unwrap();
-                        return Ok(StopReason::Exited {
-                            reached: at,
-                            reason: ExitReason::ProgramExit { code: 0 },
-                        });
-                    }
-                    if !self.exited {
-                        return Ok(StopReason::Blocked {
-                            reached: upto,
-                            deadline: Some(Timestamp::from_nanos(exit_at)),
-                        });
-                    }
-                }
-                Ok(StopReason::Blocked {
-                    reached: upto,
-                    deadline: None,
-                })
-            }
-            fn snapshot(&mut self) -> Result<Self, Self::Error> {
-                Ok(self.clone())
-            }
-        }
-
-        let baseline = CleanBaseline {
-            ready_at_ns: 10_000_000,
-            duration_ns: 1_000_000_000,
-            total_service_sent: 10,
-            per_machine_names: vec!["oracle".into(), "n1".into()],
-            at_ready: MachineCounters {
-                sent: vec![0, 0],
-                busy_ns: vec![0, 0],
-                saturations: vec![0, 0],
-            },
-            at_finish: MachineCounters {
-                sent: vec![0, 10],
-                busy_ns: vec![0, 10_000_000],
-                saturations: vec![0, 1],
-            },
-        };
-        let judging = Judging {
-            oracles: GeneralOracleConfig::all(),
-            baseline: Some(baseline),
-            ready: None,
-            ready_timeout: Duration::from_millis(50),
-            ..Judging::default()
-        };
-
-        for (oracle_exit_ns, expected_readiness) in [
-            (None, Readiness::TimedOut),
-            (Some(20_000_000), Readiness::Finished),
-        ] {
-            let mut nodes = vec![
-                ControlNode {
-                    exit_at_ns: oracle_exit_ns,
-                    exited: false,
-                },
-                ControlNode {
-                    exit_at_ns: None,
-                    exited: false,
-                },
-            ]
-            .into_iter();
-            let step = Duration::from_millis(1);
-            let driver = Driver::new_seeded(
-                Timestamp::from_nanos(0),
-                step,
-                1,
-                || Ok(()),
-                definition("oracle"),
-                vec![definition("n1")],
-                vec![],
-                floor(step),
-                move |_| Ok(nodes.next().unwrap()),
-            )
-            .unwrap();
-            let mut run = Run::new(driver, Program::default()).unwrap();
-            let outcome = evaluate_control(
-                &mut run,
-                &judging,
-                Duration::from_millis(50),
-                Duration::from_millis(50),
-                |run, _ready_at, until| {
-                    let _ = run.advance(until).map_err(|e| e.to_string())?;
-                    Ok(())
-                },
-            )
-            .expect("control evaluates");
-            assert_eq!(outcome.readiness, expected_readiness);
-            assert!(outcome.failure.is_none(), "{outcome:?}");
-            let gap = outcome
-                .unmeasured
-                .as_deref()
-                .expect("baseline-backed control without readiness must report unmeasured");
-            assert!(gap.contains("ready"), "{gap}");
-        }
+        assert_eq!(parse_duration("90s").unwrap(), Duration::from_secs(90));
+        assert_eq!(parse_duration("10m").unwrap(), Duration::from_secs(600));
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert!(parse_duration("0s").is_err());
+        assert!(parse_duration("10x").is_err());
     }
 }

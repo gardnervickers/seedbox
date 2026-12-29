@@ -4,18 +4,17 @@
 use crate::{
     add_duration,
     bisect::{bisect_point_of_no_return, BisectConfig, BisectReport},
-    chain::{run_chain, ChainConfig, ChainReport},
+    causal_tree::{run_causal_tree, CausalTreeConfig, CausalTreeReport},
     coverage::{CoverageConfig, CoverageTracker},
     crash_sweep::{crash_sweep, CrashSweepConfig, CrashSweepReport},
-    explore::{explore, ExploreConfig, ExploreReport},
     general_oracles::{
         advance_capturing_quiet_branch, probe_quiet_window, quiet_measurement_gap, CleanBaseline,
         GeneralOracleConfig, QuietWindowReport,
     },
     links::messages,
     outcome::Outcome,
+    plain::{run_plain, PlainConfig, PlainReport},
     repro::{mutate_for_sweep, Judging, Reproducer, SweepParam},
-    scout::{run_plain, run_scout, ScoutConfig, ScoutReport},
     shrink::{shrink, ShrinkConfig, ShrinkReport},
     sub_duration, triage_failure, wait_ready, Failure, FailureClass, Observation, World,
 };
@@ -1064,10 +1063,10 @@ fn run_project_arm<R>(
 /// Run an informed plain baseline on a real prepared project.
 pub fn run_project_plain(
     inputs: &ProjectInputs,
-    config: &ScoutConfig,
+    config: &PlainConfig,
     verify_cold: bool,
     save_reproducer: Option<&Path>,
-) -> Result<(ScoutReport, Option<ColdReplayResult>, Duration), String> {
+) -> Result<(PlainReport, Option<ColdReplayResult>, Duration), String> {
     run_project_arm(
         inputs,
         &config.coverage,
@@ -1079,57 +1078,21 @@ pub fn run_project_plain(
     )
 }
 
-/// Run Scout-and-Rewind (or adaptive Reallocation when `config.reallocate` is
-/// `true`) on a real prepared project.
-pub fn run_project_scout(
+/// Run Unified State-Abstracted Causal-PUCT Tree Search (`causal-tree` /
+/// `explore`) on a real prepared project.
+pub fn run_project_causal_tree(
     inputs: &ProjectInputs,
-    config: &ScoutConfig,
+    config: &CausalTreeConfig,
     verify_cold: bool,
     save_reproducer: Option<&Path>,
-) -> Result<(ScoutReport, Option<ColdReplayResult>, Duration), String> {
+) -> Result<(CausalTreeReport, Option<ColdReplayResult>, Duration), String> {
     run_project_arm(
         inputs,
         &config.coverage,
         &config.judging,
         verify_cold,
         save_reproducer,
-        |run, world| run_scout(run, world, config).map_err(|e| format!("scout: {e}")),
-        |report| &report.outcome,
-    )
-}
-
-/// Run Depth-2+ Look-Back Tree Search (`chain`) on a real prepared project.
-pub fn run_project_chain(
-    inputs: &ProjectInputs,
-    config: &ChainConfig,
-    verify_cold: bool,
-    save_reproducer: Option<&Path>,
-) -> Result<(ChainReport, Option<ColdReplayResult>, Duration), String> {
-    run_project_arm(
-        inputs,
-        &config.coverage,
-        &config.judging,
-        verify_cold,
-        save_reproducer,
-        |run, world| run_chain(run, world, config).map_err(|e| format!("chain: {e}")),
-        |report| &report.outcome,
-    )
-}
-
-/// Run Guided Multiverse Tree Search on a real prepared project.
-pub fn run_project_explore(
-    inputs: &ProjectInputs,
-    config: &ExploreConfig,
-    verify_cold: bool,
-    save_reproducer: Option<&Path>,
-) -> Result<(ExploreReport, Option<ColdReplayResult>, Duration), String> {
-    run_project_arm(
-        inputs,
-        &config.coverage,
-        &config.judging,
-        verify_cold,
-        save_reproducer,
-        |run, world| explore(run, world, config).map_err(|e| format!("explore: {e}")),
+        |run, world| run_causal_tree(run, world, config).map_err(|e| format!("causal-tree: {e}")),
         |report| &report.outcome,
     )
 }

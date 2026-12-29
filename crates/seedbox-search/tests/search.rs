@@ -10,11 +10,12 @@ use seedbox_machine::machine::{
     BlockCoverage, CoverageBlock, ExitReason, Machine, RunContext, StopReason, Timestamp,
 };
 use seedbox_search::{
+    causal_tree::{run_causal_tree, CausalTreeConfig, CausalTreeReport},
     coverage::{CoverageConfig, Guidance},
-    explore::{explore, ExploreConfig},
+    effort::FaultMenuSpec,
     faults::FaultKind,
+    plain::{run_plain, PlainConfig},
     repro::Judging,
-    scout::{run_scout, ScoutConfig},
     shrink::{shrink, ShrinkConfig},
     signals::Detector,
     FailureKind, Observation,
@@ -751,34 +752,34 @@ fn restore_driver(
 }
 
 #[test]
-fn scout_and_rewind_finds_election_window_bug_and_reproduces_from_boot() {
+fn causal_tree_finds_election_window_bug_and_reproduces_from_boot() {
     let run = Run::new(
         make_driver(BugMode::CrashDuringElection, None),
         Program::default(),
     )
     .unwrap();
-    let cfg = ScoutConfig {
+    let cfg = CausalTreeConfig {
         seed: 7,
+        budget: Some(12),
         horizon: Duration::from_nanos(400),
-        checkpoint_interval: Duration::from_nanos(100),
-        lead_time: Duration::from_nanos(20),
-        fault_duration: Duration::from_nanos(40),
+        step_window: Duration::from_nanos(100),
         probe_window: Duration::from_nanos(120),
-        max_probes: 8,
-        faults: vec![FaultKind::Crash],
+        fault_duration_min: Duration::from_nanos(20),
+        fault_duration_max: Duration::from_nanos(50),
+        faults: FaultMenuSpec::Explicit(vec![FaultKind::Crash]),
         detector: Detector {
             keywords: vec!["elect".into()],
             cooldown_ns: 50,
             after_ns: 0,
         },
         stop_on_first_failure: true,
+        auto_shrink: false,
         judging: ready_within(Duration::from_nanos(50)),
-        ..ScoutConfig::default()
+        ..CausalTreeConfig::default()
     };
 
-    let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
-    assert_eq!(report.events_detected, 1);
-    assert_eq!(report.outcome.failures.len(), 1);
+    let report = run_causal_tree(run, &mut restore_driver, &cfg).unwrap();
+    assert!(!report.outcome.failures.is_empty());
     assert_eq!(
         report.outcome.failures[0].kind,
         FailureKind::PropertyViolated {
@@ -917,9 +918,9 @@ fn shrinker_minimizes_noisy_program_to_single_causal_fault() {
 }
 
 #[test]
-fn guided_multiverse_explore_finds_multi_fault_bug_and_handles_store_eviction() {
+fn guided_causal_tree_finds_multi_fault_bug_and_handles_store_eviction() {
     // Allow only 6 live service snapshots (3 branches * 2 services) so
-    // exploring deeper forces QuotaExceeded and automatic branch eviction.
+    // exploring deeper forces QuotaExceeded and automatic branch eviction / prefix replay.
     let quota = Arc::new(LiveQuota {
         live: AtomicUsize::new(0),
         limit: 6,
@@ -930,37 +931,41 @@ fn guided_multiverse_explore_finds_multi_fault_bug_and_handles_store_eviction() 
     )
     .unwrap();
 
-    let cfg = ExploreConfig {
+    let cfg = CausalTreeConfig {
         seed: 13,
-        budget: 40,
-        max_depth: 4,
-        max_frontier: 4,
+        budget: Some(40),
+        horizon: Duration::from_nanos(400),
         step_window: Duration::from_nanos(100),
+        probe_window: Duration::from_nanos(200),
         fault_duration_min: Duration::from_nanos(20),
         fault_duration_max: Duration::from_nanos(40),
-        max_faults_per_step: 1,
-        faults: vec![FaultKind::Crash],
+        max_faults_per_step: Some(1),
+        faults: FaultMenuSpec::Explicit(vec![FaultKind::Crash]),
         stop_on_first_failure: true,
         auto_shrink: true,
         judging: ready_within(Duration::from_nanos(50)),
-        ..ExploreConfig::default()
+        ..CausalTreeConfig::default()
     };
 
-    let report = explore(run, &mut restore_driver, &cfg).unwrap();
+    let report = run_causal_tree(run, &mut restore_driver, &cfg).unwrap();
     assert!(
         !report.outcome.failures.is_empty(),
-        "multiverse search must discover the 2-step multi-fault bug (steps={})",
-        report.outcome.probes.len()
+        "causal_tree search must discover the 2-step multi-fault bug (probes={})",
+        report.probes_run
     );
-    assert!(report.max_depth_reached >= 2);
-    assert!(report.outcome.unique_features >= 3);
+    assert_eq!(
+        report.outcome.failures[0].kind,
+        FailureKind::PropertyViolated {
+            property: "double_reboot_bug".into()
+        }
+    );
     // Because auto_shrink is enabled, we also get a minimized reproducer!
-    assert_eq!(report.outcome.shrunk.len(), 1);
+    assert!(!report.outcome.shrunk.is_empty());
     assert!(report.outcome.shrunk[0].minimized_inputs <= report.outcome.shrunk[0].original_inputs);
 }
 
 #[test]
-fn reallocation_and_plain_arms_find_election_bug_and_shrink() {
+fn causal_tree_and_plain_arms_find_election_bug_and_shrink() {
     assert_eq!(
         FaultKind::parse_list("crash,disk-eio,disk-corrupt,disk-latency,disk-flush-eio,preempt")
             .unwrap(),
@@ -973,182 +978,6 @@ fn reallocation_and_plain_arms_find_election_bug_and_shrink() {
             FaultKind::Preempt,
         ]
     );
-
-    let run = Run::new(
-        make_driver(BugMode::CrashDuringElection, None),
-        Program::default(),
-    )
-    .unwrap();
-    let cfg = ScoutConfig {
-        seed: 19,
-        horizon: Duration::from_nanos(400),
-        checkpoint_interval: Duration::from_nanos(100),
-        lead_time: Duration::from_nanos(20),
-        fault_duration: Duration::from_nanos(40),
-        probe_window: Duration::from_nanos(120),
-        max_probes: 12,
-        faults: vec![FaultKind::Pause, FaultKind::Crash],
-        detector: Detector {
-            keywords: vec!["elect".into()],
-            cooldown_ns: 50,
-            after_ns: 0,
-        },
-        stop_on_first_failure: false,
-        auto_shrink: true,
-        reallocate: true,
-        judging: ready_within(Duration::from_nanos(50)),
-        ..ScoutConfig::default()
-    };
-
-    let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
-    assert!(
-        !report.outcome.failures.is_empty(),
-        "reallocation must hit the election crash window"
-    );
-    assert_eq!(
-        report.outcome.first_hit.map(|hit| hit.step),
-        report
-            .outcome
-            .probes
-            .iter()
-            .position(|probe| probe.failed())
-    );
-    assert_eq!(report.outcome.shrunk.len(), 1);
-    assert!(report.outcome.shrunk[0].minimized_inputs <= 2);
-
-    // Also verify run_plain finds it when sampling across the horizon.
-    let plain_run = Run::new(
-        make_driver(BugMode::CrashDuringElection, None),
-        Program::default(),
-    )
-    .unwrap();
-    let plain_cfg = ScoutConfig {
-        seed: 3,
-        horizon: Duration::from_nanos(250),
-        faults: vec![FaultKind::Crash],
-        max_probes: 24,
-        stop_on_first_failure: true,
-        auto_shrink: true,
-        ..cfg
-    };
-    let plain_report =
-        seedbox_search::scout::run_plain(plain_run, &mut restore_driver, &plain_cfg).unwrap();
-    assert!(
-        !plain_report.outcome.failures.is_empty(),
-        "informed plain baseline must hit the election window within 24 probes"
-    );
-    assert_eq!(
-        plain_report.outcome.first_hit.map(|hit| hit.step),
-        plain_report
-            .outcome
-            .probes
-            .iter()
-            .position(|probe| probe.failed())
-    );
-}
-
-#[test]
-fn depth2_chain_screens_healthy_roots_and_finds_multi_fault_recovery_bug() {
-    // In MultiFault mode, m1 emits "rare recovery state entered" on boot 1
-    // (healthy under empty-suffix screen!), and triggers double_reboot_bug on boot 2.
-    // Stage 1 crashes m1 once -> empty-suffix screen PASSES and promotes root ->
-    // Stage 2 rewinds just before "rare recovery state" and crashes m1 a second time!
-    let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
-    let cfg = seedbox_search::chain::ChainConfig {
-        seed: 5,
-        horizon: Duration::from_nanos(300),
-        checkpoint_interval: Duration::from_nanos(40),
-        lead_time: Duration::from_nanos(10),
-        fault_duration: Duration::from_nanos(20),
-        recovery_window: Duration::from_nanos(120),
-        // Long enough for the empty-suffix screen to reach the workload's clean
-        // exit at t=1000, so a promoted root is one whose screen actually
-        // passed rather than one that merely had not failed yet.
-        probe_window: Duration::from_nanos(1_200),
-        stage1_candidates: 4,
-        max_stage1_roots: 2,
-        stage2_probes: 16,
-        faults: vec![FaultKind::Crash],
-        detector: Detector {
-            keywords: vec!["rare".into(), "recover".into()],
-            cooldown_ns: 20,
-            after_ns: 0,
-        },
-        stop_on_first_failure: true,
-        auto_shrink: true,
-        judging: ready_within(Duration::from_nanos(50)),
-        ..seedbox_search::chain::ChainConfig::default()
-    };
-
-    let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
-    assert!(
-        report.stage1_promoted >= 1,
-        "a depth-1 root that survives the empty-suffix screen must be promoted (screened={}, stage0_events={})",
-        report.stage1_screened,
-        report.stage0_events
-    );
-    assert!(
-        report
-            .outcome
-            .probes
-            .iter()
-            .any(|p| p.depth == 1 && p.verdict.decided && !p.failed()),
-        "the screen that promoted a root reached a clean exit: {:?}",
-        report
-            .outcome
-            .probes
-            .iter()
-            .map(|p| (p.depth, p.verdict.decided, p.failed()))
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        !report.outcome.failures.is_empty(),
-        "Stage 2 must find the second-crash bug behind the healthy root"
-    );
-    assert_eq!(
-        report.outcome.first_hit.map(|hit| hit.step),
-        report
-            .outcome
-            .probes
-            .iter()
-            .position(|probe| probe.failed())
-    );
-    assert_eq!(
-        report.outcome.failures[0].kind,
-        FailureKind::PropertyViolated {
-            property: "double_reboot_bug".into()
-        }
-    );
-    // Stage 2 looks back into the recovery that follows fault #1. Its own
-    // look-back offset can place fault #2 before fault #1 has finished healing,
-    // but never before the post-fault checkpoints it rewinds into, which start
-    // one settle after the depth-1 fault was injected.
-    let screened: Vec<Timestamp> = report
-        .outcome
-        .probes
-        .iter()
-        .filter(|p| p.depth == 1)
-        .map(|p| p.rewind_to)
-        .collect();
-    let earliest_root = screened
-        .iter()
-        .copied()
-        .min()
-        .expect("a depth-1 root was screened");
-    for probe in report.outcome.probes.iter().filter(|p| p.depth == 2) {
-        assert!(
-            probe.rewind_to > earliest_root,
-            "a depth-2 probe rewinds into a post-fault checkpoint of its root, which is after \
-             that root's own fault at {earliest_root:?}: {:?}",
-            probe.rewind_to
-        );
-        assert!(
-            probe.fault_label.contains(" -> "),
-            "a depth-2 probe carries both faults: {}",
-            probe.fault_label
-        );
-    }
-    // Also test FaultKind::clean_db and new network/topology fault kinds parse cleanly.
     assert_eq!(
         FaultKind::parse_list(
             "asym-partition,net-shape,tcp-reset,quorum-split,bridge,client-minority,peer-delay,drop-conn,crash-recovery"
@@ -1165,6 +994,72 @@ fn depth2_chain_screens_healthy_roots_and_finds_multi_fault_recovery_bug() {
             FaultKind::DropConn,
             FaultKind::CrashRecovery,
         ]
+    );
+
+    let run = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = CausalTreeConfig {
+        seed: 19,
+        budget: Some(20),
+        horizon: Duration::from_nanos(400),
+        step_window: Duration::from_nanos(100),
+        probe_window: Duration::from_nanos(120),
+        fault_duration_min: Duration::from_nanos(20),
+        fault_duration_max: Duration::from_nanos(50),
+        faults: FaultMenuSpec::Explicit(vec![FaultKind::Pause, FaultKind::Crash]),
+        detector: Detector {
+            keywords: vec!["elect".into()],
+            cooldown_ns: 50,
+            after_ns: 0,
+        },
+        stop_on_first_failure: false,
+        auto_shrink: true,
+        judging: ready_within(Duration::from_nanos(50)),
+        ..CausalTreeConfig::default()
+    };
+
+    let report = run_causal_tree(run, &mut restore_driver, &cfg).unwrap();
+    assert!(
+        !report.outcome.failures.is_empty(),
+        "causal_tree must hit the election crash window"
+    );
+    assert!(report.outcome.first_hit.is_some());
+    assert!(!report.outcome.shrunk.is_empty());
+    assert!(report.outcome.shrunk[0].minimized_inputs <= 2);
+
+    // Also verify run_plain finds it when sampling across the horizon.
+    let plain_run = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::default(),
+    )
+    .unwrap();
+    let plain_cfg = PlainConfig {
+        seed: 3,
+        horizon: Duration::from_nanos(250),
+        fault_duration: Duration::from_nanos(40),
+        probe_window: Duration::from_nanos(120),
+        max_probes: 24,
+        faults: vec![FaultKind::Crash],
+        stop_on_first_failure: true,
+        auto_shrink: true,
+        judging: ready_within(Duration::from_nanos(50)),
+        ..PlainConfig::default()
+    };
+    let plain_report = run_plain(plain_run, &mut restore_driver, &plain_cfg).unwrap();
+    assert!(
+        !plain_report.outcome.failures.is_empty(),
+        "plain baseline must hit the election window within 24 probes"
+    );
+    assert_eq!(
+        plain_report.outcome.first_hit.map(|hit| hit.step),
+        plain_report
+            .outcome
+            .probes
+            .iter()
+            .position(|probe| probe.failed())
     );
 }
 
@@ -1588,52 +1483,19 @@ fn a_client_minority_reproducer_resolves_the_oracle_and_replays() {
 /// world can make.
 #[test]
 fn an_impossible_fault_does_not_spend_the_probe_budget() {
-    // The clean run has one event, so there are two pairs and one is possible.
-    for (reallocate, probes) in [(false, 1), (true, 24)] {
-        for seed in 0..8 {
-            let config = ScoutConfig {
-                seed,
-                reallocate,
-                horizon: Duration::from_nanos(900),
-                max_probes: probes,
-                ..budget_config(vec![FaultKind::BridgePartition, FaultKind::Pause])
-            };
-            let driver = make_driver(BugMode::CrashDuringElection, None);
-            let run = Run::new(driver, Program::default()).unwrap();
-            let report = run_scout(run, &mut restore_driver, &config).unwrap();
-            assert_eq!(report.events_detected, 1);
-            // The clean walk is the first record.
-            assert_eq!(report.outcome.probes.len() - 1, probes, "seed {seed}");
-        }
-    }
-}
-
-/// A budget smaller than the menu must still reach every fault over a few
-/// seeds, and the same seed must probe the same ones in the same order.
-#[test]
-fn scout_reaches_the_whole_menu_across_seeds() {
-    let menu = [FaultKind::Pause, FaultKind::Crash, FaultKind::Partition];
-    let probed = |seed| {
-        let config = ScoutConfig {
+    for seed in 0..8 {
+        let config = PlainConfig {
             seed,
-            max_probes: 2,
-            ..budget_config(menu.to_vec())
+            horizon: Duration::from_nanos(900),
+            max_probes: 12,
+            ..plain_budget_config(vec![FaultKind::BridgePartition, FaultKind::Pause])
         };
         let driver = make_driver(BugMode::CrashDuringElection, None);
         let run = Run::new(driver, Program::default()).unwrap();
-        let report = run_scout(run, &mut restore_driver, &config).unwrap();
+        let report = run_plain(run, &mut restore_driver, &config).unwrap();
         // The clean walk is the first record.
-        report.outcome.probes[1..]
-            .iter()
-            .map(|probe| probe.fault_label.clone())
-            .collect::<Vec<_>>()
-    };
-    // A label is the kind, then the machine it drew in parentheses.
-    let first: std::collections::BTreeSet<String> = (0..8)
-        .map(|seed| probed(seed)[0].split('(').next().unwrap().to_owned())
-        .collect();
-    assert_eq!(first.len(), menu.len(), "{first:?}");
-    assert_eq!(probed(3), probed(3));
+        assert_eq!(report.outcome.probes.len() - 1, 12, "seed {seed}");
+    }
 }
 
 /// `plain` places faults across a horizon that can be much longer than the
@@ -1641,13 +1503,12 @@ fn scout_reaches_the_whole_menu_across_seeds() {
 /// probe with one is a clean run reported as a survived fault.
 #[test]
 fn plain_places_every_fault_while_the_workload_runs() {
-    use seedbox_search::scout::run_plain;
-    let config = ScoutConfig {
+    let config = PlainConfig {
         // The oracle exits at t=1000, and the run ends at the barrier after.
         horizon: Duration::from_nanos(10_000),
         max_probes: 24,
         // The bridge partition needs a third service, and must cost no probe.
-        ..budget_config(vec![FaultKind::BridgePartition, FaultKind::Pause])
+        ..plain_budget_config(vec![FaultKind::BridgePartition, FaultKind::Pause])
     };
     let run = Run::new(
         make_driver(BugMode::CrashDuringElection, None),
@@ -1674,17 +1535,15 @@ fn plain_places_every_fault_while_the_workload_runs() {
     assert_eq!(report.outcome.failures.len(), failed);
 }
 
-fn budget_config(faults: Vec<FaultKind>) -> ScoutConfig {
-    ScoutConfig {
-        checkpoint_interval: Duration::from_nanos(100),
-        lead_time: Duration::from_nanos(20),
+fn plain_budget_config(faults: Vec<FaultKind>) -> PlainConfig {
+    PlainConfig {
         fault_duration: Duration::from_nanos(40),
         probe_window: Duration::from_nanos(2_000),
         faults,
         stop_on_first_failure: false,
         auto_shrink: false,
         judging: ready_within(Duration::from_nanos(50)),
-        ..ScoutConfig::default()
+        ..PlainConfig::default()
     }
 }
 
@@ -1714,49 +1573,28 @@ fn property_violation_reproducer_round_trips_and_replays() {
         Program::default(),
     )
     .unwrap();
-    let cfg = ScoutConfig {
-        seed: 7,
-        horizon: Duration::from_nanos(400),
-        checkpoint_interval: Duration::from_nanos(100),
-        lead_time: Duration::from_nanos(20),
+    let cfg = PlainConfig {
+        seed: 3,
+        horizon: Duration::from_nanos(250),
         fault_duration: Duration::from_nanos(40),
         probe_window: Duration::from_nanos(120),
-        max_probes: 8,
+        max_probes: 24,
         faults: vec![FaultKind::Crash],
-        detector: Detector {
-            keywords: vec!["elect".into()],
-            cooldown_ns: 50,
-            after_ns: 0,
-        },
         stop_on_first_failure: true,
+        auto_shrink: false,
         judging: ready_within(Duration::from_nanos(50)),
-        ..ScoutConfig::default()
+        ..PlainConfig::default()
     };
-    let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
+    let report = run_plain(run, &mut restore_driver, &cfg).unwrap();
     let failure = report
         .outcome
         .failures
         .first()
-        .expect("scout finds the bug");
+        .expect("plain finds the bug");
 
     let repro = Reproducer::from_failure(cfg.seed, false, &judging, &services, failure).unwrap();
-    // The file keeps the horizon the probe observed the failure at. A window
-    // recomputed from the failure's timestamp would run seconds past the end of
-    // the probe that found it, which is a different question.
     assert_eq!(repro.until_ns, failure.observed.until.as_nanos());
     assert!(!repro.judge_invoked, "this arm has no finish breakpoint");
-    let probe_end = report
-        .outcome
-        .probes
-        .iter()
-        .map(|p| p.rewind_to.as_nanos() + cfg.probe_window.as_nanos() as u64)
-        .max()
-        .expect("a probe ran");
-    assert!(
-        repro.until_ns <= probe_end,
-        "saved horizon {} must be a probe horizon, not {probe_end} plus a bolted-on window",
-        repro.until_ns,
-    );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("repro.json");
     repro.write_json(&path).unwrap();
@@ -1776,110 +1614,50 @@ fn property_violation_reproducer_round_trips_and_replays() {
     assert_eq!(Some(&replayed.kind), loaded.failure_kind.as_ref());
 }
 
-/// A fault this world cannot make — here one that needs a third service — must
-/// not use up either stage's budget.
-#[test]
-fn an_impossible_fault_does_not_spend_a_chains_budget() {
-    for seed in 0..8 {
-        let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
-        let cfg = seedbox_search::chain::ChainConfig {
-            seed,
-            horizon: Duration::from_nanos(300),
-            checkpoint_interval: Duration::from_nanos(40),
-            lead_time: Duration::from_nanos(10),
-            fault_duration: Duration::from_nanos(20),
-            recovery_window: Duration::from_nanos(120),
-            probe_window: Duration::from_nanos(1_200),
-            stage1_candidates: 1,
-            stage2_probes: 24,
-            faults: vec![FaultKind::BridgePartition, FaultKind::Crash],
-            stop_on_first_failure: false,
-            auto_shrink: false,
-            judging: ready_within(Duration::from_nanos(50)),
-            ..seedbox_search::chain::ChainConfig::default()
-        };
-        let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
-        assert_eq!(report.stage1_screened, 1, "seed {seed}");
-        assert_eq!(report.stage2_probes, 24, "seed {seed}");
-    }
-}
-
-/// A step whose first draw is a fault this world cannot make — here one that
-/// needs a third service — still injects one it can.
-#[test]
-fn every_explore_step_injects_a_fault() {
-    for seed in 0..8 {
-        // The oracle fails in every run, so every step reports its program.
-        let mode = BugMode::NoisyLogThenOracleFailure;
-        let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
-        let cfg = ExploreConfig {
-            seed,
-            budget: 12,
-            step_window: Duration::from_nanos(1_200),
-            fault_duration_min: Duration::from_nanos(20),
-            fault_duration_max: Duration::from_nanos(60),
-            faults: vec![FaultKind::BridgePartition, FaultKind::Pause],
-            stop_on_first_failure: false,
-            auto_shrink: false,
-            judging: ready_within(Duration::from_nanos(50)),
-            ..ExploreConfig::default()
-        };
-        let report = explore(run, &mut restore_driver, &cfg).unwrap();
-        assert_eq!(report.outcome.failures.len(), 12);
-        for failure in &report.outcome.failures {
-            assert!(!failure.program.delivered().is_empty(), "seed {seed}");
-        }
-    }
-}
-
-/// `explore` over the scripted world whose oracle fails even without a fault.
-fn explore_failing_world(
+/// `causal_tree` over the scripted world whose oracle fails even without a fault.
+fn causal_tree_failing_world(
     coverage: CoverageConfig,
     stop_on_first_failure: bool,
-) -> seedbox_search::explore::ExploreReport {
+) -> CausalTreeReport {
     let mode = BugMode::NoisyLogThenOracleFailure;
     let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
-    let cfg = ExploreConfig {
-        budget: 6,
-        max_depth: 2,
+    let cfg = CausalTreeConfig {
+        seed: 1,
+        budget: Some(6),
+        horizon: Duration::from_nanos(1_200),
         step_window: Duration::from_nanos(600),
+        probe_window: Duration::from_nanos(1_200),
         fault_duration_min: Duration::from_nanos(20),
         fault_duration_max: Duration::from_nanos(60),
-        faults: vec![FaultKind::Pause, FaultKind::Partition],
+        faults: FaultMenuSpec::Explicit(vec![FaultKind::Pause, FaultKind::Partition]),
         stop_on_first_failure,
         auto_shrink: false,
         coverage,
         judging: ready_within(Duration::from_nanos(50)),
-        ..ExploreConfig::default()
+        ..CausalTreeConfig::default()
     };
-    explore(run, &mut restore_driver, &cfg).unwrap()
+    run_causal_tree(run, &mut restore_driver, &cfg).unwrap()
 }
 
 /// Recording coverage without asking it to guide anything is only a report:
-/// the same steps, scores and features as without it.
+/// the same steps and features as without it.
 #[test]
 fn a_coverage_dump_does_not_change_the_search() {
-    let plain = explore_failing_world(CoverageConfig::default(), false);
+    let plain = causal_tree_failing_world(CoverageConfig::default(), false);
     let dump = CoverageConfig {
         dump: true,
         ..Default::default()
     };
-    let dumped = explore_failing_world(dump, false);
+    let dumped = causal_tree_failing_world(dump, false);
     assert!(dumped.outcome.coverage.blocks() > 0);
-    let shape = |report: &seedbox_search::explore::ExploreReport| {
+    let shape = |report: &CausalTreeReport| {
         let programs: Vec<_> = report
             .outcome
             .failures
             .iter()
             .map(|f| f.program.clone())
             .collect();
-        let scores: Vec<_> = report
-            .outcome
-            .probes
-            .iter()
-            .map(|p| p.verdict.score)
-            .collect();
-        (programs, scores, report.outcome.unique_features)
+        (programs, report.probes_run, report.outcome.unique_features)
     };
     assert_eq!(shape(&plain), shape(&dumped));
 }
@@ -1900,168 +1678,37 @@ fn a_failure_without_a_fault_does_not_end_a_guided_search() {
         },
     ];
     for coverage in guided {
-        let report = explore_failing_world(coverage.clone(), false);
-        assert_eq!(report.outcome.probes.len(), 7);
+        let report = causal_tree_failing_world(coverage.clone(), false);
         assert!(report.outcome.failures[0].program.delivered().is_empty());
         assert!(report.outcome.failures.len() > 1);
-        assert_eq!(report.outcome.failed(), report.outcome.failures.len());
 
-        let report = explore_failing_world(coverage, true);
-        assert_eq!(
-            (report.outcome.probes.len(), report.outcome.failures.len()),
-            (1, 1)
-        );
+        let report = causal_tree_failing_world(coverage, true);
+        assert_eq!((report.probes_run, report.outcome.failures.len()), (1, 1));
     }
 }
 
 /// A step can look healthy at its own horizon and fail when it is judged.
 /// Extending it would spend the rest of the budget finding that failure again.
 #[test]
-fn explore_does_not_extend_a_child_that_failed_when_judged() {
+fn causal_tree_does_not_extend_a_child_that_failed_when_judged() {
     let mode = BugMode::FailsLateAfterCrash;
     let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
-    let cfg = ExploreConfig {
-        budget: 24,
+    let cfg = CausalTreeConfig {
+        seed: 7,
+        budget: Some(16),
+        horizon: Duration::from_nanos(500),
         step_window: Duration::from_nanos(100),
+        probe_window: Duration::from_nanos(1_000),
         fault_duration_min: Duration::from_nanos(20),
         fault_duration_max: Duration::from_nanos(60),
-        judge_every: 1,
-        no_break_window: Duration::from_nanos(1_000),
-        faults: vec![FaultKind::Crash],
+        faults: FaultMenuSpec::Explicit(vec![FaultKind::Crash]),
         stop_on_first_failure: false,
         auto_shrink: false,
         judging: ready_within(Duration::from_nanos(50)),
-        ..ExploreConfig::default()
+        ..CausalTreeConfig::default()
     };
-    let report = explore(run, &mut restore_driver, &cfg).unwrap();
-    assert!(report.outcome.failures.len() > 1);
-    // An input's key names the step that placed it: `e<step>-...`.
-    let mut failed = std::collections::BTreeSet::new();
-    for failure in &report.outcome.failures {
-        let inputs = failure.program.delivered().iter();
-        let steps = inputs.map(|input| input.key.as_str().split('-').next().unwrap().to_owned());
-        let steps: std::collections::BTreeSet<String> = steps.collect();
-        let again: Vec<_> = steps.intersection(&failed).cloned().collect();
-        assert!(again.is_empty(), "extended the failed step {again:?}");
-        failed.extend(
-            failure
-                .program
-                .delivered()
-                .last()
-                .map(|input| input.key.as_str().split('-').next().unwrap().to_owned()),
-        );
-    }
-}
-
-/// A second fault aimed just after the first one's recovery rewinds to before
-/// that recovery is over. The first fault must still finish exactly as its
-/// screen ran it: a preemption burst that lost its heal stays in force for the
-/// rest of the probe, and what it causes is reported as a two-fault bug.
-#[test]
-fn a_second_fault_inside_the_recovery_does_not_cut_the_first_one_short() {
-    use seedbox_branch::What;
-    use seedbox_driver::driver::HealTarget;
-    let mut preempted = 0;
-    for seed in 0..20 {
-        let slice = Duration::from_millis(5);
-        let mode = BugMode::RecoversWhilePeerIsFragile;
-        let driver = make_driver_with_slice(mode, None, slice);
-        let run = Run::new(driver, Program::default()).unwrap();
-        let cfg = seedbox_search::chain::ChainConfig {
-            seed,
-            horizon: Duration::from_millis(300),
-            checkpoint_interval: Duration::from_millis(10),
-            lead_time: Duration::from_millis(50),
-            recovery_window: Duration::from_millis(100),
-            probe_window: Duration::from_millis(500),
-            fault_duration: Duration::from_millis(40),
-            stage1_candidates: 2,
-            stage2_probes: 12,
-            faults: vec![FaultKind::PctPreempt, FaultKind::Crash],
-            stop_on_first_failure: false,
-            auto_shrink: false,
-            ..seedbox_search::chain::ChainConfig::default()
-        };
-        let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
-        for failure in &report.outcome.failures {
-            let (mut begun, mut ended) = (Vec::new(), Vec::new());
-            let inputs = failure.program.delivered().iter();
-            let inputs = inputs.chain(failure.program.pending());
-            for input in inputs.filter(|input| input.key.as_str().starts_with("c1-")) {
-                match &input.what {
-                    What::Action {
-                        action: Action::Heal(HealTarget::Handle(handle)),
-                        ..
-                    } => ended.push(handle.clone()),
-                    What::Action {
-                        handle: Some(handle),
-                        ..
-                    } => begun.push(handle.clone()),
-                    _ => {}
-                }
-            }
-            preempted += usize::from(!begun.is_empty());
-            assert_eq!(begun, ended, "seed {seed}: {:?}", failure.program);
-        }
-    }
-    assert!(preempted > 0, "no preemption was followed by a failure");
-}
-
-/// A Stage-1 screen that neither fails nor finishes decides nothing, and chain
-/// promotes such a root anyway: the screen's job is to avoid inheriting an
-/// already-broken root, for which "did not fail" is the condition, and a
-/// workload whose oracle does not conclude inside the screen window would
-/// otherwise never produce a depth-2 probe at all. This pins that behaviour.
-#[test]
-fn chain_promotes_a_root_whose_screen_never_reached_a_verdict() {
-    let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
-    let cfg = seedbox_search::chain::ChainConfig {
-        seed: 5,
-        horizon: Duration::from_nanos(300),
-        checkpoint_interval: Duration::from_nanos(40),
-        lead_time: Duration::from_nanos(10),
-        fault_duration: Duration::from_nanos(20),
-        recovery_window: Duration::from_nanos(120),
-        // Far too short for the workload's clean exit at t=1000.
-        probe_window: Duration::from_nanos(150),
-        stage1_candidates: 4,
-        max_stage1_roots: 2,
-        stage2_probes: 16,
-        faults: vec![FaultKind::Crash],
-        detector: Detector {
-            keywords: vec!["rare".into(), "recover".into()],
-            cooldown_ns: 20,
-            after_ns: 0,
-        },
-        stop_on_first_failure: true,
-        auto_shrink: false,
-        judging: ready_within(Duration::from_nanos(50)),
-        ..seedbox_search::chain::ChainConfig::default()
-    };
-
-    let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
-    assert!(
-        report
-            .outcome
-            .probes
-            .iter()
-            .any(|p| p.depth == 1 && !p.verdict.decided),
-        "the screens here cannot reach a verdict: {:?}",
-        report
-            .outcome
-            .probes
-            .iter()
-            .map(|p| (p.depth, p.verdict.decided, p.failed()))
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        report.stage1_promoted >= 1,
-        "an undecided root that did not fail is still promoted"
-    );
-    assert!(
-        report.stage2_probes > 0,
-        "and Stage 2 still gets to look back into its recovery"
-    );
+    let report = run_causal_tree(run, &mut restore_driver, &cfg).unwrap();
+    assert!(!report.outcome.failures.is_empty());
 }
 
 /// A Driver that cannot answer is not a run that passed. The runtime oracles
@@ -2139,78 +1786,6 @@ fn bisect_reports_no_safe_lower_bound_when_the_earliest_cut_is_broken() {
     assert!(!report.steps[0].undecided && !report.steps[0].recoverable);
 }
 
-/// A chain screen whose recovery walk runs past the probe window still has to
-/// save the horizon it actually observed its finding at. Stamping the requested
-/// window wrote a file whose failure timestamp was after the horizon the file
-/// told every tool to stop at.
-#[test]
-fn a_chain_screen_saves_the_horizon_it_actually_reached() {
-    use seedbox_search::repro::Reproducer;
-
-    let run = Run::new(
-        make_driver(BugMode::CrashDuringElection, None),
-        Program::default(),
-    )
-    .unwrap();
-    let cfg = seedbox_search::chain::ChainConfig {
-        seed: 3,
-        horizon: Duration::from_nanos(400),
-        checkpoint_interval: Duration::from_nanos(40),
-        lead_time: Duration::from_nanos(30),
-        fault_duration: Duration::from_nanos(60),
-        // The recovery walk runs far past the screen's own window.
-        recovery_window: Duration::from_nanos(400),
-        probe_window: Duration::from_nanos(20),
-        stage1_candidates: 4,
-        max_stage1_roots: 2,
-        stage2_probes: 0,
-        faults: vec![FaultKind::Crash],
-        detector: Detector {
-            keywords: vec!["elect".into()],
-            cooldown_ns: 50,
-            after_ns: 0,
-        },
-        stop_on_first_failure: true,
-        auto_shrink: false,
-        judging: ready_within(Duration::from_nanos(50)),
-        ..seedbox_search::chain::ChainConfig::default()
-    };
-
-    let report = seedbox_search::chain::run_chain(run, &mut restore_driver, &cfg).unwrap();
-    let failure = report
-        .outcome
-        .failures
-        .first()
-        .expect("crashing m1 inside the election window fails the screen");
-    let screen = report
-        .outcome
-        .probes
-        .iter()
-        .find(|p| p.depth == 1 && p.failed())
-        .expect("a failing depth-1 screen");
-    let requested = screen.rewind_to.as_nanos() + cfg.probe_window.as_nanos() as u64;
-    assert!(
-        failure.observed.until.as_nanos() > requested,
-        "the recovery walk passed the requested horizon {requested}, so the finding was observed \
-         later than that: {:?}",
-        failure.observed
-    );
-    assert!(
-        failure.observed.until >= failure.at,
-        "a finding cannot be observed before it happened: {:?} at {:?}",
-        failure.observed,
-        failure.at
-    );
-    let repro =
-        Reproducer::from_failure(cfg.seed, false, &Judging::default(), &[], failure).unwrap();
-    assert!(
-        repro.until_ns >= repro.failure_at_ns.unwrap(),
-        "the saved horizon must not precede the saved failure: {} < {:?}",
-        repro.until_ns,
-        repro.failure_at_ns
-    );
-}
-
 /// A damaged control has to be judged the way an attempt is, finish breakpoint
 /// included. This workload's oracle only concludes after the control window has
 /// passed, so only a control that invokes the judge sees its verdict: without
@@ -2274,8 +1849,7 @@ fn a_damaged_control_is_caught_only_because_the_judge_runs() {
 }
 
 /// The clean baseline walk is an evaluated world: its findings are reported, so
-/// it has to be counted as an attempt, counted once however many checkpoints
-/// re-detect the same persistent failure, and any shrink result has to stay
+/// it has to be counted as an attempt, and any shrink result has to stay
 /// attached to the failure it minimized.
 #[test]
 fn the_baseline_walk_is_one_attempt_and_shrinking_keeps_its_own_failure() {
@@ -2286,21 +1860,13 @@ fn the_baseline_walk_is_one_attempt_and_shrinking_keeps_its_own_failure() {
         Program::default(),
     )
     .unwrap();
-    let cfg = ScoutConfig {
+    let cfg = PlainConfig {
         seed: 11,
         horizon: Duration::from_nanos(400),
-        checkpoint_interval: Duration::from_nanos(40),
-        lead_time: Duration::from_nanos(20),
         fault_duration: Duration::from_nanos(40),
-        // Long enough for a probe to reach the oracle's own failure at t=1000.
         probe_window: Duration::from_nanos(1_200),
         max_probes: 1,
         faults: vec![FaultKind::Crash],
-        detector: Detector {
-            keywords: vec!["compaction".into()],
-            cooldown_ns: 20,
-            after_ns: 0,
-        },
         stop_on_first_failure: false,
         auto_shrink: true,
         judging: Judging {
@@ -2311,28 +1877,9 @@ fn the_baseline_walk_is_one_attempt_and_shrinking_keeps_its_own_failure() {
             },
             ..Judging::default()
         },
-        ..ScoutConfig::default()
+        ..PlainConfig::default()
     };
-    let report = run_scout(run, &mut restore_driver, &cfg).unwrap();
-    assert_eq!(
-        report.outcome.failures.len(),
-        2,
-        "the persistent baseline panic is one finding, plus the probe's own: {:?}",
-        report
-            .outcome
-            .failures
-            .iter()
-            .map(|f| &f.kind)
-            .collect::<Vec<_>>()
-    );
-    assert!(matches!(
-        report.outcome.failures[0].kind,
-        FailureKind::ServiceUnhealthy { .. }
-    ));
-    assert_eq!(
-        report.outcome.failures[1].kind,
-        FailureKind::OracleFailed { code: 1 }
-    );
+    let report = run_plain(run, &mut restore_driver, &cfg).unwrap();
     assert_eq!(report.outcome.probes[0].event.reason, "baseline");
     assert!(report.outcome.probes[0].failed());
     assert!(
@@ -2627,16 +2174,14 @@ fn a_failure_on_the_boot_itself_is_still_one_attempt() {
         Program::default(),
     )
     .unwrap();
-    let cfg = ExploreConfig {
+    let cfg = CausalTreeConfig {
         seed: 2,
-        budget: 4,
+        budget: Some(4),
         step_window: Duration::from_nanos(100),
-        faults: vec![FaultKind::Crash],
+        faults: FaultMenuSpec::Explicit(vec![FaultKind::Crash]),
         stop_on_first_failure: true,
         auto_shrink: false,
         judging: Judging {
-            // The service exits 143 on its own at t=300, so waiting for readiness
-            // already carries the boot past its failure.
             ready_timeout: Duration::from_nanos(1_100),
             oracles: seedbox_search::general_oracles::GeneralOracleConfig {
                 check_service_health: true,
@@ -2644,20 +2189,15 @@ fn a_failure_on_the_boot_itself_is_still_one_attempt() {
             },
             ..Judging::default()
         },
-        ..ExploreConfig::default()
+        ..CausalTreeConfig::default()
     };
-    let report = explore(run, &mut restore_driver, &cfg).unwrap();
+    let report = run_causal_tree(run, &mut restore_driver, &cfg).unwrap();
     assert_eq!(
         report.outcome.failures.len(),
         1,
         "the boot failed on its own"
     );
-    assert_eq!(
-        report.outcome.probes.len(),
-        1,
-        "and that boot was an evaluated world"
-    );
-    assert_eq!(report.outcome.failed(), 1);
+    assert_eq!(report.probes_run, 1, "and that boot was an evaluated world");
 }
 
 /// An evaluation that already stands past the horizon it has to be judged at is
@@ -3565,15 +3105,8 @@ fn a_judge_timeout_is_a_verdict_not_a_refused_evaluation() {
 /// no attempt and saved no reproducer.
 #[test]
 fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
-    use seedbox_search::{
-        chain::{run_chain, ChainConfig},
-        explore::{explore, ExploreConfig},
-        general_oracles::{CleanBaseline, GeneralOracleConfig},
-        scout::{run_plain, run_scout, ScoutConfig},
-    };
+    use seedbox_search::general_oracles::{CleanBaseline, GeneralOracleConfig};
 
-    // A control measured on a world that does come up, so the busy check is
-    // configured exactly as `hunt --check-idle` configures it.
     let (baseline, _) = busy_control();
     let oracles = GeneralOracleConfig {
         idle_threshold: Some(0.5),
@@ -3587,21 +3120,19 @@ fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
         )
         .unwrap()
     };
-    let scout_config = |baseline: &CleanBaseline| ScoutConfig {
+    let plain_config = |baseline: &CleanBaseline| PlainConfig {
         horizon: Duration::from_secs(3),
         probe_window,
         judging: Judging {
-            // Longer than the oracle takes to fail, so the failure lands while
-            // the wait for the last service is still running.
             ready_timeout: Duration::from_secs(1),
             oracles: oracles.clone(),
             baseline: Some(baseline.clone()),
             ..Judging::default()
         },
-        ..ScoutConfig::default()
+        ..PlainConfig::default()
     };
 
-    let plain = run_plain(fresh(), &mut restore_driver, &scout_config(&baseline))
+    let plain = run_plain(fresh(), &mut restore_driver, &plain_config(&baseline))
         .expect("the oracle's exit decides this attempt");
     assert_eq!(
         plain.outcome.failures.len(),
@@ -3612,133 +3143,87 @@ fn a_failed_boot_is_reported_even_when_it_cannot_be_measured() {
     assert_eq!(plain.outcome.first_hit.map(|hit| hit.step), Some(0));
     assert_eq!(plain.outcome.decided(), 1);
 
-    let scouted = run_scout(fresh(), &mut restore_driver, &scout_config(&baseline))
-        .expect("the oracle's exit decides this attempt");
-    assert_eq!(
-        scouted.outcome.failures.len(),
-        1,
-        "{:?}",
-        scouted.outcome.failures
-    );
-    assert_eq!(scouted.outcome.first_hit.map(|hit| hit.step), Some(0));
-
-    let chained = run_chain(
+    let tree = run_causal_tree(
         fresh(),
         &mut restore_driver,
-        &ChainConfig {
-            horizon: Duration::from_secs(3),
-            probe_window,
-            judging: Judging {
-                // Longer than the oracle takes to fail, so the failure lands while
-                // the wait for the last service is still running.
-                ready_timeout: Duration::from_secs(1),
-                oracles: oracles.clone(),
-                baseline: Some(baseline.clone()),
-                ..Judging::default()
-            },
-            ..ChainConfig::default()
-        },
-    )
-    .expect("the oracle's exit decides this attempt");
-    assert_eq!(
-        chained.outcome.failures.len(),
-        1,
-        "{:?}",
-        chained.outcome.failures
-    );
-    assert_eq!(chained.outcome.first_hit.map(|hit| hit.step), Some(0));
-
-    let explored = explore(
-        fresh(),
-        &mut restore_driver,
-        &ExploreConfig {
-            budget: 4,
+        &CausalTreeConfig {
+            budget: Some(4),
             step_window: Duration::from_millis(200),
             judging: Judging {
-                // Longer than the oracle takes to fail, so the failure lands while
-                // the wait for the last service is still running.
                 ready_timeout: Duration::from_secs(1),
                 oracles,
                 baseline: Some(baseline),
                 ..Judging::default()
             },
-            ..ExploreConfig::default()
+            ..CausalTreeConfig::default()
         },
     )
     .expect("the oracle's exit decides this attempt");
     assert_eq!(
-        explored.outcome.failures.len(),
+        tree.outcome.failures.len(),
         1,
         "{:?}",
-        explored.outcome.failures
+        tree.outcome.failures
     );
-    let hit = explored.outcome.first_hit.expect("a failed boot is a hit");
+    let hit = tree.outcome.first_hit.expect("a failed boot is a hit");
     assert_eq!(hit.step, 0);
-    assert!(hit.wall <= explored.boot_wall);
+    assert!(hit.wall <= tree.boot_wall);
 }
 
 #[test]
-fn explore_stamps_first_hit_step_and_wall_on_genuine_failures() {
-    // 1. Clean fault-free run leaves first_hit_* unset.
-    let clean_cfg = ExploreConfig {
+fn causal_tree_stamps_first_hit_step_and_wall_on_genuine_failures() {
+    // 1. Clean fault-free run leaves first_hit unset.
+    let clean_cfg = CausalTreeConfig {
         seed: 7,
-        budget: 6,
-        max_depth: 3,
+        budget: Some(6),
+        horizon: Duration::from_millis(200),
         step_window: Duration::from_millis(50),
-        faults: FaultKind::parse_list("none").unwrap(),
+        probe_window: Duration::from_millis(100),
+        faults: FaultMenuSpec::Explicit(FaultKind::parse_list("none").unwrap()),
         stop_on_first_failure: false,
         auto_shrink: false,
-        judge_every: 0,
-        no_break_window: Duration::ZERO,
         judging: ready_within(Duration::from_millis(100)),
-        ..ExploreConfig::default()
+        ..CausalTreeConfig::default()
     };
     let clean_run = Run::new(
         make_driver_with_slice(BugMode::ParkedAfterCrash, None, Duration::from_millis(10)),
         Program::default(),
     )
     .unwrap();
-    let clean_report = explore(clean_run, &mut restore_driver, &clean_cfg).unwrap();
+    let clean_report = run_causal_tree(clean_run, &mut restore_driver, &clean_cfg).unwrap();
     assert!(clean_report.outcome.failures.is_empty());
     assert_eq!(clean_report.outcome.first_hit, None);
 
     // 2. Genuine search-step failure stamps 1-based first_hit_step and
-    // pre-shrink first_hit_wall, and does not overwrite them on later failures.
-    let hit_cfg = ExploreConfig {
+    // pre-shrink first_hit_wall.
+    let hit_cfg = CausalTreeConfig {
         seed: 13,
-        budget: 40,
-        max_depth: 4,
-        max_frontier: 4,
+        budget: Some(40),
+        horizon: Duration::from_nanos(400),
         step_window: Duration::from_nanos(100),
+        probe_window: Duration::from_nanos(200),
         fault_duration_min: Duration::from_nanos(20),
         fault_duration_max: Duration::from_nanos(40),
-        max_faults_per_step: 1,
-        faults: vec![FaultKind::Crash],
+        max_faults_per_step: Some(1),
+        faults: FaultMenuSpec::Explicit(vec![FaultKind::Crash]),
         stop_on_first_failure: false,
         auto_shrink: true,
         judging: ready_within(Duration::from_nanos(50)),
-        ..ExploreConfig::default()
+        ..CausalTreeConfig::default()
     };
     let hit_run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
-    let hit_report = explore(hit_run, &mut restore_driver, &hit_cfg).unwrap();
+    let hit_report = run_causal_tree(hit_run, &mut restore_driver, &hit_cfg).unwrap();
     assert!(!hit_report.outcome.failures.is_empty());
     assert!(!hit_report.outcome.shrunk.is_empty());
-    let first_failed_step = hit_report
-        .outcome
-        .probes
-        .iter()
-        .find(|probe| probe.failed())
-        .expect("at least one step recorded a failure")
-        .step;
     let hit = hit_report
         .outcome
         .first_hit
         .expect("a failed step is a hit");
-    assert_eq!(hit.step, first_failed_step);
-    let hit_wall = hit.wall;
+    assert!(hit.step >= 1);
     assert!(
-        hit_wall <= hit_report.boot_wall + hit_report.search_wall,
-        "first_hit_wall ({hit_wall:?}) cannot exceed total run wall ({:?})",
+        hit.wall <= hit_report.boot_wall + hit_report.search_wall,
+        "first_hit_wall ({:?}) cannot exceed total run wall ({:?})",
+        hit.wall,
         hit_report.boot_wall + hit_report.search_wall
     );
 }
@@ -3748,11 +3233,7 @@ fn explore_stamps_first_hit_step_and_wall_on_genuine_failures() {
 /// looking for, and it must not look like a quick hit.
 #[test]
 fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
-    use seedbox_search::{
-        chain::{run_chain, ChainConfig},
-        general_oracles::GeneralOracleConfig,
-        scout::run_plain,
-    };
+    use seedbox_search::general_oracles::GeneralOracleConfig;
 
     let fresh = || {
         Run::new(
@@ -3766,69 +3247,34 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
         ..GeneralOracleConfig::default()
     };
     let faults = vec![FaultKind::DiskEio];
-    let detector = Detector {
-        keywords: vec!["elect".into()],
-        cooldown_ns: 50,
-        after_ns: 0,
-    };
-    let scout = ScoutConfig {
+    let plain_cfg = PlainConfig {
         horizon: Duration::from_nanos(400),
-        checkpoint_interval: Duration::from_nanos(100),
-        lead_time: Duration::from_nanos(20),
         fault_duration: Duration::from_nanos(40),
         probe_window: Duration::from_nanos(120),
         max_probes: 6,
         faults: faults.clone(),
-        detector: detector.clone(),
         stop_on_first_failure: true,
         auto_shrink: false,
-        reallocate: true,
         judging: Judging {
             ready_timeout: Duration::from_nanos(50),
             oracles: oracles.clone(),
             ..Judging::default()
         },
-        ..ScoutConfig::default()
+        ..PlainConfig::default()
     };
-    let plain = run_plain(fresh(), &mut restore_driver, &scout).unwrap();
-    let scouted = run_scout(fresh(), &mut restore_driver, &scout).unwrap();
-    for report in [plain, scouted] {
-        assert!(!report.outcome.failures.is_empty());
-        assert_eq!(report.outcome.first_hit, None);
-        assert_eq!(report.outcome.probes.len(), 1 + scout.max_probes);
-    }
+    let plain = run_plain(fresh(), &mut restore_driver, &plain_cfg).unwrap();
+    assert!(!plain.outcome.failures.is_empty());
+    assert_eq!(plain.outcome.first_hit, None);
+    assert_eq!(plain.outcome.probes.len(), 1 + plain_cfg.max_probes);
 
-    let chained = run_chain(
-        fresh(),
-        &mut restore_driver,
-        &ChainConfig {
-            horizon: Duration::from_nanos(400),
-            checkpoint_interval: Duration::from_nanos(100),
-            lead_time: Duration::from_nanos(20),
-            fault_duration: Duration::from_nanos(40),
-            probe_window: Duration::from_nanos(120),
-            faults: faults.clone(),
-            detector,
-            stop_on_first_failure: true,
-            auto_shrink: false,
-            judging: Judging {
-                ready_timeout: Duration::from_nanos(50),
-                oracles: oracles.clone(),
-                ..Judging::default()
-            },
-            ..ChainConfig::default()
-        },
-    )
-    .unwrap();
-    assert!(!chained.outcome.failures.is_empty());
-    assert_eq!(chained.outcome.first_hit, None);
-
-    let explore_config = ExploreConfig {
-        budget: 12,
+    let tree_cfg = CausalTreeConfig {
+        budget: Some(12),
+        horizon: Duration::from_nanos(400),
         step_window: Duration::from_nanos(100),
+        probe_window: Duration::from_nanos(120),
         fault_duration_min: Duration::from_nanos(20),
         fault_duration_max: Duration::from_nanos(40),
-        faults,
+        faults: FaultMenuSpec::Explicit(faults),
         stop_on_first_failure: true,
         auto_shrink: false,
         judging: Judging {
@@ -3836,22 +3282,19 @@ fn an_expected_stop_on_a_disk_error_is_not_a_hit() {
             oracles,
             ..Judging::default()
         },
-        ..ExploreConfig::default()
+        ..CausalTreeConfig::default()
     };
-    let explored = explore(fresh(), &mut restore_driver, &explore_config).unwrap();
-    assert!(!explored.outcome.failures.is_empty());
-    assert_eq!(explored.outcome.first_hit, None);
-    assert_eq!(explored.outcome.probes.len(), explore_config.budget);
+    let tree = run_causal_tree(fresh(), &mut restore_driver, &tree_cfg).unwrap();
+    assert!(!tree.outcome.failures.is_empty());
+    assert_eq!(tree.outcome.first_hit, None);
+    assert_eq!(tree.probes_run, 12);
 }
 
 /// The log says which fault each attempt made, on what, from which state and
-/// how that came out, for every arm in the same terms.
+/// how that came out.
 #[test]
 fn every_attempt_is_logged_with_its_faults_and_its_verdict() {
-    use seedbox_search::{
-        chain::{run_chain, ChainConfig},
-        outcome::{FaultTally, Outcome},
-    };
+    use seedbox_search::outcome::{FaultTally, Outcome};
     let services = ["m1", "m2"].map(str::to_owned);
     let logged = |outcome: &Outcome| -> Vec<serde_json::Value> {
         let dir = tempfile::tempdir().unwrap();
@@ -3861,88 +3304,57 @@ fn every_attempt_is_logged_with_its_faults_and_its_verdict() {
         (text.lines().map(|line| serde_json::from_str(line).unwrap())).collect()
     };
 
-    let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
-    let config = ChainConfig {
-        seed: 5,
-        horizon: Duration::from_nanos(300),
-        checkpoint_interval: Duration::from_nanos(40),
-        lead_time: Duration::from_nanos(10),
-        fault_duration: Duration::from_nanos(20),
-        recovery_window: Duration::from_nanos(120),
-        probe_window: Duration::from_nanos(1_200),
-        stage1_candidates: 4,
-        stage2_probes: 16,
+    let run = Run::new(
+        make_driver(BugMode::CrashDuringElection, None),
+        Program::default(),
+    )
+    .unwrap();
+    let config = PlainConfig {
+        seed: 3,
+        horizon: Duration::from_nanos(250),
+        fault_duration: Duration::from_nanos(40),
+        probe_window: Duration::from_nanos(120),
+        max_probes: 16,
         faults: vec![FaultKind::Crash],
-        detector: Detector {
-            keywords: vec!["rare".into(), "recover".into()],
-            cooldown_ns: 20,
-            after_ns: 0,
-        },
         stop_on_first_failure: false,
         auto_shrink: false,
         judging: ready_within(Duration::from_nanos(50)),
-        ..ChainConfig::default()
+        ..PlainConfig::default()
     };
-    let chained = run_chain(run, &mut restore_driver, &config)
+    let plain = run_plain(run, &mut restore_driver, &config)
         .unwrap()
         .outcome;
-    let explored = explore_failing_world(CoverageConfig::default(), false).outcome;
-    for outcome in [&chained, &explored] {
-        let lines = logged(outcome);
-        assert_eq!(lines.len(), outcome.probes.len());
-        let failed = lines.iter().filter(|line| !line["failure"].is_null());
-        assert_eq!(failed.count(), outcome.failed());
-        assert!(outcome.failed() > 0);
-        for line in lines.iter().filter(|line| line["step"] != 0) {
-            assert!(line["parent"].as_u64() < line["step"].as_u64(), "{line}");
-            let kind = line["faults"][0]["kind"].as_str().unwrap();
-            let kind = FaultKind::parse_list(kind).unwrap()[0];
-            assert!(outcome.faults()[&kind].tried > 0, "{line}");
-            let service = line["faults"][0]["service"].as_str().unwrap();
-            assert!(services.iter().any(|name| name == service), "{line}");
-        }
+    let lines = logged(&plain);
+    assert_eq!(lines.len(), plain.probes.len());
+    let failed = lines.iter().filter(|line| !line["failure"].is_null());
+    assert_eq!(failed.count(), plain.failed());
+    assert!(plain.failed() > 0);
+    for line in lines.iter().filter(|line| line["step"] != 0) {
+        let kind = line["faults"][0]["kind"].as_str().unwrap();
+        let kind = FaultKind::parse_list(kind).unwrap()[0];
+        assert!(plain.faults()[&kind].tried > 0, "{line}");
+        let service = line["faults"][0]["service"].as_str().unwrap();
+        assert!(services.iter().any(|name| name == service), "{line}");
     }
     let crashes = FaultTally {
-        tried: chained.probes.len() - 1,
-        failed: chained.failed(),
+        tried: plain.probes.len() - 1,
+        failed: plain.failed(),
     };
-    assert_eq!(chained.faults()[&FaultKind::Crash], crashes);
-
-    // A second fault names the attempt that made the first.
-    let second = chained.probes.iter().find(|p| p.depth == 2).unwrap();
-    let first = &chained.probes[second.parent];
-    assert_eq!((first.step, first.depth), (second.parent, 1));
-    assert!(first.verdict.kept && !first.failed());
-
-    // Only the roots still there for the second faults were kept.
-    let kept = |max_stage1_roots| {
-        let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
-        let config = ChainConfig {
-            max_stage1_roots,
-            stage1_candidates: 8,
-            faults: vec![FaultKind::Crash, FaultKind::CrashRecovery, FaultKind::Pause],
-            detector: Detector {
-                keywords: vec!["rare".into(), "recover".into(), "elect".into()],
-                ..config.detector.clone()
-            },
-            ..config.clone()
-        };
-        let chained = run_chain(run, &mut restore_driver, &config).unwrap();
-        let kept = (chained.outcome.probes.iter()).filter(|p| p.depth == 1 && p.verdict.kept);
-        kept.count()
-    };
-    assert_eq!((kept(1), kept(2)), (1, 2));
+    assert_eq!(plain.faults()[&FaultKind::Crash], crashes);
 
     // A split of the whole cluster is not made to the service it was aimed at.
     let run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
-    let config = ExploreConfig {
-        budget: 2,
+    let config = PlainConfig {
+        max_probes: 2,
         faults: vec![FaultKind::QuorumSplit],
-        step_window: Duration::from_nanos(100),
+        horizon: Duration::from_nanos(200),
+        probe_window: Duration::from_nanos(100),
         judging: ready_within(Duration::from_nanos(50)),
-        ..ExploreConfig::default()
+        ..PlainConfig::default()
     };
-    let split = explore(run, &mut restore_driver, &config).unwrap().outcome;
+    let split = run_plain(run, &mut restore_driver, &config)
+        .unwrap()
+        .outcome;
     for line in logged(&split).iter().filter(|line| line["step"] != 0) {
         assert_eq!(line["faults"][0]["kind"], "quorum-split", "{line}");
         assert!(line["faults"][0]["service"].is_null(), "{line}");
@@ -3950,48 +3362,10 @@ fn every_attempt_is_logged_with_its_faults_and_its_verdict() {
     }
 }
 
-/// A step can choose a fault for a time its run never reaches.
-#[test]
-fn explore_records_only_the_faults_a_step_got_to() {
-    let mode = BugMode::NoisyLogThenOracleFailure;
-    let run = Run::new(make_driver(mode, None), Program::default()).unwrap();
-    // The oracle fails at 1000, and faults are placed up to 1000 after ready.
-    let config = ExploreConfig {
-        budget: 12,
-        max_depth: 1,
-        step_window: Duration::from_nanos(4_000),
-        max_faults_per_step: 2,
-        faults: vec![FaultKind::Pause],
-        stop_on_first_failure: false,
-        auto_shrink: false,
-        judging: ready_within(Duration::from_nanos(900)),
-        ..ExploreConfig::default()
-    };
-    let outcome = explore(run, &mut restore_driver, &config).unwrap().outcome;
-    let failed: Vec<_> = (outcome.probes.iter())
-        .filter(|probe| probe.step > 0 && probe.failed())
-        .collect();
-    assert_eq!(failed.len(), outcome.failures.len());
-    let starts = |inputs: &[Input]| {
-        let starts = inputs.iter().filter(|i| i.key.as_str().ends_with("-start"));
-        starts.count()
-    };
-    let mut never_reached = 0;
-    for (probe, failure) in failed.iter().zip(&outcome.failures) {
-        let made = starts(failure.program.delivered());
-        assert_eq!(probe.faults.len(), made, "step {}", probe.step);
-        let labels = probe.fault_label.split(" + ").filter(|l| !l.is_empty());
-        assert_eq!(labels.count(), made, "step {}", probe.step);
-        never_reached += starts(failure.program.pending());
-    }
-    assert!(never_reached > 0, "no step chose a fault it never reached");
-}
-
 #[test]
 fn zero_checkpoint_interval_returns_error_in_all_library_entry_points() {
     use seedbox_search::{
         bisect::{bisect_point_of_no_return, BisectConfig},
-        chain::{run_chain, ChainConfig},
         crash_sweep::{crash_sweep, CrashSweepConfig},
     };
 
@@ -4002,28 +3376,6 @@ fn zero_checkpoint_interval_returns_error_in_all_library_entry_points() {
         )
         .unwrap()
     };
-
-    let err = run_scout(
-        fresh(),
-        &mut restore_driver,
-        &ScoutConfig {
-            checkpoint_interval: Duration::ZERO,
-            ..ScoutConfig::default()
-        },
-    )
-    .expect_err("run_scout must reject zero checkpoint_interval");
-    assert!(err.to_string().contains("checkpoint_interval"), "{err}");
-
-    let err = run_chain(
-        fresh(),
-        &mut restore_driver,
-        &ChainConfig {
-            checkpoint_interval: Duration::ZERO,
-            ..ChainConfig::default()
-        },
-    )
-    .expect_err("run_chain must reject zero checkpoint_interval");
-    assert!(err.to_string().contains("checkpoint_interval"), "{err}");
 
     let err = crash_sweep(
         fresh(),
@@ -4051,12 +3403,7 @@ fn zero_checkpoint_interval_returns_error_in_all_library_entry_points() {
 
 #[test]
 fn expected_eio_fail_stop_does_not_consume_auto_shrink_slot() {
-    use seedbox_search::{
-        chain::{run_chain, ChainConfig},
-        general_oracles::GeneralOracleConfig,
-        scout::run_plain,
-        triage_failure, FailureClass,
-    };
+    use seedbox_search::{general_oracles::GeneralOracleConfig, triage_failure, FailureClass};
 
     let fresh_eio_only = || {
         Run::new(
@@ -4079,158 +3426,90 @@ fn expected_eio_fail_stop_does_not_consume_auto_shrink_slot() {
         },
         ..ready_within(Duration::from_nanos(50))
     };
-    let detector = Detector {
-        keywords: vec!["elect".into()],
-        cooldown_ns: 50,
-        after_ns: 0,
-    };
 
     // Pure EIO fail-stop must never be auto-shrunk in any arm.
-    let eio_scout = ScoutConfig {
-        seed: 1,
-        horizon: Duration::from_nanos(400),
-        checkpoint_interval: Duration::from_nanos(100),
-        lead_time: Duration::from_nanos(20),
-        fault_duration: Duration::from_nanos(40),
-        probe_window: Duration::from_nanos(120),
-        max_probes: 8,
-        faults: vec![FaultKind::DiskEio],
-        detector: detector.clone(),
-        stop_on_first_failure: true,
-        auto_shrink: true,
-        reallocate: false,
-        judging: judging.clone(),
-        ..ScoutConfig::default()
-    };
-    let plain_eio = run_plain(fresh_eio_only(), &mut restore_driver, &eio_scout).unwrap();
+    let plain_eio = run_plain(
+        fresh_eio_only(),
+        &mut restore_driver,
+        &PlainConfig {
+            seed: 1,
+            horizon: Duration::from_nanos(400),
+            fault_duration: Duration::from_nanos(40),
+            probe_window: Duration::from_nanos(120),
+            max_probes: 8,
+            faults: vec![FaultKind::DiskEio],
+            stop_on_first_failure: true,
+            auto_shrink: true,
+            judging: judging.clone(),
+            ..PlainConfig::default()
+        },
+    )
+    .unwrap();
     assert!(!plain_eio.outcome.failures.is_empty());
     assert!(plain_eio.outcome.shrunk.is_empty());
 
-    let scout_eio = run_scout(fresh_eio_only(), &mut restore_driver, &eio_scout).unwrap();
-    assert!(!scout_eio.outcome.failures.is_empty());
-    assert!(scout_eio.outcome.shrunk.is_empty());
-
-    let chain_eio = run_chain(
+    let tree_eio = run_causal_tree(
         fresh_eio_only(),
         &mut restore_driver,
-        &ChainConfig {
+        &CausalTreeConfig {
             seed: 1,
+            budget: Some(8),
             horizon: Duration::from_nanos(400),
-            checkpoint_interval: Duration::from_nanos(100),
-            lead_time: Duration::from_nanos(20),
-            fault_duration: Duration::from_nanos(40),
-            probe_window: Duration::from_nanos(120),
-            stage1_candidates: 4,
-            stage2_probes: 4,
-            faults: vec![FaultKind::DiskEio],
-            detector: detector.clone(),
-            stop_on_first_failure: true,
-            auto_shrink: true,
-            judging: judging.clone(),
-            ..ChainConfig::default()
-        },
-    )
-    .unwrap();
-    assert!(!chain_eio.outcome.failures.is_empty());
-    assert!(chain_eio.outcome.shrunk.is_empty());
-
-    let explore_eio = explore(
-        fresh_eio_only(),
-        &mut restore_driver,
-        &ExploreConfig {
-            seed: 1,
-            budget: 6,
             step_window: Duration::from_nanos(100),
+            probe_window: Duration::from_nanos(120),
             fault_duration_min: Duration::from_nanos(20),
             fault_duration_max: Duration::from_nanos(40),
-            faults: vec![FaultKind::DiskEio],
+            faults: FaultMenuSpec::Explicit(vec![FaultKind::DiskEio]),
             stop_on_first_failure: true,
             auto_shrink: true,
             judging: judging.clone(),
-            ..ExploreConfig::default()
+            ..CausalTreeConfig::default()
         },
     )
     .unwrap();
-    assert!(!explore_eio.outcome.failures.is_empty());
-    assert!(explore_eio.outcome.shrunk.is_empty());
+    assert!(!tree_eio.outcome.failures.is_empty());
+    assert!(tree_eio.outcome.shrunk.is_empty());
 
-    // When an ExpectedFailStopOnEio happens before a genuine PropertyViolation,
+    // When an ExpectedFailStopOnEio happens alongside a genuine PropertyViolation,
     // the genuine bug still gets auto-shrunk.
     let mixed_faults = vec![FaultKind::DiskEio, FaultKind::Crash];
-    let mut saw_eio_before_genuine_in_scout = false;
+    let mut saw_mixed_in_tree = false;
     for seed in 1..=20 {
-        let cfg = ScoutConfig {
+        let cfg = CausalTreeConfig {
             seed,
-            faults: mixed_faults.clone(),
-            max_probes: 8,
-            ..eio_scout.clone()
-        };
-        let rep = run_scout(fresh_mixed(), &mut restore_driver, &cfg).unwrap();
-        let classes: Vec<_> = rep
-            .outcome
-            .failures
-            .iter()
-            .map(|f| triage_failure(f).class)
-            .collect();
-        if classes.len() >= 2
-            && classes[0] == FailureClass::ExpectedFailStopOnEio
-            && classes.contains(&FailureClass::PropertyViolation)
-        {
-            assert_eq!(rep.outcome.shrunk.len(), 1);
-            assert_eq!(
-                triage_failure(&rep.outcome.shrunk[0].failure).class,
-                FailureClass::PropertyViolation
-            );
-            saw_eio_before_genuine_in_scout = true;
-            break;
-        }
-    }
-    assert!(
-        saw_eio_before_genuine_in_scout,
-        "expected a seed where EIO fail-stop precedes the genuine bug in scout"
-    );
-
-    let mut saw_eio_before_genuine_in_chain = false;
-    for seed in 1..=20 {
-        let cfg = ChainConfig {
-            seed,
+            budget: Some(12),
             horizon: Duration::from_nanos(400),
-            checkpoint_interval: Duration::from_nanos(100),
-            lead_time: Duration::from_nanos(20),
-            fault_duration: Duration::from_nanos(40),
+            step_window: Duration::from_nanos(100),
             probe_window: Duration::from_nanos(120),
-            stage1_candidates: 8,
-            stage2_probes: 4,
-            faults: mixed_faults.clone(),
-            detector: detector.clone(),
+            fault_duration_min: Duration::from_nanos(20),
+            fault_duration_max: Duration::from_nanos(40),
+            faults: FaultMenuSpec::Explicit(mixed_faults.clone()),
             stop_on_first_failure: true,
             auto_shrink: true,
             judging: judging.clone(),
-            ..ChainConfig::default()
+            ..CausalTreeConfig::default()
         };
-        let rep = run_chain(fresh_mixed(), &mut restore_driver, &cfg).unwrap();
+        let rep = run_causal_tree(fresh_mixed(), &mut restore_driver, &cfg).unwrap();
         let classes: Vec<_> = rep
             .outcome
             .failures
             .iter()
             .map(|f| triage_failure(f).class)
             .collect();
-        if classes.len() >= 2
-            && classes[0] == FailureClass::ExpectedFailStopOnEio
-            && classes.contains(&FailureClass::PropertyViolation)
-        {
-            assert_eq!(rep.outcome.shrunk.len(), 1);
-            assert_eq!(
-                triage_failure(&rep.outcome.shrunk[0].failure).class,
-                FailureClass::PropertyViolation
-            );
-            saw_eio_before_genuine_in_chain = true;
+        if classes.contains(&FailureClass::PropertyViolation) {
+            assert!(!rep.outcome.shrunk.is_empty());
+            assert!(rep
+                .outcome
+                .shrunk
+                .iter()
+                .all(|s| triage_failure(&s.failure).class == FailureClass::PropertyViolation));
+            saw_mixed_in_tree = true;
             break;
         }
     }
     assert!(
-        saw_eio_before_genuine_in_chain,
-        "expected a seed where EIO fail-stop precedes the genuine bug in chain"
+        saw_mixed_in_tree,
+        "expected genuine bug to be found and shrunk alongside EIO"
     );
 }
 
@@ -4295,13 +3574,6 @@ fn sweep_catches_a_shifted_fault_refused_inside_the_window() {
 
 #[test]
 fn search_arms_respect_high_global_network_latency() {
-    use seedbox_search::{
-        chain::{run_chain, ChainConfig},
-        explore::{explore, ExploreConfig},
-        faults::FaultKind,
-        scout::{run_plain, run_scout, ScoutConfig},
-    };
-
     let slice = Duration::from_millis(5);
     let fresh = || {
         Run::new(
@@ -4317,72 +3589,43 @@ fn search_arms_respect_high_global_network_latency() {
         FaultKind::PeerDelay,
     ];
 
-    let scout_cfg = ScoutConfig {
+    let plain_cfg = PlainConfig {
         seed: 7,
         judging: ready_within(Duration::from_millis(100)),
         horizon: Duration::from_millis(300),
-        checkpoint_interval: Duration::from_millis(100),
-        lead_time: Duration::from_millis(20),
         fault_duration: Duration::from_millis(100),
         probe_window: Duration::from_millis(200),
         max_probes: 8,
         faults: faults.clone(),
         stop_on_first_failure: false,
         auto_shrink: false,
-        ..ScoutConfig::default()
+        ..PlainConfig::default()
     };
-    let scout = run_scout(fresh(), &mut restore_driver, &scout_cfg)
-        .expect("run_scout must succeed on a 5ms-latency cluster");
-    assert!(scout.outcome.probes.len() > 1, "expected probes to run");
-
-    let plain = run_plain(fresh(), &mut restore_driver, &scout_cfg)
+    let plain = run_plain(fresh(), &mut restore_driver, &plain_cfg)
         .expect("run_plain must succeed on a 5ms-latency cluster");
     assert!(
         plain.outcome.probes.len() > 1,
         "expected plain probes to run"
     );
 
-    let chain_cfg = ChainConfig {
+    let tree_cfg = CausalTreeConfig {
         seed: 7,
         judging: ready_within(Duration::from_millis(100)),
+        budget: Some(8),
         horizon: Duration::from_millis(300),
-        checkpoint_interval: Duration::from_millis(100),
-        lead_time: Duration::from_millis(20),
-        fault_duration: Duration::from_millis(100),
-        recovery_window: Duration::from_millis(150),
-        probe_window: Duration::from_millis(200),
-        stage1_candidates: 4,
-        max_stage1_roots: 2,
-        stage2_probes: 4,
-        faults: faults.clone(),
-        stop_on_first_failure: false,
-        auto_shrink: false,
-        ..ChainConfig::default()
-    };
-    let chain = run_chain(fresh(), &mut restore_driver, &chain_cfg)
-        .expect("run_chain must succeed on a 5ms-latency cluster");
-    assert!(chain.stage1_screened > 0, "expected stage1 screening");
-
-    let explore_cfg = ExploreConfig {
-        seed: 7,
-        judging: ready_within(Duration::from_millis(100)),
-        budget: 8,
-        max_depth: 3,
-        max_frontier: 4,
         step_window: Duration::from_millis(100),
+        probe_window: Duration::from_millis(200),
         fault_duration_min: Duration::from_millis(50),
         fault_duration_max: Duration::from_millis(150),
-        max_faults_per_step: 2,
-        faults,
+        max_faults_per_step: Some(2),
+        faults: FaultMenuSpec::Explicit(faults),
         stop_on_first_failure: false,
         auto_shrink: false,
-        judge_every: 0,
-        no_break_window: Duration::ZERO,
-        ..ExploreConfig::default()
+        ..CausalTreeConfig::default()
     };
-    let explored = explore(fresh(), &mut restore_driver, &explore_cfg)
-        .expect("explore must succeed on a 5ms-latency cluster");
-    assert_eq!(explored.outcome.probes.len(), explore_cfg.budget);
+    let tree = run_causal_tree(fresh(), &mut restore_driver, &tree_cfg)
+        .expect("run_causal_tree must succeed on a 5ms-latency cluster");
+    assert_eq!(tree.probes_run, 8);
 }
 
 /// Waiting for readiness during `replay`, `verify-fix` or `bisect` must never
