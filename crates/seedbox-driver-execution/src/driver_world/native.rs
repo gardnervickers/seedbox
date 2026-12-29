@@ -171,6 +171,38 @@ impl Machine for Native {
             Self::Tcg { machine, .. } => machine.take_coverage().map_err(|error| error.to_string()),
         }
     }
+    fn disk_telemetry(
+        &mut self,
+    ) -> Result<Option<seedbox_machine::machine::DiskTelemetry>, String> {
+        match self {
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            ))]
+            Self::Pv { machine, .. } => machine.disk_telemetry().map_err(|error| error.to_string()),
+            Self::Tcg { machine, .. } => {
+                machine.disk_telemetry().map_err(|error| error.to_string())
+            }
+        }
+    }
+    #[allow(clippy::type_complexity)]
+    fn preview_crash_modes(
+        &mut self,
+        modes: &[seedbox_machine::pv::CrashDiskMode],
+    ) -> Result<Option<Vec<(seedbox_machine::pv::CrashDiskMode, u64, String)>>, String> {
+        match self {
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            ))]
+            Self::Pv { machine, .. } => machine
+                .preview_crash_modes(modes)
+                .map_err(|error| error.to_string()),
+            Self::Tcg { machine, .. } => machine
+                .preview_crash_modes(modes)
+                .map_err(|error| error.to_string()),
+        }
+    }
     fn snapshot(&mut self) -> Result<Snapshot, String> {
         match self {
             #[cfg(any(
@@ -313,6 +345,21 @@ impl Native {
     }
 }
 impl Snapshot {
+    /// Detach a PV retained snapshot to an immutable file beneath `dir` so
+    /// parallel lanes can restore independent workers concurrently without
+    /// contending on or stealing the source worker.
+    pub(super) fn detach(&self, dir: &Path) -> Result<Self, String> {
+        match self {
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+            ))]
+            Self::Pv(snapshot) => snapshot.detach(dir).map(|s| Self::Pv(Box::new(s))),
+            Self::Tcg(_) | Self::Retained(_) => {
+                Err("only in-memory PV snapshots support detached cross-lane export".into())
+            }
+        }
+    }
     pub(super) fn write_to(&self, writer: &mut impl Write) -> Result<(), String> {
         match self {
             #[cfg(any(

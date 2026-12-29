@@ -5,7 +5,10 @@
 //! Driver each input at the barrier it falls due, as the service's own worker
 //! does. A checkpoint then holds no future input, and what follows a saved
 //! point is whatever program its branch is given.
-use seedbox_driver::driver::{Action, FaultHandle, InputKey};
+use seedbox_driver::{
+    driver::{Action, FaultHandle, InputKey, Target},
+    pv::DiskOp,
+};
 use seedbox_machine::machine::Timestamp;
 
 /// What an input does when it falls due.
@@ -21,6 +24,15 @@ pub enum What {
     /// machine has declared does nothing; the trace does not record it, and
     /// `Run::missed` lists the input.
     Break(String),
+    /// A one-shot block-request breakpoint armed from the host (see
+    /// `Barrier::break_on_block_request`).
+    BlockRequest {
+        target: Target,
+        op: DiskOp,
+        nth: u64,
+    },
+    /// Release a suspended machine/block breakpoint hit from the host.
+    ResumeBreak { break_id: u32 },
 }
 
 /// One timed input. Keys are unique within a program.
@@ -48,6 +60,28 @@ impl Input {
             at,
             key,
             what: What::Break(name.to_owned()),
+        }
+    }
+
+    pub fn block_request(
+        at: Timestamp,
+        key: InputKey,
+        target: Target,
+        op: DiskOp,
+        nth: u64,
+    ) -> Self {
+        Self {
+            at,
+            key,
+            what: What::BlockRequest { target, op, nth },
+        }
+    }
+
+    pub fn resume_break(at: Timestamp, key: InputKey, break_id: u32) -> Self {
+        Self {
+            at,
+            key,
+            what: What::ResumeBreak { break_id },
         }
     }
 }

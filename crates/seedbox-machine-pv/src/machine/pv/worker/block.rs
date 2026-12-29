@@ -21,10 +21,13 @@
 use super::memory::Ram;
 use super::virtio::*;
 use super::Result;
-use seedbox_machine::machine::disk::{
-    fault::{Arrival, DiskFaults, Hold, Request},
-    request::{representable, Buffers},
-    Store,
+use seedbox_machine::machine::{
+    disk::{
+        fault::{Arrival, DiskFaults, Hold, Request},
+        request::{representable, Buffers},
+        Store,
+    },
+    DiskEpochRecord, DiskTelemetry,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -62,6 +65,19 @@ pub(super) struct Pending {
     due: u64,
 }
 
+const MAX_RECENT_EPOCHS: usize = 64;
+
+/// Strictly observational disk request & pre-flush epoch counters.
+/// Never serialized into snapshots or witness digests and never alters guest execution.
+#[derive(Clone, Default)]
+struct BlockStats {
+    total_reads: u64,
+    total_writes: u64,
+    total_flushes: u64,
+    writes_in_epoch: u64,
+    recent_epochs: Vec<DiskEpochRecord>,
+}
+
 #[derive(Clone)]
 pub(super) struct Block {
     transport: Transport,
@@ -71,6 +87,7 @@ pub(super) struct Block {
     /// How the held request at the queue's cursor continues: its arrival
     /// and arrival time. Never captured: a held machine is not snapshotted.
     held: Option<(Arrival, u64)>,
+    stats: BlockStats,
 }
 
 /// A request completed by the device: its type, status and first sector.
@@ -87,6 +104,17 @@ impl Block {
             store,
             faults,
             held: None,
+            stats: BlockStats::default(),
+        }
+    }
+    pub(super) fn telemetry(&self) -> DiskTelemetry {
+        DiskTelemetry {
+            total_reads: self.stats.total_reads,
+            total_writes: self.stats.total_writes,
+            total_flushes: self.stats.total_flushes,
+            current_unflushed_sectors: self.store.unflushed_len() as u64,
+            durable_digest: Some(self.store.durable_digest()),
+            recent_epochs: self.stats.recent_epochs.clone(),
         }
     }
     pub(super) fn transport(&self) -> &Transport {
@@ -332,10 +360,38 @@ impl Block {
         let kind = u32::from_le_bytes(header[..4].try_into().expect("header kind"));
         let sector = u64::from_le_bytes(header[8..].try_into().expect("header sector"));
         let request = Request::decode(&header, buffers.readable(), buffers.writable());
+        let pre_flush_dirty = if kind == 4 {
+            Some(self.store.unflushed_len() as u64)
+        } else {
+            None
+        };
         let completion = self
             .faults
             .execute(&mut self.store, &mut buffers, request)
             .map_err(|_| "virtio block request without header or status")?;
+        if completion.status == 0 {
+            match kind {
+                0 => self.stats.total_reads = self.stats.total_reads.saturating_add(1),
+                1 => {
+                    self.stats.total_writes = self.stats.total_writes.saturating_add(1);
+                    self.stats.writes_in_epoch = self.stats.writes_in_epoch.saturating_add(1);
+                }
+                4 => {
+                    self.stats.total_flushes = self.stats.total_flushes.saturating_add(1);
+                    let record = DiskEpochRecord {
+                        flush_ordinal: self.stats.total_flushes,
+                        writes_before_flush: self.stats.writes_in_epoch,
+                        dirty_sectors_before_flush: pre_flush_dirty.unwrap_or(0),
+                    };
+                    self.stats.writes_in_epoch = 0;
+                    if self.stats.recent_epochs.len() >= MAX_RECENT_EPOCHS {
+                        self.stats.recent_epochs.remove(0);
+                    }
+                    self.stats.recent_epochs.push(record);
+                }
+                _ => {}
+            }
+        }
         let queue = &mut self.transport.queue[0];
         let interrupt = if take {
             queue.finish(ram, head, completion.written as usize)?

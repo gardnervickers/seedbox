@@ -9,11 +9,12 @@ run PV (Linux x86-64 or macOS on Apple Silicon), and every subcommand that runs
 a world takes `--engine`, `--runtime` and a cache directory.
 
 The code is in [`crates/seedbox-search`](../crates/seedbox-search/src):
-`scout`, `chain`, `explore` and `crash_sweep` are the search arms, `hunt` the
-campaign runner, `repro` judging and the reproducer format, `runner` the
-reproducer tools and `general_oracles` the runtime oracles. The history checkers
-are in [`seedbox-oracle`](../crates/seedbox-oracle/src/lib.rs), so an oracle can
-also run them inside the guest.
+`causal_tree`, `crash_sweep` and `plain` are the search emitters, `wave` and
+`effort` drive the deterministic wave curriculum, `hunt` is the campaign
+runner, `repro` owns judging and the reproducer format, `runner` the reproducer
+tools and `general_oracles` the runtime oracles. The history checkers are in
+[`seedbox-oracle`](../crates/seedbox-oracle/src/lib.rs), so an oracle can also
+run them inside the guest.
 
 ## Worlds, checkpoints and rewinding
 
@@ -42,65 +43,45 @@ agrees. This document calls that *rewinding to T*.
 Every decision a search makes comes from its seed and from simulated time. No
 host clock enters a decision; host durations appear only in reports.
 
-## Search arms
+## Search emitters and effort scaling
 
 A fault is always scheduled as a *span*: a start input paired with its recovery
 (partition and heal, pause and resume, crash and reboot). Without the pairing a
 search would leave clusters permanently broken and report every recovery bug as
 a plain outage; with it, the shrinker can drop or shorten a fault as one unit.
 
-Most arms begin with a *scout*: boot, wait for every service to report ready,
-then advance a clean run for `--horizon-s`, taking a checkpoint every
-`--checkpoint-interval-ms`. A detector reads the scout's trace for *moments*
-worth aiming at (breakpoint hits, lifecycle transitions, exits, log lines
-matching `--keywords`) without perturbing the run. A *probe* rewinds to shortly
-before one moment, schedules one fault span, advances `--probe-window-ms` and
-looks for a failure. Run on its own, every arm but `crash-sweep` stops at its
-first failure unless given `--keep-going`.
-
-| Arm | Where it aims |
+| Emitter / subcommand | How it explores |
 | --- | --- |
-| `plain` | No scout. From one checkpoint after boot, each probe places one fault at a uniformly random time before the horizon or the workload's end. It is the baseline the others have to beat. |
-| `scout` | Each `(moment, fault kind)` pair once, `--lead-ms` before the moment, up to `--max-probes`. The seed shuffles the order. The defaults, 12 probes and 20 kinds, cannot try everything in one run, so use several seeds or a larger budget. |
-| `reallocate` | The same pairs in the same shuffled order. After a warm-up of a third of the budget a UCB1 bandit takes over: it tries untried pairs first, then returns to those that produced failures or [new behaviour](../crates/seedbox-search/src/signals.rs) and narrows the lead-time window around what worked. |
-| `chain` | Two faults. Stage 1 injects the first, watches its recovery for moments, and screens the branch for `--probe-window-ms` with no further faults. Stage 2 aims a second fault into the recoveries it promoted, with the same bandit. |
-| `explore` | No scout. It keeps a frontier of checkpoints scored by novelty and visits, injects faults into the best one and extends it by `--step-ms`, and evicts cold ones at `--max-frontier` or when the snapshot store fills. |
-| `crash-sweep` | No detector and no randomness. At evenly spaced times it crashes one machine, in rotation, under each disk-loss mode (what a power cut may leave of unsynced writes). For three of the modes it also crashes the machine again during recovery, unless `--no-double-crash`. It refuses a workload that already fails without a crash. |
+| `causal-tree` (`explore`) | Primes a step-windowed clean spine (`B_d`, `W^clean`, L4 causal HB graph, dirty disk epochs), then runs state-abstracted PUCT tree search over a role-canonical Go-Explore residual-state archive (`ResidualCellKey`), hierarchical Thompson Sampling (`HierTS`), 2D log-space timing GP-TS, causal anchoring, two-stage no-op pruning, and empty-suffix recovery promotion. Standalone supports `--effort` or `--budget`. |
+| `crash-sweep` | Targets pre-`Flush` dirty disk epochs via `What::BlockRequest`, previews LBA- and chronological write-order crash modes (`WriteOrderPrefixPermille`, `WriteOrderSuffixPermille`, `KeepLastWriteRequest`, `Tear4k`, etc.) on the host to skip duplicate surviving digests before booting recovery VMs, and escalates to 2-stage block-I/O double-crashes and correlated 2-node PACE crashes. Refuses a workload that already fails without a crash. |
+| `plain` | Unguided uniform-random baseline from one post-ready checkpoint, placing single fault spans across the active workload window. Used standalone and as the unbiased hedge emitter inside `hunt`. |
 
-`chain` promotes up to `--max-stage1-roots` stage-1 branches that did not fail
-and left a recovery to aim into, even if their screen reached no verdict. The
-screen exists to reject a branch that is already broken; demanding a verdict
-would stop promotion for any workload whose oracle does not finish inside it.
+`hunt` runs a deterministic, wave-synchronized campaign: preflight, then waves
+of fixed logical width `W_r` executed across `--lanes` parallel threads and
+merged in canonical `slot_id` order at each wave barrier, so `--lanes` never
+changes search decisions, discovered buckets, or saved reproducers. Its default
+portfolio is `--arms portfolio` (`causal-tree,crash-sweep,plain`).
 
-`hunt` runs a campaign: a preflight, then `(arm, seed)` tasks across `--lanes`
-threads, then deduplication. Its default arms are `reallocate`, `chain`,
-`explore` and `plain`.
-
-- **Preflight.** It runs the project without faults as a *clean control*,
-  which must exit cleanly. The control's duration sizes the scout and the
-  probes when those flags are omitted, and its figures are what the runtime
-  oracles compare against. With `--damaged-project` it also runs a control that
-  must fail, which shows the oracle can see a failure at all.
-- **Deduplication.** A lane shrinks its first probe failure (`explore` shrinks
-  every one). Findings are then bucketed, and each bucket's representative is
-  chosen by a fixed order (shrunk before unshrunk, fewest inputs, then arm,
-  seed and failure time), so lane completion order never changes the output.
-  The representative is verified from a cold boot.
-- **What each attempt did.** With `--out-dir`, every task also writes
-  `probes-ARM-sSEED.jsonl`, one line per attempt: the faults it added and to
-  which services (`detail` says what a dropped connection or a split of the
-  whole cluster cut), the attempt whose state it started from (`parent`; 0 is the
-  run without a fault), where it was judged, the signature of any failure, and
-  how much was new by signal (`log_new`, `wire_new`, `link_new`, `code_new`),
-  whether or not it guided the search. `report.json` sums these up for each task:
-  `found_new` counts the attempts that showed something new, and `faults` how
-  often each kind of fault was tried and how often that failed.
-- **Comparing arms.** Each task in `report.json` has `first_hit_step` and
-  `first_hit_wall_ms`: which attempt first found something, and the host time
-  it took before any shrinking. A service that stops on an injected I/O error is
-  not a hit. `--stop-on-first-failure` ends a task at its first hit,
-  `--no-auto-shrink` skips shrinking, `--max-faults-per-step` limits how many
-  faults `explore` makes at once, and `--faults none` runs without any.
+- **Effort curriculum (`--effort`, `--waves`, `--time-budget`, `--wave-size`).**
+  `--effort` selects a strict prefix horizon along a monotonically escalating
+  curriculum (`low` = 6 waves / 24 probes, `medium` = 13 waves / 80 probes,
+  `high` = 33 waves / 240 probes, `max` = 73 waves / 720 probes), escalating
+  archive width, tree depth, compound fault arity, fault menu (`--faults auto`
+  stays zero-EIO across all tiers; pass `--faults disk` or `--faults all` to
+  opt into EIO/corruption), and simulation seed diversity. `--waves <N>` pins an
+  exact deterministic wave count (mutually exclusive with `--effort`).
+  `--time-budget <DURATION>` sets a soft wall-clock ceiling checked strictly
+  between committed waves; replaying with `--waves <waves_completed>` reproduces
+  the run bit-for-bit.
+- **Preflight.** Runs the project without faults as a *clean control*, which
+  must exit cleanly. The control's duration sizes the horizon and probe window
+  when omitted, and its counters are what the runtime oracles compare against.
+  With `--damaged-project` it also runs a control that must fail.
+- **Deferred deduplicated shrinking.** First-seen non-EIO failure buckets
+  schedule a single `ShrinkAndVerify` auxiliary job in the next wave (never
+  re-shrinking duplicate hits), verify cold-boot replay, and feed back
+  counterfactual bystander blame to `HierTS`. `report.json` records per-wave
+  and per-emitter summaries alongside deduplicated `bucket-NN.json` reproducers.
 
 ### Guiding a search by what services tell each other
 
@@ -113,13 +94,6 @@ said when it sent data to another, and the next thing the receiver said within
 the same kinds of service count as one: `n1` and `n2` are one kind, as are
 `s3-a` and `s3-b`. A link shows that one thing came before the other, not that
 it caused it. What the oracle sends is not followed.
-
-Every search counts new links in its attempt log, by kind of service
-(`link_new`) and by member (`link_new_members`). `links` lists each one's number
-in `links-ARM-sSEED.jsonl`, which has their text. With `--links` they also guide:
-a new link counts as new behaviour, and `scout` and `reallocate` also aim at the
-messages of the run without a fault, at the receiver just before each is sent and
-at the sender once the receiver has acted on it.
 
 To see one run's messages, use `replay --messages`. It prints every HTTP/1
 request and response with when it was sent and when it arrived, or that it was
@@ -138,15 +112,12 @@ On other hosts the flags are refused.
 | Flag | Effect |
 | --- | --- |
 | `--guidance` | What counts as new behaviour: `log+wire` (the default: log lines, metrics and network frames), `pc` (application code), `log+pc` or `all`. |
-| `--pc-triggers N` | Adds a moment wherever one service first ran `N` new blocks within a checkpoint interval, and in `chain`'s recoveries a quarter of that. This finds something to aim at in a service that logs nothing. |
-| `--pc-bandit` | `explore` chooses the machine and the kind of fault with UCB1, rewarding new code and failures. In `hunt`, the arm `explore-pc-bandit` does the same, so it can run beside a plain `explore`. |
-| `--cov-machines` | The services whose code counts for the three above. |
-| `--coverage-out FILE`, `hunt --coverage-dumps` | Writes every block that ran, on every machine, as JSON; `hunt` writes one file per task. |
+| `--cov-machines` | The services whose code counts for coverage guidance and dumps. |
+| `--coverage-out FILE` | Writes every block that ran, on every machine, as JSON. |
 
 Only the file a service's process was started from counts, not its libraries.
-With `--pc-bandit`, or when code guides it, `explore` first runs the world
-without a fault for the simulated time a whole branch covers, so that ordinary
-code earns nothing. A failure in that run is a finding like any other.
+Clean-spine priming records fault-free code before searching so ordinary code
+earns no counterfactual novelty reward.
 
 ## How a failure is decided
 

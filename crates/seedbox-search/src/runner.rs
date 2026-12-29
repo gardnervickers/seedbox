@@ -4,24 +4,23 @@
 use crate::{
     add_duration,
     bisect::{bisect_point_of_no_return, BisectConfig, BisectReport},
-    chain::{run_chain, ChainConfig, ChainReport},
+    causal_tree::{run_causal_tree, CausalTreeConfig, CausalTreeReport},
     coverage::{CoverageConfig, CoverageTracker},
     crash_sweep::{crash_sweep, CrashSweepConfig, CrashSweepReport},
-    explore::{explore, ExploreConfig, ExploreReport},
     general_oracles::{
         advance_capturing_quiet_branch, probe_quiet_window, quiet_measurement_gap, CleanBaseline,
         GeneralOracleConfig, QuietWindowReport,
     },
     links::messages,
     outcome::Outcome,
+    plain::{run_plain, PlainConfig, PlainReport},
     repro::{mutate_for_sweep, Judging, Reproducer, SweepParam},
-    scout::{run_plain, run_scout, ScoutConfig, ScoutReport},
     shrink::{shrink, ShrinkConfig, ShrinkReport},
     sub_duration, triage_failure, wait_ready, Failure, FailureClass, Observation, World,
 };
 use seedbox_application::{
     config,
-    execution::{CancellationToken, ExecutionBackend, PreparedInputs, WitnessMode},
+    execution::{CancellationToken, ExecutionBackend, WitnessMode},
     preparation::{OciPreparer, PreparationContext},
     store::ContentStore,
 };
@@ -113,11 +112,9 @@ pub struct RewindBenchReport {
 /// An OCI-prepared project that can cheaply materialize multiple isolated
 /// [`Session`]s in parallel across lanes without re-running Docker preparation.
 pub struct PreparedProject {
-    prepared_inputs: PreparedInputs,
+    template_prepared: seedbox_engine_protocol::driver_world::Prepared,
     driver_inputs: RuntimeDriverInputs,
-    control_service: Option<String>,
-    engine: PathBuf,
-    cache_dir: PathBuf,
+    detach_dir: PathBuf,
     snapshot_limit_bytes: u64,
     verify_snapshots: bool,
     pub prepare_wall: Duration,
@@ -194,35 +191,60 @@ impl PreparedProject {
         .map_err(|e| format!("retain preparation: {e}"))?;
 
         let control_service = simulation.control.as_ref().map(|c| c.service.clone());
+        let shared_inputs_dir = work.path().join("inputs");
+        let detach_dir = work.path().join("detached");
+        fs::create_dir_all(&detach_dir).map_err(|e| format!("detach dir: {e}"))?;
+        let template_prepared = retained::materialize_prepared(
+            &prepared_inputs,
+            &store,
+            &driver_inputs,
+            &inputs.engine,
+            inputs.seed,
+            control_service.as_deref(),
+            &shared_inputs_dir,
+        )
+        .map_err(|e| format!("materialize prepared: {e}"))?;
+        let max_machine_bytes = template_prepared
+            .machines
+            .iter()
+            .map(|m| m.memory_bytes)
+            .chain(std::iter::once(template_prepared.oracle.memory_bytes))
+            .max()
+            .unwrap_or(512 << 20);
+        let snapshot_limit_bytes = if inputs.snapshot_limit_bytes == 0 {
+            max_machine_bytes.saturating_mul(2).max(1024 << 20)
+        } else {
+            inputs.snapshot_limit_bytes
+        };
         Ok(Self {
-            prepared_inputs,
+            template_prepared,
             driver_inputs,
-            control_service,
-            engine: inputs.engine.clone(),
-            cache_dir: inputs.cache_dir.clone(),
-            snapshot_limit_bytes: inputs.snapshot_limit_bytes,
+            detach_dir,
+            snapshot_limit_bytes,
             verify_snapshots: inputs.verify_snapshots,
             prepare_wall: started.elapsed(),
             _work: work,
         })
     }
 
+    /// Directory owned by this prepared project for detached cross-lane
+    /// snapshot images (outlives every opened session).
+    pub fn detach_dir(&self) -> &Path {
+        &self.detach_dir
+    }
+
     /// Materialize an independent branching [`Session`] in its own temp directory
     /// for a given `seed`. Safe to call concurrently from parallel lane threads.
     pub fn open_session(&self, seed: u64) -> Result<(Session, tempfile::TempDir), String> {
         let lane_dir = tempfile::tempdir().map_err(|e| format!("lane tempdir: {e}"))?;
-        let inputs_dir = lane_dir.path().join("inputs");
-        let store = ContentStore::new(&self.cache_dir);
-        let prepared = retained::materialize_prepared(
-            &self.prepared_inputs,
-            &store,
-            &self.driver_inputs,
-            &self.engine,
-            seed,
-            self.control_service.as_deref(),
-            &inputs_dir,
-        )
-        .map_err(|e| format!("materialize prepared: {e}"))?;
+        let mut prepared = self.template_prepared.clone();
+        let policy = match &mut prepared.inventory {
+            seedbox_engine_protocol::driver_world::Inventory::Pv { policy, .. }
+            | seedbox_engine_protocol::driver_world::Inventory::Tcg { policy, .. } => policy,
+        };
+        if let Some(p) = policy.as_mut() {
+            p.seed = seed;
+        }
 
         let session_dir = lane_dir.path().join("session");
         fs::create_dir_all(&session_dir).map_err(|e| format!("session dir: {e}"))?;
@@ -364,7 +386,7 @@ pub(crate) mod world {
     /// scripted cluster: what decides a candidate is then the code that decides it
     /// in production, not a hand-assembled copy of it.
     pub trait BranchWorld {
-        type Machine: Machine + Send + 'static;
+        type Machine: Machine<Snapshot: Send> + Send + 'static;
 
         /// Boot a fresh cluster at time zero.
         fn boot(&mut self) -> Result<Run<Self::Machine>, String>;
@@ -469,6 +491,7 @@ pub(crate) mod world {
         W: BranchWorld,
         <W::Machine as Machine>::Error: Send + std::fmt::Display + 'static,
         <W::Machine as Machine>::Context: 'static,
+        <W::Machine as Machine>::Snapshot: Send,
     {
         let mut run = world.boot()?;
         let (_, mark) = judging
@@ -1064,10 +1087,10 @@ fn run_project_arm<R>(
 /// Run an informed plain baseline on a real prepared project.
 pub fn run_project_plain(
     inputs: &ProjectInputs,
-    config: &ScoutConfig,
+    config: &PlainConfig,
     verify_cold: bool,
     save_reproducer: Option<&Path>,
-) -> Result<(ScoutReport, Option<ColdReplayResult>, Duration), String> {
+) -> Result<(PlainReport, Option<ColdReplayResult>, Duration), String> {
     run_project_arm(
         inputs,
         &config.coverage,
@@ -1079,57 +1102,21 @@ pub fn run_project_plain(
     )
 }
 
-/// Run Scout-and-Rewind (or adaptive Reallocation when `config.reallocate` is
-/// `true`) on a real prepared project.
-pub fn run_project_scout(
+/// Run Unified State-Abstracted Causal-PUCT Tree Search (`causal-tree` /
+/// `explore`) on a real prepared project.
+pub fn run_project_causal_tree(
     inputs: &ProjectInputs,
-    config: &ScoutConfig,
+    config: &CausalTreeConfig,
     verify_cold: bool,
     save_reproducer: Option<&Path>,
-) -> Result<(ScoutReport, Option<ColdReplayResult>, Duration), String> {
+) -> Result<(CausalTreeReport, Option<ColdReplayResult>, Duration), String> {
     run_project_arm(
         inputs,
         &config.coverage,
         &config.judging,
         verify_cold,
         save_reproducer,
-        |run, world| run_scout(run, world, config).map_err(|e| format!("scout: {e}")),
-        |report| &report.outcome,
-    )
-}
-
-/// Run Depth-2+ Look-Back Tree Search (`chain`) on a real prepared project.
-pub fn run_project_chain(
-    inputs: &ProjectInputs,
-    config: &ChainConfig,
-    verify_cold: bool,
-    save_reproducer: Option<&Path>,
-) -> Result<(ChainReport, Option<ColdReplayResult>, Duration), String> {
-    run_project_arm(
-        inputs,
-        &config.coverage,
-        &config.judging,
-        verify_cold,
-        save_reproducer,
-        |run, world| run_chain(run, world, config).map_err(|e| format!("chain: {e}")),
-        |report| &report.outcome,
-    )
-}
-
-/// Run Guided Multiverse Tree Search on a real prepared project.
-pub fn run_project_explore(
-    inputs: &ProjectInputs,
-    config: &ExploreConfig,
-    verify_cold: bool,
-    save_reproducer: Option<&Path>,
-) -> Result<(ExploreReport, Option<ColdReplayResult>, Duration), String> {
-    run_project_arm(
-        inputs,
-        &config.coverage,
-        &config.judging,
-        verify_cold,
-        save_reproducer,
-        |run, world| explore(run, world, config).map_err(|e| format!("explore: {e}")),
+        |run, world| run_causal_tree(run, world, config).map_err(|e| format!("causal-tree: {e}")),
         |report| &report.outcome,
     )
 }

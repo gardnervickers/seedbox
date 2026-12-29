@@ -475,6 +475,15 @@ impl crate::snapshot::Record for DeviceFault {
                         w.u8(4)?;
                         w.u8(u8::from(keep_upper))
                     }
+                    CrashDiskMode::WriteOrderPrefixPermille { permille } => {
+                        w.u8(5)?;
+                        w.u16(permille)
+                    }
+                    CrashDiskMode::WriteOrderSuffixPermille { permille } => {
+                        w.u8(6)?;
+                        w.u16(permille)
+                    }
+                    CrashDiskMode::KeepLastWriteRequest => w.u8(7),
                 }
             }
         }
@@ -522,6 +531,9 @@ impl crate::snapshot::Record for DeviceFault {
                     4 => CrashDiskMode::Tear4k {
                         keep_upper: flag(r)?,
                     },
+                    5 => CrashDiskMode::WriteOrderPrefixPermille { permille: r.u16()? },
+                    6 => CrashDiskMode::WriteOrderSuffixPermille { permille: r.u16()? },
+                    7 => CrashDiskMode::KeepLastWriteRequest,
                     _ => return Err(CodecError::Invalid("crash disk mode tag")),
                 },
             },

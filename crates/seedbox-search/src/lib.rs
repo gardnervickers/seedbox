@@ -1,25 +1,36 @@
 //! Deterministic fault exploration over [`seedbox_branch`].
 //!
-//! Observation and fault generation:
+//! Observation, causal analysis, and fault generation:
 //!
 //! - [`signals`]: purely observational novelty and interesting-event detection
 //!   from [`seedbox_branch::Trace`] and [`seedbox_driver::driver::WorldView`].
 //! - [`faults`]: paired fault span generation with unique keys and handles.
+//! - [`symmetry`]: dynamic FlyMC/DistFuzz behavioral orbit symmetry reduction.
+//! - [`causal`]: blackbox `FrameFact` happens-before graph, causal anchoring,
+//!   and two-stage dead-window / no-op pruning.
 //!
-//! Search arms, each of which judges the worlds it builds:
+//! Pure deterministic search core & effort curriculum:
 //!
-//! - [`scout`]: Scout-and-Rewind and its informed-plain and reallocating
-//!   variants — run a baseline with sparse checkpoints, rewind to just before
-//!   interesting events, inject targeted faults, and judge.
-//! - [`chain`]: depth-2 look-back — screen a healthy depth-1 root, then look
-//!   back into the recovery that follows it.
-//! - [`explore`]: novelty-guided multiverse tree search with memory-budgeted
-//!   branch eviction.
-//! - [`crash_sweep`]: systematic structured crash-disk forks across sampled
-//!   timestamps, targets and modes.
-//! - [`hunt`]: the multi-lane campaign that runs the arms, with its preflight
-//!   controls, deduplication and cold verification.
-//! - `bandit` (crate-private): the UCB1 bookkeeping the look-back arms share.
+//! - [`effort`]: LLM-style effort presets (`low`, `medium`, `high`, `max`) and
+//!   prefix-consistent progressive-wave escalation curriculum.
+//! - [`archive`]: Go-Explore 6-tuple symmetry-canonical residual cell archive.
+//! - [`hier_ts`]: 3-level discounted Gaussian conjugate Deep-Hierarchy Thompson
+//!   Sampling + Sherman-Morrison Bayesian Ridge for multi-fault credit.
+//! - [`timing_gp`]: 2D log-space R2 QMC + Matérn-5/2 GP Thompson sampling.
+//! - [`knowledge`]: step-windowed clean-spine baseline, counterfactual novelty,
+//!   and Igor-aware global soft bug-signature tabu.
+//! - [`wave`]: passive deterministic `CampaignPlanner` (`plan_wave` /
+//!   `commit_wave`) with WU-UCT and Autofz round meta-scheduling.
+//!
+//! Search emitters & campaign runner:
+//!
+//! - [`causal_tree`]: unified State-Abstracted Causal-PUCT Tree Search
+//!   (subsuming `scout`, `reallocate`, `chain`, and `explore`).
+//! - [`plain`]: unguided uniform random baseline / hedge emitter.
+//! - [`crash_sweep`]: epoch-driven pre-`Flush` crash-disk sweeper with
+//!   zero-boot disk-digest deduplication and I/O-triggered double-crash.
+//! - [`hunt`]: wave-synchronized, worker-count-invariant multi-lane campaign
+//!   runner with `--effort`, `--waves`, and anytime `--time-budget`.
 //!
 //! Judging a world and re-judging a saved one:
 //!
@@ -33,25 +44,31 @@
 //! - [`runner`]: host runner connecting real prepared `seedbox.yaml` projects
 //!   to in-place PV snapshot rewind, and every reproducer tool.
 
-pub(crate) mod bandit;
+pub mod archive;
 pub mod bisect;
-pub mod chain;
+pub mod causal;
+pub mod causal_tree;
 pub mod coverage;
 pub mod crash_sweep;
+pub mod effort;
 pub(crate) mod events;
-pub mod explore;
 pub mod faults;
 pub mod first_hit;
 pub mod general_oracles;
+pub mod hier_ts;
 pub mod hunt;
+pub mod knowledge;
 pub mod links;
 pub mod outcome;
+pub mod plain;
 pub mod repro;
 pub mod runner;
-pub mod scout;
 pub mod search;
 pub mod shrink;
 pub mod signals;
+pub mod symmetry;
+pub mod timing_gp;
+pub mod wave;
 
 /// The evaluation plumbing the integration tests drive, which is crate-private
 /// otherwise: a tool is reached through its project entry point in `runner`, and
@@ -75,8 +92,14 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// A machine a search can branch.
-pub trait World: Machine<Context: 'static, Error: Send + 'static> + Send + 'static {}
-impl<M> World for M where M: Machine<Context: 'static, Error: Send + 'static> + Send + 'static {}
+pub trait World:
+    Machine<Context: 'static, Error: Send + 'static, Snapshot: Send> + Send + 'static
+{
+}
+impl<M> World for M where
+    M: Machine<Context: 'static, Error: Send + 'static, Snapshot: Send> + Send + 'static
+{
+}
 
 /// Prefix [`seedbox_branch::Run::judge`] gives the inputs it schedules itself.
 ///

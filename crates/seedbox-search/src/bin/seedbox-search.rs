@@ -2,29 +2,32 @@ use clap::{Args, Parser, Subcommand};
 use seedbox_oracle::{elle, linearizability};
 use seedbox_search::{
     bisect::Window,
-    chain::ChainConfig,
+    causal_tree::{CausalTreeConfig, CausalTreeReport},
     coverage::{CoverageConfig, CoverageTracker, Guidance},
     crash_sweep::{mode_label, CrashSweepConfig},
-    explore::ExploreConfig,
+    effort::{EffortLevel, FaultMenuSpec},
     faults::FaultKind,
     general_oracles::{
         GeneralOracleConfig, DEFAULT_IDLE_THRESHOLD, DEFAULT_QUIET_DRAIN_GRACE_MS,
         DEFAULT_QUIET_MAX_PACKETS_PER_SEC, DEFAULT_QUIET_WINDOW_MS, DEFAULT_STORM_MULTIPLIER,
     },
     hunt::{
-        format_hunt_summary, parse_seeds, run_hunt, validate_hunt_coverage, HuntArm, HuntConfig,
+        format_hunt_summary, parse_duration, parse_seeds, run_hunt, validate_hunt_coverage,
+        HuntConfig,
     },
+    plain::{PlainConfig, PlainReport},
     repro::{Judging, SweepParam},
     runner::{
         bench_rewind, bisect_project_reproducer, check_project_oracles, crash_sweep_project,
-        replay_project_reproducer, run_project_chain, run_project_explore, run_project_plain,
-        run_project_scout, shrink_project_reproducer, sweep_project_reproducer,
-        verify_fix_reproducer, ColdReplayResult, FixVerdict, ProjectInputs, Show, SweepPoint,
+        replay_project_reproducer, run_project_causal_tree, run_project_plain,
+        shrink_project_reproducer, sweep_project_reproducer, verify_fix_reproducer,
+        ColdReplayResult, FixVerdict, ProjectInputs, Show, SweepPoint,
     },
-    scout::{ScoutConfig, ScoutReport},
     shrink::ShrinkReport,
     signals::Detector,
-    triage_failure, Failure,
+    triage_failure,
+    wave::EmitterKind,
+    Failure,
 };
 use std::{
     io::Write,
@@ -48,7 +51,7 @@ macro_rules! out {
 #[derive(Parser)]
 #[command(
     name = "seedbox-search",
-    about = "Plain, Scout-and-Rewind, Reallocation, Depth-2 Chain, Multiverse Explore, Replay, Shrink, Sweep, and Parallel Hunt over Seedbox PV worlds"
+    about = "Effort-scaled Causal-Tree, Epoch Crash-Sweep, Plain, Replay, Shrink, Sweep, Bisect, and Cooperative Wave Hunt over Seedbox PV worlds"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -71,9 +74,9 @@ struct CommonArgs {
     /// Simulation seed.
     #[arg(long, default_value_t = 1)]
     seed: u64,
-    /// Snapshot store memory limit per worker in MiB.
-    #[arg(long, default_value_t = 512)]
-    snapshot_limit_mib: u64,
+    /// Snapshot store memory limit per worker in MiB (omit to auto-size from machine RAM).
+    #[arg(long)]
+    snapshot_limit_mib: Option<u64>,
     /// Verify full RAM on every snapshot and rewind.
     #[arg(long)]
     verify_snapshots: bool,
@@ -94,7 +97,9 @@ impl CommonArgs {
                 std::env::var_os("HOME").map(PathBuf::from),
             )?,
             seed: self.seed,
-            snapshot_limit_bytes: self.snapshot_limit_mib.saturating_mul(1 << 20),
+            snapshot_limit_bytes: self
+                .snapshot_limit_mib
+                .map_or(0, |mib| mib.saturating_mul(1 << 20)),
             verify_snapshots: self.verify_snapshots,
             torn_writes: self.torn_writes,
         })
@@ -398,8 +403,7 @@ struct CoverageArgs {
     #[arg(long, default_value = "log+wire", value_parser = Guidance::parse)]
     guidance: Guidance,
     /// Also guide by messages: what one service said, then what the service it
-    /// told said next, counts as new behaviour, and scout and reallocate aim at
-    /// messages too.
+    /// told said next, counts as new behaviour.
     #[arg(long)]
     links: bool,
     /// Comma-separated services whose code counts (default: all of them).
@@ -435,11 +439,107 @@ fn require_positive_checkpoint_interval(checkpoint_interval_ms: u64) -> Result<D
 }
 
 impl ProbeArgs {
-    fn to_config(&self, arm: &'static str, reallocate: bool) -> Result<ScoutConfig, String> {
+    fn to_plain_config(&self) -> Result<PlainConfig, String> {
         let faults = FaultKind::parse_list(&self.faults)?;
-        let general_oracles = self.oracles.config_without_baseline(arm)?;
-        let checkpoint_interval =
-            require_positive_checkpoint_interval(self.checkpoint_interval_ms)?;
+        let general_oracles = self.oracles.config_without_baseline("plain")?;
+        let _ = require_positive_checkpoint_interval(self.checkpoint_interval_ms)?;
+        if self.pc_triggers > 0 {
+            return Err("`plain` aims at no moments, so --pc-triggers does nothing there".into());
+        }
+        let coverage = (self.coverage.clone()).config(0, false, self.coverage_out.is_some())?;
+        Ok(PlainConfig {
+            seed: self.common.seed,
+            horizon: Duration::from_secs(self.horizon_s),
+            fault_duration: Duration::from_millis(self.fault_duration_ms),
+            probe_window: Duration::from_millis(self.probe_window_ms),
+            max_probes: self.max_probes,
+            faults,
+            stop_on_first_failure: !self.keep_going,
+            auto_shrink: !self.no_auto_shrink,
+            coverage,
+            judging: Judging {
+                ready_timeout: Duration::from_secs(self.ready_timeout_s),
+                finish_break: self.finish_break.clone(),
+                settle: Duration::from_millis(self.judge_settle_ms),
+                patience: Duration::from_millis(self.judge_patience_ms),
+                oracles: general_oracles,
+                ..Judging::default()
+            },
+        })
+    }
+}
+
+#[derive(Args)]
+struct CausalTreeArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+    #[command(flatten)]
+    oracles: OracleArgs,
+    #[arg(long, default_value_t = 15)]
+    ready_timeout_s: u64,
+    /// Effort preset (`low`, `medium`, `high`, `max`) controlling budget & escalation.
+    #[arg(long, default_value = "medium", value_parser = EffortLevel::parse)]
+    effort: EffortLevel,
+    /// Explicit total probe budget overriding --effort's default budget.
+    #[arg(long)]
+    budget: Option<usize>,
+    /// Simulated scout/fault horizon in seconds.
+    #[arg(long, default_value_t = 10)]
+    horizon_s: u64,
+    #[arg(long, default_value_t = 1500)]
+    step_ms: u64,
+    #[arg(long, default_value_t = 150)]
+    fault_min_ms: u64,
+    #[arg(long, default_value_t = 1200)]
+    fault_max_ms: u64,
+    /// Optional cap on simultaneous faults injected per tree step.
+    #[arg(long)]
+    max_faults_per_step: Option<usize>,
+    /// Fault menu ("auto", "clean", "standard", "disk", "all", or comma-separated kinds).
+    #[arg(long, default_value = "auto")]
+    faults: String,
+    /// Comma-separated log keywords to trigger causal cone anchoring.
+    #[arg(long)]
+    keywords: Option<String>,
+    #[arg(long)]
+    keep_going: bool,
+    #[arg(long)]
+    no_auto_shrink: bool,
+    #[arg(long)]
+    verify_cold: bool,
+    /// Simulated time the --finish-break judge waits for a verdict, and the
+    /// extra window a judged step advances when there is no breakpoint.
+    #[arg(long, default_value_t = 20000)]
+    judge_patience_ms: u64,
+    #[arg(long, default_value_t = 200)]
+    judge_settle_ms: u64,
+    #[arg(long)]
+    finish_break: Option<String>,
+    #[arg(long)]
+    reproducer: Option<PathBuf>,
+    #[command(flatten)]
+    coverage: CoverageArgs,
+    /// Write the application code the search ran as JSON.
+    #[arg(long)]
+    coverage_out: Option<PathBuf>,
+}
+
+fn parse_fault_menu_spec(spec: &str) -> Result<FaultMenuSpec, String> {
+    if spec.trim().eq_ignore_ascii_case("auto") {
+        Ok(FaultMenuSpec::Auto)
+    } else {
+        Ok(FaultMenuSpec::Explicit(FaultKind::parse_list(spec)?))
+    }
+}
+
+impl CausalTreeArgs {
+    fn to_config(&self, cmd_name: &'static str) -> Result<CausalTreeConfig, String> {
+        let faults = parse_fault_menu_spec(&self.faults)?;
+        if self.max_faults_per_step == Some(0) {
+            return Err("--max-faults-per-step must be at least 1".into());
+        }
+        let coverage = (self.coverage.clone()).config(0, false, self.coverage_out.is_some())?;
+        let general_oracles = self.oracles.config_without_baseline(cmd_name)?;
         let mut detector = Detector::default();
         if let Some(kw) = &self.keywords {
             detector.keywords = kw
@@ -448,24 +548,20 @@ impl ProbeArgs {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
-        if arm == "plain" && self.pc_triggers > 0 {
-            return Err("`plain` aims at no moments, so --pc-triggers does nothing there".into());
-        }
-        let coverage =
-            (self.coverage.clone()).config(self.pc_triggers, false, self.coverage_out.is_some())?;
-        Ok(ScoutConfig {
+        Ok(CausalTreeConfig {
             seed: self.common.seed,
+            effort: self.effort,
+            budget: self.budget,
             horizon: Duration::from_secs(self.horizon_s),
-            checkpoint_interval,
-            lead_time: Duration::from_millis(self.lead_ms),
-            fault_duration: Duration::from_millis(self.fault_duration_ms),
-            probe_window: Duration::from_millis(self.probe_window_ms),
-            max_probes: self.max_probes,
+            step_window: Duration::from_millis(self.step_ms),
+            probe_window: Duration::from_millis(self.judge_patience_ms),
+            fault_duration_min: Duration::from_millis(self.fault_min_ms),
+            fault_duration_max: Duration::from_millis(self.fault_max_ms),
+            max_faults_per_step: self.max_faults_per_step,
             faults,
             detector,
             stop_on_first_failure: !self.keep_going,
             auto_shrink: !self.no_auto_shrink,
-            reallocate,
             coverage,
             judging: Judging {
                 ready_timeout: Duration::from_secs(self.ready_timeout_s),
@@ -494,93 +590,37 @@ enum Command {
     },
     /// Run an informed plain baseline (uniform fault placement from post-boot checkpoint).
     Plain(ProbeArgs),
-    /// Run Scout-and-Rewind look-back exploration on a real project.
-    Scout(ProbeArgs),
-    /// Run two-phase Reallocation (explore shuffled look-back cells, then focus on winners).
-    Reallocate(ProbeArgs),
-    /// Run Depth-2+ Look-Back Tree Search (screen healthy depth-1 roots, then look back into recovery events).
-    Chain {
-        #[command(flatten)]
-        args: ProbeArgs,
-        /// Number of depth-1 candidates to screen for Stage-2 promotion.
-        #[arg(long, default_value_t = 6)]
-        stage1_candidates: usize,
-        /// Maximum healthy depth-1 roots kept for Stage 2.
-        #[arg(long, default_value_t = 4)]
-        max_stage1_roots: usize,
-        /// Post-fault recovery window in milliseconds to scout for Stage-2 events.
-        #[arg(long, default_value_t = 3000)]
-        recovery_window_ms: u64,
-    },
-    /// Run novelty-guided multiverse tree search on a real project.
-    Explore {
-        #[command(flatten)]
-        common: CommonArgs,
-        #[command(flatten)]
-        oracles: OracleArgs,
-        #[arg(long, default_value_t = 15)]
-        ready_timeout_s: u64,
-        #[arg(long, default_value_t = 16)]
-        budget: usize,
-        #[arg(long, default_value_t = 4)]
-        max_depth: usize,
-        #[arg(long, default_value_t = 8)]
-        max_frontier: usize,
-        #[arg(long, default_value_t = 1500)]
-        step_ms: u64,
-        #[arg(long, default_value_t = 200)]
-        fault_min_ms: u64,
-        #[arg(long, default_value_t = 1200)]
-        fault_max_ms: u64,
-        #[arg(long, default_value_t = 2)]
-        max_faults_per_step: usize,
-        /// Comma-separated fault kinds (or "standard" / "clean" / "all").
-        #[arg(long, default_value = "standard")]
-        faults: String,
-        #[arg(long)]
-        keep_going: bool,
-        #[arg(long)]
-        no_auto_shrink: bool,
-        #[arg(long)]
-        verify_cold: bool,
-        #[arg(long, default_value_t = 3)]
-        judge_every: usize,
-        /// Simulated time the --finish-break judge waits for a verdict, and the
-        /// extra window a judged step advances when there is no breakpoint to
-        /// judge at.
-        #[arg(long, default_value_t = 20000)]
-        judge_patience_ms: u64,
-        /// Simulated settle time given to the --finish-break judge.
-        #[arg(long, default_value_t = 200)]
-        judge_settle_ms: u64,
-        #[arg(long)]
-        finish_break: Option<String>,
-        #[arg(long)]
-        reproducer: Option<PathBuf>,
-        #[command(flatten)]
-        coverage: CoverageArgs,
-        /// Choose faults with a bandit that rewards new code and failures.
-        #[arg(long)]
-        pc_bandit: bool,
-        /// Write the application code the search ran as JSON.
-        #[arg(long)]
-        coverage_out: Option<PathBuf>,
-    },
-    /// Automated multi-lane portfolio campaign with preflight, deduplication, auto-triage, and cold verification.
+    /// Run unified State-Abstracted Causal-PUCT Tree Search on a real project.
+    CausalTree(CausalTreeArgs),
+    /// Alias for `causal-tree` (kept for convenience while transitioning from v1).
+    Explore(CausalTreeArgs),
+    /// Automated effort-scaled cooperative wave campaign with preflight, deduplication, auto-triage, and cold verification.
     Hunt {
         #[command(flatten)]
         common: CommonArgs,
-        /// Comma-separated arms (plain,scout,reallocate,chain,explore,explore-pc-bandit) or "portfolio".
+        /// Effort preset (`low`, `medium`, `high`, `max`). Mutually exclusive with --waves.
+        #[arg(long, value_parser = EffortLevel::parse, conflicts_with = "waves")]
+        effort: Option<EffortLevel>,
+        /// Exact deterministic wave count (for reproducing a --time-budget run bit-for-bit).
+        #[arg(long, conflicts_with = "effort")]
+        waves: Option<usize>,
+        /// Optional anytime wall-clock ceiling (e.g. "90s", "10m", "1h"), checked strictly between waves.
+        #[arg(long, value_parser = parse_duration)]
+        time_budget: Option<Duration>,
+        /// Optional fixed logical wave width overriding the stage schedule (strictly independent of --lanes).
+        #[arg(long)]
+        wave_size: Option<usize>,
+        /// Comma-separated emitters (causal-tree,crash-sweep,plain) or "portfolio".
         #[arg(long, default_value = "portfolio")]
         arms: String,
-        /// Comma-separated seeds or range (e.g. "1,2,3" or "1..=3").
-        #[arg(long, default_value = "1..=2")]
+        /// Seed pool ("auto", comma-separated "1,2", or range "1..=4").
+        #[arg(long, default_value = "auto")]
         seeds: String,
-        /// Number of parallel worker lanes (threads).
-        #[arg(long, default_value_t = 2)]
+        /// Number of parallel worker lanes (threads). Does not change deterministic results.
+        #[arg(long, default_value_t = 4)]
         lanes: usize,
-        /// Comma-separated fault kinds (or "standard" / "clean" / "all" / "none").
-        #[arg(long, default_value = "clean")]
+        /// Fault menu ("auto", "clean", "standard", "disk", "all", "none", or comma-separated kinds).
+        #[arg(long, default_value = "auto")]
         faults: String,
         #[arg(long)]
         keywords: Option<String>,
@@ -594,12 +634,10 @@ enum Command {
         probe_window_ms: Option<u64>,
         #[arg(long, default_value_t = 500)]
         checkpoint_interval_ms: u64,
-        #[arg(long, default_value_t = 30)]
-        lead_ms: u64,
-        #[arg(long, default_value_t = 600)]
-        fault_duration_ms: u64,
-        #[arg(long, default_value_t = 16)]
-        probes_per_task: usize,
+        #[arg(long, default_value_t = 150)]
+        fault_min_ms: u64,
+        #[arg(long, default_value_t = 1200)]
+        fault_max_ms: u64,
         #[arg(long)]
         finish_break: Option<String>,
         /// Simulated settle time given to the --finish-break judge.
@@ -616,32 +654,18 @@ enum Command {
         /// Skip cold-boot verification of bucket representatives.
         #[arg(long)]
         no_verify_cold: bool,
-        /// Directory to write report.json, bucket-*.json reproducers and a
-        /// probes-*.jsonl log of each task's attempts.
+        /// Directory to write report.json and bucket-*.json reproducers.
         #[arg(long)]
         out_dir: Option<PathBuf>,
         #[command(flatten)]
         coverage: CoverageArgs,
-        /// Also aim at moments when one service runs this many new blocks of
-        /// code within a checkpoint interval (0 = never).
-        #[arg(long, default_value_t = 0)]
-        pc_triggers: usize,
-        /// In `explore`, choose faults with a bandit that rewards new code and
-        /// failures.
+        /// Optional cap on simultaneous faults injected per tree step.
         #[arg(long)]
-        pc_bandit: bool,
-        /// Write the application code each task ran to cov-ARM-sSEED.json in
-        /// --out-dir. Several MB a task on a large application.
-        #[arg(long, requires = "out_dir")]
-        coverage_dumps: bool,
-        /// Maximum faults injected per step in `explore`-family arms.
-        #[arg(long, default_value_t = 2)]
-        max_faults_per_step: usize,
-        /// Stop each task on its first failure, other than a service stopping on
-        /// an injected I/O error.
+        max_faults_per_step: Option<usize>,
+        /// Stop campaign after the first non-EIO failure wave.
         #[arg(long)]
         stop_on_first_failure: bool,
-        /// Disable automatic delta-debugging shrinkage inside each task.
+        /// Disable automatic deferred 1x delta-debugging shrinkage.
         #[arg(long)]
         no_auto_shrink: bool,
         #[command(flatten)]
@@ -927,20 +951,18 @@ fn write_coverage(out: Option<&Path>, coverage: &CoverageTracker) -> Result<(), 
     out.map_or(Ok(()), |path| coverage.write_json(path))
 }
 
-fn print_scout_report(
-    arm: &str,
-    config: &ScoutConfig,
-    r: &ScoutReport,
+fn print_plain_report(
+    config: &PlainConfig,
+    r: &PlainReport,
     cold: Option<&ColdReplayResult>,
     prep: Duration,
 ) -> Result<(), String> {
     out!(
-        "arm={arm} prepare={:.1}ms scout={:.1}ms probes_wall={:.1}ms checkpoints={} events={} probes={} decided={} features={} failures={} shrunk={}{}",
+        "arm=plain prepare={:.1}ms scout={:.1}ms probes_wall={:.1}ms checkpoints={} probes={} decided={} features={} failures={} shrunk={}{}",
         prep.as_secs_f64() * 1e3,
         r.scout_wall.as_secs_f64() * 1e3,
         r.probes_wall.as_secs_f64() * 1e3,
         r.checkpoints_taken,
-        r.events_detected,
         r.outcome.probes.len(),
         r.outcome.decided(),
         r.outcome.unique_features,
@@ -970,31 +992,38 @@ fn print_scout_report(
     print_cold(cold)
 }
 
-/// Build the depth-2 chain configuration from the shared probe arguments.
-fn chain_config(
-    scout: ScoutConfig,
-    stage1_candidates: usize,
-    max_stage1_roots: usize,
-    recovery_window: Duration,
-) -> ChainConfig {
-    ChainConfig {
-        seed: scout.seed,
-        horizon: scout.horizon,
-        checkpoint_interval: scout.checkpoint_interval,
-        lead_time: scout.lead_time,
-        fault_duration: scout.fault_duration,
-        recovery_window,
-        probe_window: scout.probe_window,
-        stage1_candidates,
-        max_stage1_roots,
-        stage2_probes: scout.max_probes,
-        faults: scout.faults,
-        detector: scout.detector,
-        stop_on_first_failure: scout.stop_on_first_failure,
-        auto_shrink: scout.auto_shrink,
-        coverage: scout.coverage,
-        judging: scout.judging,
+fn print_causal_tree_report(
+    arm: &str,
+    config: &CausalTreeConfig,
+    r: &CausalTreeReport,
+    cold: Option<&ColdReplayResult>,
+    prep: Duration,
+) -> Result<(), String> {
+    out!(
+        "arm={arm} effort={} prepare={:.1}ms boot={:.1}ms search={:.1}ms waves={} probes={} decided={} cells={} noops_pruned={} snaps={} features={} max_depth={} failures={} shrunk={}{}",
+        config.effort.as_str(),
+        prep.as_secs_f64() * 1e3,
+        r.boot_wall.as_secs_f64() * 1e3,
+        r.search_wall.as_secs_f64() * 1e3,
+        r.waves_completed,
+        r.probes_run,
+        r.decided,
+        r.unique_cells,
+        r.noops_pruned,
+        r.pre_fork_snaps,
+        r.outcome.unique_features,
+        r.max_depth_reached,
+        r.outcome.failures.len(),
+        r.outcome.shrunk.len(),
+        coverage_fields(&config.coverage, &r.outcome.coverage),
+    );
+    for f in r.outcome.failures.iter().take(3) {
+        print_failure("FAILURE", f)?;
     }
+    for s in &r.outcome.shrunk {
+        print_shrunk(s)?;
+    }
+    print_cold(cold)
 }
 
 /// How one swept point came out. A point that never reached a verdict has not
@@ -1139,7 +1168,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             }
                 Ok(())
             }),
-        Command::Plain(args) => args.to_config("plain", false).and_then(|cfg| {
+        Command::Plain(args) => args.to_plain_config().and_then(|cfg| {
             run_project_plain(
                 &args.common.inputs()?,
                 &cfg,
@@ -1147,169 +1176,40 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 args.reproducer.as_deref(),
             )
             .and_then(|(r, cold, prep)| {
-                print_scout_report("plain", &cfg, &r, cold.as_ref(), prep)?;
+                print_plain_report(&cfg, &r, cold.as_ref(), prep)?;
                 write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
             })
         }),
-        Command::Scout(args) => args.to_config("scout", false).and_then(|cfg| {
-            run_project_scout(
+        Command::CausalTree(args) => args.to_config("causal-tree").and_then(|cfg| {
+            run_project_causal_tree(
                 &args.common.inputs()?,
                 &cfg,
                 args.verify_cold,
                 args.reproducer.as_deref(),
             )
             .and_then(|(r, cold, prep)| {
-                print_scout_report("scout", &cfg, &r, cold.as_ref(), prep)?;
+                print_causal_tree_report("causal-tree", &cfg, &r, cold.as_ref(), prep)?;
                 write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
             })
         }),
-        Command::Reallocate(args) => args.to_config("reallocate", true).and_then(|cfg| {
-            run_project_scout(
+        Command::Explore(args) => args.to_config("explore").and_then(|cfg| {
+            run_project_causal_tree(
                 &args.common.inputs()?,
                 &cfg,
                 args.verify_cold,
                 args.reproducer.as_deref(),
             )
             .and_then(|(r, cold, prep)| {
-                print_scout_report("reallocate", &cfg, &r, cold.as_ref(), prep)?;
+                print_causal_tree_report("explore", &cfg, &r, cold.as_ref(), prep)?;
                 write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
             })
-        }),
-        Command::Chain {
-            args,
-            stage1_candidates,
-            max_stage1_roots,
-            recovery_window_ms,
-        } => args.to_config("chain", false).and_then(|scout_cfg| {
-            let cfg = chain_config(
-                scout_cfg,
-                stage1_candidates,
-                max_stage1_roots,
-                Duration::from_millis(recovery_window_ms),
-            );
-            run_project_chain(
-                &args.common.inputs()?,
-                &cfg,
-                args.verify_cold,
-                args.reproducer.as_deref(),
-            )
-            .and_then(|(r, cold, prep)| {
-                out!(
-                    "arm=chain prepare={:.1}ms wall={:.1}ms stage0_events={} stage1_screened={} stage1_promoted={} stage2_probes={} decided={} features={} failures={} shrunk={}{}",
-                    prep.as_secs_f64() * 1e3,
-                    r.total_wall.as_secs_f64() * 1e3,
-                    r.stage0_events,
-                    r.stage1_screened,
-                    r.stage1_promoted,
-                    r.stage2_probes,
-                    r.outcome.decided(),
-                    r.outcome.unique_features,
-                    r.outcome.failures.len(),
-                    r.outcome.shrunk.len(),
-                    coverage_fields(&cfg.coverage, &r.outcome.coverage),
-                );
-                for (i, p) in r.outcome.probes.iter().enumerate() {
-                    out!(
-                        "  probe #{:02} [d{}]: @{:.3}s ({}) {} decided={} failed={} wall={:.1}ms",
-                        i + 1,
-                        p.depth,
-                        p.rewind_to.as_nanos() as f64 / 1e9,
-                        p.event.reason,
-                        p.fault_label,
-                        p.verdict.decided,
-                        p.failed(),
-                        p.verdict.elapsed.as_secs_f64() * 1e3,
-                    );
-                }
-                for f in r.outcome.failures.iter().take(3) {
-                    print_failure("FAILURE", f)?;
-                }
-                for s in &r.outcome.shrunk {
-                    print_shrunk(s)?;
-                }
-                print_cold(cold.as_ref())?;
-                write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
-            })
-        }),
-        Command::Explore {
-            common,
-            oracles,
-            ready_timeout_s,
-            budget,
-            max_depth,
-            max_frontier,
-            step_ms,
-            fault_min_ms,
-            fault_max_ms,
-            max_faults_per_step,
-            faults,
-            keep_going,
-            no_auto_shrink,
-            verify_cold,
-            judge_every,
-            judge_patience_ms,
-            judge_settle_ms,
-            finish_break,
-            reproducer,
-            coverage,
-            pc_bandit,
-            coverage_out,
-        } => FaultKind::parse_list(&faults).and_then(|fault_kinds| {
-            let coverage = coverage.config(0, pc_bandit, coverage_out.is_some())?;
-            let general_oracles = oracles.config_without_baseline("explore")?;
-            let cfg = ExploreConfig {
-                seed: common.seed,
-                budget,
-                max_depth,
-                max_frontier,
-                step_window: Duration::from_millis(step_ms),
-                fault_duration_min: Duration::from_millis(fault_min_ms),
-                fault_duration_max: Duration::from_millis(fault_max_ms),
-                max_faults_per_step,
-                faults: fault_kinds,
-                stop_on_first_failure: !keep_going,
-                auto_shrink: !no_auto_shrink,
-                judge_every,
-                no_break_window: Duration::from_millis(judge_patience_ms),
-                coverage,
-                judging: Judging {
-                    ready_timeout: Duration::from_secs(ready_timeout_s),
-                    finish_break,
-                    settle: Duration::from_millis(judge_settle_ms),
-                    patience: Duration::from_millis(judge_patience_ms),
-                    oracles: general_oracles,
-                    ..Judging::default()
-                },
-            };
-            run_project_explore(&common.inputs()?, &cfg, verify_cold, reproducer.as_deref())
-                .and_then(|(r, cold, prep)| {
-                    out!(
-                        "arm=explore prepare={:.1}ms boot={:.1}ms search={:.1}ms steps={} decided={} saved={} evicted={} features={} max_depth={} failures={} shrunk={}{}",
-                        prep.as_secs_f64() * 1e3,
-                        r.boot_wall.as_secs_f64() * 1e3,
-                        r.search_wall.as_secs_f64() * 1e3,
-                        r.outcome.probes.len(),
-                        r.outcome.decided(),
-                        r.branches_saved,
-                        r.branches_evicted,
-                        r.outcome.unique_features,
-                        r.max_depth_reached,
-                        r.outcome.failures.len(),
-                        r.outcome.shrunk.len(),
-                        coverage_fields(&cfg.coverage, &r.outcome.coverage),
-                    );
-                    for f in r.outcome.failures.iter().take(3) {
-                        print_failure("FAILURE", f)?;
-                    }
-                    for s in &r.outcome.shrunk {
-                        print_shrunk(s)?;
-                    }
-                    print_cold(cold.as_ref())?;
-                    write_coverage(coverage_out.as_deref(), &r.outcome.coverage)
-                })
         }),
         Command::Hunt {
             common,
+            effort,
+            waves,
+            time_budget,
+            wave_size,
             arms,
             seeds,
             lanes,
@@ -1319,9 +1219,8 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             horizon_s,
             probe_window_ms,
             checkpoint_interval_ms,
-            lead_ms,
-            fault_duration_ms,
-            probes_per_task,
+            fault_min_ms,
+            fault_max_ms,
             finish_break,
             judge_settle_ms,
             judge_patience_ms,
@@ -1330,42 +1229,36 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             no_verify_cold,
             out_dir,
             coverage,
-            pc_triggers,
-            pc_bandit,
-            coverage_dumps,
             max_faults_per_step,
             stop_on_first_failure,
             no_auto_shrink,
             oracles,
-        } => HuntArm::parse_list(&arms)
+        } => EmitterKind::parse_list(&arms)
             .and_then(|arm_list| {
-                let seed_list = parse_seeds(&seeds)?;
-                let fault_list = FaultKind::parse_list(&faults)?;
+                let seed_pool = parse_seeds(&seeds, common.seed)?;
+                let fault_spec = parse_fault_menu_spec(&faults)?;
                 let checkpoint_interval =
                     require_positive_checkpoint_interval(checkpoint_interval_ms)?;
-                if max_faults_per_step == 0 {
+                if waves == Some(0) {
+                    return Err("--waves must be at least 1".into());
+                }
+                if let Some(w) = wave_size {
+                    if w == 0 || w > 64 {
+                        return Err("--wave-size must be in 1..=64".into());
+                    }
+                }
+                if max_faults_per_step == Some(0) {
                     return Err("--max-faults-per-step must be at least 1; use `--faults none` \
                                 for a campaign without faults"
                         .to_owned());
-                }
-                let uses = |arms: &[HuntArm]| arm_list.iter().any(|arm| arms.contains(arm));
-                if pc_bandit && !uses(&[HuntArm::Explore]) {
-                    return Err("--pc-bandit does nothing without the `explore` arm".into());
-                }
-                if pc_triggers > 0 && !uses(&[HuntArm::Scout, HuntArm::Reallocate, HuntArm::Chain])
-                {
-                    return Err(
-                        "--pc-triggers does nothing without `scout`, `reallocate` or `chain`"
-                            .into(),
-                    );
                 }
                 let coverage = CoverageConfig {
                     guidance: coverage.guidance,
                     links: coverage.links,
                     machines: coverage.cov_machines,
-                    burst_threshold: pc_triggers,
-                    bandit: pc_bandit,
-                    dump: coverage_dumps,
+                    burst_threshold: 0,
+                    bandit: false,
+                    dump: false,
                 };
                 validate_hunt_coverage(&arm_list, &coverage)?;
                 let kw = keywords.map(|k| {
@@ -1375,16 +1268,11 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                         .collect()
                 });
                 if skip_preflight && damaged_project.is_some() {
-                    // The damaged control is part of the preflight, so there is
-                    // nowhere for it to run.
                     return Err("`hunt --skip-preflight --damaged-project` cannot check the \
                                 damaged control: it is the preflight that runs it. Drop one of \
                                 the two"
                         .to_owned());
                 }
-                // A campaign with no preflight has no clean control, so the
-                // checks that compare against one are refused here rather than
-                // accepted and then skipped for every lane.
                 let general_oracles = oracles.resolve(OracleSupport {
                     command: "hunt",
                     control: if skip_preflight {
@@ -1395,18 +1283,27 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     run_wide: true,
                     default_all: false,
                 })?;
+                let effective_effort = match (effort, waves, time_budget) {
+                    (Some(e), _, _) => Some(e),
+                    (None, Some(_), _) => None,
+                    (None, None, Some(_)) => None,
+                    (None, None, None) => Some(EffortLevel::Medium),
+                };
                 let cfg = HuntConfig {
                     arms: arm_list,
-                    seeds: seed_list,
+                    effort: effective_effort,
+                    waves,
+                    wave_size,
+                    time_budget,
+                    seeds: seed_pool,
                     lanes,
-                    faults: fault_list,
+                    faults: fault_spec,
                     keywords: kw,
                     horizon: horizon_s.map(Duration::from_secs),
                     probe_window: probe_window_ms.map(Duration::from_millis),
                     checkpoint_interval,
-                    lead_time: Duration::from_millis(lead_ms),
-                    fault_duration: Duration::from_millis(fault_duration_ms),
-                    probes_per_task,
+                    fault_duration_min: Duration::from_millis(fault_min_ms),
+                    fault_duration_max: Duration::from_millis(fault_max_ms),
                     skip_preflight,
                     damaged_project,
                     verify_cold: !no_verify_cold,
@@ -1936,20 +1833,18 @@ mod tests {
     #[test]
     fn oracles_needing_a_clean_control_are_refused_where_none_is_measured() {
         for flag in ["--check-idle", "--check-storms", "--check-all-oracles"] {
-            let err = probe_args(&[flag])
-                .to_config("plain", false)
-                .expect_err(flag);
+            let err = probe_args(&[flag]).to_plain_config().expect_err(flag);
             assert!(err.contains("clean control run"), "{flag}: {err}");
         }
         // A threshold on its own enables the same check, so it is refused too.
         let err = probe_args(&["--idle-threshold", "0.9"])
-            .to_config("plain", false)
+            .to_plain_config()
             .expect_err("threshold");
         assert!(err.contains("clean control run"), "{err}");
 
         // The service-health oracle needs no control run and must take effect.
         let cfg = probe_args(&["--check-service-health"])
-            .to_config("plain", false)
+            .to_plain_config()
             .expect("accepted");
         assert!(cfg.judging.oracles.check_service_health);
         assert!(!cfg.judging.oracles.needs_baseline());
@@ -2086,16 +1981,12 @@ mod tests {
     }
 
     #[test]
-    fn chain_carries_every_probe_argument_including_the_oracles() {
-        let scout = probe_args(&["--check-service-health", "--finish-break", "done"])
-            .to_config("chain", false)
+    fn plain_carries_every_probe_argument_including_the_oracles() {
+        let cfg = probe_args(&["--check-service-health", "--finish-break", "done"])
+            .to_plain_config()
             .expect("accepted");
-        let cfg = chain_config(scout.clone(), 6, 4, Duration::from_millis(3_000));
-        assert_eq!(cfg.judging, scout.judging);
         assert!(cfg.judging.oracles.check_service_health);
         assert_eq!(cfg.judging.finish_break.as_deref(), Some("done"));
-        assert_eq!(cfg.stage2_probes, scout.max_probes);
-        assert_eq!(cfg.recovery_window, Duration::from_millis(3_000));
     }
 
     #[test]
@@ -2274,7 +2165,7 @@ mod tests {
     }
 
     #[test]
-    fn hunt_ablation_cli_flags_parse_with_expected_defaults_and_overrides() {
+    fn hunt_effort_waves_and_causal_tree_cli_flags_parse_and_validate() {
         let default_hunt = Cli::try_parse_from([
             "seedbox-search",
             "hunt",
@@ -2287,19 +2178,32 @@ mod tests {
         .unwrap();
         match default_hunt.command {
             Command::Hunt {
+                effort,
+                waves,
+                time_budget,
+                arms,
+                seeds,
+                faults,
                 max_faults_per_step,
                 stop_on_first_failure,
                 no_auto_shrink,
                 ..
             } => {
-                assert_eq!(max_faults_per_step, 2);
+                assert_eq!(effort, None);
+                assert_eq!(waves, None);
+                assert_eq!(time_budget, None);
+                assert_eq!(arms, "portfolio");
+                assert_eq!(seeds, "auto");
+                assert_eq!(faults, "auto");
+                assert_eq!(max_faults_per_step, None);
                 assert!(!stop_on_first_failure);
                 assert!(!no_auto_shrink);
             }
             _ => panic!("expected Command::Hunt"),
         }
 
-        let ablation_hunt = Cli::try_parse_from([
+        // --effort and --waves are mutually exclusive via clap.
+        assert!(Cli::try_parse_from([
             "seedbox-search",
             "hunt",
             "proj",
@@ -2307,20 +2211,45 @@ mod tests {
             "bin",
             "--runtime",
             "rt.tar.gz",
+            "--effort",
+            "high",
+            "--waves",
+            "10",
+        ])
+        .is_err());
+
+        // --effort + --time-budget + --wave-size parse cleanly.
+        let timed = Cli::try_parse_from([
+            "seedbox-search",
+            "hunt",
+            "proj",
+            "--engine",
+            "bin",
+            "--runtime",
+            "rt.tar.gz",
+            "--effort",
+            "max",
+            "--time-budget",
+            "5m",
+            "--wave-size",
+            "6",
             "--arms",
-            "explore,explore-pc-bandit",
+            "causal-tree,crash-sweep",
             "--faults",
             "none",
             "--seeds",
-            "1..4",
+            "1..=4",
             "--max-faults-per-step",
             "1",
             "--stop-on-first-failure",
             "--no-auto-shrink",
         ])
         .unwrap();
-        match ablation_hunt.command {
+        match timed.command {
             Command::Hunt {
+                effort,
+                time_budget,
+                wave_size,
                 arms,
                 faults,
                 max_faults_per_step,
@@ -2328,29 +2257,45 @@ mod tests {
                 no_auto_shrink,
                 ..
             } => {
+                assert_eq!(effort, Some(EffortLevel::Max));
+                assert_eq!(time_budget, Some(Duration::from_secs(300)));
+                assert_eq!(wave_size, Some(6));
                 assert_eq!(
-                    HuntArm::parse_list(&arms).unwrap(),
-                    vec![HuntArm::Explore, HuntArm::ExplorePcBandit]
+                    EmitterKind::parse_list(&arms).unwrap(),
+                    vec![EmitterKind::CausalTree, EmitterKind::CrashSweep]
                 );
                 assert_eq!(FaultKind::parse_list(&faults).unwrap(), Vec::new());
-                assert_eq!(max_faults_per_step, 1);
+                assert_eq!(max_faults_per_step, Some(1));
                 assert!(stop_on_first_failure);
                 assert!(no_auto_shrink);
             }
             _ => panic!("expected Command::Hunt"),
         }
+
+        // Both `causal-tree` and `explore` subcommands parse identically.
+        for verb in ["causal-tree", "explore"] {
+            let cli = Cli::try_parse_from([
+                "seedbox-search",
+                verb,
+                "proj",
+                "--engine",
+                "bin",
+                "--runtime",
+                "rt.tar.gz",
+                "--effort",
+                "high",
+            ])
+            .unwrap();
+            assert!(matches!(
+                cli.command,
+                Command::CausalTree(_) | Command::Explore(_)
+            ));
+        }
     }
 
     #[test]
     fn zero_checkpoint_interval_is_refused_before_preparation() {
-        for subcmd in [
-            "plain",
-            "scout",
-            "reallocate",
-            "chain",
-            "hunt",
-            "crash-sweep",
-        ] {
+        for subcmd in ["plain", "hunt", "crash-sweep"] {
             let cli = Cli::try_parse_from([
                 "seedbox-search",
                 subcmd,

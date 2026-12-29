@@ -272,11 +272,12 @@ impl CleanBaseline {
         let at_finish = MachineCounters::from_footprint(finish);
         let total_service_sent: u64 = (0..at_finish.sent.len())
             .filter(|&idx| idx != MachineId::ORACLE.index())
-            .map(|idx| {
-                MachineCounters::get(&at_finish.sent, idx)
-                    .saturating_sub(MachineCounters::get(&at_ready.sent, idx))
-            })
-            .sum();
+            .fold(0u64, |acc, idx| {
+                acc.saturating_add(
+                    MachineCounters::get(&at_finish.sent, idx)
+                        .saturating_sub(MachineCounters::get(&at_ready.sent, idx)),
+                )
+            });
         Self {
             ready_at_ns: ready_at.as_nanos(),
             duration_ns: finished_at
@@ -575,8 +576,9 @@ fn run_wide_finding(
             let duration_scale = (window_ns as f64 / base.duration_ns.max(1) as f64).max(1.0);
             let total_sent: u64 = (0..fp.per_machine_sent.len())
                 .filter(|&idx| idx != MachineId::ORACLE.index())
-                .map(|idx| sent_since_ready(fp, ready, idx))
-                .sum();
+                .fold(0u64, |acc, idx| {
+                    acc.saturating_add(sent_since_ready(fp, ready, idx))
+                });
             let total_limit = storm_limit(base.total_service_sent, 200, mult, duration_scale);
             if total_sent > total_limit {
                 let rate = total_sent as f64 / (window_ns as f64 / 1e9);
@@ -1436,5 +1438,36 @@ mod tests {
         assert!((base.busy_fraction(1) - 0.1).abs() < 1e-9);
         assert_eq!(base.sent_since_ready(1), 100);
         assert_eq!(base.total_service_sent, 100);
+    }
+
+    #[test]
+    fn clean_baseline_and_run_wide_verdict_saturate_large_packet_totals() {
+        let ready = WorldFootprint {
+            per_machine_names: vec!["oracle".into(), "n1".into(), "n2".into()],
+            per_machine_sent: vec![0, 0, 0],
+            per_machine_active_cpu_ns: vec![0, 0, 0],
+            per_machine_boundary_hits: vec![0, 0, 0],
+            ..WorldFootprint::default()
+        };
+        let finish = WorldFootprint {
+            per_machine_sent: vec![0, u64::MAX, 10],
+            ..ready.clone()
+        };
+        let base = CleanBaseline::measure(
+            &ready,
+            Timestamp::from_nanos(0),
+            &finish,
+            Timestamp::from_nanos(1_000_000_000),
+        );
+        assert_eq!(base.total_service_sent, u64::MAX);
+        let rmark = ReadyMark::from_footprint(&ready, Timestamp::from_nanos(0));
+        let verdict = run_wide_verdict(
+            &finish,
+            &rmark,
+            &base,
+            Timestamp::from_nanos(1_000_000_000),
+            &GeneralOracleConfig::all(),
+        );
+        assert!(verdict.finding.is_none());
     }
 }

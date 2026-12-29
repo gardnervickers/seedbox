@@ -5,8 +5,7 @@
 //! and when. Everything else belongs here, so that two arms can only differ in
 //! those decisions.
 use crate::{
-    add_duration,
-    coverage::{add_events, CoverageConfig, CoverageTracker, Pc, PcDelta},
+    coverage::{CoverageConfig, CoverageTracker, Pc, PcDelta},
     faults::{
         all_service_targets, build_fault_with_connections, running_targets, FaultKind, FaultSpan,
     },
@@ -15,12 +14,10 @@ use crate::{
     outcome::{Outcome, ProbeRecord, Verdict},
     repro::Judging,
     shrink::{shrink, ShrinkConfig, ShrinkReport},
-    signals::{
-        extract_features, extract_metrics, Detector, GuidedScore, InterestingEvent, Novelty,
-    },
-    sub_duration, triage_failure, Failure, FailureClass, Observation, Rng, World,
+    signals::{extract_features, extract_metrics, GuidedScore, InterestingEvent, Novelty},
+    triage_failure, Failure, FailureClass, Observation, Rng, World,
 };
-use seedbox_branch::{Branch, Error as BranchError, History, Program, Restore, Run, Stop, Trace};
+use seedbox_branch::{Branch, Error as BranchError, Restore, Run};
 use seedbox_driver::driver::{Connection, MachineId};
 use seedbox_machine::machine::{ExitReason, Timestamp};
 use std::{
@@ -41,21 +38,12 @@ pub(crate) fn finished_cleanly<M: World>(run: &Run<M>) -> bool {
 pub(crate) enum Shrink {
     Never,
     First,
-    Every,
 }
 
 impl Shrink {
     pub fn first(enabled: bool) -> Self {
         if enabled {
             Self::First
-        } else {
-            Self::Never
-        }
-    }
-
-    pub fn every(enabled: bool) -> Self {
-        if enabled {
-            Self::Every
         } else {
             Self::Never
         }
@@ -118,13 +106,6 @@ impl Scene {
         })
     }
 
-    /// The machine an event happened on if it can take a fault, or any that can.
-    pub fn target(&self, preferred: Option<MachineId>, rng: &mut Rng) -> Option<MachineId> {
-        preferred
-            .filter(|machine| self.running.contains(machine))
-            .or_else(|| self.any(rng))
-    }
-
     pub fn any(&self, rng: &mut Rng) -> Option<MachineId> {
         self.running
             .get(rng.range_usize(self.running.len()))
@@ -177,77 +158,6 @@ impl Scene {
     }
 }
 
-/// A run's checkpoints and the moments in it worth aiming at.
-pub(crate) struct Walk<S> {
-    pub checkpoints: Vec<Branch<S>>,
-    pub program: Program,
-    pub trace: Trace,
-    pub events: Vec<InterestingEvent>,
-    /// How far the run got.
-    pub end: Timestamp,
-}
-
-/// A walk rewound to just before one of its moments.
-pub(crate) struct Rewound<M: World> {
-    pub run: Run<M>,
-    pub at: Timestamp,
-    /// Where the rewound run's own trace starts.
-    pub trace_base: usize,
-    pub scene: Scene,
-    pub started: Instant,
-}
-
-impl<M: World> Rewound<M> {
-    /// The attempt that adds `fault` here.
-    pub fn aim(
-        &self,
-        parent: usize,
-        depth: usize,
-        event: &InterestingEvent,
-        fault: (MachineId, FaultKind),
-        fault_label: String,
-    ) -> Aim {
-        Aim {
-            parent,
-            depth,
-            event: event.clone(),
-            rewind_to: self.at,
-            faults: vec![fault],
-            fault_label,
-            started: self.started,
-        }
-    }
-}
-
-impl<S> Walk<S> {
-    /// Go back to `lead_ns` before `event`, or to `event` itself if that is
-    /// where the fault belongs, but not to before the first checkpoint.
-    pub fn rewind<M: World<Snapshot = S>>(
-        &self,
-        event: &InterestingEvent,
-        lead_ns: u64,
-        world: &mut impl Restore<M>,
-    ) -> Result<Rewound<M>, BranchError<M::Error>> {
-        let lead = Duration::from_nanos(if event.exact { 0 } else { lead_ns });
-        let at = sub_duration(event.at, lead).max(self.checkpoints[0].at());
-        let started = Instant::now();
-        let history = History {
-            program: &self.program,
-            trace: &self.trace,
-        };
-        let mut run = checkpoint_before(&self.checkpoints, at).rewind(history, at, world)?;
-        let trace_base = run.trace().len();
-        let scene = Scene::of(&mut run)?;
-        Ok(Rewound {
-            run,
-            at,
-            trace_base,
-            scene,
-            started,
-        })
-    }
-}
-
 /// An attempt before anything is known of how it came out.
 pub(crate) struct Aim {
     pub parent: usize,
@@ -276,35 +186,6 @@ pub(crate) struct Scored {
     pub code_new: usize,
 }
 
-/// Two moments for the first of `links` of each kind since the world was
-/// `ready`: its receiver can go before the message arrives, and its sender once
-/// the receiver has acted on it.
-fn message_events(links: &[Link], names: &[String], ready: Timestamp) -> Vec<InterestingEvent> {
-    let mut seen = BTreeSet::new();
-    let mut events = Vec::new();
-    for link in links.iter().filter(|link| link.sent >= ready) {
-        let reason = link.by_kind(names);
-        if !seen.insert(reason.clone()) {
-            continue;
-        }
-        let mut add = |what: &str, at, machine| {
-            events.push(InterestingEvent {
-                at,
-                machine: Some(machine),
-                reason: format!("{what}:{reason}"),
-                exact: true,
-            });
-        };
-        // What is sent at one time is routed before a fault due then.
-        let before = sub_duration(link.sent, Duration::from_nanos(1));
-        add("sent", before.max(ready), link.to);
-        if let Some((_, at)) = link.then {
-            add("acted", at, link.from);
-        }
-    }
-    events
-}
-
 /// One arm's search of one world: how it judges, what it has seen, and what it
 /// has found.
 pub(crate) struct Search {
@@ -322,7 +203,6 @@ pub(crate) struct Search {
     pub probes: Vec<ProbeRecord>,
     pub failures: Vec<Failure>,
     pub shrunk: Vec<ShrinkReport>,
-    pub seen_signatures: BTreeSet<String>,
     hits: FirstHitClock,
     unmeasurable: Option<String>,
     coverage_config: CoverageConfig,
@@ -358,7 +238,6 @@ impl Search {
             probes: Vec::new(),
             failures: Vec::new(),
             shrunk: Vec::new(),
-            seen_signatures: BTreeSet::new(),
             hits: FirstHitClock::new(started),
             unmeasurable,
             coverage_config: coverage_config.clone(),
@@ -439,78 +318,6 @@ impl Search {
         self.novelty.prime_pcs(ran.pcs);
         self.known_code = self.coverage.blocks();
         Ok(())
-    }
-
-    /// Run the world on for `horizon` without a fault, with a checkpoint every
-    /// `interval`, and find the moments worth aiming at. What it does counts as
-    /// seen from here on.
-    pub fn walk<M: World>(
-        &mut self,
-        mut run: Run<M>,
-        horizon: Duration,
-        interval: Duration,
-        detector: &Detector,
-    ) -> Result<Walk<M::Snapshot>, BranchError<M::Error>> {
-        if interval.is_zero() {
-            return Err(BranchError::Held(
-                "checkpoint_interval must be positive".into(),
-            ));
-        }
-        let horizon_at = add_duration(self.ready_at, horizon);
-        // The first checkpoint is at `ready`, so there is one before every event.
-        let mut checkpoints = vec![run.save()?];
-        let mut bursts = Vec::new();
-        // One persistent failure is still one finding, however many checkpoints
-        // the walk re-detects it at.
-        let mut signatures = BTreeSet::new();
-        while run.finished().is_none() && run.now() < horizon_at {
-            let next = add_duration(run.now(), interval).min(horizon_at);
-            let stop = run.advance(next)?;
-            bursts.extend(self.coverage.observe_bursts(run.take_coverage()?));
-            if let Some(failure) = self.judging.detect(&mut run)?.0 {
-                if signatures.insert(triage_failure(&failure).signature) {
-                    self.baseline_failure(failure);
-                }
-                if self.stop_on_first_failure {
-                    break;
-                }
-            }
-            if matches!(stop, Stop::Finished(_)) {
-                break;
-            }
-            if run.now() < horizon_at {
-                checkpoints.push(run.save()?);
-            }
-        }
-        let decided = !self.failures.is_empty() || finished_cleanly(&run);
-        self.baseline(run.now(), decided);
-
-        let _ = self
-            .novelty
-            .observe(&extract_features(run.trace(), 0, None));
-        let messages = self.clean_links(&mut run);
-        self.novelty.prime_pcs(self.coverage.seen().iter().copied());
-        self.known_code = self.coverage.blocks();
-        let mut detector = detector.clone();
-        detector.after_ns = detector.after_ns.max(self.ready_at.as_nanos());
-        let mut events = detector.detect(run.trace(), 0);
-        add_events(&mut events, bursts);
-        if self.coverage_config.links {
-            add_events(
-                &mut events,
-                message_events(&messages, &self.names, self.ready_at),
-            );
-        }
-        let end = run.now();
-        // This ends the Driver, so parked workers rewind in place.
-        let (program, trace) = run.into_parts();
-        Ok(Walk {
-            checkpoints,
-            program,
-            trace,
-            events,
-            end,
-        })
     }
 
     /// Score what a branch did since `trace_base`, and count it as seen.
@@ -626,7 +433,6 @@ impl Search {
         let minimize = match self.shrink {
             Shrink::Never => false,
             Shrink::First => self.shrunk.is_empty(),
-            Shrink::Every => true,
         };
         if minimize && triage_failure(&failure).class != FailureClass::ExpectedFailStopOnEio {
             let config = ShrinkConfig {
@@ -658,34 +464,5 @@ impl Search {
             failures: self.failures,
             shrunk: self.shrunk,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_fault_aimed_at_a_message_is_due_before_it_is_routed() {
-        let at = Timestamp::from_nanos;
-        let link = |sent, then: Option<u64>| Link {
-            from: MachineId::at(1),
-            said: "get /tail".into(),
-            sent: at(sent),
-            to: MachineId::at(2),
-            then: then.map(|then| ("200 ok".into(), at(then))),
-        };
-        let names = ["oracle", "n1", "s3-a"].map(str::to_owned);
-        // One from before the world was ready, and a second of the same kind.
-        let links = [
-            link(5, Some(9)),
-            link(100, Some(140)),
-            link(300, Some(340)),
-            link(400, None),
-        ];
-        let events: Vec<_> = (message_events(&links, &names, at(10)).iter())
-            .map(|event| (event.at.as_nanos(), event.machine.unwrap().index()))
-            .collect();
-        assert_eq!(events, [(99, 2), (140, 1), (399, 2)]);
     }
 }

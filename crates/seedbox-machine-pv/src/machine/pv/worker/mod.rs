@@ -1779,6 +1779,11 @@ pub(crate) fn serve() -> Result<()> {
                     .ok_or("PV disk digest before boot")?
                     .disk_digest(torn)?,
             )),
+            Request::InspectDisk => Ok(Response::DiskTelemetry(
+                machine
+                    .as_ref()
+                    .and_then(|vm| vm.block.as_ref().map(|b| b.telemetry())),
+            )),
             Request::Fault(change) => Ok(Response::Faults(
                 machine
                     .as_mut()

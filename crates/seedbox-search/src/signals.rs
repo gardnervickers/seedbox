@@ -449,8 +449,27 @@ impl Default for Detector {
     fn default() -> Self {
         Self {
             keywords: [
-                "leader", "elect", "raft", "quorum", "commit", "snapshot", "compact", "rebalanc",
-                "failover", "recover", "panic", "fatal", "timeout", "error",
+                "leader",
+                "elect",
+                "raft",
+                "quorum",
+                "commit",
+                "snapshot",
+                "compact",
+                "rebalanc",
+                "failover",
+                "recover",
+                "isr",
+                "controller",
+                "fenced",
+                "truncat",
+                "rejoin",
+                "catchup",
+                "epoch",
+                "panic",
+                "fatal",
+                "timeout",
+                "error",
             ]
             .into_iter()
             .map(str::to_owned)

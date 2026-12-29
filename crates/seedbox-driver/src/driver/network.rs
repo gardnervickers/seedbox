@@ -432,6 +432,19 @@ impl Network {
             .collect()
     }
 
+    /// Raw per-edge wire-coverage hit counts (for computing per-step deltas).
+    pub(crate) fn wire_edge_counts(&self) -> BTreeMap<u16, u8> {
+        self.wire_coverage.edges.clone()
+    }
+
+    /// Per-handle frame match counts for active network shaping layers.
+    pub(crate) fn layer_match_counts(&self) -> BTreeMap<String, u64> {
+        self.layers
+            .values()
+            .map(|layer| (layer.handle.clone(), layer.queue.matched))
+            .collect()
+    }
+
     /// Record machine `id`, admitted in identity order. `None` is unattached.
     pub(crate) fn admit(
         &mut self,

@@ -535,7 +535,7 @@ fn live_ram_is_compressed_and_decodes_into_the_exact_retained_body() {
 fn overlay_geometry_and_base_ownership_copy_are_preflighted_before_raw_body_reads() {
     let mut m = machine(2 << 20, Some(DiskImage::zeroed(512).unwrap()));
     let c = metadata(&m.capture().unwrap());
-    let bad_len = 49 + 2 * 520;
+    let bad_len = seedbox_machine::machine::disk::codec::encoded_limit(1) as u64 + 1;
     let wire = unchecked(
         &c,
         None,

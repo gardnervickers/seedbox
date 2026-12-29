@@ -1428,3 +1428,47 @@ fn capture_at_every_boundary_is_transparent_and_restores_the_remaining_run() {
         "in-flight frame, future input, owed acknowledgment"
     );
 }
+
+#[test]
+fn parallel_checkpoint_and_restore_match_sequential_and_preserve_error_order() {
+    let mut seq = build(
+        vec![
+            spec(0, true, vec![(0, Response::Ready)]),
+            spec(1, true, vec![(0, Response::Ready)]),
+            spec(2, true, vec![(0, Response::Ready)]),
+        ],
+        vec![],
+        true,
+    );
+    let _ = advance(&mut seq, 5);
+    let cp_seq = seq.checkpoint().unwrap();
+    let cp_par = seq.checkpoint_parallel().unwrap();
+    reference_observer_session(&mut seq);
+    let expected = advance(&mut seq, 25);
+
+    let mut restored =
+        Driver::from_checkpoint_parallel(&cp_par, || Ok(Context(None)), Mock::restore, fresh)
+            .unwrap();
+    assert_eq!(advance(&mut restored, 25), expected);
+
+    // Lowest-index restore failure must be reported deterministically.
+    let err = match Driver::from_checkpoint_parallel(
+        &cp_seq,
+        || Ok(Context(None)),
+        |snap| {
+            if snap.0.name != "fixture-0" {
+                Err(std::io::Error::other(format!("boom-{}", snap.0.name)))
+            } else {
+                Mock::restore(snap)
+            }
+        },
+        fresh,
+    ) {
+        Ok(_) => panic!("expected parallel restore to fail"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, Error::Machine { id, ref source } if id == MachineId(1) && source.to_string() == "boom-fixture-1"),
+        "expected lowest-index error from machine 1, got: {err:?}"
+    );
+}

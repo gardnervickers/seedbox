@@ -38,8 +38,9 @@ fn overlays_round_trip_without_promoting() {
     let before = view(&source);
     let bytes = source.encode_overlays();
     assert_eq!(view(&source), before, "encoding changes nothing");
-    // Each layer: two counts, one zero sector's index and one entry.
-    assert_eq!(bytes.len(), 8 + 8 + 2 * (16 + 8 + ENTRY));
+    // Each layer: two counts, one zero sector's index and one entry, plus
+    // next_write_seq and two unflushed write_seq stamps.
+    assert_eq!(bytes.len(), 8 + 8 + 2 * (16 + 8 + ENTRY) + 8 + 2 * 8);
     let mut restored = base();
     restored.replace_overlays(&bytes).unwrap();
     assert_eq!(view(&restored), before);
@@ -66,13 +67,15 @@ fn every_malformed_encoding_is_rejected_without_change() {
         bytes
     };
     let encode = |capacity: u64, durable: Vec<u8>, unflushed: Vec<u8>| {
-        [
+        let mut out = [
             MAGIC.to_vec(),
             capacity.to_le_bytes().to_vec(),
             durable,
             unflushed,
         ]
-        .concat()
+        .concat();
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out
     };
     let mut cases = vec![
         (
@@ -124,7 +127,7 @@ fn every_malformed_encoding_is_rejected_without_change() {
 #[test]
 fn layers_may_share_sectors_and_empty_overlays_are_minimal() {
     let mut store = Store::zeroed(2).unwrap();
-    assert_eq!(store.encode_overlays().len(), 48);
+    assert_eq!(store.encode_overlays().len(), 56);
     store.write(1, &fill(4)).unwrap();
     store.flush();
     store.write(1, &fill(6)).unwrap();
@@ -179,8 +182,17 @@ fn the_unflushed_layer_alone_decides_the_same_loss() {
 /// its zero sectors and its data sectors (each filled with one byte).
 type CompactLayer<'a> = (u64, &'a [u64], &'a [(u64, u8)]);
 
-/// A hand-built encoding of two such layers.
+/// A hand-built encoding of two such layers (with optional write_seq tail).
 fn compact(capacity: u64, layers: [CompactLayer<'_>; 2]) -> Vec<u8> {
+    compact_with_seqs(capacity, layers, 0, &[])
+}
+
+fn compact_with_seqs(
+    capacity: u64,
+    layers: [CompactLayer<'_>; 2],
+    next_write_seq: u64,
+    unflushed_seqs: &[u64],
+) -> Vec<u8> {
     let mut bytes = MAGIC.to_vec();
     bytes.extend_from_slice(&capacity.to_le_bytes());
     for (count, zeros, data) in layers {
@@ -194,18 +206,28 @@ fn compact(capacity: u64, layers: [CompactLayer<'_>; 2]) -> Vec<u8> {
             bytes.extend_from_slice(&fill(*value));
         }
     }
+    bytes.extend_from_slice(&next_write_seq.to_le_bytes());
+    for seq in unflushed_seqs {
+        bytes.extend_from_slice(&seq.to_le_bytes());
+    }
     bytes
 }
 
 #[test]
 fn zero_sectors_are_their_indices_alone() {
     // Sample's zero writes are sector 2 (durable) and sector 3 (unflushed).
+    // Sample's unflushed writes after flush: sector 0 (seq 1), sector 3 (seq 2).
     let source = sample();
     let mut bytes = Vec::new();
     source.write_overlays(&mut bytes).unwrap();
     assert_eq!(
         bytes,
-        compact(4, [(2, &[2], &[(0, 1)]), (2, &[3], &[(0, 3)])])
+        compact_with_seqs(
+            4,
+            [(2, &[2], &[(0, 1)]), (2, &[3], &[(0, 3)])],
+            2,
+            &[1, 2],
+        )
     );
     validate_overlays(&bytes, 4).unwrap();
     let mut restored = base();

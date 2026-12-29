@@ -328,3 +328,59 @@ fn structured_crash_disk_modes_select_exact_deterministic_survivors() {
         .unwrap();
     assert_eq!((l1, s1), (l2, s2));
 }
+
+#[test]
+fn write_order_modes_track_chronological_requests_across_sbxstor3_round_trip() {
+    use crate::pv::CrashDiskMode;
+    let mut store = Store::zeroed(64).unwrap();
+    // Write 1: payload at high LBA 32..34
+    store.write(32, &[0x11; 2 * SECTOR]).unwrap();
+    // Write 2: payload at mid LBA 16..18
+    store.write(16, &[0x22; 2 * SECTOR]).unwrap();
+    // Write 3: commit header at low LBA 0 (earlier LBA than data, later write_seq!)
+    store.write(0, &[0x33; SECTOR]).unwrap();
+
+    // Round-trip through SBXSTOR3 to verify write_seq survives worker export.
+    let encoded = store.encode_overlays();
+    let mut restored = Store::zeroed(64).unwrap();
+    restored.replace_overlays(&encoded).unwrap();
+
+    let (_, lost_last, surv_last) = restored
+        .crash_survivors_with_mode(None, Some(CrashDiskMode::KeepLastWriteRequest), 0)
+        .unwrap();
+    assert_eq!(surv_last, vec![0]);
+    assert_eq!(lost_last, 4);
+
+    let (_, _, surv_wo_pre) = restored
+        .crash_survivors_with_mode(
+            None,
+            Some(CrashDiskMode::WriteOrderPrefixPermille { permille: 500 }),
+            0,
+        )
+        .unwrap();
+    // 3 write requests * 500 / 1000 = 1 earliest request (Write 1: sectors 32, 33).
+    assert_eq!(surv_wo_pre, vec![32, 33]);
+
+    let (_, _, surv_wo_suf) = restored
+        .crash_survivors_with_mode(
+            None,
+            Some(CrashDiskMode::WriteOrderSuffixPermille { permille: 700 }),
+            0,
+        )
+        .unwrap();
+    // 3 * 700 / 1000 = 2 latest requests (Write 2 + Write 3: sectors 0, 16, 17).
+    assert_eq!(surv_wo_suf, vec![0, 16, 17]);
+
+    // preview_crash_modes computes exact digests without mutating the store.
+    let modes = [
+        CrashDiskMode::AllLost,
+        CrashDiskMode::KeepLastWriteRequest,
+        CrashDiskMode::PrefixPermille { permille: 200 },
+    ];
+    let preview = restored.preview_crash_modes(&modes, false).unwrap();
+    assert_eq!(preview.len(), 3);
+    assert_eq!(preview[0].1, 5);
+    assert_eq!(preview[1].1, 4);
+    assert_eq!(preview[1].2, preview[2].2); // Both keep only sector 0!
+    assert_eq!(restored.unflushed_len(), 5);
+}

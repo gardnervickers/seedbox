@@ -15,7 +15,7 @@ use seedbox_driver::{
         Action, Connection, FaultHandle, HealTarget, InputKey, MachineId, NetworkFaults,
         NetworkPolicy, Target,
     },
-    pv::DeviceFault,
+    pv::{DeviceFault, DiskOp},
 };
 use seedbox_machine::{clock::ClockRate, execution::ExecutionConfig, machine::Timestamp};
 use serde::{Deserialize, Serialize};
@@ -182,6 +182,14 @@ pub enum SavedWhat {
     Break {
         name: String,
     },
+    BlockRequest {
+        target: SavedTarget,
+        disk_op: DiskOp,
+        nth: u64,
+    },
+    ResumeBreak {
+        break_id: u32,
+    },
 }
 
 impl SavedWhat {
@@ -213,6 +221,14 @@ impl SavedInput {
         let tgt = |t: &Target| SavedTarget::from_target(t, service_names);
         let what = match &input.what {
             What::Break(name) => SavedWhat::Break { name: name.clone() },
+            What::BlockRequest { target, op, nth } => SavedWhat::BlockRequest {
+                target: tgt(target),
+                disk_op: *op,
+                nth: *nth,
+            },
+            What::ResumeBreak { break_id } => SavedWhat::ResumeBreak {
+                break_id: *break_id,
+            },
             What::Action { action, handle } => {
                 let h = handle.as_ref().map(ToString::to_string);
                 match action {
@@ -312,6 +328,18 @@ impl SavedInput {
 
         let what = match &self.what {
             SavedWhat::Break { name } => What::Break(name.clone()),
+            SavedWhat::BlockRequest {
+                target,
+                disk_op,
+                nth,
+            } => What::BlockRequest {
+                target: res_tgt(target)?,
+                op: *disk_op,
+                nth: *nth,
+            },
+            SavedWhat::ResumeBreak { break_id } => What::ResumeBreak {
+                break_id: *break_id,
+            },
             SavedWhat::Crash { target } => What::Action {
                 action: Action::Crash(res_tgt(target)?),
                 handle: None,
@@ -1781,5 +1809,44 @@ mod tests {
             err.contains(&format!("version {}", Reproducer::CURRENT_VERSION - 1)),
             "{err}"
         );
+    }
+
+    #[test]
+    fn block_request_and_resume_break_round_trip_without_tag_collision() {
+        let services = vec!["n1".to_owned(), "n2".to_owned()];
+        let inputs = [
+            Input::block_request(
+                Timestamp::from_nanos(1_250_000_000),
+                InputKey::new("cs-arm-1").unwrap(),
+                Target::Machine(MachineId::at(1)),
+                DiskOp::Flush,
+                3,
+            ),
+            Input::resume_break(
+                Timestamp::from_nanos(1_300_000_000),
+                InputKey::new("cs-resume-1").unwrap(),
+                7,
+            ),
+        ];
+        let saved: Vec<SavedInput> = inputs
+            .iter()
+            .map(|i| SavedInput::from_input(i, &services).unwrap())
+            .collect();
+        let json = serde_json::to_string(&saved).unwrap();
+        let decoded: Vec<SavedInput> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, saved);
+        let back: Vec<Input> = decoded
+            .iter()
+            .map(|s| s.into_input(&services).unwrap())
+            .collect();
+        assert!(matches!(
+            &back[0].what,
+            What::BlockRequest {
+                target: Target::Name(n),
+                op: DiskOp::Flush,
+                nth: 3,
+            } if n == "n1"
+        ));
+        assert!(matches!(&back[1].what, What::ResumeBreak { break_id: 7 }));
     }
 }

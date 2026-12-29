@@ -47,6 +47,25 @@ impl CoverageBlock {
     }
 }
 
+/// One observed pre-flush disk epoch recorded strictly observationally.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DiskEpochRecord {
+    pub flush_ordinal: u64,
+    pub writes_before_flush: u64,
+    pub dirty_sectors_before_flush: u64,
+}
+
+/// Strictly observational disk telemetry queried at a stopped barrier.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DiskTelemetry {
+    pub total_reads: u64,
+    pub total_writes: u64,
+    pub total_flushes: u64,
+    pub current_unflushed_sectors: u64,
+    pub durable_digest: Option<String>,
+    pub recent_epochs: Vec<DiskEpochRecord>,
+}
+
 /// The application code a machine ran, from [`Machine::take_coverage`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BlockCoverage {
@@ -425,6 +444,23 @@ pub trait Machine {
     /// `None` if this machine does not record it. Runs no guest code and
     /// changes nothing a run or its evidence can show.
     fn take_coverage(&mut self) -> Result<Option<BlockCoverage>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Read-only disk epoch telemetry at a stopped barrier; `None` if this
+    /// machine has no disk or does not report telemetry.
+    fn disk_telemetry(&mut self) -> Result<Option<DiskTelemetry>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Preview `(mode, lost_sectors, surviving_state_digest)` for each crash
+    /// mode against this machine's stopped or just-crashed disk store without
+    /// advancing execution, drawing RNG, or mutating disk durability.
+    #[allow(clippy::type_complexity)]
+    fn preview_crash_modes(
+        &mut self,
+        _modes: &[crate::pv::CrashDiskMode],
+    ) -> Result<Option<Vec<(crate::pv::CrashDiskMode, u64, String)>>, Self::Error> {
         Ok(None)
     }
 }

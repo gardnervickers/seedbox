@@ -133,12 +133,22 @@ enum Body {
     Image(Arc<Vec<u8>>),
     /// A live boot kept in its worker.
     Retained(Arc<Retained>),
+    /// A live boot exported once to an immutable snapshot file on disk so
+    /// parallel lanes can restore independent workers concurrently without
+    /// contending on or stealing the source worker.
+    Exported(Arc<Exported>),
 }
 /// The part of a snapshot that is outside any worker.
+#[derive(Clone)]
 struct Inputs {
     capture: Capture,
     kernel: Arc<Vec<u8>>,
     initrd: Initrd,
+}
+struct Exported {
+    inputs: Inputs,
+    _dir: TempDir,
+    path: PathBuf,
 }
 /// A machine's initramfs. Boot archives can be hundreds of MB, so neither
 /// form is ever copied in memory.
@@ -491,6 +501,31 @@ impl Snapshot {
             _ => None,
         }
     }
+    /// Export a retained snapshot once into an immutable file beneath `dir` so
+    /// other threads/lanes can restore independent workers concurrently without
+    /// copying boot archives into memory or contending on the source worker.
+    pub fn detach(&self, dir: &Path) -> Result<Snapshot, String> {
+        match &self.body {
+            Body::Retained(retained) => {
+                let tempdir = tempfile::Builder::new()
+                    .prefix("detached-")
+                    .tempdir_in(dir)
+                    .map_err(|e| format!("PV detached snapshot path: {e}"))?;
+                let path = tempdir.path().join("image");
+                retained.version.export(&path)?;
+                Ok(Snapshot {
+                    body: Body::Exported(Arc::new(Exported {
+                        inputs: retained.inputs.clone(),
+                        _dir: tempdir,
+                        path,
+                    })),
+                    aux: self.aux.clone(),
+                    disk: self.disk.clone(),
+                })
+            }
+            Body::Image(_) | Body::Exported(_) => Ok(self.clone()),
+        }
+    }
     /// The snapshot as one whole capture, which is what an encoded snapshot
     /// carries. A retained snapshot is copied out of its worker on each call.
     fn image(&self) -> Result<Arc<Vec<u8>>, String> {
@@ -506,6 +541,10 @@ impl Snapshot {
                 // The worker's image carries its disk's overlays.
                 let overlays = retained.inputs.capture.disk.map(|_| Vec::new());
                 assemble(&retained.inputs, Some(&image), overlays).map(Arc::new)
+            }
+            Body::Exported(exported) => {
+                let overlays = exported.inputs.capture.disk.map(|_| Vec::new());
+                assemble(&exported.inputs, Some(&exported.path), overlays).map(Arc::new)
             }
         }
     }
@@ -1618,6 +1657,14 @@ impl PVMachine {
                 }
                 Ok(machine)
             }
+            Body::Exported(exported) => {
+                let mut machine =
+                    Self::from_inputs(executable, snapshot, &exported.inputs, scratch_root)?;
+                let capture = &exported.inputs.capture;
+                machine.boot_restore(capture.seed, capture.reached, Some(exported.path.clone()))?;
+                machine.restored = Some(Restored::Exported);
+                Ok(machine)
+            }
         }
     }
     /// A machine for a snapshot whose worker state is not in `inputs`: it has
@@ -1857,6 +1904,69 @@ impl Machine for PVMachine {
         }
         self.collect_coverage().map_err(std::io::Error::other)?;
         Ok(self.coverage.as_mut().map(std::mem::take))
+    }
+    fn disk_telemetry(
+        &mut self,
+    ) -> Result<Option<seedbox_machine::machine::DiskTelemetry>, Self::Error> {
+        if self.state == State::Invalid {
+            return Err(std::io::Error::other("PV machine is invalid"));
+        }
+        if self.disk.is_none() {
+            return Ok(None);
+        }
+        if self.worker.is_some() {
+            let reply = self
+                .worker()
+                .map_err(std::io::Error::other)?
+                .call(protocol::Request::InspectDisk)
+                .map_err(std::io::Error::other)?;
+            return match reply {
+                protocol::Response::DiskTelemetry(t) => Ok(t),
+                _ => Err(std::io::Error::other("unexpected reply to InspectDisk")),
+            };
+        }
+        if let Some(disk) = self.disk.as_mut() {
+            if let Some(store) = disk.stopped().map_err(std::io::Error::other)? {
+                return Ok(Some(seedbox_machine::machine::DiskTelemetry {
+                    current_unflushed_sectors: store.unflushed_len() as u64,
+                    durable_digest: Some(store.durable_digest()),
+                    ..Default::default()
+                }));
+            }
+        }
+        Ok(None)
+    }
+    fn preview_crash_modes(
+        &mut self,
+        modes: &[seedbox_machine::pv::CrashDiskMode],
+    ) -> Result<Option<Vec<(seedbox_machine::pv::CrashDiskMode, u64, String)>>, Self::Error> {
+        if self.state == State::Invalid {
+            return Err(std::io::Error::other("PV machine is invalid"));
+        }
+        let Some(disk) = self.disk.as_ref() else {
+            return Ok(None);
+        };
+        // Right after Action::Crash retires a boot, `disk.handoff.export` still
+        // contains the pre-loss SBXSTOR3 overlays (including unflushed writes
+        // and write_seq stamps) before AllLost wiped them.
+        if let Some(handoff) = &disk.handoff {
+            let bytes = fs::read(&handoff.export)?;
+            let mut store = disk.empty.clone();
+            store
+                .replace_overlays(&bytes)
+                .map_err(|e| std::io::Error::other(format!("PV disk preview decode: {e:?}")))?;
+            let preview = store
+                .preview_crash_modes(modes, false)
+                .map_err(|e| std::io::Error::other(format!("PV disk preview: {e:?}")))?;
+            return Ok(Some(preview));
+        }
+        let Some(store) = self.stopped_store().map_err(std::io::Error::other)? else {
+            return Ok(None);
+        };
+        let preview = store
+            .preview_crash_modes(modes, false)
+            .map_err(|e| std::io::Error::other(format!("PV disk preview: {e:?}")))?;
+        Ok(Some(preview))
     }
 }
 impl SplitRun<(), std::io::Error> for PVMachine {

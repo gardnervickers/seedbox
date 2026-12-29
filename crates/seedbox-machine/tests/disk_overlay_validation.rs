@@ -63,7 +63,7 @@ fn counted<T>(f: impl FnOnce() -> T) -> (T, [usize; 4]) {
 }
 const ENTRY: usize = 8 + SECTOR;
 fn wire(capacity: u64, durable: &[u64], unflushed: &[u64]) -> Vec<u8> {
-    let mut bytes = b"SBXSTOR2".to_vec();
+    let mut bytes = b"SBXSTOR3".to_vec();
     bytes.extend(capacity.to_le_bytes());
     for layer in [durable, unflushed] {
         bytes.extend((layer.len() as u64).to_le_bytes());
@@ -72,6 +72,10 @@ fn wire(capacity: u64, durable: &[u64], unflushed: &[u64]) -> Vec<u8> {
             bytes.extend(sector.to_le_bytes());
             bytes.extend([5; SECTOR]);
         }
+    }
+    bytes.extend(0u64.to_le_bytes());
+    for _ in unflushed {
+        bytes.extend(0u64.to_le_bytes());
     }
     bytes
 }
@@ -158,8 +162,11 @@ fn malformed_matrix_and_every_prefix_have_exact_error_parity_without_allocations
     // reading its sectors. The fixture's durable layer is one zero sector and
     // one entry.
     let durable_end = 32 + 8 + ENTRY;
+    let unflushed_end = durable_end + 16 + 8 + ENTRY;
     for end in 0..valid.len() {
-        let error = if (32..durable_end).contains(&end) || end >= durable_end + 16 {
+        let error = if (32..durable_end).contains(&end)
+            || (durable_end + 16..unflushed_end).contains(&end)
+        {
             Count
         } else {
             Truncated
@@ -219,7 +226,7 @@ fn shared_sectors_zero_data_base_ownership_and_huge_capacities() {
     assert_eq!(data, [1; SECTOR], "shared sector retains its durable value");
     for capacity in [1, u64::MAX / SECTOR as u64 + 1, u64::MAX] {
         let empty = Store::zeroed(capacity).unwrap().encode_overlays();
-        assert_eq!(empty.len(), 48);
+        assert_eq!(empty.len(), 56);
         check(&empty, capacity, Some(Ok(())));
         for end in 0..empty.len() {
             check(&empty[..end], capacity, Some(Err(CodecError::Truncated)));

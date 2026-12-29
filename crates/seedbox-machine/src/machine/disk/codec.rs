@@ -1,7 +1,9 @@
-//! Private `SBXSTOR2` encoding of a store's two overlays, never its base.
+//! Private `SBXSTOR3` encoding of a store's two overlays, never its base.
 //!
-//! Layout, little-endian: the magic `SBXSTOR2`; capacity in sectors (u64);
-//! then the durable layer and the unflushed layer. Each layer is its sector
+//! Layout, little-endian: the magic `SBXSTOR3`; capacity in sectors (u64);
+//! then the durable layer and the unflushed layer; then `next_write_seq` (u64)
+//! followed by one `write_seq` (u64) per unflushed sector in ascending sector
+//! order. Each layer is its sector
 //! count (u64), how many of those sectors are all zero (u64), the zero
 //! sectors' indices (u64 each), then the other sectors' entries of sector
 //! index (u64) and 512 data bytes. Each list is in strictly increasing sector
@@ -21,8 +23,9 @@
 // base; a private versioned encoding with exact validation is the narrowest.
 
 use super::{Overlay, Sector, Store, SECTOR};
+use std::{collections::BTreeMap, sync::Arc};
 
-const MAGIC: &[u8; 8] = b"SBXSTOR2";
+const MAGIC: &[u8; 8] = b"SBXSTOR3";
 const ENTRY: usize = 8 + SECTOR;
 static ZEROS: [u8; SECTOR] = [0; SECTOR];
 
@@ -38,15 +41,15 @@ pub enum CodecError {
 }
 
 /// The length of an encoding with both layers empty, the shortest valid one.
-pub const ENCODED_EMPTY: usize = 48;
+pub const ENCODED_EMPTY: usize = 56;
 
 /// The longest valid encoding for `capacity` sectors: both layers full of
-/// nonzero sectors.
+/// nonzero sectors, plus `write_seq` for every unflushed sector.
 pub fn encoded_limit(capacity: u64) -> u128 {
-    ENCODED_EMPTY as u128 + 2 * u128::from(capacity) * ENTRY as u128
+    ENCODED_EMPTY as u128 + u128::from(capacity) * (2 * ENTRY as u128 + 8)
 }
 
-/// Validate one complete `SBXSTOR2` encoding without allocating or changing data.
+/// Validate one complete `SBXSTOR3` encoding without allocating or changing data.
 ///
 /// Uses the same framing, count, sector-order/range and trailing-byte checks as
 /// [`Store::replace_overlays`], with identical errors for the same capacity.
@@ -62,7 +65,7 @@ pub fn encoded_limit(capacity: u64) -> u128 {
 // Offline decoders in both backends validate structure without building
 // temporary overlay maps; this borrowed scan shares restore's rules.
 pub fn validate_overlays(bytes: &[u8], capacity: u64) -> Result<(), CodecError> {
-    walk(bytes, capacity, |_, _, _| {})
+    walk(bytes, capacity, |_, _, _| {}, |_| {}, |_| {})
 }
 
 impl Store {
@@ -95,6 +98,10 @@ impl Store {
                     out.write_all(&data[..])?;
                 }
             }
+        }
+        out.write_all(&self.next_write_seq.to_le_bytes())?;
+        for (sector, _) in self.unflushed.iter() {
+            out.write_all(&self.unflushed_write_seq(sector).to_le_bytes())?;
         }
         Ok(())
     }
@@ -154,11 +161,27 @@ impl Store {
         // boot end; one tree insertion per sector was most of that time.
         // Nothing is replaced unless the whole encoding is valid.
         let mut layers: [Vec<(u64, Sector)>; 2] = [Vec::new(), Vec::new()];
-        walk(bytes, self.capacity, |layer, sector, data| {
-            layers[layer].push((sector, super::shared(data)));
-        })?;
+        let mut next_write_seq = 0u64;
+        let mut seq_values = Vec::new();
+        walk(
+            bytes,
+            self.capacity,
+            |layer, sector, data| {
+                layers[layer].push((sector, super::shared(data)));
+            },
+            |next| next_write_seq = next,
+            |seq| seq_values.push(seq),
+        )?;
+        let mut seqs = BTreeMap::new();
+        for ((sector, _), seq) in layers[1].iter().zip(seq_values) {
+            if seq != 0 {
+                seqs.insert(*sector, seq);
+            }
+        }
         let [durable, unflushed] = layers.map(Overlay::from_sorted);
         (self.durable, self.unflushed) = (durable, unflushed);
+        self.next_write_seq = next_write_seq;
+        self.unflushed_seqs = Arc::new(seqs);
         Ok(())
     }
 }
@@ -169,6 +192,8 @@ fn walk(
     bytes: &[u8],
     capacity: u64,
     mut visit: impl FnMut(usize, u64, &[u8; SECTOR]),
+    mut on_next_seq: impl FnMut(u64),
+    mut on_write_seq: impl FnMut(u64),
 ) -> Result<(), CodecError> {
     let mut input = Input(bytes);
     if input.take(MAGIC.len())? != MAGIC {
@@ -177,8 +202,19 @@ fn walk(
     if input.word()? != capacity {
         return Err(CodecError::Capacity);
     }
+    let mut unflushed_count = 0u64;
     for layer in 0..2 {
-        input.layer(capacity, |sector, data| visit(layer, sector, data))?;
+        let count = input.layer(capacity, |sector, data| visit(layer, sector, data))?;
+        if layer == 1 {
+            unflushed_count = count;
+        }
+    }
+    on_next_seq(input.word()?);
+    if u128::from(unflushed_count) * 8 > input.0.len() as u128 {
+        return Err(CodecError::Truncated);
+    }
+    for _ in 0..unflushed_count {
+        on_write_seq(input.word()?);
     }
     if !input.0.is_empty() {
         return Err(CodecError::Trailing);
@@ -210,7 +246,7 @@ impl<'a> Input<'a> {
         &mut self,
         capacity: u64,
         mut visit: impl FnMut(u64, &'a [u8; SECTOR]),
-    ) -> Result<(), CodecError> {
+    ) -> Result<u64, CodecError> {
         let count = self.word()?;
         let zeros = self.word()?;
         if count > capacity
@@ -260,7 +296,7 @@ impl<'a> Input<'a> {
                 false => Some(zero.word()?),
             };
         }
-        Ok(())
+        Ok(count)
     }
 }
 

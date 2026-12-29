@@ -71,6 +71,76 @@ impl<S> Checkpoint<S> {
     pub fn machine_names(&self) -> impl ExactSizeIterator<Item = (MachineId, Option<&str>)> {
         self.control.machine_names()
     }
+
+    /// Transform each machine snapshot in parallel (preserving exact Driver state
+    /// and machine insertion order), e.g. to detach retained worker snapshots for
+    /// lock-free cross-lane restores.
+    pub fn try_map_snapshots_parallel<U, E>(
+        &self,
+        f: impl Fn(&S) -> Result<U, E> + Sync,
+    ) -> Result<Checkpoint<U>, E>
+    where
+        S: Sync,
+        U: Send,
+        E: Send,
+    {
+        let mapped: Vec<Result<U, E>> = if self.machines.len() <= 1 {
+            self.machines
+                .iter()
+                .map(|entry| f(entry.machine.as_ref().expect("validated snapshot")))
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let f = &f;
+                let mut entries = self.machines.iter();
+                let first = entries.next().expect("len > 1");
+                let handles: Vec<_> = entries
+                    .map(|entry| {
+                        scope.spawn(move || f(entry.machine.as_ref().expect("validated snapshot")))
+                    })
+                    .collect();
+                let first_res = f(first.machine.as_ref().expect("validated snapshot"));
+                let mut results = Vec::with_capacity(handles.len() + 1);
+                results.push(first_res);
+                for handle in handles {
+                    results.push(
+                        handle
+                            .join()
+                            .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+                    );
+                }
+                results
+            })
+        };
+        let mapped: Vec<U> = mapped.into_iter().collect::<Result<_, _>>()?;
+        let machines = self
+            .machines
+            .iter()
+            .zip(mapped)
+            .map(|(entry, snap)| entry.with_machine(snap))
+            .collect();
+        Ok(Checkpoint {
+            now: self.now,
+            rng: self.rng.clone(),
+            quantum_ns: self.quantum_ns,
+            origin: self.origin,
+            machines,
+            events: self.events.clone(),
+            boundary_index: self.boundary_index,
+            stopped: self.stopped,
+            playback: self.playback.clone(),
+            oracle: self.oracle,
+            needed: self.needed,
+            finishing: self.finishing,
+            finished: self.finished,
+            oracle_stops: self.oracle_stops.clone(),
+            control: self.control.clone(),
+            inputs: self.inputs.clone(),
+            definitions: self.definitions.clone(),
+            network: self.network.clone(),
+            properties: self.properties.clone(),
+        })
+    }
 }
 
 /// A failed streaming capture, preserving the machine or mapper error type.
@@ -247,6 +317,106 @@ where
         }
     }
 
+    /// Like [`Self::checkpoint`], capturing machine snapshots concurrently when
+    /// there is more than one machine.
+    ///
+    /// Preserves the exact validity checks, machine index order, and lowest-index
+    /// error reporting of [`Self::checkpoint`]. Useful when machines are backed
+    /// by independent worker processes whose snapshots can overlap in host time.
+    pub fn checkpoint_parallel(&mut self) -> Result<Checkpoint<M::Snapshot>, Error<M::Error>>
+    where
+        M: Send,
+        M::Snapshot: Send,
+        M::Error: Send,
+    {
+        if self.execution.machines.len() <= 1 {
+            return self.checkpoint();
+        }
+        self.check_valid()?;
+        let SimulationRng::Seeded(rng) = &self.execution.rng else {
+            return Err(Error::CheckpointUnsupported);
+        };
+        validate(
+            self.now(),
+            self.execution.quantum_ns,
+            self.execution.origin,
+            self.execution.oracle,
+            &self.execution.machines,
+            &self.execution.control,
+            &self.execution.network,
+        )
+        .map_err(Error::InvalidCheckpoint)?;
+        let rng = rng.clone();
+        let snapshots: Vec<Result<M::Snapshot, Error<M::Error>>> = std::thread::scope(|scope| {
+            let mut entries = self.execution.machines.iter_mut().enumerate();
+            let first = entries.next().expect("len > 1");
+            let handles: Vec<_> = entries
+                .map(|(index, entry)| {
+                    scope.spawn(move || {
+                        entry
+                            .machine
+                            .as_mut()
+                            .expect("validated stopped machine")
+                            .snapshot()
+                            .map_err(|source| Error::Machine {
+                                id: MachineId(index),
+                                source,
+                            })
+                    })
+                })
+                .collect();
+            let first_res = first
+                .1
+                .machine
+                .as_mut()
+                .expect("validated stopped machine")
+                .snapshot()
+                .map_err(|source| Error::Machine {
+                    id: MachineId(first.0),
+                    source,
+                });
+            let mut results = Vec::with_capacity(handles.len() + 1);
+            results.push(first_res);
+            for handle in handles {
+                results.push(
+                    handle
+                        .join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+                );
+            }
+            results
+        });
+        let snapshots: Vec<M::Snapshot> = snapshots.into_iter().collect::<Result<_, _>>()?;
+        let machines = self
+            .execution
+            .machines
+            .iter()
+            .zip(snapshots)
+            .map(|(entry, snapshot)| entry.with_machine(snapshot))
+            .collect();
+        Ok(Checkpoint {
+            now: self.now(),
+            rng,
+            machines,
+            quantum_ns: self.execution.quantum_ns,
+            origin: self.execution.origin,
+            events: self.execution.events.clone(),
+            boundary_index: self.execution.boundary_index,
+            stopped: self.execution.stopped,
+            playback: self.playback.checkpoint(),
+            oracle: self.execution.oracle,
+            needed: self.execution.needed,
+            finishing: self.execution.finishing,
+            finished: self.execution.finished,
+            oracle_stops: self.execution.oracle_stops.clone(),
+            control: self.execution.control.clone(),
+            inputs: self.execution.inputs.clone(),
+            definitions: self.execution.definitions.clone(),
+            network: self.execution.network.clone(),
+            properties: self.execution.properties.clone(),
+        })
+    }
+
     /// Capture and immediately map each machine snapshot at the current boundary.
     ///
     /// All validity checks used by [`Self::checkpoint`] precede the first capture
@@ -390,6 +560,107 @@ where
                 Ok(entry.with_machine(machine))
             })
             .collect::<Result<_, Error<M::Error>>>()?;
+        Ok(Self {
+            execution: ExecutionState {
+                clock: Arc::new(SimulationClock::new(checkpoint.now.as_nanos())),
+                rng: SimulationRng::Seeded(checkpoint.rng.clone()),
+                quantum_ns: checkpoint.quantum_ns,
+                origin: checkpoint.origin,
+                machines,
+                events: checkpoint.events.clone(),
+                boundary_index: checkpoint.boundary_index,
+                failed: false,
+                stopped: checkpoint.stopped,
+                oracle: checkpoint.oracle,
+                needed: checkpoint.needed,
+                finishing: checkpoint.finishing,
+                finished: checkpoint.finished,
+                oracle_stops: checkpoint.oracle_stops.clone(),
+                control: checkpoint.control.clone(),
+                inputs: checkpoint.inputs.clone(),
+                definitions: checkpoint.definitions.clone(),
+                network: checkpoint.network.clone(),
+                properties: checkpoint.properties.clone(),
+                engine: None,
+            },
+            host,
+            observations: ObservationState::default(),
+            playback: Playback::from_intent(checkpoint.playback.clone()),
+            factory: Box::new(factory),
+            stops: Default::default(),
+        })
+    }
+
+    /// Like [`Self::from_checkpoint`], invoking `restore` concurrently across
+    /// machines when there is more than one machine.
+    ///
+    /// Preserves the exact validity checks, machine index order, and lowest-index
+    /// error reporting of [`Self::from_checkpoint`].
+    pub fn from_checkpoint_parallel(
+        checkpoint: &Checkpoint<M::Snapshot>,
+        context: impl FnOnce() -> Result<M::Context, M::Error>,
+        restore: impl Fn(&M::Snapshot) -> Result<M, M::Error> + Sync,
+        factory: impl FnMut(&MachineDefinition) -> Result<M, M::Error> + Send + 'static,
+    ) -> Result<Self, Error<M::Error>>
+    where
+        M: Send,
+        M::Snapshot: Sync,
+        M::Error: Send,
+    {
+        if checkpoint.machines.len() <= 1 {
+            return Self::from_checkpoint(checkpoint, context, restore, factory);
+        }
+        validate(
+            checkpoint.now,
+            checkpoint.quantum_ns,
+            checkpoint.origin,
+            checkpoint.oracle,
+            &checkpoint.machines,
+            &checkpoint.control,
+            &checkpoint.network,
+        )
+        .map_err(Error::InvalidCheckpoint)?;
+        let host = Host::new(context)?;
+        let restored: Vec<Result<M, Error<M::Error>>> =
+            std::thread::scope(|scope| {
+                let restore = &restore;
+                let mut entries = checkpoint.machines.iter().enumerate();
+                let first = entries.next().expect("len > 1");
+                let handles: Vec<_> = entries
+                    .map(|(index, entry)| {
+                        scope.spawn(move || {
+                            restore(entry.machine.as_ref().expect("validated snapshot")).map_err(
+                                |source| Error::Machine {
+                                    id: MachineId(index),
+                                    source,
+                                },
+                            )
+                        })
+                    })
+                    .collect();
+                let first_res = restore(first.1.machine.as_ref().expect("validated snapshot"))
+                    .map_err(|source| Error::Machine {
+                        id: MachineId(first.0),
+                        source,
+                    });
+                let mut results = Vec::with_capacity(handles.len() + 1);
+                results.push(first_res);
+                for handle in handles {
+                    results.push(
+                        handle
+                            .join()
+                            .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+                    );
+                }
+                results
+            });
+        let restored: Vec<M> = restored.into_iter().collect::<Result<_, _>>()?;
+        let machines = checkpoint
+            .machines
+            .iter()
+            .zip(restored)
+            .map(|(entry, machine)| entry.with_machine(machine))
+            .collect();
         Ok(Self {
             execution: ExecutionState {
                 clock: Arc::new(SimulationClock::new(checkpoint.now.as_nanos())),

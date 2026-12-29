@@ -15,7 +15,7 @@ use std::num::NonZeroI64;
 use std::time::Duration;
 
 /// Fault families available to search probes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FaultKind {
     Crash,
@@ -145,6 +145,22 @@ impl FaultKind {
             Self::ClockSkew,
             Self::PctPreempt,
         ]
+    }
+
+    /// Whether this fault acts solely on persistent virtio-blk storage (so it is
+    /// a guaranteed no-op on machines that performed zero disk writes/flushes).
+    pub const fn is_disk_only(self) -> bool {
+        matches!(
+            self,
+            Self::DiskLatency
+                | Self::DiskEio
+                | Self::DiskCorrupt
+                | Self::DiskFlushEio
+                | Self::CrashPrefix
+                | Self::CrashSuffix
+                | Self::CrashDropWindow
+                | Self::CrashTear4k
+        )
     }
 
     /// Parse a comma-separated list of fault names for CLI configuration.

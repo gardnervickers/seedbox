@@ -60,6 +60,18 @@ pub struct ShrinkReport {
     pub source_index: Option<usize>,
 }
 
+impl ShrinkReport {
+    /// Keys of every non-judge input surviving in the minimized reproducer.
+    /// Used by `CampaignPlanner` to apply exact counterfactual credit (pruning
+    /// bystander faults from multi-fault rewards).
+    pub fn retained_keys(&self) -> std::collections::BTreeSet<String> {
+        finding_inputs(&self.failure.program)
+            .into_iter()
+            .map(|i| i.key.as_str().to_owned())
+            .collect()
+    }
+}
+
 /// Group inputs into atomic fault units (pairing a fault with its matching
 /// heal/resume/reboot/thaw when present) so ddmin never leaves dangling faults.
 fn group_units(inputs: &[Input]) -> Vec<Vec<Input>> {
@@ -203,6 +215,31 @@ pub fn shrink<M: World>(
         )? {
             units.clear();
             best_failure = found;
+        }
+    }
+
+    // Phase 1b: O(1) pre-ddmin pass stripping any fault unit that begins
+    // strictly after `best_failure.at` (causally impossible to have caused it).
+    if units.len() > 1 && evaluations < config.max_evaluations {
+        let fail_at = best_failure.at;
+        let causal_units: Vec<Vec<Input>> = units
+            .iter()
+            .filter(|u| u.first().is_some_and(|i| i.at <= fail_at))
+            .cloned()
+            .collect();
+        if !causal_units.is_empty() && causal_units.len() < units.len() {
+            if let Some(found) = eval_candidate(
+                anchor,
+                world,
+                config,
+                target_kind.as_ref(),
+                target_tag.as_deref(),
+                &mut evaluations,
+                flatten_units(&causal_units),
+            )? {
+                units = causal_units;
+                best_failure = found;
+            }
         }
     }
 
