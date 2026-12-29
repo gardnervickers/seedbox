@@ -152,16 +152,19 @@ pub fn sample_crash_points(
     let lo_ns = ready_at.as_nanos().saturating_add(span_ns / 6);
     let hi_ns = scout_end.as_nanos().saturating_sub(span_ns / 6).max(lo_ns);
     let count = count.max(1);
-    (0..count)
+    let mut pts: Vec<Timestamp> = (0..count)
         .map(|i| {
             let frac = if count == 1 {
                 0.5
             } else {
                 i as f64 / (count - 1) as f64
             };
-            Timestamp::from_nanos(lo_ns + ((hi_ns - lo_ns) as f64 * frac) as u64)
+            let delta = ((hi_ns.saturating_sub(lo_ns)) as f64 * frac) as u64;
+            Timestamp::from_nanos(lo_ns.saturating_add(delta).min(hi_ns))
         })
-        .collect()
+        .collect();
+    pts.dedup();
+    pts
 }
 
 /// Execute one `SlotOperation::CrashEpochProbe` inside a cooperative `hunt` wave.
@@ -881,5 +884,21 @@ mod tests {
             mode_label(CrashDiskMode::WriteOrderSuffixPermille { permille: 500 }),
             "write-suffix-500"
         );
+    }
+
+    #[test]
+    fn sample_crash_points_deduplicates_narrow_or_inverted_windows() {
+        // Inverted window: ready_at > scout_end must not emit duplicate points.
+        let inv = sample_crash_points(Timestamp::from_nanos(1), Timestamp::from_nanos(0), 6);
+        assert_eq!(inv, vec![Timestamp::from_nanos(1)]);
+
+        // Narrow window with fewer distinct nanoseconds than requested count.
+        let narrow = sample_crash_points(Timestamp::from_nanos(10), Timestamp::from_nanos(14), 6);
+        for w in narrow.windows(2) {
+            assert!(
+                w[0] < w[1],
+                "duplicate or unsorted crash points: {narrow:?}"
+            );
+        }
     }
 }

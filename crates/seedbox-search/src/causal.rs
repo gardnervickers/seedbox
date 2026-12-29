@@ -327,7 +327,7 @@ impl CausalGraph {
                 .rep
                 .as_ref()
                 .map_or(start.saturating_add(5_000_000), |r| r.first_sent.as_nanos())
-                .max(start + 1);
+                .max(start.saturating_add(1));
             inbound_by_node
                 .entry(ex.req.to)
                 .or_default()
@@ -689,20 +689,19 @@ impl FaultInteraction {
         trace_after: &Trace,
     ) -> Self {
         let drop_sum = |map: &NetworkPairCountMap| -> u64 {
-            map.values()
-                .map(|c| {
+            map.values().fold(0u64, |acc, c| {
+                acc.saturating_add(
                     c.partition_dropped
                         .saturating_add(c.loss_dropped)
                         .saturating_add(c.queue_dropped)
-                        .saturating_add(c.receiver_dropped)
-                })
-                .sum()
+                        .saturating_add(c.receiver_dropped),
+                )
+            })
         };
         let network_drops_delta = drop_sum(after_pairs).saturating_sub(drop_sum(before_pairs));
-        let layer_matches_delta: u64 = after_layers
-            .iter()
-            .map(|(h, &v)| v.saturating_sub(before_layers.get(h).copied().unwrap_or(0)))
-            .sum();
+        let layer_matches_delta: u64 = after_layers.iter().fold(0u64, |acc, (h, &v)| {
+            acc.saturating_add(v.saturating_sub(before_layers.get(h).copied().unwrap_or(0)))
+        });
         let conn_dropped = match (before_fp, after_fp) {
             (Some(b), Some(a)) => a.open_connections != b.open_connections,
             _ => false,
@@ -844,5 +843,46 @@ mod tests {
         assert!(CausalPhase::MidHandler.matches_kind(FaultKind::Crash));
         assert!(CausalPhase::MidHandler.matches_kind(FaultKind::ClockSkew));
         assert!(CausalPhase::EventMilestone.matches_kind(FaultKind::ClockSkew));
+    }
+
+    #[test]
+    fn causal_graph_handles_max_u64_timestamp_without_overflow() {
+        let max_frame = FrameFact {
+            position: Position {
+                boundary_index: 0,
+                completed_quanta: 0,
+                at: Timestamp::from_nanos(u64::MAX),
+            },
+            from: MachineId::at(1),
+            to: MachineId::at(2),
+            sent: Timestamp::from_nanos(u64::MAX),
+            due: Some(Timestamp::from_nanos(u64::MAX)),
+            bytes: 128,
+            head: Vec::new(),
+            reset: false,
+            fate: FrameFate::Scheduled,
+        };
+        let graph = CausalGraph::build(&[max_frame], 1_000_000);
+        assert_eq!(graph.bursts.len(), 1);
+    }
+
+    #[test]
+    fn fault_interaction_evaluate_saturates_large_counters_without_overflow() {
+        let mut after_layers = BTreeMap::new();
+        after_layers.insert("h0".into(), u64::MAX);
+        after_layers.insert("h1".into(), u64::MAX / 2);
+        let res = FaultInteraction::evaluate(
+            &[FaultKind::NetShape],
+            &NetworkPairCountMap::new(),
+            &NetworkPairCountMap::new(),
+            &BTreeMap::new(),
+            &after_layers,
+            None,
+            None,
+            0,
+            &Trace::default(),
+        );
+        assert!(res.interacted);
+        assert_eq!(res.layer_matches_delta, u64::MAX);
     }
 }
