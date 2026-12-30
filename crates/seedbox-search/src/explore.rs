@@ -13,15 +13,19 @@ use crate::{
     faults::{FaultKind, FaultSpan},
     outcome::Outcome,
     repro::Judging,
-    search::{finished_cleanly, Aim, Judged, Scene, Search, Shrink},
+    search::{
+        finished_cleanly, is_store_full, is_transient_invalid_checkpoint, Aim, Judged, Scene,
+        Search, Shrink,
+    },
     signals::{extract_features, InterestingEvent, NoveltyScore},
     Observation, Rng, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Restore, Run};
-use seedbox_driver::driver::MachineId;
+use seedbox_driver::driver::{MachineId, MachineState, WorldView};
 use seedbox_machine::machine::Timestamp;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
@@ -87,6 +91,58 @@ struct Node<S> {
     /// The attempt that reached it.
     step: usize,
     rank: Rank,
+    /// Observational abstract state fingerprint used to deprioritize duplicate
+    /// quiescent frontier states.
+    state_hash: u64,
+}
+
+/// Net novelty earned by a step, excluding score from already-seen features so
+/// verbose zero-novelty states never outrank genuinely novel ones.
+fn net_novelty(score: &NoveltyScore) -> f64 {
+    (score.score - score.repeated).max(0.0)
+}
+
+/// Purely observational state fingerprint built from machine states, active
+/// fault handle count, and a bounded prefix of normalized trace features.
+fn observational_state_hash(view: &WorldView, slice_features: &BTreeSet<u64>) -> u64 {
+    let mut h = Sha256::new();
+    for m in &view.machines {
+        h.update((m.id.index() as u32).to_le_bytes());
+        let state_tag: u8 = match m.state {
+            MachineState::Running => 1,
+            MachineState::Paused => 2,
+            MachineState::Down => 3,
+            MachineState::Stopped => 4,
+            MachineState::Frozen => 5,
+            MachineState::Exited(_) => 6,
+            _ => 7,
+        };
+        h.update([state_tag]);
+    }
+    h.update((view.handles.len().min(u8::MAX as usize) as u8).to_le_bytes());
+    for &feat in slice_features.iter().take(8) {
+        h.update(feat.to_le_bytes());
+    }
+    let digest = h.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("8 digest bytes"))
+}
+
+fn state_fingerprint<M: World>(
+    run: &mut Run<M>,
+    trace_start: usize,
+) -> Result<u64, BranchError<M::Error>> {
+    let view = run.barrier(|b| b.view())?;
+    let features = extract_features(run.trace(), trace_start, Some(&view));
+    Ok(observational_state_hash(&view, &features))
+}
+
+fn spine_state_hash(base: u64, spine_idx: usize) -> u64 {
+    let mut h = Sha256::new();
+    h.update(b"spine");
+    h.update(base.to_le_bytes());
+    h.update((spine_idx as u64).to_le_bytes());
+    let digest = h.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("8 digest bytes"))
 }
 
 /// What decides whether a frontier state is stepped from again.
@@ -106,12 +162,16 @@ impl Rank {
         }
     }
 
+    fn from_score(depth: usize, found: &NoveltyScore) -> Self {
+        Self::new(depth, net_novelty(found))
+    }
+
     /// Move the score halfway to what a step from this state newly reached. The
     /// first state to reach new behaviour scores in the hundreds, so without this
     /// one that leads nowhere is chosen for the rest of the budget. Features seen
     /// before do not count, or a verbose state would live on repeating them.
     fn credit(&mut self, found: &NoveltyScore) {
-        self.score = (self.score + found.score - found.repeated) / 2.0;
+        self.score = (self.score + net_novelty(found)) / 2.0;
     }
 }
 
@@ -138,21 +198,22 @@ impl ExploreReport {
     }
 }
 
-fn is_store_full<E: std::fmt::Display>(err: &BranchError<E>) -> bool {
-    let text = err.to_string().to_ascii_lowercase();
-    text.contains("quota") || text.contains("store is full") || text.contains("snapshot store")
-}
-
-/// Select the highest-priority frontier node using novelty + exploration bonus.
-fn pick_node(frontier: impl IntoIterator<Item = Rank>, max_depth: usize, rng: &mut Rng) -> usize {
+/// Select the highest-priority frontier node using novelty + exploration bonus,
+/// deprioritizing observational states that have already been expanded often.
+fn pick_node_with_states(
+    frontier: impl IntoIterator<Item = (Rank, u32)>,
+    max_depth: usize,
+    rng: &mut Rng,
+) -> usize {
     let mut best_idx = 0;
     let mut best_val = f64::NEG_INFINITY;
-    for (idx, node) in frontier.into_iter().enumerate() {
+    for (idx, (node, state_visits)) in frontier.into_iter().enumerate() {
         if node.depth >= max_depth {
             continue;
         }
         let jitter = (rng.next_u64() & 0xffff) as f64 / 65536.0 * 0.25;
-        let val = (node.score + 1.0) / (1.0 + f64::from(node.visits)) + jitter;
+        let denom = 1.0 + f64::from(node.visits) + 0.5 * f64::from(state_visits);
+        let val = (node.score + 1.0) / denom + jitter;
         if val > best_val {
             best_val = val;
             best_idx = idx;
@@ -161,15 +222,37 @@ fn pick_node(frontier: impl IntoIterator<Item = Rank>, max_depth: usize, rng: &m
     best_idx
 }
 
-/// Drop the lowest-priority non-root frontier node to free CoW pages.
-fn evict_coldest<S>(frontier: &mut Vec<Node<S>>) -> bool {
+#[cfg(test)]
+/// Select the highest-priority frontier node using novelty + exploration bonus.
+fn pick_node(frontier: impl IntoIterator<Item = Rank>, max_depth: usize, rng: &mut Rng) -> usize {
+    pick_node_with_states(frontier.into_iter().map(|r| (r, 0)), max_depth, rng)
+}
+
+fn eviction_priority(rank: Rank, state_visits: u32, dup_extra: u32) -> f64 {
+    let denom = 1.0 + f64::from(rank.visits) + 0.5 * f64::from(state_visits) + f64::from(dup_extra);
+    (rank.score + 0.5) / denom
+}
+
+/// Drop the lowest-priority non-root frontier node to free CoW pages,
+/// penalizing duplicate quiescent observational states first.
+fn evict_coldest<S>(frontier: &mut Vec<Node<S>>, state_visits: &BTreeMap<u64, u32>) -> bool {
     if frontier.len() <= 1 {
         return false;
+    }
+    let mut state_counts: BTreeMap<u64, u32> = BTreeMap::new();
+    for node in frontier.iter() {
+        *state_counts.entry(node.state_hash).or_insert(0) += 1;
     }
     let mut worst_idx = 1;
     let mut worst_val = f64::INFINITY;
     for (idx, node) in frontier.iter().enumerate().skip(1) {
-        let val = (node.rank.score + 0.5) / (1.0 + f64::from(node.rank.visits));
+        let dup_extra = state_counts
+            .get(&node.state_hash)
+            .copied()
+            .unwrap_or(1)
+            .saturating_sub(1);
+        let sv = state_visits.get(&node.state_hash).copied().unwrap_or(0);
+        let val = eviction_priority(node.rank, sv, dup_extra);
         if val < worst_val {
             worst_val = val;
             worst_idx = idx;
@@ -198,7 +281,11 @@ fn pick_faults(
     let longest = nanos(config.fault_duration_max)
         .unwrap_or(shortest)
         .max(shortest);
-    let latest = nanos(config.step_window).unwrap_or(0) / 4;
+    let window_ns = nanos(config.step_window).unwrap_or(0);
+    // Cover `[0, 3/4 * step_window]` so faults reach across the step window
+    // instead of clustering in the first quarter while still leaving a quarter
+    // window inside the step for the fault to deliver and take effect.
+    let latest = window_ns.saturating_mul(3) / 4;
     let count = 1 + rng.range_usize(config.max_faults_per_step.max(1).min(running.len()));
     let mut chosen = Vec::new();
     for _ in 0..count {
@@ -249,6 +336,7 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
     let guidance = config.coverage.guidance;
     let root_view = run.barrier(|b| b.view())?;
     let root_features = extract_features(run.trace(), 0, Some(&root_view));
+    let root_state_hash = observational_state_hash(&root_view, &root_features);
     let mut root_score = search
         .novelty
         .observe_guided(
@@ -267,50 +355,124 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
     }
 
     let root_branch = run.save()?;
-    // Before new code counts for anything, run on without a fault and mark what
-    // that covers as seen. Otherwise the first steps are credited with the
-    // workload's ordinary code, and so are the faults they happened to inject.
-    if guidance.uses_pc() || config.coverage.bandit {
+    let mut spine_branches: Vec<(Branch<M::Snapshot>, u64)> = Vec::new();
+    // Run the unfaulted baseline horizon across all guidance modes (unless no
+    // faults are configured and neither PC guidance nor bandit is active) to
+    // prime novelty with ordinary workload logs/wire/links/PCs AND seed sparse
+    // clean-spine checkpoints so depth-1 steps can branch directly into late
+    // clean phases.
+    if !config.faults.is_empty() || guidance.uses_pc() || config.coverage.bandit {
         let steps = u32::try_from(config.max_depth.max(1)).unwrap_or(1);
         let mut horizon = config.step_window.saturating_mul(steps);
         if config.judging.finish_break.is_none() {
             horizon = horizon.saturating_add(config.no_break_window);
         }
+        let max_extra_spine = if config.step_window.is_zero() || config.max_depth <= 1 {
+            0
+        } else {
+            (config.max_frontier / 2)
+                .clamp(1, config.max_depth)
+                .min(6)
+                .saturating_sub(1)
+        };
         let trace_start = run.trace().len();
-        let _ = run.advance(add_duration(search.ready_at, horizon))?;
-        let _ = search.score(&mut run, trace_start, BTreeSet::new())?;
-        // This is not a step of the budget unless it fails: then it is a
-        // finding that needed no fault, and has to have an attempt behind it.
+        let mut slice_start = trace_start;
+        let horizon_at = add_duration(search.ready_at, horizon);
+        let mut store_full = false;
+        let mut baseline_failed = false;
+        for spine_idx in 1..=max_extra_spine {
+            let target = add_duration(
+                search.ready_at,
+                config.step_window.saturating_mul(spine_idx as u32),
+            )
+            .min(horizon_at);
+            if run.finished().is_some() || run.now() >= target {
+                break;
+            }
+            let _ = run.advance(target)?;
+            if run.finished().is_some() {
+                break;
+            }
+            if search.judging.detect(&mut run)?.0.is_some() {
+                baseline_failed = true;
+                break;
+            }
+            if !store_full && run.now() < horizon_at {
+                match run.save() {
+                    Ok(branch) => {
+                        let base_fp = state_fingerprint(&mut run, slice_start)?;
+                        spine_branches.push((branch, spine_state_hash(base_fp, spine_idx)));
+                    }
+                    Err(err) if is_transient_invalid_checkpoint(&err) => {}
+                    Err(err) if is_store_full(&err) => {
+                        store_full = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            slice_start = run.trace().len();
+        }
+        if !baseline_failed && run.finished().is_none() && run.now() < horizon_at {
+            let _ = run.advance(horizon_at)?;
+        }
+        search.clean_code(&mut run)?;
+        let seen_pcs: Vec<_> = search.coverage.seen().iter().copied().collect();
+        let _ = search.prime_clean(&mut run, trace_start, &seen_pcs)?;
+        // A failure that needed no fault is its own attempt and finding.
         if let Some(failure) = search.judging.detect(&mut run)?.0 {
             search.baseline_failure(failure);
             search.baseline(run.now(), true);
         }
-        // Everything the root can still show is known, so extend its children.
+        // Everything the clean run can show is already primed, so expand
+        // faulted children and late clean-spine phases on equal footing.
         root_score = 1.0;
     }
     let boot_wall = search.started.elapsed();
     // Release the initial run so workers park and rewind in place on step 0.
     drop(run);
 
-    let mut frontier: Vec<Node<M::Snapshot>> = vec![Node {
+    let mut frontier: Vec<Node<M::Snapshot>> = Vec::with_capacity(1 + spine_branches.len());
+    // `frontier[0]` is always the post-boot `ready_at` shrink root.
+    frontier.push(Node {
         branch: root_branch,
         step: 0,
         rank: Rank::new(0, root_score),
-    }];
+        state_hash: root_state_hash,
+    });
+    for (branch, state_hash) in spine_branches {
+        frontier.push(Node {
+            branch,
+            step: 0,
+            rank: Rank::new(0, 1.0),
+            state_hash,
+        });
+    }
 
     let mut rng = Rng::new(config.seed);
-    let mut branches_saved = 1usize;
+    let mut branches_saved = frontier.len();
     let mut branches_evicted = 0usize;
     let mut max_depth_reached = 0usize;
     let mut fault_seq = 0usize;
     let mut bandit = FaultBandit::default();
+    let mut state_visits: BTreeMap<u64, u32> = BTreeMap::new();
 
     for step in 0..config.budget {
         if search.done() {
             break;
         }
-        let parent_idx = pick_node(frontier.iter().map(|n| n.rank), config.max_depth, &mut rng);
+        let parent_idx = pick_node_with_states(
+            frontier.iter().map(|n| {
+                (
+                    n.rank,
+                    state_visits.get(&n.state_hash).copied().unwrap_or(0),
+                )
+            }),
+            config.max_depth,
+            &mut rng,
+        );
         frontier[parent_idx].rank.visits += 1;
+        let parent_state_hash = frontier[parent_idx].state_hash;
+        *state_visits.entry(parent_state_hash).or_insert(0) += 1;
         let parent_depth = frontier[parent_idx].rank.depth;
         let trace_start = frontier[parent_idx].branch.trace().len();
         let parent = frontier[parent_idx].step;
@@ -321,6 +483,27 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         let scene = Scene::of(&mut candidate)?;
 
         let chosen = pick_faults(config, &scene, now, step, &mut fault_seq, &bandit, &mut rng);
+        let next_depth = parent_depth + 1;
+        let until = add_duration(now, config.step_window);
+        // On a fraction of non-leaf steps, capture a mid-fault snapshot while
+        // the earliest injected fault is active so subsequent steps can inject
+        // overlapping degraded-quorum faults and cover the tail of `step_window`.
+        let mid_save_at = if next_depth < config.max_depth && rng.chance(1, 3) {
+            chosen
+                .iter()
+                .map(|(_, _, span)| {
+                    let start = span.start.at;
+                    let end = span.ends_at();
+                    let half =
+                        Duration::from_nanos(end.as_nanos().saturating_sub(start.as_nanos()) / 2)
+                            .max(Duration::from_nanos(1));
+                    add_duration(start, half)
+                })
+                .min()
+                .filter(|&at| at > now && at < until)
+        } else {
+            None
+        };
         let faults: Vec<_> = (chosen.iter().map(|&(target, kind, _)| (target, kind))).collect();
         let starts: Vec<_> = (chosen.iter())
             .map(|(_, _, span)| (span.start.key.clone(), span.label.clone()))
@@ -332,74 +515,131 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
             candidate.extend_pending(inputs.collect::<Vec<_>>())?;
         }
 
-        let until = add_duration(now, config.step_window);
-        let _ = candidate.advance(until)?;
-        let scored = search.score(&mut candidate, trace_start, BTreeSet::new())?;
+        let mut mid_saved: Option<(Branch<M::Snapshot>, u64)> = None;
+        if let Some(branch_at) = mid_save_at {
+            let _ = candidate.advance(branch_at)?;
+            if candidate.finished().is_none() {
+                match candidate.save() {
+                    Ok(branch) => {
+                        let fp = state_fingerprint(&mut candidate, trace_start)?;
+                        mid_saved = Some((branch, fp));
+                    }
+                    Err(err) if is_store_full(&err) || is_transient_invalid_checkpoint(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if candidate.finished().is_none() && candidate.now() < until {
+            let _ = candidate.advance(until)?;
+        }
+        let scored = search.score_with_context(
+            &mut candidate,
+            trace_start,
+            BTreeSet::new(),
+            Vec::new(),
+            Some(&scene.footprint),
+        )?;
         let score = scored.guided.score;
         frontier[parent_idx].rank.credit(&score);
-        let next_depth = parent_depth + 1;
         max_depth_reached = max_depth_reached.max(next_depth);
 
         let mut observation = Observation::at(candidate.now());
         let mut failure = search.judging.detect_at(&mut candidate, observation)?.0;
 
-        // Save child branch if live, under max_depth, and novel (or periodic exploration).
+        let child_state = if let Some((_, fp)) = &mid_saved {
+            *fp
+        } else if failure.is_none()
+            && candidate.finished().is_none()
+            && next_depth < config.max_depth
+        {
+            state_fingerprint(&mut candidate, trace_start)?
+        } else {
+            0
+        };
+        let duplicate_in_frontier = frontier
+            .iter()
+            .filter(|n| n.state_hash == child_state)
+            .count();
+        let is_new_state = duplicate_in_frontier == 0 && !state_visits.contains_key(&child_state);
+
+        // Save child branch if live, under max_depth, and novel (or a new
+        // observational state, or periodic exploration avoiding duplicate states).
         let keep_child = failure.is_none()
             && candidate.finished().is_none()
             && next_depth < config.max_depth
-            && (score.brand_new > 0 || rng.chance(1, 4));
-        let mut saved_for_judge: Option<Branch<M::Snapshot>> = None;
+            && (score.brand_new > 0
+                || is_new_state
+                || (duplicate_in_frontier == 0 && rng.chance(1, 4))
+                || rng.chance(1, 16));
+        let mut saved_for_judge: Option<(Branch<M::Snapshot>, u64)> = None;
         let mut saved_child = false;
+        let can_judge = config.judging.finish_break.is_some() || !config.no_break_window.is_zero();
+        let periodic_judge = config.judge_every > 0 && (step + 1) % config.judge_every == 0;
 
         if keep_child {
-            while frontier.len() >= config.max_frontier {
-                if evict_coldest(&mut frontier) {
-                    branches_evicted += 1;
-                } else {
-                    break;
-                }
-            }
-            let mut evictions = 0usize;
-            let saved = loop {
-                match candidate.save() {
-                    Ok(branch) => break Some(branch),
-                    Err(err) if is_store_full(&err) && evictions < 3 => {
-                        if evict_coldest(&mut frontier) {
-                            branches_evicted += 1;
-                            evictions += 1;
-                        } else {
-                            break None;
-                        }
+            let saved = if let Some((branch, fp)) = mid_saved.take() {
+                while frontier.len() >= config.max_frontier {
+                    if evict_coldest(&mut frontier, &state_visits) {
+                        branches_evicted += 1;
+                    } else {
+                        break;
                     }
-                    Err(err) if is_store_full(&err) => break None,
-                    Err(err) => return Err(err),
+                }
+                Some((branch, fp))
+            } else {
+                while frontier.len() >= config.max_frontier {
+                    if evict_coldest(&mut frontier, &state_visits) {
+                        branches_evicted += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let mut evictions = 0usize;
+                loop {
+                    match candidate.save() {
+                        Ok(branch) => break Some((branch, child_state)),
+                        Err(err) if is_transient_invalid_checkpoint(&err) => break None,
+                        Err(err) if is_store_full(&err) && evictions < 3 => {
+                            if evict_coldest(&mut frontier, &state_visits) {
+                                branches_evicted += 1;
+                                evictions += 1;
+                            } else {
+                                break None;
+                            }
+                        }
+                        Err(err) if is_store_full(&err) => break None,
+                        Err(err) => return Err(err),
+                    }
                 }
             };
-            if let Some(branch) = saved {
+            if let Some((branch, fp)) = saved {
                 branches_saved += 1;
                 saved_child = true;
-                let periodic_judge = config.judge_every > 0 && (step + 1) % config.judge_every == 0;
-                if (config.judging.finish_break.is_some() || !config.no_break_window.is_zero())
-                    && periodic_judge
-                {
+                if can_judge && periodic_judge {
                     // Clone-free: keep the child in frontier and judge `candidate` directly!
-                    saved_for_judge = Some(branch);
+                    saved_for_judge = Some((branch, fp));
                 } else {
                     frontier.push(Node {
                         branch,
                         step: step + 1,
-                        rank: Rank::new(next_depth, score.score),
+                        rank: Rank::from_score(next_depth, &score),
+                        state_hash: fp,
                     });
                 }
             }
+        } else {
+            drop(mid_saved);
         }
 
-        // Judge `candidate` in place on leaves or periodic judge steps before dropping it.
+        // Judge `candidate` in place on leaves, unkept live trajectories, or
+        // periodic judge steps before dropping it so silent invariant
+        // violations are never discarded unjudged.
         let mut judge_pc_new = 0usize;
-        if failure.is_none() && candidate.finished().is_none() {
+        if failure.is_none() && candidate.finished().is_none() && can_judge {
             let should_judge = saved_for_judge.is_some()
+                || !saved_child
                 || next_depth >= config.max_depth
-                || (config.judge_every > 0 && (step + 1) % config.judge_every == 0);
+                || periodic_judge;
             if should_judge {
                 if config.judging.finish_break.is_some() {
                     // The judge is a verdict, not more horizon: the finding is
@@ -422,7 +662,12 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
         }
 
         if config.coverage.bandit {
-            bandit.credit(&faults, scored.code_new + judge_pc_new, failure.as_ref());
+            bandit.credit_novelty(
+                &faults,
+                &score,
+                scored.code_new + judge_pc_new,
+                failure.as_ref(),
+            );
         }
 
         let judged = Judged {
@@ -435,11 +680,12 @@ pub fn explore<M: World<Error: std::fmt::Display>>(
 
         // A child that failed when judged is not extended: it fails again with
         // no further fault, so every step from it would find the same thing.
-        if let Some(branch) = saved_for_judge.filter(|_| judged.failure.is_none()) {
+        if let Some((branch, fp)) = saved_for_judge.filter(|_| judged.failure.is_none()) {
             frontier.push(Node {
                 branch,
                 step: step + 1,
-                rank: Rank::new(next_depth, score.score),
+                rank: Rank::from_score(next_depth, &score),
+                state_hash: fp,
             });
         }
 
@@ -525,6 +771,49 @@ mod tests {
             });
         }
         assert!(picks[0] >= 6, "{picks:?}");
+    }
+
+    #[test]
+    fn verbose_zero_novelty_child_rank_excludes_repeated_score() {
+        let mut novelty = Novelty::new();
+        let verbose: BTreeSet<u64> = (0..200).collect();
+        let _ = novelty.observe(&verbose);
+        let repeated_only = novelty.observe(&verbose);
+        assert_eq!(repeated_only.brand_new, 0);
+        assert!(repeated_only.repeated > 10.0);
+
+        let child_rank = Rank::from_score(1, &repeated_only);
+        assert_eq!(child_rank.score, 0.0);
+
+        let novel = NoveltyScore {
+            brand_new: 1,
+            score: 2.0,
+            repeated: 0.0,
+            total_features: 1,
+        };
+        let novel_rank = Rank::from_score(1, &novel);
+        assert_eq!(
+            pick_node([child_rank, novel_rank], 5, &mut Rng::new(7)),
+            1,
+            "novel child must outrank verbose zero-novelty child"
+        );
+    }
+
+    #[test]
+    fn pick_node_deprioritizes_frequently_visited_duplicate_states() {
+        let hot_dup = (Rank::new(1, 4.0), 10);
+        let fresh_state = (Rank::new(1, 4.0), 0);
+        assert_eq!(
+            pick_node_with_states([hot_dup, fresh_state], 5, &mut Rng::new(1)),
+            1
+        );
+    }
+
+    #[test]
+    fn evict_coldest_drops_duplicate_quiescent_state_before_unique_node() {
+        let dup_val = eviction_priority(Rank::new(1, 3.0), 4, 1);
+        let unique_val = eviction_priority(Rank::new(1, 3.0), 0, 0);
+        assert!(dup_val < unique_val, "{dup_val} < {unique_val}");
     }
 
     #[test]

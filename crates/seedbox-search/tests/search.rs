@@ -1825,8 +1825,9 @@ fn every_explore_step_injects_a_fault() {
             ..ExploreConfig::default()
         };
         let report = explore(run, &mut restore_driver, &cfg).unwrap();
-        assert_eq!(report.outcome.failures.len(), 12);
-        for failure in &report.outcome.failures {
+        // The first is the run without a fault.
+        assert_eq!(report.outcome.failures.len(), 13);
+        for failure in &report.outcome.failures[1..] {
             assert!(!failure.program.delivered().is_empty(), "seed {seed}");
         }
     }
@@ -3971,13 +3972,15 @@ fn explore_records_only_the_faults_a_step_got_to() {
     let failed: Vec<_> = (outcome.probes.iter())
         .filter(|probe| probe.step > 0 && probe.failed())
         .collect();
-    assert_eq!(failed.len(), outcome.failures.len());
+    // The first is the run without a fault.
+    let failures = &outcome.failures[1..];
+    assert_eq!(failed.len(), failures.len());
     let starts = |inputs: &[Input]| {
         let starts = inputs.iter().filter(|i| i.key.as_str().ends_with("-start"));
         starts.count()
     };
     let mut never_reached = 0;
-    for (probe, failure) in failed.iter().zip(&outcome.failures) {
+    for (probe, failure) in failed.iter().zip(failures) {
         let made = starts(failure.program.delivered());
         assert_eq!(probe.faults.len(), made, "step {}", probe.step);
         let labels = probe.fault_label.split(" + ").filter(|l| !l.is_empty());
@@ -4497,4 +4500,2286 @@ fn readiness_wait_never_overshoots_observation_horizon_on_slow_candidate() {
         err.contains("never reported every service ready (TimedOut)"),
         "expected bounded readiness timeout, got: {err}"
     );
+}
+
+#[test]
+fn scout_walk_handles_snapshot_store_full_by_thinning_checkpoints() {
+    // Allow at most 2 snapshots per machine (8 leases across 4 machines): the
+    // walk spans 5 checkpoint intervals so naive saving would fail with store
+    // full, whereas thinning lets `run_scout` finish and still find the bug.
+    let quota = Arc::new(LiveQuota {
+        live: AtomicUsize::new(0),
+        limit: 8,
+    });
+    let driver = make_driver(BugMode::CrashDuringElection, Some(quota.clone()));
+    let run = Run::new(driver, Program::default()).unwrap();
+    let report = run_scout(
+        run,
+        &mut restore_driver,
+        &ScoutConfig {
+            seed: 1,
+            horizon: Duration::from_nanos(500),
+            checkpoint_interval: Duration::from_nanos(50),
+            lead_time: Duration::from_nanos(20),
+            fault_duration: Duration::from_nanos(40),
+            probe_window: Duration::from_nanos(200),
+            max_probes: 8,
+            faults: vec![FaultKind::Crash],
+            reallocate: true,
+            auto_shrink: false,
+            judging: ready_within(Duration::from_nanos(100)),
+            ..ScoutConfig::default()
+        },
+    )
+    .expect("scout walk must survive snapshot store quota via thinning");
+    assert!(!report.outcome.failures.is_empty());
+    assert!(report.checkpoints_taken >= 1);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum F123Scenario {
+    /// Clean walk emits `METRIC baseline_depth=42` and clean logs; no faults
+    /// fail. Used to verify clean-baseline signals do not leak into Probe #1.
+    CleanMetricBaseline,
+    /// `m1` logs `"starting compact"` at 500ms; only crashing `m1` *inside* the
+    /// active compaction window `[510ms, 560ms]` (after the log line!) triggers
+    /// `compact_mid_kill`. Aiming 45ms before `500ms` misses completely.
+    InPhaseCompactCrash,
+    /// Only leader `m1` logs transitions (`"electing leader"` / `"commit"`),
+    /// while quiet follower `m2` logs nothing; crashing or pausing `m2`
+    /// triggers `quiet_follower_bug`.
+    QuietFollowerBug,
+    /// `m1` triggers two distinct bugs: `bug_crash` when crashed and
+    /// `bug_pause` when paused, to verify signature-deduplicated shrinking
+    /// under `--keep-going`.
+    TwoDistinctBugs,
+}
+
+#[derive(Clone)]
+struct F123Node {
+    role: Role,
+    scenario: F123Scenario,
+    crashed: bool,
+    boot: u64,
+    last_now: u64,
+    emitted_ready: bool,
+    emitted_clean: bool,
+    next_commit_ns: u64,
+    hit_compact_crash: bool,
+    paused_at_some_point: bool,
+    emitted_bug: bool,
+}
+
+impl F123Node {
+    fn new(role: Role, scenario: F123Scenario) -> Self {
+        Self {
+            role,
+            scenario,
+            crashed: false,
+            boot: 0,
+            last_now: 0,
+            emitted_ready: false,
+            emitted_clean: false,
+            next_commit_ns: 100_000_000,
+            hit_compact_crash: false,
+            paused_at_some_point: false,
+            emitted_bug: false,
+        }
+    }
+}
+
+impl Machine for F123Node {
+    type Context = ();
+    type Error = String;
+    type Snapshot = Self;
+
+    fn run(
+        &mut self,
+        context: &mut RunContext<'_, ()>,
+        upto: Timestamp,
+    ) -> Result<StopReason, Self::Error> {
+        let now = context.clock.now();
+        let mut just_rebooted = false;
+        while let Some(input) = context.inbox.take() {
+            match input.payload {
+                Request::Crash => {
+                    self.crashed = true;
+                    if self.scenario == F123Scenario::InPhaseCompactCrash
+                        && self.role == Role::Service(1)
+                        && (505_000_000..=565_000_000).contains(&now)
+                    {
+                        self.hit_compact_crash = true;
+                    }
+                }
+                Request::Reboot => {
+                    self.crashed = false;
+                    self.boot += 1;
+                    self.emitted_ready = false;
+                    just_rebooted = true;
+                }
+                _ => {}
+            }
+        }
+        if !self.crashed
+            && !just_rebooted
+            && self.last_now > 0
+            && now.saturating_sub(self.last_now) >= 15_000_000
+        {
+            self.paused_at_some_point = true;
+        }
+        self.last_now = upto.as_nanos();
+        if self.crashed {
+            return Ok(StopReason::Exited {
+                reached: at(now),
+                reason: ExitReason::Crashed,
+            });
+        }
+        let mut emit = |time: u64, payload| {
+            context
+                .outbox
+                .emit(Output {
+                    at: at(time),
+                    payload,
+                })
+                .unwrap();
+        };
+        if !self.emitted_ready && upto.as_nanos() >= 10_000_000 {
+            self.emitted_ready = true;
+            emit(10_000_000u64.max(now), Response::Ready);
+        }
+        let stdout = |s: &[u8]| Response::ApplicationOutput {
+            stream: Stream::Stdout,
+            bytes: s.to_vec(),
+        };
+        let prop = |id: &str| Response::Property {
+            frame: seedbox_engine_protocol::property::Frame {
+                session: 1,
+                seq: 1,
+                payload: format!(r#"{{"assert":{{"id":"{id}","kind":"never","condition":true}}}}"#)
+                    .into_bytes(),
+            },
+        };
+
+        match (self.role, self.scenario) {
+            (Role::Service(1), F123Scenario::CleanMetricBaseline) => {
+                if !self.emitted_clean && upto.as_nanos() >= 100_000_000 {
+                    self.emitted_clean = true;
+                    emit(
+                        100_000_000u64.max(now),
+                        stdout(b"electing leader term=1\nMETRIC baseline_depth=42\n"),
+                    );
+                }
+            }
+            (Role::Service(1), F123Scenario::InPhaseCompactCrash) => {
+                while self.next_commit_ns <= upto.as_nanos() && self.next_commit_ns < 900_000_000 {
+                    let t = self.next_commit_ns;
+                    self.next_commit_ns += 100_000_000;
+                    if t == 500_000_000 {
+                        emit(t.max(now), stdout(b"starting compact wal\n"));
+                    } else {
+                        emit(t.max(now), stdout(b"commit applied\n"));
+                    }
+                }
+                if self.hit_compact_crash && self.boot >= 1 && !self.emitted_bug {
+                    self.emitted_bug = true;
+                    emit(now, prop("compact_mid_kill"));
+                }
+            }
+            (Role::Service(1), F123Scenario::QuietFollowerBug) => {
+                if !self.emitted_clean && upto.as_nanos() >= 200_000_000 {
+                    self.emitted_clean = true;
+                    emit(200_000_000u64.max(now), stdout(b"electing leader term=1\n"));
+                }
+            }
+            (Role::Service(2), F123Scenario::QuietFollowerBug) => {
+                if (self.boot >= 1 || self.paused_at_some_point) && !self.emitted_bug {
+                    self.emitted_bug = true;
+                    emit(now, prop("quiet_follower_bug"));
+                }
+            }
+            (Role::Service(1), F123Scenario::TwoDistinctBugs) => {
+                if !self.emitted_clean && upto.as_nanos() >= 150_000_000 {
+                    self.emitted_clean = true;
+                    emit(150_000_000u64.max(now), stdout(b"electing leader term=1\n"));
+                }
+                if self.boot >= 1 && !self.emitted_bug {
+                    self.emitted_bug = true;
+                    emit(now, prop("bug_crash"));
+                } else if self.paused_at_some_point && !self.emitted_bug {
+                    self.emitted_bug = true;
+                    emit(now, prop("bug_pause"));
+                }
+            }
+            (Role::Oracle, _) if upto.as_nanos() >= 1_200_000_000 => {
+                emit(
+                    1_200_000_000u64.max(now),
+                    Response::ApplicationOutcome { code: 0 },
+                );
+            }
+            _ => {}
+        }
+        Ok(StopReason::BoundaryReached)
+    }
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, Self::Error> {
+        Ok(self.clone())
+    }
+}
+
+fn make_f123_driver(scenario: F123Scenario) -> Driver<F123Node> {
+    let slice = Duration::from_millis(5);
+    let mut nodes = vec![
+        F123Node::new(Role::Oracle, scenario),
+        F123Node::new(Role::Service(1), scenario),
+        F123Node::new(Role::Service(2), scenario),
+    ]
+    .into_iter();
+    let mut driver = Driver::new_seeded(
+        at(0),
+        slice,
+        77,
+        || Ok(()),
+        definition("oracle"),
+        vec![definition("m1"), definition("m2")],
+        vec![],
+        seedbox_driver::test_support::floor(slice),
+        move |_| Ok(nodes.next().unwrap()),
+    )
+    .unwrap();
+    driver.set_engine(engine());
+    driver
+}
+
+fn restore_f123_driver(
+    cp: &Checkpoint<F123Node>,
+) -> Result<Driver<F123Node>, seedbox_driver::driver::Error<String>> {
+    let mut driver = Driver::from_checkpoint(
+        cp,
+        || Ok(()),
+        |saved: &F123Node| Ok(saved.clone()),
+        |_| unreachable!("no spawns"),
+    )?;
+    driver.set_engine(engine());
+    Ok(driver)
+}
+
+#[test]
+fn f1_clean_baseline_metrics_do_not_leak_into_first_probe() {
+    let run = Run::new(
+        make_f123_driver(F123Scenario::CleanMetricBaseline),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ScoutConfig {
+        seed: 3,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(100),
+        lead_time: Duration::from_millis(20),
+        fault_duration: Duration::from_millis(30),
+        probe_window: Duration::from_millis(300),
+        max_probes: 2,
+        // ClockSkew on an idle service emits no new log/transition/metric beyond clean run.
+        faults: vec![FaultKind::ClockSkew],
+        stop_on_first_failure: false,
+        auto_shrink: false,
+        reallocate: false,
+        judging: ready_within(Duration::from_millis(100)),
+        ..ScoutConfig::default()
+    };
+    let report = run_scout(run, &mut restore_f123_driver, &cfg).unwrap();
+    assert!(report.outcome.probes.len() >= 2);
+    // Probe #1 must NOT absorb the clean-run `METRIC baseline_depth=42` watermark
+    // (which awards +6.0 / log_new += 1 if unprimed) or baseline WorldView.
+    let probe1 = &report.outcome.probes[1];
+    assert_eq!(
+        probe1.verdict.log_new, 0,
+        "clean-baseline metrics and view must be primed before Probe #1: {probe1:?}"
+    );
+    assert_eq!(probe1.verdict.wire_new, 0);
+}
+
+#[test]
+fn f1_signature_deduplicated_shrinking_shrinks_each_distinct_bug_once() {
+    // 1. Under `--keep-going` (`stop_on_first_failure: false`), `run_scout`
+    // shrinks both distinct bug signatures (`bug_crash` and `bug_pause`) once
+    // each instead of skipping the 2nd bug or re-shrinking duplicates.
+    let run = Run::new(
+        make_f123_driver(F123Scenario::TwoDistinctBugs),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ScoutConfig {
+        seed: 5,
+        horizon: Duration::from_millis(300),
+        checkpoint_interval: Duration::from_millis(100),
+        lead_time: Duration::from_millis(20),
+        fault_duration: Duration::from_millis(30),
+        probe_window: Duration::from_millis(200),
+        max_probes: 8,
+        faults: vec![FaultKind::Crash, FaultKind::Pause],
+        stop_on_first_failure: false,
+        auto_shrink: true,
+        reallocate: true,
+        judging: ready_within(Duration::from_millis(100)),
+        ..ScoutConfig::default()
+    };
+    let report = run_scout(run, &mut restore_f123_driver, &cfg).unwrap();
+    let shrunk_kinds: std::collections::BTreeSet<_> = report
+        .outcome
+        .shrunk
+        .iter()
+        .map(|s| format!("{:?}", s.failure.kind))
+        .collect();
+    assert_eq!(
+        report.outcome.shrunk.len(),
+        2,
+        "expected both distinct bugs shrunk once each, got {:?}",
+        report
+            .outcome
+            .shrunk
+            .iter()
+            .map(|s| &s.failure.kind)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(shrunk_kinds.len(), 2);
+
+    // 2. In `explore` (`Shrink::Every`), multiple hits of the SAME signature
+    // only shrink that signature ONCE instead of re-shrinking every duplicate.
+    let exp_run = Run::new(make_driver(BugMode::MultiFault, None), Program::default()).unwrap();
+    let exp_cfg = ExploreConfig {
+        seed: 13,
+        budget: 40,
+        max_depth: 4,
+        max_frontier: 4,
+        step_window: Duration::from_nanos(100),
+        fault_duration_min: Duration::from_nanos(20),
+        fault_duration_max: Duration::from_nanos(40),
+        max_faults_per_step: 1,
+        faults: vec![FaultKind::Crash],
+        stop_on_first_failure: false,
+        auto_shrink: true,
+        judging: ready_within(Duration::from_nanos(50)),
+        ..ExploreConfig::default()
+    };
+    let exp_report = explore(exp_run, &mut restore_driver, &exp_cfg).unwrap();
+    assert!(
+        exp_report.outcome.failures.len() > 1,
+        "expected multiple hits of the same signature"
+    );
+    assert_eq!(
+        exp_report.outcome.shrunk.len(),
+        1,
+        "Shrink::Every must not waste evaluations re-shrinking duplicate signatures"
+    );
+}
+
+#[test]
+fn f2_f3_reallocate_catches_in_phase_point_crash_and_quiet_follower_bugs() {
+    // 1. In-phase point-crash bug (`[505ms, 565ms]` AFTER `"starting compact"`
+    // at 500ms) buried among 7 noisy `log:commit` events across 5 fault kinds
+    // (40 cells > 16 probes): rarity-weighted factorized bandit + positive
+    // point-fault offsets find `compact_mid_kill` within 16 probes!
+    let run = Run::new(
+        make_f123_driver(F123Scenario::InPhaseCompactCrash),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ScoutConfig {
+        seed: 7,
+        horizon: Duration::from_millis(900),
+        checkpoint_interval: Duration::from_millis(200),
+        lead_time: Duration::from_millis(45),
+        fault_duration: Duration::from_millis(50),
+        probe_window: Duration::from_millis(250),
+        max_probes: 16,
+        faults: vec![
+            FaultKind::Crash,
+            FaultKind::Pause,
+            FaultKind::Partition,
+            FaultKind::ClockSkew,
+            FaultKind::Throttle,
+        ],
+        detector: Detector {
+            cooldown_ns: 50_000_000,
+            ..Detector::default()
+        },
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        reallocate: true,
+        judging: ready_within(Duration::from_millis(100)),
+        ..ScoutConfig::default()
+    };
+    let compact = run_scout(run, &mut restore_f123_driver, &cfg).unwrap();
+    assert!(
+        compact.events_detected >= 6,
+        "expected noisy commits + rare compact, got {}",
+        compact.events_detected
+    );
+    assert!(
+        compact.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "compact_mid_kill".into(),
+                }
+        }),
+        "reallocate must catch the in-phase point-crash bug even when budget < events*faults (probes={})",
+        compact.outcome.probes.len()
+    );
+
+    // 2. Quiet-follower bug: only `m1` emits logs, `m2` is silent. Peer-replica
+    // role mixing in `reallocate` faults `m2` and catches `quiet_follower_bug`.
+    let q_run = Run::new(
+        make_f123_driver(F123Scenario::QuietFollowerBug),
+        Program::default(),
+    )
+    .unwrap();
+    let q_cfg = ScoutConfig {
+        seed: 11,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(100),
+        lead_time: Duration::from_millis(30),
+        fault_duration: Duration::from_millis(40),
+        probe_window: Duration::from_millis(200),
+        max_probes: 8,
+        faults: vec![FaultKind::Crash, FaultKind::Pause],
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        reallocate: true,
+        judging: ready_within(Duration::from_millis(100)),
+        ..ScoutConfig::default()
+    };
+    let follower = run_scout(q_run, &mut restore_f123_driver, &q_cfg).unwrap();
+    assert_eq!(follower.events_detected, 1);
+    assert!(
+        follower.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "quiet_follower_bug".into(),
+                }
+        }),
+        "reallocate peer-replica mixing must catch quiet-follower bugs"
+    );
+}
+
+// ============================================================================
+// F4 (Chain+) and F5 (Explore+) targeted state-space search tests
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeSearchScenario {
+    /// Fault #1 (`Pause`, 80ms) heals well before a 1s `checkpoint_interval`.
+    /// `m1` emits an early recovery milestone 40ms after heal; a second fault
+    /// arriving strictly before that milestone triggers `early_recovery_race`.
+    EarlyRecoveryShortFault,
+    /// While `m1` is paused by Fault #1 (400ms), peer `m2` emits a degraded
+    /// quorum failover event *before* `healed_at` and nothing after. Pausing
+    /// `m2` concurrently while `m1` is still paused triggers
+    /// `degraded_quorum_overlap`.
+    DegradedQuorumOverlap,
+    /// After Fault #1 heals, `m1` emits no recovery log keywords at all — only
+    /// an HTTP/1 `PUT /tier/snap-1` over real TCP frames to silent `s3`. If
+    /// Fault #2 drops/blocks that upload during recovery, `m1` triggers
+    /// `silent_link_lost`.
+    SilentHttpLinkRecovery,
+    /// Cluster only enters its late clean checkpoint-rotation phase at
+    /// `t >= 300ms` if zero faults struck before `300ms`. A fault in
+    /// `[300ms, 400ms]` after a clean prefix triggers `late_clean_phase_bug`.
+    LateCleanPhase,
+    /// Any fault on `m1` silently corrupts state with zero new log lines; the
+    /// oracle only detects and fails with exit code 1 when the host invokes
+    /// the `done` finish breakpoint.
+    SilentFinishBreakOnly,
+}
+
+#[derive(Clone)]
+struct TreeSearchBoard {
+    scenario: TreeSearchScenario,
+    paused: [bool; 3],
+    crashed: [bool; 3],
+    m1_fault1_healed_at: Option<u64>,
+    m1_early_event_at: Option<u64>,
+    m1_second_fault_before_event: bool,
+    degraded_overlap_triggered: bool,
+    early_fault_before_300ms: bool,
+    late_clean_bug_triggered: bool,
+    silent_corrupted: bool,
+    s3_got_recovery_put: bool,
+    m1_sent_recovery_put_at: Option<u64>,
+}
+
+impl TreeSearchBoard {
+    fn new(scenario: TreeSearchScenario) -> Self {
+        Self {
+            scenario,
+            paused: [false; 3],
+            crashed: [false; 3],
+            m1_fault1_healed_at: None,
+            m1_early_event_at: None,
+            m1_second_fault_before_event: false,
+            degraded_overlap_triggered: false,
+            early_fault_before_300ms: false,
+            late_clean_bug_triggered: false,
+            silent_corrupted: false,
+            s3_got_recovery_put: false,
+            m1_sent_recovery_put_at: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TreeSearchSnapshot {
+    node: TreeSearchNode,
+    board_copy: TreeSearchBoard,
+    _lease: Option<Arc<QuotaLease>>,
+}
+
+#[derive(Clone)]
+struct TreeSearchNode {
+    idx: usize,
+    boot: u64,
+    emitted_ready: bool,
+    emitted_stage0: bool,
+    emitted_recovery: bool,
+    emitted_bug: bool,
+    sent_http_recovery: bool,
+    replied_http: bool,
+    board: Arc<std::sync::Mutex<TreeSearchBoard>>,
+    quota: Option<Arc<LiveQuota>>,
+}
+
+fn ts_mac(idx: usize) -> [u8; 6] {
+    [0x02, 0x00, 0x00, 0x00, 0x00, (idx as u8) + 1]
+}
+
+fn ts_ip(idx: usize) -> [u8; 4] {
+    [10, 0, 0, (idx as u8) + 1]
+}
+
+fn ts_ipv4_checksum(header: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for chunk in header.as_chunks::<2>().0 {
+        sum += u32::from(u16::from_be_bytes(*chunk));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn ts_tcp_frame(
+    from: usize,
+    to: usize,
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let ip_total = 40 + payload.len();
+    let frame_len = (14 + ip_total).max(60);
+    let mut buf = vec![0u8; frame_len];
+    buf[0..6].copy_from_slice(&ts_mac(to));
+    buf[6..12].copy_from_slice(&ts_mac(from));
+    buf[12..14].copy_from_slice(&[0x08, 0x00]);
+    let ip = &mut buf[14..34];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_total as u16).to_be_bytes());
+    ip[4..6].copy_from_slice(&(seq as u16).to_be_bytes());
+    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 6;
+    ip[12..16].copy_from_slice(&ts_ip(from));
+    ip[16..20].copy_from_slice(&ts_ip(to));
+    let csum = ts_ipv4_checksum(ip);
+    ip[10..12].copy_from_slice(&csum.to_be_bytes());
+    let tcp = &mut buf[34..54];
+    tcp[0..2].copy_from_slice(&sport.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dport.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[8..12].copy_from_slice(&1u32.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = 0x18; // PSH|ACK
+    tcp[14..16].copy_from_slice(&4096u16.to_be_bytes());
+    buf[54..54 + payload.len()].copy_from_slice(payload);
+    buf
+}
+
+impl Machine for TreeSearchNode {
+    type Context = ();
+    type Error = String;
+    type Snapshot = TreeSearchSnapshot;
+
+    fn run(
+        &mut self,
+        context: &mut RunContext<'_, ()>,
+        upto: Timestamp,
+    ) -> Result<StopReason, Self::Error> {
+        use seedbox_driver::pv::{ApplicationCommand, CommandResult};
+        const MS: u64 = 1_000_000;
+        let now = context.clock.now();
+        let mut received_http_put = false;
+        let mut acks = Vec::new();
+
+        while let Some(input) = context.inbox.take() {
+            match input.payload {
+                Request::Crash => {
+                    let mut b = self.board.lock().unwrap();
+                    b.crashed[self.idx] = true;
+                    if b.scenario == TreeSearchScenario::LateCleanPhase {
+                        if now < 300 * MS {
+                            b.early_fault_before_300ms = true;
+                        } else if !b.early_fault_before_300ms && now <= 400 * MS {
+                            b.late_clean_bug_triggered = true;
+                        }
+                    }
+                    if b.scenario == TreeSearchScenario::SilentFinishBreakOnly && self.idx == 1 {
+                        b.silent_corrupted = true;
+                    }
+                    if b.scenario == TreeSearchScenario::EarlyRecoveryShortFault
+                        && self.idx == 1
+                        && b.m1_fault1_healed_at.is_some()
+                        && b.m1_early_event_at.is_none()
+                    {
+                        b.m1_second_fault_before_event = true;
+                    }
+                    if b.scenario == TreeSearchScenario::DegradedQuorumOverlap
+                        && self.idx == 2
+                        && (b.paused[1] || b.crashed[1])
+                    {
+                        b.degraded_overlap_triggered = true;
+                    }
+                }
+                Request::Reboot => {
+                    self.boot += 1;
+                    self.emitted_ready = false;
+                    let mut b = self.board.lock().unwrap();
+                    b.crashed[self.idx] = false;
+                    if self.idx == 1 && b.m1_fault1_healed_at.is_none() {
+                        b.m1_fault1_healed_at = Some(now);
+                    }
+                }
+                Request::Application { id, command } => {
+                    acks.push(id);
+                    match command {
+                        ApplicationCommand::Pause => {
+                            let mut b = self.board.lock().unwrap();
+                            b.paused[self.idx] = true;
+                            if b.scenario == TreeSearchScenario::LateCleanPhase {
+                                if now < 300 * MS {
+                                    b.early_fault_before_300ms = true;
+                                } else if !b.early_fault_before_300ms && now <= 400 * MS {
+                                    b.late_clean_bug_triggered = true;
+                                }
+                            }
+                            if b.scenario == TreeSearchScenario::SilentFinishBreakOnly
+                                && self.idx == 1
+                            {
+                                b.silent_corrupted = true;
+                            }
+                            if b.scenario == TreeSearchScenario::EarlyRecoveryShortFault
+                                && self.idx == 1
+                                && b.m1_fault1_healed_at.is_some()
+                                && b.m1_early_event_at.is_none()
+                            {
+                                b.m1_second_fault_before_event = true;
+                            }
+                            if b.scenario == TreeSearchScenario::DegradedQuorumOverlap
+                                && self.idx == 2
+                                && (b.paused[1] || b.crashed[1])
+                            {
+                                b.degraded_overlap_triggered = true;
+                            }
+                        }
+                        ApplicationCommand::Resume => {
+                            let mut b = self.board.lock().unwrap();
+                            b.paused[self.idx] = false;
+                            if self.idx == 1 && b.m1_fault1_healed_at.is_none() {
+                                b.m1_fault1_healed_at = Some(now);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Request::ReceiveFrame { bytes }
+                    if self.idx == 2
+                        && bytes.len() > 54
+                        && bytes[54..].starts_with(b"PUT /tier/") =>
+                {
+                    received_http_put = true;
+                }
+                _ => {}
+            }
+        }
+
+        let scenario = {
+            let b = self.board.lock().unwrap();
+            if b.crashed[self.idx] {
+                return Ok(StopReason::Exited {
+                    reached: at(now),
+                    reason: ExitReason::Crashed,
+                });
+            }
+            b.scenario
+        };
+
+        let mut emit = |time: u64, payload| {
+            context
+                .outbox
+                .emit(Output {
+                    at: at(time),
+                    payload,
+                })
+                .unwrap();
+        };
+        for id in acks {
+            emit(
+                now,
+                Response::CommandAcknowledged {
+                    id,
+                    result: CommandResult::Completed,
+                },
+            );
+        }
+        let prop = |id: &str| Response::Property {
+            frame: seedbox_engine_protocol::property::Frame {
+                session: 1,
+                seq: 1,
+                payload: format!(r#"{{"assert":{{"id":"{id}","kind":"never","condition":true}}}}"#)
+                    .into_bytes(),
+            },
+        };
+
+        if !self.emitted_ready && upto.as_nanos() >= 10 * MS {
+            self.emitted_ready = true;
+            emit((10 * MS).max(now), Response::Ready);
+        }
+
+        match scenario {
+            TreeSearchScenario::EarlyRecoveryShortFault => {
+                if self.idx == 1 && !self.emitted_stage0 && upto.as_nanos() >= 200 * MS {
+                    self.emitted_stage0 = true;
+                    emit(
+                        (200 * MS).max(now),
+                        Response::ApplicationOutput {
+                            stream: Stream::Stdout,
+                            bytes: b"electing leader term=1\n".to_vec(),
+                        },
+                    );
+                }
+                if self.idx == 1 {
+                    let mut b = self.board.lock().unwrap();
+                    if let Some(healed) = b.m1_fault1_healed_at {
+                        let ev_at = healed + 40 * MS;
+                        if !self.emitted_recovery && upto.as_nanos() >= ev_at {
+                            self.emitted_recovery = true;
+                            b.m1_early_event_at = Some(ev_at.max(now));
+                            let hit = b.m1_second_fault_before_event;
+                            drop(b);
+                            emit(
+                                ev_at.max(now),
+                                Response::ApplicationOutput {
+                                    stream: Stream::Stdout,
+                                    bytes: b"recovering snapshot epoch=2\n".to_vec(),
+                                },
+                            );
+                            if hit && !self.emitted_bug {
+                                self.emitted_bug = true;
+                                emit(ev_at.max(now), prop("early_recovery_race"));
+                            }
+                        } else if b.m1_second_fault_before_event && !self.emitted_bug {
+                            self.emitted_bug = true;
+                            drop(b);
+                            emit(now, prop("early_recovery_race"));
+                        }
+                    }
+                }
+                if self.idx == 0 && upto.as_nanos() >= 2_500 * MS {
+                    emit(
+                        (2_500 * MS).max(now),
+                        Response::ApplicationOutcome { code: 0 },
+                    );
+                }
+            }
+            TreeSearchScenario::DegradedQuorumOverlap => {
+                if self.idx == 1 && !self.emitted_stage0 && upto.as_nanos() >= 200 * MS {
+                    self.emitted_stage0 = true;
+                    emit(
+                        (200 * MS).max(now),
+                        Response::ApplicationOutput {
+                            stream: Stream::Stdout,
+                            bytes: b"electing leader term=1\n".to_vec(),
+                        },
+                    );
+                }
+                if self.idx == 2 {
+                    let b = self.board.lock().unwrap();
+                    if (b.paused[1] || b.crashed[1])
+                        && !self.emitted_recovery
+                        && upto.as_nanos() >= 320 * MS
+                    {
+                        self.emitted_recovery = true;
+                        drop(b);
+                        emit(
+                            (320 * MS).max(now),
+                            Response::ApplicationOutput {
+                                stream: Stream::Stdout,
+                                bytes: b"degraded quorum failover started\n".to_vec(),
+                            },
+                        );
+                    } else if b.degraded_overlap_triggered && !self.emitted_bug {
+                        self.emitted_bug = true;
+                        drop(b);
+                        emit(now, prop("degraded_quorum_overlap"));
+                    }
+                }
+                if self.idx == 0 && upto.as_nanos() >= 2_000 * MS {
+                    emit(
+                        (2_000 * MS).max(now),
+                        Response::ApplicationOutcome { code: 0 },
+                    );
+                }
+            }
+            TreeSearchScenario::SilentHttpLinkRecovery => {
+                if self.idx == 1 && !self.emitted_stage0 && upto.as_nanos() >= 200 * MS {
+                    self.emitted_stage0 = true;
+                    emit(
+                        (200 * MS).max(now),
+                        Response::ApplicationOutput {
+                            stream: Stream::Stdout,
+                            bytes: b"electing leader term=1\n".to_vec(),
+                        },
+                    );
+                }
+                if self.idx == 1 {
+                    let mut b = self.board.lock().unwrap();
+                    if let Some(healed) = b.m1_fault1_healed_at {
+                        let send_at = healed + 40 * MS;
+                        if !self.sent_http_recovery && upto.as_nanos() >= send_at {
+                            self.sent_http_recovery = true;
+                            let t = send_at.max(now);
+                            b.m1_sent_recovery_put_at = Some(t);
+                            drop(b);
+                            let bytes = ts_tcp_frame(
+                                1,
+                                2,
+                                41001,
+                                9000,
+                                10,
+                                b"PUT /tier/snap-1 HTTP/1.1\r\nHost: s3\r\n\r\n",
+                            );
+                            emit(t, Response::TransmitFrame { bytes });
+                        } else if let Some(sent_at) = b.m1_sent_recovery_put_at {
+                            if !b.s3_got_recovery_put
+                                && !self.emitted_bug
+                                && upto.as_nanos() >= sent_at + 60 * MS
+                            {
+                                self.emitted_bug = true;
+                                drop(b);
+                                emit((sent_at + 60 * MS).max(now), prop("silent_link_lost"));
+                            }
+                        }
+                    }
+                }
+                if self.idx == 2 && received_http_put && !self.replied_http {
+                    self.replied_http = true;
+                    self.board.lock().unwrap().s3_got_recovery_put = true;
+                    let bytes = ts_tcp_frame(
+                        2,
+                        1,
+                        9000,
+                        41001,
+                        20,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                    );
+                    emit(now, Response::TransmitFrame { bytes });
+                }
+                if self.idx == 0 && upto.as_nanos() >= 2_000 * MS {
+                    emit(
+                        (2_000 * MS).max(now),
+                        Response::ApplicationOutcome { code: 0 },
+                    );
+                }
+            }
+            TreeSearchScenario::LateCleanPhase => {
+                if self.idx == 1 {
+                    let b = self.board.lock().unwrap();
+                    if b.late_clean_bug_triggered && !self.emitted_bug {
+                        self.emitted_bug = true;
+                        drop(b);
+                        emit(now, prop("late_clean_phase_bug"));
+                    }
+                }
+                if self.idx == 0 && upto.as_nanos() >= 600 * MS {
+                    emit(
+                        (600 * MS).max(now),
+                        Response::ApplicationOutcome { code: 0 },
+                    );
+                }
+            }
+            TreeSearchScenario::SilentFinishBreakOnly => {
+                // Step 0 ends at `ready_at + step_window = 110ms`; the oracle
+                // reports its corruption verdict at 150ms (inside the judge's
+                // patience window), so only judging the unkept interior step
+                // catches it.
+                if self.idx == 0 && upto.as_nanos() >= 150 * MS {
+                    let corrupted = self.board.lock().unwrap().silent_corrupted;
+                    if corrupted {
+                        emit(
+                            (150 * MS).max(now),
+                            Response::ApplicationOutcome { code: 1 },
+                        );
+                    }
+                }
+                if self.idx == 0 && upto.as_nanos() >= 2_000 * MS {
+                    emit(
+                        (2_000 * MS).max(now),
+                        Response::ApplicationOutcome { code: 0 },
+                    );
+                }
+            }
+        }
+
+        Ok(StopReason::BoundaryReached)
+    }
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, Self::Error> {
+        let lease = if let Some(quota) = &self.quota {
+            let current = quota.live.load(Ordering::SeqCst);
+            if current >= quota.limit {
+                return Err("PV snapshot store is full (quota exceeded)".into());
+            }
+            quota.live.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::new(QuotaLease(quota.clone())))
+        } else {
+            None
+        };
+        Ok(TreeSearchSnapshot {
+            node: self.clone(),
+            board_copy: self.board.lock().unwrap().clone(),
+            _lease: lease,
+        })
+    }
+}
+
+fn make_tree_search_driver(
+    scenario: TreeSearchScenario,
+    names: [&str; 2],
+    quota: Option<Arc<LiveQuota>>,
+) -> Driver<TreeSearchNode> {
+    use seedbox_driver::driver::NetworkConfig;
+    use seedbox_machine::definition::{MacAddress, NetworkInterface};
+    use std::net::Ipv4Addr;
+
+    let board = Arc::new(std::sync::Mutex::new(TreeSearchBoard::new(scenario)));
+    let mk_def = |idx: usize, name: &str| {
+        let mut def = definition(name);
+        def.network = Some(
+            NetworkInterface::new(
+                MacAddress::new(ts_mac(idx)).unwrap(),
+                Ipv4Addr::from(ts_ip(idx)),
+                24,
+            )
+            .unwrap(),
+        );
+        def
+    };
+    let mut nodes = (0..3)
+        .map(|idx| TreeSearchNode {
+            idx,
+            boot: 0,
+            emitted_ready: false,
+            emitted_stage0: false,
+            emitted_recovery: false,
+            emitted_bug: false,
+            sent_http_recovery: false,
+            replied_http: false,
+            board: board.clone(),
+            quota: if idx == 0 { None } else { quota.clone() },
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+
+    let slice = Duration::from_millis(5);
+    let net = NetworkConfig::new(Duration::from_millis(5), Duration::ZERO, 0).unwrap();
+    let mut driver = Driver::new_seeded(
+        at(0),
+        slice,
+        42,
+        || Ok(()),
+        mk_def(0, "oracle"),
+        vec![mk_def(1, names[0]), mk_def(2, names[1])],
+        vec![],
+        net,
+        move |_| Ok(nodes.next().unwrap()),
+    )
+    .unwrap();
+    driver.set_engine(engine());
+    driver
+}
+
+fn restore_tree_search_driver(
+    cp: &Checkpoint<TreeSearchSnapshot>,
+) -> Result<Driver<TreeSearchNode>, seedbox_driver::driver::Error<String>> {
+    let shared: Arc<std::sync::Mutex<Option<Arc<std::sync::Mutex<TreeSearchBoard>>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let mut driver = Driver::from_checkpoint(
+        cp,
+        || Ok(()),
+        move |saved: &TreeSearchSnapshot| {
+            let mut slot = shared.lock().unwrap();
+            let board = slot
+                .get_or_insert_with(|| Arc::new(std::sync::Mutex::new(saved.board_copy.clone())))
+                .clone();
+            let mut node = saved.node.clone();
+            node.board = board;
+            Ok(node)
+        },
+        |_| unreachable!("no spawns"),
+    )?;
+    driver.set_engine(engine());
+    Ok(driver)
+}
+
+#[test]
+fn chain_stage2_rewinds_before_early_recovery_when_fault_shorter_than_checkpoint_interval() {
+    use seedbox_search::chain::{run_chain, ChainConfig};
+
+    let run = Run::new(
+        make_tree_search_driver(
+            TreeSearchScenario::EarlyRecoveryShortFault,
+            ["n1", "n2"],
+            None,
+        ),
+        Program::default(),
+    )
+    .unwrap();
+    // `fault_duration` (80ms) is far shorter than `checkpoint_interval` (1s).
+    // Without initial post-injection and pre-heal anchors, Stage-2 rewinds
+    // would clamp forward to ~1.17s, far past the 40ms post-heal recovery event.
+    let cfg = ChainConfig {
+        seed: 7,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_secs(1),
+        lead_time: Duration::from_millis(30),
+        fault_duration: Duration::from_millis(80),
+        recovery_window: Duration::from_millis(500),
+        probe_window: Duration::from_millis(400),
+        stage1_candidates: 2,
+        max_stage1_roots: 2,
+        stage2_probes: 12,
+        faults: vec![FaultKind::FreezeProcess],
+        detector: Detector {
+            keywords: vec!["elect".into(), "recover".into(), "snapshot".into()],
+            cooldown_ns: 20_000_000,
+            after_ns: 0,
+        },
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judging: ready_within(Duration::from_millis(100)),
+        ..ChainConfig::default()
+    };
+
+    let report = run_chain(run, &mut restore_tree_search_driver, &cfg).unwrap();
+    assert!(
+        report.stage1_promoted >= 1,
+        "expected promoted Stage-1 root"
+    );
+    let stage2_probes: Vec<_> = report
+        .outcome
+        .probes
+        .iter()
+        .filter(|p| p.depth == 2)
+        .collect();
+    assert!(!stage2_probes.is_empty(), "expected Stage-2 probes to run");
+    for probe in &stage2_probes {
+        // A freeze lands up to 4/3 of the lead time into its event.
+        assert!(
+            probe.rewind_to <= Timestamp::from_nanos(probe.event.at.as_nanos() + 40_000_000),
+            "Stage-2 rewind {:?} must not forward-clamp past early recovery event {:?}",
+            probe.rewind_to,
+            probe.event.at
+        );
+    }
+    assert!(
+        report.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "early_recovery_race".into(),
+                }
+        }),
+        "Stage 2 must catch early_recovery_race: {:?}",
+        report.outcome.failures
+    );
+}
+
+#[test]
+fn chain_stage2_catches_active_degraded_quorum_overlap_bug() {
+    use seedbox_search::chain::{run_chain, ChainConfig};
+
+    let run = Run::new(
+        make_tree_search_driver(
+            TreeSearchScenario::DegradedQuorumOverlap,
+            ["n1", "n2"],
+            None,
+        ),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ChainConfig {
+        seed: 11,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(600),
+        lead_time: Duration::from_millis(30),
+        fault_duration: Duration::from_millis(400),
+        recovery_window: Duration::from_millis(400),
+        probe_window: Duration::from_millis(800),
+        stage1_candidates: 2,
+        max_stage1_roots: 2,
+        stage2_probes: 12,
+        faults: vec![FaultKind::FreezeProcess],
+        detector: Detector {
+            keywords: vec!["elect".into(), "failover".into(), "quorum".into()],
+            cooldown_ns: 20_000_000,
+            after_ns: 0,
+        },
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judging: ready_within(Duration::from_millis(100)),
+        ..ChainConfig::default()
+    };
+
+    let report = run_chain(run, &mut restore_tree_search_driver, &cfg).unwrap();
+    assert!(
+        report.stage1_promoted >= 1,
+        "degraded-quorum event during [save_from, healed_at] must promote Stage-1 root"
+    );
+    assert!(
+        report.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "degraded_quorum_overlap".into(),
+                }
+        }),
+        "Stage 2 must catch concurrent degraded-quorum bug: {:?}",
+        report.outcome.failures
+    );
+}
+
+#[test]
+fn chain_promotes_silent_http_link_roots_and_finds_depth2_link_bug() {
+    use seedbox_search::chain::{run_chain, ChainConfig};
+
+    let run = Run::new(
+        make_tree_search_driver(
+            TreeSearchScenario::SilentHttpLinkRecovery,
+            ["n1", "s3"],
+            None,
+        ),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ChainConfig {
+        seed: 5,
+        horizon: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(500),
+        lead_time: Duration::from_millis(30),
+        fault_duration: Duration::from_millis(80),
+        recovery_window: Duration::from_millis(400),
+        probe_window: Duration::from_millis(500),
+        stage1_candidates: 2,
+        max_stage1_roots: 2,
+        stage2_probes: 16,
+        faults: vec![FaultKind::Crash],
+        detector: Detector {
+            keywords: vec!["elect".into()],
+            cooldown_ns: 20_000_000,
+            after_ns: 0,
+        },
+        coverage: CoverageConfig {
+            links: true,
+            ..CoverageConfig::default()
+        },
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judging: ready_within(Duration::from_millis(100)),
+    };
+
+    let report = run_chain(run, &mut restore_tree_search_driver, &cfg).unwrap();
+    assert!(
+        report.stage1_promoted >= 1,
+        "silent HTTP recovery link must promote Stage-1 root even with zero recovery log keywords"
+    );
+    assert!(
+        !report.outcome.links.listed().is_empty(),
+        "prefix frames passed to judge must preserve recovery HTTP links"
+    );
+    assert!(
+        report
+            .outcome
+            .probes
+            .iter()
+            .any(|p| p.depth == 2 && p.event.exact && p.event.reason.starts_with("sent:")),
+        "Stage 2 must generate exact HTTP link events: {:?}",
+        report
+            .outcome
+            .probes
+            .iter()
+            .filter(|p| p.depth == 2)
+            .map(|p| &p.event)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        report.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "silent_link_lost".into(),
+                }
+        }),
+        "Stage 2 must hit silent HTTP link recovery bug: {:?}",
+        report.outcome.failures
+    );
+}
+
+#[test]
+fn explore_clean_spine_reaches_late_clean_horizon_bug() {
+    let run = Run::new(
+        make_tree_search_driver(TreeSearchScenario::LateCleanPhase, ["n1", "n2"], None),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ExploreConfig {
+        seed: 9,
+        budget: 24,
+        max_depth: 4,
+        max_frontier: 8,
+        step_window: Duration::from_millis(100),
+        fault_duration_min: Duration::from_millis(20),
+        fault_duration_max: Duration::from_millis(40),
+        max_faults_per_step: 1,
+        faults: vec![FaultKind::FreezeProcess],
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judge_every: 4,
+        no_break_window: Duration::ZERO,
+        coverage: CoverageConfig {
+            guidance: Guidance::LogAndWire,
+            bandit: false,
+            ..CoverageConfig::default()
+        },
+        judging: ready_within(Duration::from_millis(100)),
+    };
+
+    let report = explore(run, &mut restore_tree_search_driver, &cfg).unwrap();
+    assert!(
+        report.outcome.failures.iter().any(|f| {
+            f.kind
+                == FailureKind::PropertyViolated {
+                    property: "late_clean_phase_bug".into(),
+                }
+        }),
+        "clean-spine seeding must let explore reach late clean phase at depth 1: {:?}",
+        report.outcome.probes
+    );
+    let hit = report
+        .outcome
+        .probes
+        .iter()
+        .find(|p| p.failed())
+        .expect("a failing probe");
+    assert_eq!(
+        hit.depth, 1,
+        "hit should branch directly from the clean spine"
+    );
+    assert!(
+        hit.rewind_to >= at(300_000_000),
+        "hit must start from late clean-spine checkpoint: {:?}",
+        hit.rewind_to
+    );
+}
+
+#[test]
+fn explore_judges_unkept_interior_steps_at_finish_break() {
+    // Allow only 2 live service snapshots (1 branch = root only), guaranteeing
+    // every depth-1 interior child is unkept (`!saved_child`). With
+    // `judge_every = 10 > budget = 4` and `max_depth = 4`, an unjudged drop
+    // would miss the `finish_break`-only oracle failure completely.
+    let quota = Arc::new(LiveQuota {
+        live: AtomicUsize::new(0),
+        limit: 2,
+    });
+    let run = Run::new(
+        make_tree_search_driver(
+            TreeSearchScenario::SilentFinishBreakOnly,
+            ["n1", "n2"],
+            Some(quota),
+        ),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = ExploreConfig {
+        seed: 3,
+        budget: 4,
+        max_depth: 4,
+        max_frontier: 4,
+        step_window: Duration::from_millis(100),
+        fault_duration_min: Duration::from_millis(20),
+        fault_duration_max: Duration::from_millis(40),
+        max_faults_per_step: 1,
+        faults: vec![FaultKind::FreezeProcess],
+        stop_on_first_failure: true,
+        auto_shrink: false,
+        judge_every: 10,
+        no_break_window: Duration::ZERO,
+        coverage: CoverageConfig::default(),
+        judging: Judging {
+            ready_timeout: Duration::from_millis(100),
+            finish_break: Some("done".into()),
+            settle: Duration::from_millis(10),
+            patience: Duration::from_millis(100),
+            ..Judging::default()
+        },
+    };
+
+    let report = explore(run, &mut restore_tree_search_driver, &cfg).unwrap();
+    assert!(
+        report
+            .outcome
+            .failures
+            .iter()
+            .any(|f| f.kind == FailureKind::OracleFailed { code: 1 }),
+        "unkept interior step must still be judged at finish_break: {:?}",
+        report.outcome.probes
+    );
+    assert!(
+        report
+            .outcome
+            .probes
+            .iter()
+            .any(|p| p.failed() && p.depth == 1 && !p.verdict.kept),
+        "finding must come from an unkept interior depth-1 step: {:?}",
+        report.outcome.probes
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CrashSweepScenario {
+    /// `m1` has a disk where several `CrashDiskMode`s collapse to identical
+    /// surviving digests while `Tear4k { keep_upper: true }` produces a unique
+    /// torn digest that fails on reboot; `m2` is stateless (`disk: None`).
+    DigestDedupAndStateless,
+    /// Workload spans 5s, but `m2` performs a single WAL write burst in
+    /// `[200ms, 400ms]` followed by 4.6s of idle tail; crashing `m2` inside
+    /// that burst triggers a property violation.
+    ActivityWriteBurst,
+    /// `m1` takes 125ms to boot on every start/reboot and performs non-idempotent
+    /// WAL recovery in `[135ms, 280ms]` after reboot; a second crash in that
+    /// post-boot recovery window (missed by a hardcoded 40ms window) triggers
+    /// a property violation.
+    PostReadyWalDoubleCrash,
+}
+
+#[derive(Clone)]
+struct CrashSweepTestNode {
+    role: Role,
+    scenario: CrashSweepScenario,
+    boot: u64,
+    boot_started_ns: u64,
+    crashed: bool,
+    emitted_ready: bool,
+    emitted_burst_steps: u64,
+    emitted_bug: bool,
+    active_crash_mode: Option<seedbox_driver::pv::CrashDiskMode>,
+    surviving_disk_digest: Option<String>,
+    bug_latched: bool,
+    reboots_counter: Arc<AtomicUsize>,
+}
+
+impl CrashSweepTestNode {
+    fn new(role: Role, scenario: CrashSweepScenario, reboots_counter: Arc<AtomicUsize>) -> Self {
+        let has_disk = match (scenario, role) {
+            (CrashSweepScenario::DigestDedupAndStateless, Role::Service(1)) => true,
+            (CrashSweepScenario::DigestDedupAndStateless, Role::Service(2)) => false,
+            (_, Role::Service(_)) => true,
+            (_, Role::Oracle) => false,
+        };
+        Self {
+            role,
+            scenario,
+            boot: 0,
+            boot_started_ns: 0,
+            crashed: false,
+            emitted_ready: false,
+            emitted_burst_steps: 0,
+            emitted_bug: false,
+            active_crash_mode: None,
+            surviving_disk_digest: has_disk.then(|| "0".repeat(64)),
+            bug_latched: false,
+            reboots_counter,
+        }
+    }
+
+    fn hex_digest(tag: char) -> String {
+        std::iter::repeat_n(tag, 64).collect()
+    }
+}
+
+impl Machine for CrashSweepTestNode {
+    type Context = ();
+    type Error = String;
+    type Snapshot = Self;
+
+    fn execution_evidence(
+        &mut self,
+    ) -> Result<Option<seedbox_machine::machine::ExecutionEvidence>, Self::Error> {
+        use seedbox_machine::machine::{EvidenceDisposition, ExecutionEvidence};
+        let disposition = if self.crashed {
+            EvidenceDisposition::Crashed
+        } else {
+            EvidenceDisposition::Live
+        };
+        Ok(Some(ExecutionEvidence {
+            boot: self.boot,
+            disposition,
+            witness: Self::hex_digest('a'),
+            disk: self.surviving_disk_digest.clone(),
+        }))
+    }
+
+    fn run(
+        &mut self,
+        context: &mut RunContext<'_, ()>,
+        upto: Timestamp,
+    ) -> Result<StopReason, Self::Error> {
+        use seedbox_driver::pv::{CrashDiskMode, DeviceFault};
+
+        let now = context.clock.now();
+        while let Some(input) = context.inbox.take() {
+            match input.payload {
+                Request::InstallFault {
+                    fault: DeviceFault::CrashDisk { mode },
+                    ..
+                } => {
+                    self.active_crash_mode = Some(mode);
+                }
+                Request::HealFault { .. } => {
+                    self.active_crash_mode = None;
+                }
+                Request::Crash => {
+                    self.crashed = true;
+                    match self.scenario {
+                        CrashSweepScenario::DigestDedupAndStateless => {
+                            if self.role == Role::Service(1) {
+                                // Only 3 distinct post-crash surviving disks across all 8 modes:
+                                // - AllLost / Prefix(250) / DropWindow -> '1' * 64
+                                // - Prefix(500) / Prefix(750) / Suffix(500) / Tear4k(false) -> '2' * 64
+                                // - Tear4k(true) -> '3' * 64 (and latches torn-page bug)
+                                let tag = match self.active_crash_mode {
+                                    Some(CrashDiskMode::AllLost)
+                                    | Some(CrashDiskMode::PrefixPermille { permille: 250 })
+                                    | Some(CrashDiskMode::DropWindowPermille { .. })
+                                    | None => '1',
+                                    Some(CrashDiskMode::Tear4k { keep_upper: true }) => {
+                                        self.bug_latched = true;
+                                        '3'
+                                    }
+                                    Some(_) => '2',
+                                };
+                                self.surviving_disk_digest = Some(Self::hex_digest(tag));
+                            }
+                        }
+                        CrashSweepScenario::ActivityWriteBurst => {
+                            if self.role == Role::Service(2)
+                                && (200_000_000..=400_000_000).contains(&now)
+                            {
+                                self.bug_latched = true;
+                            }
+                        }
+                        CrashSweepScenario::PostReadyWalDoubleCrash => {
+                            if self.role == Role::Service(1) && self.boot >= 1 {
+                                let since_reboot = now.saturating_sub(self.boot_started_ns);
+                                // Bug only manifests when the second crash strikes during
+                                // post-boot WAL recovery [135ms, 280ms], after 125ms startup.
+                                if (135_000_000..=280_000_000).contains(&since_reboot) {
+                                    self.bug_latched = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Request::Reboot => {
+                    self.crashed = false;
+                    self.boot += 1;
+                    self.boot_started_ns = now;
+                    self.emitted_ready = false;
+                    if matches!(self.role, Role::Service(_)) {
+                        self.reboots_counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if self.crashed {
+            return Ok(StopReason::Exited {
+                reached: at(now),
+                reason: ExitReason::Crashed,
+            });
+        }
+
+        let mut emit = |time: u64, payload| {
+            context
+                .outbox
+                .emit(Output {
+                    at: at(time),
+                    payload,
+                })
+                .unwrap();
+        };
+
+        let boot_delay = match self.scenario {
+            CrashSweepScenario::PostReadyWalDoubleCrash => 125_000_000,
+            _ => 10_000_000,
+        };
+        let ready_at = self.boot_started_ns.saturating_add(boot_delay);
+        if !self.emitted_ready && upto.as_nanos() >= ready_at {
+            self.emitted_ready = true;
+            emit(ready_at.max(now), Response::Ready);
+        }
+
+        if self.scenario == CrashSweepScenario::ActivityWriteBurst && self.role == Role::Service(2)
+        {
+            while self.emitted_burst_steps < 8 {
+                let step = self.emitted_burst_steps;
+                let ts = (200 + step * 25) * 1_000_000;
+                if ts > upto.as_nanos() {
+                    break;
+                }
+                self.emitted_burst_steps += 1;
+                emit(
+                    ts.max(now),
+                    Response::ApplicationOutput {
+                        stream: Stream::Stdout,
+                        bytes: format!("wal flush batch={step}\n").into_bytes(),
+                    },
+                );
+            }
+        }
+
+        if self.bug_latched && self.emitted_ready && !self.emitted_bug {
+            self.emitted_bug = true;
+            let prop = match self.scenario {
+                CrashSweepScenario::DigestDedupAndStateless => "torn_4k_upper_bug",
+                CrashSweepScenario::ActivityWriteBurst => "burst_crash_bug",
+                CrashSweepScenario::PostReadyWalDoubleCrash => "wal_recovery_double_crash",
+            };
+            let payload =
+                format!(r#"{{"assert":{{"id":"{prop}","kind":"never","condition":true}}}}"#)
+                    .into_bytes();
+            emit(
+                now,
+                Response::Property {
+                    frame: seedbox_engine_protocol::property::Frame {
+                        session: 1,
+                        seq: 1,
+                        payload,
+                    },
+                },
+            );
+        }
+
+        if self.role == Role::Oracle && upto.as_nanos() >= 8_000_000_000 {
+            emit(
+                8_000_000_000u64.max(now),
+                Response::ApplicationOutcome { code: 0 },
+            );
+        }
+
+        Ok(StopReason::BoundaryReached)
+    }
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, Self::Error> {
+        Ok(self.clone())
+    }
+}
+
+fn make_crash_sweep_test_driver(
+    scenario: CrashSweepScenario,
+    reboots: Arc<AtomicUsize>,
+) -> Driver<CrashSweepTestNode> {
+    let slice = Duration::from_millis(5);
+    let mut nodes = vec![
+        CrashSweepTestNode::new(Role::Oracle, scenario, reboots.clone()),
+        CrashSweepTestNode::new(Role::Service(1), scenario, reboots.clone()),
+        CrashSweepTestNode::new(Role::Service(2), scenario, reboots),
+    ]
+    .into_iter();
+    let mut driver = Driver::new_seeded(
+        at(0),
+        slice,
+        7,
+        || Ok(()),
+        definition("oracle"),
+        vec![definition("m1"), definition("m2")],
+        vec![],
+        seedbox_driver::test_support::floor(slice),
+        move |_| Ok(nodes.next().unwrap()),
+    )
+    .unwrap();
+    driver.set_engine(engine());
+    driver
+}
+
+fn restore_crash_sweep_test_driver(
+    cp: &Checkpoint<CrashSweepTestNode>,
+) -> Result<Driver<CrashSweepTestNode>, seedbox_driver::driver::Error<String>> {
+    let mut driver = Driver::from_checkpoint(
+        cp,
+        || Ok(()),
+        |saved: &CrashSweepTestNode| Ok(saved.clone()),
+        |_| unreachable!("no spawns"),
+    )?;
+    driver.set_engine(engine());
+    Ok(driver)
+}
+
+#[test]
+fn crash_sweep_deduplicates_identical_surviving_disk_digests_and_skips_stateless_tears() {
+    use seedbox_driver::pv::CrashDiskMode;
+    use seedbox_search::crash_sweep::{crash_sweep, default_crash_modes, CrashSweepConfig};
+
+    let reboots = Arc::new(AtomicUsize::new(0));
+    let run = Run::new(
+        make_crash_sweep_test_driver(CrashSweepScenario::DigestDedupAndStateless, reboots.clone()),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = CrashSweepConfig {
+        horizon: Duration::from_millis(600),
+        probe_window: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(150),
+        crash_points: 2,
+        crash_duration: Duration::from_millis(20),
+        double_crash: false,
+        modes: default_crash_modes(), // 8 modes
+        judging: ready_within(Duration::from_millis(100)),
+    };
+
+    let report = crash_sweep(run, &mut restore_crash_sweep_test_driver, &cfg).unwrap();
+    // Point 0 targets stateful `m1` (8 modes collapse to 3 distinct surviving
+    // digests -> 3 probes); point 1 targets stateless `m2` (disk == None -> 1
+    // single crash, 7 sector-slice modes skipped). Total = 4 probes instead of 16!
+    assert_eq!(
+        report.probes_run, 4,
+        "expected 3 distinct stateful digests on m1 + 1 stateless crash on m2, got {:?}",
+        report.probes
+    );
+    assert_eq!(
+        reboots.load(Ordering::SeqCst),
+        4,
+        "skipped duplicate modes must never reboot and run the full recovery window"
+    );
+    assert!(
+        report.unique_hits.iter().any(|h| {
+            h.mode == CrashDiskMode::Tear4k { keep_upper: true }
+                && h.failure.kind
+                    == FailureKind::PropertyViolated {
+                        property: "torn_4k_upper_bug".into(),
+                    }
+        }),
+        "distinct Tear4k(true) digest must still run and trigger the torn-page bug: {:?}",
+        report.unique_hits
+    );
+}
+
+#[test]
+fn crash_sweep_targets_active_write_burst_over_idle_tail() {
+    use seedbox_driver::pv::CrashDiskMode;
+    use seedbox_search::crash_sweep::{crash_sweep, CrashSweepConfig};
+
+    let reboots = Arc::new(AtomicUsize::new(0));
+    let run = Run::new(
+        make_crash_sweep_test_driver(CrashSweepScenario::ActivityWriteBurst, reboots),
+        Program::default(),
+    )
+    .unwrap();
+    // Over a 5s horizon, blind uniform sampling for 2 points lands at ~850ms
+    // and ~4.15s — completely missing the [200ms, 400ms] WAL burst on m2.
+    let cfg = CrashSweepConfig {
+        horizon: Duration::from_secs(5),
+        probe_window: Duration::from_millis(400),
+        checkpoint_interval: Duration::from_millis(500),
+        crash_points: 2,
+        crash_duration: Duration::from_millis(20),
+        double_crash: false,
+        modes: vec![CrashDiskMode::AllLost],
+        judging: ready_within(Duration::from_millis(100)),
+    };
+
+    let report = crash_sweep(run, &mut restore_crash_sweep_test_driver, &cfg).unwrap();
+    assert!(
+        report
+            .probes
+            .iter()
+            .all(|p| (200_000_000..=400_000_000).contains(&p.at.as_nanos())),
+        "activity-aware crash points must land inside the [200ms, 400ms] write burst: {:?}",
+        report.probes
+    );
+    assert!(
+        report.unique_hits.iter().any(|h| {
+            h.target.index() == 2
+                && h.failure.kind
+                    == FailureKind::PropertyViolated {
+                        property: "burst_crash_bug".into(),
+                    }
+        }),
+        "target de-aliasing must crash active writer m2 inside its burst: {:?}",
+        report.unique_hits
+    );
+}
+
+#[test]
+fn crash_sweep_calibrates_double_crash_to_post_ready_wal_recovery() {
+    use seedbox_driver::pv::CrashDiskMode;
+    use seedbox_search::crash_sweep::{crash_sweep, CrashSweepConfig};
+
+    let reboots = Arc::new(AtomicUsize::new(0));
+    let run = Run::new(
+        make_crash_sweep_test_driver(CrashSweepScenario::PostReadyWalDoubleCrash, reboots),
+        Program::default(),
+    )
+    .unwrap();
+    let cfg = CrashSweepConfig {
+        horizon: Duration::from_millis(600),
+        probe_window: Duration::from_millis(600),
+        checkpoint_interval: Duration::from_millis(200),
+        crash_points: 1,
+        crash_duration: Duration::from_millis(20),
+        double_crash: true,
+        modes: vec![CrashDiskMode::AllLost],
+        judging: ready_within(Duration::from_millis(300)),
+    };
+
+    let report = crash_sweep(run, &mut restore_crash_sweep_test_driver, &cfg).unwrap();
+    assert!(
+        report.unique_hits.iter().any(|h| {
+            h.double_crash
+                && h.failure.kind
+                    == FailureKind::PropertyViolated {
+                        property: "wal_recovery_double_crash".into(),
+                    }
+        }),
+        "125ms boot must calibrate double-crash to 165ms post-reboot WAL replay: {:?}",
+        report.unique_hits
+    );
+}
+
+/// Where a fault lands when its machine is held at a breakpoint, crashes twice
+/// or fails without one.
+mod fault_aiming {
+    use super::*;
+    use seedbox_driver::pv::{
+        ApplicationCommand, CommandResult, CrashDiskMode, DeviceFault, SimulationControlId,
+    };
+    use seedbox_search::crash_sweep::{crash_sweep, CrashSweepConfig};
+    use std::{collections::VecDeque, num::NonZeroU32};
+
+    const MS: u64 = 1_000_000;
+
+    fn call(n: u32, fields: &str) -> Response {
+        Response::SimulationControl {
+            id: SimulationControlId {
+                session: NonZeroU32::new(1).unwrap(),
+                request: NonZeroU32::new(n).unwrap(),
+            },
+            payload: format!("{{\"version\":1,\"id\":{n},{fields}}}").into_bytes(),
+        }
+    }
+
+    fn line(text: &str) -> Response {
+        Response::ApplicationOutput {
+            stream: Stream::Stdout,
+            bytes: format!("{text}\n").into_bytes(),
+        }
+    }
+
+    fn property(id: &str) -> Response {
+        Response::Property {
+            frame: seedbox_engine_protocol::property::Frame {
+                session: 1,
+                seq: 1,
+                payload: format!(r#"{{"assert":{{"id":"{id}","kind":"never","condition":true}}}}"#)
+                    .into_bytes(),
+            },
+        }
+    }
+
+    /// Emits a script; holds at a declared breakpoint as PV does; violates
+    /// `frozen` when its process is frozen. With `disk`, nothing is unflushed
+    /// until it is rebooted; recovery then leaves writes unflushed, so only a
+    /// second crash can tear them, and a kept suffix of them is corruption.
+    #[derive(Clone, Default)]
+    struct Guest {
+        script: VecDeque<(u64, Response)>,
+        declared: Vec<String>,
+        held: bool,
+        crashed: bool,
+        disk: bool,
+        boot: u64,
+        ready_due: Option<u64>,
+        mode: Option<CrashDiskMode>,
+        digest: char,
+        corrupt: bool,
+        bug: Option<&'static str>,
+    }
+
+    impl Machine for Guest {
+        type Context = ();
+        type Error = String;
+        type Snapshot = Self;
+
+        fn execution_evidence(
+            &mut self,
+        ) -> Result<Option<seedbox_machine::machine::ExecutionEvidence>, String> {
+            use seedbox_machine::machine::{EvidenceDisposition, ExecutionEvidence};
+            Ok(self.disk.then(|| ExecutionEvidence {
+                boot: self.boot,
+                disposition: if self.crashed {
+                    EvidenceDisposition::Crashed
+                } else {
+                    EvidenceDisposition::Live
+                },
+                witness: "a".repeat(64),
+                disk: Some(self.digest.to_string().repeat(64)),
+            }))
+        }
+
+        fn run(
+            &mut self,
+            c: &mut RunContext<'_, ()>,
+            upto: Timestamp,
+        ) -> Result<StopReason, String> {
+            let now = c.clock.now();
+            let mut acks = Vec::new();
+            while let Some(input) = c.inbox.take() {
+                match input.payload {
+                    Request::Crash => {
+                        self.crashed = true;
+                        self.held = false;
+                        // The first crash finds everything flushed.
+                        if self.boot >= 1
+                            && matches!(self.mode, Some(CrashDiskMode::SuffixPermille { .. }))
+                        {
+                            self.digest = '2';
+                            self.corrupt = true;
+                        }
+                    }
+                    Request::Reboot => {
+                        self.crashed = false;
+                        self.boot += 1;
+                        self.ready_due = Some(now + 10 * MS);
+                        if self.corrupt {
+                            self.bug = Some("torn_recovery");
+                        }
+                    }
+                    Request::InstallFault {
+                        fault: DeviceFault::CrashDisk { mode },
+                        ..
+                    } => self.mode = Some(mode),
+                    Request::HealFault { .. } => self.mode = None,
+                    Request::DeclareBreaks { names } => self.declared = names,
+                    Request::ResumeBreak => self.held = false,
+                    Request::Application { id, command } => {
+                        acks.push(id);
+                        if matches!(command, ApplicationCommand::Pause) {
+                            self.bug = Some("frozen");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if self.crashed {
+                return Ok(StopReason::Exited {
+                    reached: at(now),
+                    reason: ExitReason::Crashed,
+                });
+            }
+            let mut emit = |t: u64, payload| c.outbox.emit(Output { at: at(t), payload }).unwrap();
+            for id in acks {
+                emit(
+                    now,
+                    Response::CommandAcknowledged {
+                        id,
+                        result: CommandResult::Completed,
+                    },
+                );
+            }
+            if self.held {
+                return Ok(StopReason::Blocked {
+                    reached: at(now),
+                    deadline: None,
+                });
+            }
+            if let Some(due) = self.ready_due.filter(|&due| due <= upto.as_nanos()) {
+                self.ready_due = None;
+                emit(due.max(now), Response::Ready);
+            }
+            if let Some(bug) = self.bug.take() {
+                emit(now.max(upto.as_nanos()), property(bug));
+                return Ok(StopReason::BoundaryReached);
+            }
+            while self
+                .script
+                .front()
+                .is_some_and(|(t, _)| *t <= upto.as_nanos())
+            {
+                let (t, payload) = self.script.pop_front().unwrap();
+                let t = t.max(now);
+                if let Response::Break { name } = &payload {
+                    if !self.declared.contains(name) {
+                        continue;
+                    }
+                    self.held = true;
+                    emit(t, payload);
+                    return Ok(StopReason::Blocked {
+                        reached: at(t),
+                        deadline: None,
+                    });
+                }
+                emit(t, payload);
+            }
+            Ok(StopReason::BoundaryReached)
+        }
+
+        fn snapshot(&mut self) -> Result<Self, String> {
+            Ok(self.clone())
+        }
+    }
+
+    fn driver(
+        oracle: Vec<(u64, Response)>,
+        worker: Vec<(u64, Response)>,
+        disk: bool,
+    ) -> Driver<Guest> {
+        let slice = Duration::from_millis(1);
+        let guest = |script: Vec<(u64, Response)>, disk| Guest {
+            script: script.into_iter().map(|(t, r)| (t * MS, r)).collect(),
+            ready_due: Some(10 * MS),
+            digest: '1',
+            disk,
+            ..Guest::default()
+        };
+        let mut nodes = vec![guest(oracle, false), guest(worker, disk)].into_iter();
+        let mut driver = Driver::new_seeded(
+            at(0),
+            slice,
+            7,
+            || Ok(()),
+            definition("oracle"),
+            vec![definition("m1")],
+            vec![],
+            seedbox_driver::test_support::floor(slice),
+            move |_| Ok(nodes.next().unwrap()),
+        )
+        .unwrap();
+        driver.set_engine(engine());
+        driver
+    }
+
+    fn restore(
+        cp: &Checkpoint<Guest>,
+    ) -> Result<Driver<Guest>, seedbox_driver::driver::Error<String>> {
+        let mut driver = Driver::from_checkpoint(
+            cp,
+            || Ok(()),
+            |saved: &Guest| Ok(saved.clone()),
+            |_| unreachable!("no spawns"),
+        )?;
+        driver.set_engine(engine());
+        Ok(driver)
+    }
+
+    /// `m1` hits a breakpoint at 300ms, and the oracle resumes it at 330ms.
+    fn breakpoint_world() -> Driver<Guest> {
+        driver(
+            vec![
+                (20, call(1, r#""op":"declare_breaks","names":["apply"]"#)),
+                (330, call(2, r#""op":"resume_break","break_id":1"#)),
+                (900, Response::ApplicationOutcome { code: 0 }),
+            ],
+            vec![
+                (
+                    300,
+                    Response::Break {
+                        name: "apply".into(),
+                    },
+                ),
+                (331, line("wal flush")),
+            ],
+            true,
+        )
+    }
+
+    /// Freezing `m1` always fails, so a probe aimed at its breakpoint must fail.
+    fn freeze_at_the_breakpoint(reallocate: bool) {
+        let run = Run::new(breakpoint_world(), Program::default()).unwrap();
+        let report = run_scout(
+            run,
+            &mut restore,
+            &ScoutConfig {
+                seed: 1,
+                horizon: Duration::from_millis(600),
+                checkpoint_interval: Duration::from_millis(100),
+                lead_time: Duration::from_millis(50),
+                fault_duration: Duration::from_millis(40),
+                probe_window: Duration::from_millis(300),
+                max_probes: 6,
+                faults: vec![FaultKind::FreezeProcess],
+                detector: Detector {
+                    keywords: vec![],
+                    ..Detector::default()
+                },
+                stop_on_first_failure: false,
+                auto_shrink: false,
+                reallocate,
+                judging: ready_within(Duration::from_millis(100)),
+                ..ScoutConfig::default()
+            },
+        )
+        .unwrap();
+        let probes = report.outcome.probes.iter().filter(|p| p.step > 0);
+        let missed = probes.clone().filter(|p| !p.failed()).count();
+        assert_eq!(
+            missed,
+            0,
+            "{missed} of {} probes injected nothing",
+            probes.count()
+        );
+    }
+
+    #[test]
+    fn scout_faults_a_machine_at_its_breakpoint() {
+        freeze_at_the_breakpoint(false);
+    }
+
+    #[test]
+    fn reallocate_faults_a_machine_at_its_breakpoint() {
+        freeze_at_the_breakpoint(true);
+    }
+
+    #[test]
+    fn crash_sweep_survives_a_breakpoint_held_at_its_anchor() {
+        let run = Run::new(breakpoint_world(), Program::default()).unwrap();
+        let report = crash_sweep(
+            run,
+            &mut restore,
+            &CrashSweepConfig {
+                horizon: Duration::from_millis(600),
+                probe_window: Duration::from_millis(200),
+                checkpoint_interval: Duration::from_millis(100),
+                crash_points: 2,
+                crash_duration: Duration::from_millis(20),
+                double_crash: false,
+                modes: vec![
+                    CrashDiskMode::AllLost,
+                    CrashDiskMode::Tear4k { keep_upper: true },
+                ],
+                judging: ready_within(Duration::from_millis(100)),
+            },
+        );
+        let report = report.expect("a held breakpoint must not abort the sweep");
+        assert!(report.probes_run > 0);
+    }
+
+    #[test]
+    fn crash_sweep_double_crash_modes_differ_in_the_second_crash() {
+        let run = Run::new(
+            driver(
+                vec![(2_000, Response::ApplicationOutcome { code: 0 })],
+                vec![(300, line("wal flush"))],
+                true,
+            ),
+            Program::default(),
+        )
+        .unwrap();
+        let report = crash_sweep(
+            run,
+            &mut restore,
+            &CrashSweepConfig {
+                horizon: Duration::from_millis(600),
+                probe_window: Duration::from_millis(400),
+                checkpoint_interval: Duration::from_millis(100),
+                crash_points: 1,
+                crash_duration: Duration::from_millis(20),
+                double_crash: true,
+                modes: vec![
+                    CrashDiskMode::AllLost,
+                    CrashDiskMode::SuffixPermille { permille: 500 },
+                    CrashDiskMode::Tear4k { keep_upper: false },
+                ],
+                judging: ready_within(Duration::from_millis(100)),
+            },
+        )
+        .unwrap();
+        assert!(
+            report.unique_hits.iter().any(|h| h.double_crash),
+            "the suffix double crash corrupts the disk"
+        );
+        // Every single crash leaves the same disk, and tearing leaves what
+        // losing everything does after both crashes of a double.
+        let ran: Vec<_> = report
+            .probes
+            .iter()
+            .map(|p| (p.mode, p.double_crash))
+            .collect();
+        assert_eq!(
+            ran,
+            [
+                (CrashDiskMode::AllLost, false),
+                (CrashDiskMode::AllLost, true),
+                (CrashDiskMode::SuffixPermille { permille: 500 }, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn crash_sweep_arms_the_disk_mode_before_a_breakpoint() {
+        let run = Run::new(breakpoint_world(), Program::default()).unwrap();
+        let report = crash_sweep(
+            run,
+            &mut restore,
+            &CrashSweepConfig {
+                horizon: Duration::from_millis(600),
+                probe_window: Duration::from_millis(400),
+                checkpoint_interval: Duration::from_millis(100),
+                crash_points: 1,
+                crash_duration: Duration::from_millis(20),
+                double_crash: true,
+                modes: vec![CrashDiskMode::SuffixPermille { permille: 500 }],
+                judging: ready_within(Duration::from_millis(100)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.probes[0].at,
+            at(300 * MS),
+            "the point is the breakpoint"
+        );
+        assert!(
+            report.unique_hits.iter().any(|h| h.double_crash),
+            "a machine held at its breakpoint refused the disk mode"
+        );
+    }
+
+    #[test]
+    fn explore_records_a_failure_that_needed_no_fault() {
+        for bandit in [true, false] {
+            // `m1` breaks a property at 450ms whatever is done to it.
+            let run = Run::new(
+                driver(
+                    vec![(2_000, Response::ApplicationOutcome { code: 0 })],
+                    vec![(450, property("always"))],
+                    false,
+                ),
+                Program::default(),
+            )
+            .unwrap();
+            let report = explore(
+                run,
+                &mut restore,
+                &ExploreConfig {
+                    seed: 1,
+                    budget: 2,
+                    max_depth: 5,
+                    max_frontier: 2,
+                    step_window: Duration::from_millis(100),
+                    fault_duration_min: Duration::from_millis(10),
+                    fault_duration_max: Duration::from_millis(20),
+                    faults: vec![FaultKind::ClockSkew],
+                    auto_shrink: false,
+                    no_break_window: Duration::ZERO,
+                    coverage: CoverageConfig {
+                        bandit,
+                        ..CoverageConfig::default()
+                    },
+                    judging: ready_within(Duration::from_millis(100)),
+                    ..ExploreConfig::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                !report.outcome.failures.is_empty(),
+                "bandit={bandit}: the clean run failed and nothing was reported"
+            );
+        }
+    }
+
+    #[test]
+    fn chain_stage2_point_faults_reach_past_their_event() {
+        use seedbox_search::chain::{run_chain, ChainConfig};
+        let run = Run::new(
+            make_tree_search_driver(
+                TreeSearchScenario::EarlyRecoveryShortFault,
+                ["n1", "n2"],
+                None,
+            ),
+            Program::default(),
+        )
+        .unwrap();
+        let report = run_chain(
+            run,
+            &mut restore_tree_search_driver,
+            &ChainConfig {
+                seed: 3,
+                horizon: Duration::from_millis(400),
+                checkpoint_interval: Duration::from_millis(100),
+                lead_time: Duration::from_millis(30),
+                fault_duration: Duration::from_millis(80),
+                recovery_window: Duration::from_millis(500),
+                probe_window: Duration::from_millis(400),
+                stage1_candidates: 1,
+                max_stage1_roots: 1,
+                stage2_probes: 24,
+                faults: vec![FaultKind::FreezeProcess, FaultKind::Crash],
+                stop_on_first_failure: false,
+                auto_shrink: false,
+                judging: ready_within(Duration::from_millis(100)),
+                ..ChainConfig::default()
+            },
+        )
+        .unwrap();
+        let offsets: Vec<i64> = (report.outcome.probes.iter())
+            .filter(|p| p.depth == 2)
+            .map(|p| p.rewind_to.as_nanos() as i64 - p.event.at.as_nanos() as i64)
+            .collect();
+        assert!(
+            offsets.iter().any(|&o| o > 0),
+            "no in-phase offset in {offsets:?}"
+        );
+    }
+
+    #[test]
+    fn a_branch_ten_times_as_lopsided_as_clean_traffic_scores() {
+        use seedbox_driver::driver::WorldFootprint;
+        use seedbox_search::signals::Novelty;
+        let sent = |a, b| WorldFootprint {
+            per_machine_sent: vec![0, a, b],
+            ..WorldFootprint::default()
+        };
+        // A clean 12 s run in which a leader sends a little more than a follower.
+        let mut novelty = Novelty::new();
+        novelty.prime_wire_footprint(&sent(12_000, 10_800));
+        // From 6 s, 1 s of faulted run: the clean share is 1000 to 900.
+        let parent = sent(6_000, 5_400);
+        let scored = novelty.observe_guided_with_parent(
+            Guidance::LogAndWire,
+            &Default::default(),
+            &Default::default(),
+            Some(&sent(7_000, 5_400)),
+            Some(&parent),
+            &[],
+        );
+        assert!(
+            scored.wire_new > 0,
+            "a silent follower scored nothing: {scored:?}"
+        );
+    }
 }

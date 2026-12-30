@@ -14,18 +14,23 @@
 //!    judge, and auto-shrink any discovered failure from the post-boot anchor.
 use crate::{
     add_duration,
-    bandit::Cells,
+    bandit::{CellMeta, Cells},
     coverage::{add_events, CoverageConfig},
-    faults::FaultKind,
+    faults::{all_service_targets, FaultKind},
+    links::{extract_links, Link},
     outcome::Outcome,
     repro::Judging,
     search::{Scene, Search, Shrink, Walk},
     signals::{Detector, InterestingEvent},
-    triage_failure, Rng, World,
+    sub_duration, triage_failure, Rng, World,
 };
 use seedbox_branch::{Branch, Error as BranchError, Input, Restore, Run, Stop};
 use seedbox_driver::driver::MachineId;
-use std::{collections::BTreeSet, time::Duration};
+use seedbox_machine::machine::Timestamp;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 #[derive(Clone, Debug)]
 pub struct ChainConfig {
@@ -94,11 +99,230 @@ struct PromotedRoot<S> {
     /// The attempt that made it.
     step: usize,
     recovery: Walk<S>,
+    fault1_kind: FaultKind,
     fault1_target: MachineId,
     fault1_label: String,
+    stage0_reason: String,
+    healed_at: Timestamp,
     /// Everything fault #1 schedules after its start.
     fault1_rest: Vec<Input>,
-    novelty_score: f64,
+    net_novelty: f64,
+}
+
+/// Summary fields used for submodular Stage-1 root diversity selection.
+#[derive(Clone, Copy, Debug)]
+struct RootSummary<'a> {
+    step: usize,
+    fault1_kind: FaultKind,
+    stage0_reason: &'a str,
+    net_novelty: f64,
+}
+
+/// Greedy submodular selection of up to `max_roots` Stage-1 roots combining
+/// net novelty with a diversity penalty against duplicate
+/// `(fault1_kind, stage0_reason)` pairs (and shared fault kind / event reason).
+fn select_diverse_root_indices(roots: &[RootSummary<'_>], max_roots: usize) -> Vec<usize> {
+    if max_roots == 0 || roots.is_empty() {
+        return Vec::new();
+    }
+    let target = max_roots.min(roots.len());
+    let mut selected: Vec<usize> = Vec::with_capacity(target);
+    let mut chosen = vec![false; roots.len()];
+    for _ in 0..target {
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = f64::NEG_INFINITY;
+        for (idx, cand) in roots.iter().enumerate() {
+            if chosen[idx] {
+                continue;
+            }
+            let mut same_pair = 0usize;
+            let mut same_fault = 0usize;
+            let mut same_reason = 0usize;
+            for &sel_idx in &selected {
+                let sel = &roots[sel_idx];
+                if sel.fault1_kind == cand.fault1_kind && sel.stage0_reason == cand.stage0_reason {
+                    same_pair += 1;
+                }
+                if sel.fault1_kind == cand.fault1_kind {
+                    same_fault += 1;
+                }
+                if sel.stage0_reason == cand.stage0_reason {
+                    same_reason += 1;
+                }
+            }
+            let penalty = 1.0
+                + 2.0 * (same_pair as f64)
+                + 0.5 * (same_fault as f64)
+                + 0.5 * (same_reason as f64);
+            let marginal = (1.0 + cand.net_novelty.max(0.0)) / penalty;
+            let better = match best_idx {
+                None => true,
+                Some(prev) => {
+                    marginal > best_score
+                        || (marginal == best_score
+                            && (cand.net_novelty > roots[prev].net_novelty
+                                || (cand.net_novelty == roots[prev].net_novelty
+                                    && cand.step < roots[prev].step)))
+                }
+            };
+            if better {
+                best_score = marginal;
+                best_idx = Some(idx);
+            }
+        }
+        let Some(idx) = best_idx else {
+            break;
+        };
+        chosen[idx] = true;
+        selected.push(idx);
+    }
+    selected
+}
+
+fn select_diverse_roots<S>(roots: &mut Vec<PromotedRoot<S>>, max_roots: usize) {
+    if roots.len() <= max_roots {
+        return;
+    }
+    let summaries: Vec<RootSummary<'_>> = roots
+        .iter()
+        .map(|r| RootSummary {
+            step: r.step,
+            fault1_kind: r.fault1_kind,
+            stage0_reason: &r.stage0_reason,
+            net_novelty: r.net_novelty,
+        })
+        .collect();
+    let keep: BTreeSet<usize> = select_diverse_root_indices(&summaries, max_roots)
+        .into_iter()
+        .collect();
+    let mut idx = 0usize;
+    roots.retain(|_| {
+        let kept = keep.contains(&idx);
+        idx += 1;
+        kept
+    });
+}
+
+/// Exact Stage-2 events for recovery messages sent at or after `after`,
+/// matching [`crate::search`]'s `message_events` rule: receiver at `sent - 1ns`
+/// and sender when the receiver acted on it.
+fn recovery_link_events(
+    links: &[Link],
+    names: &[String],
+    after: Timestamp,
+) -> Vec<InterestingEvent> {
+    let mut seen = BTreeSet::new();
+    let mut events = Vec::new();
+    for link in links.iter().filter(|link| link.sent >= after) {
+        let reason = link.by_kind(names);
+        if !seen.insert(reason.clone()) {
+            continue;
+        }
+        let mut add = |what: &str, at, machine| {
+            events.push(InterestingEvent {
+                at,
+                machine: Some(machine),
+                reason: format!("{what}:{reason}"),
+                exact: true,
+            });
+        };
+        // What is sent at one time is routed before a fault due then.
+        let before = sub_duration(link.sent, Duration::from_nanos(1));
+        add("sent", before.max(after), link.to);
+        if let Some((_, at)) = link.then {
+            add("acted", at.max(after), link.from);
+        }
+    }
+    events
+}
+
+/// Order indices within a single reason bucket so early and late occurrences
+/// are picked before interior duplicates.
+fn spread_indices(indices: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(indices.len());
+    if indices.is_empty() {
+        return out;
+    }
+    let mut lo = 0usize;
+    let mut hi = indices.len() - 1;
+    while lo <= hi {
+        out.push(indices[lo]);
+        if lo < hi {
+            out.push(indices[hi]);
+        }
+        lo += 1;
+        if hi == 0 {
+            break;
+        }
+        hi -= 1;
+    }
+    out
+}
+
+/// Stratify and cap Stage-2 events per promoted root by reason rarity so one
+/// chatty root with dozens of repeated log lines cannot starve a concise root
+/// with a single critical snapshot or HTTP link event. The cap is the root's
+/// share of the events the budget can try with every fault.
+fn balanced_stage2_events(
+    root_events: &[&[InterestingEvent]],
+    stage2_probes: usize,
+    fault_count: usize,
+) -> Vec<(usize, usize)> {
+    const MAX_PER_REASON: usize = 2;
+    let num_roots = root_events.len();
+    if num_roots == 0 {
+        return Vec::new();
+    }
+    let affordable = stage2_probes.div_ceil(fault_count.max(1));
+    let per_root_cap = if num_roots > 1 {
+        affordable.div_ceil(num_roots).max(2)
+    } else {
+        affordable.clamp(4, 12)
+    };
+
+    let mut selected = Vec::new();
+    for (root_idx, events) in root_events.iter().enumerate() {
+        if events.is_empty() {
+            continue;
+        }
+        let mut by_reason: BTreeMap<&str, (bool, Vec<usize>)> = BTreeMap::new();
+        for (event_idx, event) in events.iter().enumerate() {
+            let entry = by_reason
+                .entry(event.reason.as_str())
+                .or_insert_with(|| (false, Vec::new()));
+            entry.0 |= event.exact;
+            entry.1.push(event_idx);
+        }
+        // Rarest reasons first; exact link/breakpoint events win ties.
+        let mut groups: Vec<(&str, bool, Vec<usize>)> = by_reason
+            .into_iter()
+            .map(|(reason, (exact, idxs))| (reason, exact, spread_indices(&idxs)))
+            .collect();
+        groups.sort_by(|a, b| {
+            a.2.len()
+                .cmp(&b.2.len())
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(b.0))
+        });
+
+        let mut picked = Vec::new();
+        for round in 0..MAX_PER_REASON {
+            if picked.len() >= per_root_cap {
+                break;
+            }
+            for (_, _, idxs) in &groups {
+                if picked.len() >= per_root_cap {
+                    break;
+                }
+                if let Some(&event_idx) = idxs.get(round) {
+                    picked.push(event_idx);
+                }
+            }
+        }
+        picked.sort_unstable();
+        selected.extend(picked.into_iter().map(|event_idx| (root_idx, event_idx)));
+    }
+    selected
 }
 
 fn recovery_detector(base: &Detector, after_ns: u64) -> Detector {
@@ -189,18 +413,19 @@ pub fn run_chain<M: World>(
     if search.boot_failed(&mut run)? {
         return Ok(ChainReport::new(search));
     }
+    let names = run.barrier(|b| Ok(b.world_footprint()?.per_machine_names))?;
     // Stage 0: clean scout with sparse checkpoints.
-    let clean = search.walk(
+    let mut clean = search.walk(
         run,
         config.horizon,
         config.checkpoint_interval,
         &config.detector,
     )?;
     let clean_pcs = search.coverage.seen().clone();
-    let root = &clean.checkpoints[0];
+    let lead_ns = u64::try_from(config.lead_time.as_nanos()).unwrap_or(30_000_000);
+    clean.prune_for_events(Duration::from_nanos(lead_ns));
 
     let mut rng = Rng::new(config.seed);
-    let lead_ns = u64::try_from(config.lead_time.as_nanos()).unwrap_or(30_000_000);
 
     // Stage 1: Depth-1 Look-Back + Empty-Suffix Health Screen.
     let mut pairs = Vec::new();
@@ -210,14 +435,17 @@ pub fn run_chain<M: World>(
     rng.shuffle(&mut pairs);
     let mut promoted: Vec<PromotedRoot<M::Snapshot>> = Vec::new();
     let mut stage1_screened = 0usize;
-    for (pair, &(event, kind)) in pairs.iter().enumerate() {
+    for (pair, &(event_idx, kind)) in pairs.iter().enumerate() {
         // Count the roots screened, not the pairs looked at: a pair whose fault
         // cannot be made here screens nothing.
         if stage1_screened >= config.stage1_candidates || search.done() {
             break;
         }
-        let event = &clean.events[event];
-        let mut back = clean.rewind(event, lead_ns, world)?;
+        if kind.min_peers() > clean.max_peers {
+            continue;
+        }
+        let event = clean.events[event_idx].clone();
+        let mut back = clean.rewind_for_event(&event, kind, lead_ns, lead_ns, world)?;
         let Some(target) = back.scene.target(event.machine, &mut rng) else {
             continue;
         };
@@ -238,24 +466,38 @@ pub fn run_chain<M: World>(
         back.run.extend_pending(span.into_inputs())?;
         stage1_screened += 1;
 
-        // Advance through fault #1 + recovery window, saving sparse post-fault checkpoints.
+        // Advance through fault #1 + recovery window, saving an initial
+        // post-injection anchor at `save_from`, a pre-heal anchor before
+        // `healed_at`, an anchor at `healed_at`, and sparse post-heal
+        // checkpoints so Stage-2 rewinds never forward-clamp past early
+        // recovery events even when `fault_duration < checkpoint_interval`.
         let recovery_end = add_duration(healed_at, config.recovery_window);
-        // Start saving post-fault checkpoints once the fault has had a moment to
-        // bite. The guard is capped at one checkpoint interval: a workload whose
-        // entire recovery window is shorter than a fixed guard would otherwise
-        // never save one, leaving Stage 2 nothing to rewind into.
-        let settle_before_saving = config.checkpoint_interval.min(Duration::from_millis(50));
+        let fault_span =
+            Duration::from_nanos(healed_at.as_nanos().saturating_sub(back.at.as_nanos()));
+        let max_settle = config.checkpoint_interval.min(Duration::from_millis(50));
+        let settle_before_saving = if fault_span.is_zero() {
+            if config.recovery_window.is_zero() {
+                max_settle
+            } else {
+                max_settle.min((config.recovery_window / 2).max(Duration::from_nanos(1)))
+            }
+        } else {
+            max_settle.min((fault_span / 2).max(Duration::from_nanos(1)))
+        };
         let save_from = add_duration(back.at, settle_before_saving);
+        let pre_heal_at =
+            sub_duration(healed_at, config.lead_time.saturating_mul(2)).max(save_from);
+        let anchors = [save_from, pre_heal_at, healed_at];
         let mut checkpoints: Vec<Branch<M::Snapshot>> = Vec::new();
         let mut recovery_pcs = BTreeSet::new();
         let mut bursts: Vec<InterestingEvent> = Vec::new();
         let run = &mut back.run;
         while run.finished().is_none() && run.now() < recovery_end {
             let mut next = add_duration(run.now(), config.checkpoint_interval).min(recovery_end);
-            // A burst can follow the heal at once, and is only worth finding
-            // with a checkpoint before it.
-            if config.coverage.burst_threshold > 0 && run.now() < healed_at {
-                next = next.min(healed_at);
+            for anchor in anchors {
+                if run.now() < anchor && anchor < next {
+                    next = anchor;
+                }
             }
             let stop = run.advance(next)?;
             bursts.extend(search.coverage.observe_recovery(
@@ -273,13 +515,21 @@ pub fn run_chain<M: World>(
             }
         }
 
-        // Capture post-fault trace prefix for Stage-2 event detection BEFORE screening.
-        // Stage-2 events are the ones the recovery produces, so look from the
-        // point fault #1 heals rather than from a fixed offset that can land
-        // after the whole recovery window on a short workload.
-        let mut events = recovery_detector(&config.detector, healed_at.as_nanos())
+        // Capture Stage-2 events across both active degraded-quorum execution
+        // (`[save_from, healed_at]`) and post-heal recovery (`[healed_at, recovery_end]`),
+        // including exact HTTP/wire `--links` events when enabled without losing
+        // frames before `search.judge_with_prefix_frames`.
+        let mut events = recovery_detector(&config.detector, save_from.as_nanos())
             .detect(run.trace(), back.trace_base);
         add_events(&mut events, bursts);
+        let prefix_frames = if config.coverage.links {
+            let frames = run.take_frames();
+            let links = extract_links(run.trace(), back.trace_base, &frames);
+            add_events(&mut events, recovery_link_events(&links, &names, save_from));
+            frames
+        } else {
+            Vec::new()
+        };
 
         // Empty-suffix health screen: run to probe_window with NO further faults!
         // The recovery walk above can already have passed that point.
@@ -287,9 +537,16 @@ pub fn run_chain<M: World>(
         if run.finished().is_none() && run.now() < screen_until {
             let _ = run.advance(screen_until)?;
         }
-        let mut judged = search.judge(run, back.trace_base, recovery_pcs)?;
+        let mut judged = search.judge_with_context(
+            run,
+            back.trace_base,
+            recovery_pcs,
+            prefix_frames,
+            Some(&back.scene.footprint),
+        )?;
+        let max_peers = run.barrier(|b| Ok(all_service_targets(&b.view()?).len()))?;
         let end = run.now();
-        let aim = back.aim(0, 1, event, (target, kind), fault1_label.clone());
+        let aim = back.aim(0, 1, &event, (target, kind), fault1_label.clone());
         let (program, trace) = back.run.into_parts();
 
         if let Some(failure) = &judged.failure {
@@ -300,30 +557,37 @@ pub fn run_chain<M: World>(
         // with at least one post-fault checkpoint and event.
         judged.kept = judged.failure.is_none() && !checkpoints.is_empty() && !events.is_empty();
         let (kept, score) = (judged.kept, judged.scored.guided.score);
-        let step = search.record(aim, judged, root, world);
+        let step = search.record(aim, judged, &clean.checkpoints[0], world);
         if kept {
+            let checkpoints_taken = checkpoints.len();
+            let mut recovery = Walk {
+                checkpoints,
+                checkpoints_taken,
+                program,
+                trace,
+                events,
+                max_peers,
+                cache_visits: std::collections::BTreeMap::new(),
+                end,
+            };
+            let reach = Duration::from_nanos(lead_ns.saturating_mul(2));
+            recovery.prune_for_window(reach, reach);
+            let net_novelty = (score.score - score.repeated).max(0.0) + (score.brand_new as f64);
             promoted.push(PromotedRoot {
                 step,
-                recovery: Walk {
-                    checkpoints,
-                    program,
-                    trace,
-                    events,
-                    end,
-                },
+                recovery,
+                fault1_kind: kind,
                 fault1_target: target,
                 fault1_label,
+                stage0_reason: event.reason,
+                healed_at,
                 fault1_rest,
-                novelty_score: score.score + (score.brand_new as f64),
+                net_novelty,
             });
-            // Keep top `max_stage1_roots` by novelty score to bound snapshot RAM.
+            // Keep top `max_stage1_roots` by submodular net-novelty + diversity
+            // score to bound snapshot RAM without monopolizing one fault/event pair.
             if promoted.len() > config.max_stage1_roots {
-                promoted.sort_by(|a, b| {
-                    b.novelty_score
-                        .partial_cmp(&a.novelty_score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                promoted.truncate(config.max_stage1_roots);
+                select_diverse_roots(&mut promoted, config.max_stage1_roots);
             }
         }
     }
@@ -334,25 +598,83 @@ pub fn run_chain<M: World>(
     }
 
     // Stage 2: Online UCB1 look-back into post-fault recovery events of healthy Stage-1 roots!
+    // Drop Stage-0 intermediate checkpoints now that Stage 1 is done (keeping
+    // `clean.checkpoints[0]` as the shrink root) to free CoW RAM for Stage 2.
+    clean.checkpoints.truncate(1);
     let mut stage2_run = 0usize;
+    let stage2_max_lead_ns = lead_ns.saturating_mul(2);
     if !search.done() {
-        let mut aims = Vec::new();
-        for (root, from) in promoted.iter().enumerate() {
-            for event in 0..from.recovery.events.len() {
-                aims.extend(config.faults.iter().map(|&kind| (root, event, kind)));
+        let root_events: Vec<&[InterestingEvent]> = promoted
+            .iter()
+            .map(|from| from.recovery.events.as_slice())
+            .collect();
+        let balanced =
+            balanced_stage2_events(&root_events, config.stage2_probes, config.faults.len());
+        let mut aims = Vec::with_capacity(balanced.len() * config.faults.len());
+        for (event_id, (root, event)) in balanced.into_iter().enumerate() {
+            let ev = &promoted[root].recovery.events[event];
+            for &kind in &config.faults {
+                aims.push((
+                    (root, event, kind),
+                    CellMeta {
+                        event_id,
+                        template: ev.reason.clone(),
+                        fault: Some(kind),
+                        exact: ev.exact,
+                        has_machine: ev.machine.is_some(),
+                    },
+                ));
             }
         }
-        let mut cells = Cells::new(aims, lead_ns, config.stage2_probes, &mut rng);
+        let mut cells = Cells::with_meta(aims, lead_ns, false, &mut rng);
         while stage2_run < config.stage2_probes && !search.done() {
-            let Some((cell, lead_ns)) = cells.choose(stage2_run, &mut rng) else {
+            let Some((cell, offset_ns, role)) = cells.choose_factorized(&mut rng) else {
                 break;
             };
-            let Some((from, event, kind)) = cells.get(cell) else {
+            let Some((from_idx, event_idx, kind)) = cells.get(cell) else {
                 break;
             };
-            let from = &promoted[from];
-            let event = &from.recovery.events[event];
-            let mut back = from.recovery.rewind(event, lead_ns, world)?;
+            if kind.min_peers() > promoted[from_idx].recovery.max_peers {
+                cells.remove(cell);
+                continue;
+            }
+            let event = promoted[from_idx].recovery.events[event_idx].clone();
+            let mut back = promoted[from_idx].recovery.rewind_for_event_offset(
+                &event,
+                offset_ns,
+                stage2_max_lead_ns,
+                world,
+            )?;
+            let healed_at = promoted[from_idx].healed_at;
+            if event.at >= healed_at
+                && event
+                    .machine
+                    .is_some_and(|m| !back.scene.running.contains(&m))
+            {
+                // Fault #1 had this event's machine offline until `healed_at`
+                // (and a reboot/restart at `healed_at` takes effect on the
+                // quantum starting at `healed_at`). Rewind just past
+                // `healed_at` so Stage 2 can hit the recovered target instead
+                // of aiming while it is still down.
+                let after_heal = add_duration(healed_at, Duration::from_nanos(1))
+                    .min(promoted[from_idx].recovery.end);
+                if after_heal > back.at {
+                    let post_heal = InterestingEvent {
+                        at: after_heal,
+                        exact: true,
+                        ..event.clone()
+                    };
+                    drop(back);
+                    back = promoted[from_idx].recovery.rewind_for_event_offset(
+                        &post_heal,
+                        0,
+                        stage2_max_lead_ns,
+                        world,
+                    )?;
+                    back.at = back.at.max(back.run.now());
+                }
+            }
+            let from = &promoted[from_idx];
             let target =
                 pick_stage2_target(event.machine, from.fault1_target, &back.scene, &mut rng);
             let made = target.and_then(|target| {
@@ -372,7 +694,11 @@ pub fn run_chain<M: World>(
             // there, schedule the rest of it again: its last input alone does
             // not end every fault, since a crash-disk span reboots the machine
             // before it heals the disk mode.
-            let rest = from.fault1_rest.iter().filter(|i| i.at > back.at);
+            let delivered = back.run.program().delivered();
+            let rest = from
+                .fault1_rest
+                .iter()
+                .filter(|i| i.at >= back.at && !delivered.iter().any(|d| d.key == i.key));
             next_inputs.extend(rest.cloned());
             back.run.extend_pending(next_inputs)?;
             stage2_run += 1;
@@ -380,18 +706,24 @@ pub fn run_chain<M: World>(
             let _ = back
                 .run
                 .advance(add_duration(back.at, config.probe_window))?;
-            let judged = search.judge(&mut back.run, back.trace_base, BTreeSet::new())?;
-            let aim = back.aim(from.step, 2, event, (target, kind), fault_label);
+            let judged = search.judge_with_parent(
+                &mut back.run,
+                back.trace_base,
+                BTreeSet::new(),
+                Some(&back.scene.footprint),
+            )?;
+            let aim = back.aim(from.step, 2, &event, (target, kind), fault_label);
             drop(back);
 
-            cells.credit(
+            cells.credit_factorized(
                 cell,
+                role,
+                offset_ns,
                 &judged.scored.guided.score,
                 judged.failure.as_ref(),
                 &mut search.seen_signatures,
-                lead_ns,
             );
-            search.record(aim, judged, root, world);
+            search.record(aim, judged, &clean.checkpoints[0], world);
         }
     }
 
@@ -402,4 +734,152 @@ pub fn run_chain<M: World>(
         stage2_probes: stage2_run,
         ..ChainReport::new(search)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submodular_root_selection_penalizes_duplicate_fault_and_event_pairs() {
+        let roots = [
+            RootSummary {
+                step: 1,
+                fault1_kind: FaultKind::Crash,
+                stage0_reason: "log:elect",
+                net_novelty: 10.0,
+            },
+            RootSummary {
+                step: 2,
+                fault1_kind: FaultKind::Crash,
+                stage0_reason: "log:elect",
+                net_novelty: 9.5,
+            },
+            RootSummary {
+                step: 3,
+                fault1_kind: FaultKind::Partition,
+                stage0_reason: "log:compact",
+                net_novelty: 5.0,
+            },
+            RootSummary {
+                step: 4,
+                fault1_kind: FaultKind::DiskLatency,
+                stage0_reason: "sent:n `put /snap` -> s3 `200 ok`",
+                net_novelty: 4.0,
+            },
+        ];
+        let picked = select_diverse_root_indices(&roots, 3);
+        assert_eq!(
+            picked,
+            vec![0, 2, 3],
+            "duplicate pair at index 1 must yield to diverse roots"
+        );
+    }
+
+    #[test]
+    fn balanced_stage2_events_prevents_chatty_root_from_starving_concise_root() {
+        let make = |ns, reason: &str, exact| InterestingEvent {
+            at: Timestamp::from_nanos(ns),
+            machine: Some(MachineId::at(1)),
+            reason: reason.to_owned(),
+            exact,
+        };
+        let mut chatty: Vec<InterestingEvent> = (0..20)
+            .map(|i| make(100 + i * 10, "log:recover", false))
+            .collect();
+        chatty.push(make(250, "log:snapshot", false));
+        let concise = vec![make(180, "sent:n `put /tier/snap-#` -> s3 `200 ok`", true)];
+
+        let selected = balanced_stage2_events(&[&chatty, &concise], 16, 4);
+        let chatty_events: Vec<usize> = selected
+            .iter()
+            .filter(|&&(root, _)| root == 0)
+            .map(|&(_, ev)| ev)
+            .collect();
+        let concise_events: Vec<usize> = selected
+            .iter()
+            .filter(|&&(root, _)| root == 1)
+            .map(|&(_, ev)| ev)
+            .collect();
+
+        assert_eq!(
+            concise_events,
+            vec![0],
+            "concise root must retain its event"
+        );
+        assert!(
+            chatty_events.len() <= 2,
+            "chatty root must be capped to prevent starvation: {chatty_events:?}"
+        );
+        assert!(
+            chatty_events.contains(&20),
+            "rare snapshot event in chatty root must be prioritized over 20 repeated recover logs: {chatty_events:?}"
+        );
+    }
+
+    #[test]
+    fn recovery_link_events_emit_exact_sent_and_acted_timestamps() {
+        let names = ["oracle", "n1", "s3-a"].map(str::to_owned).to_vec();
+        let links = vec![
+            // Before `after` -> skipped.
+            Link {
+                from: MachineId::at(1),
+                said: "put /early".into(),
+                sent: Timestamp::from_nanos(50),
+                to: MachineId::at(2),
+                then: Some(("200 ok".into(), Timestamp::from_nanos(60))),
+            },
+            // At/after `after` -> kept as exact `sent - 1ns` on receiver and `acted` on sender.
+            Link {
+                from: MachineId::at(1),
+                said: "put /tier/snap-#".into(),
+                sent: Timestamp::from_nanos(200),
+                to: MachineId::at(2),
+                then: Some(("200 ok".into(), Timestamp::from_nanos(230))),
+            },
+            // Duplicate kind -> deduplicated.
+            Link {
+                from: MachineId::at(1),
+                said: "put /tier/snap-#".into(),
+                sent: Timestamp::from_nanos(400),
+                to: MachineId::at(2),
+                then: Some(("200 ok".into(), Timestamp::from_nanos(430))),
+            },
+        ];
+        let events = recovery_link_events(&links, &names, Timestamp::from_nanos(100));
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].exact && events[1].exact);
+        assert_eq!(events[0].at, Timestamp::from_nanos(199));
+        assert_eq!(events[0].machine, Some(MachineId::at(2)));
+        assert!(
+            events[0].reason.starts_with("sent:"),
+            "{}",
+            events[0].reason
+        );
+        assert_eq!(events[1].at, Timestamp::from_nanos(230));
+        assert_eq!(events[1].machine, Some(MachineId::at(1)));
+        assert!(
+            events[1].reason.starts_with("acted:"),
+            "{}",
+            events[1].reason
+        );
+    }
+
+    #[test]
+    fn a_quiet_root_does_not_hide_the_other_roots_events() {
+        let make = |ns, reason: &str| InterestingEvent {
+            at: Timestamp::from_nanos(ns),
+            machine: Some(MachineId::at(1)),
+            reason: reason.to_owned(),
+            exact: false,
+        };
+        // Ten different recovery moments beside a root with one.
+        let rich: Vec<_> = (0..10)
+            .map(|i| make(100 + i, &format!("log:kind{i}")))
+            .collect();
+        let quiet = vec![make(100, "log:elect")];
+        let kept = balanced_stage2_events(&[&rich, &quiet], 1_000, 4);
+        let rich_kept = kept.iter().filter(|(root, _)| *root == 0).count();
+        assert_eq!(rich_kept, 10, "1000 probes, 4 faults, and only {rich_kept} of 10 distinct events can ever be aimed at");
+    }
 }

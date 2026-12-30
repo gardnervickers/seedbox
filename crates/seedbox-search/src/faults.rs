@@ -59,6 +59,26 @@ pub enum FaultKind {
 }
 
 impl FaultKind {
+    /// Whether this fault can hit a machine held at a breakpoint. The Driver
+    /// refuses every command to a held machine but a crash, and network faults
+    /// act on its links. See `docs/breakpoints.md`.
+    pub(crate) fn reaches_held_machine(self) -> bool {
+        matches!(
+            self,
+            Self::Crash
+                | Self::CrashRecovery
+                | Self::Partition
+                | Self::QuorumSplit
+                | Self::BridgePartition
+                | Self::ClientMinority
+                | Self::AsymPartition
+                | Self::NetShape
+                | Self::PeerDelay
+                | Self::TcpReset
+                | Self::DropConn
+        )
+    }
+
     /// Conservative default menu that works on every PV cluster (with or
     /// without disks) and requires no guest instrumentation.
     pub fn standard() -> Vec<Self> {
@@ -266,6 +286,24 @@ impl FaultKind {
     /// pick what they cut themselves, from the whole world.
     pub fn hits_target(self) -> bool {
         !matches!(self, Self::DropConn | Self::QuorumSplit)
+    }
+
+    /// Minimum number of service peers required to construct this fault.
+    ///
+    /// Matches [`build_fault_with_connections`] so search arms can skip
+    /// structurally impossible faults before paying a snapshot rewind.
+    pub fn min_peers(self) -> usize {
+        match self {
+            Self::BridgePartition => 3,
+            Self::Partition
+            | Self::QuorumSplit
+            | Self::ClientMinority
+            | Self::PeerDelay
+            | Self::AsymPartition
+            | Self::NetShape
+            | Self::TcpReset => 2,
+            _ => 1,
+        }
     }
 }
 

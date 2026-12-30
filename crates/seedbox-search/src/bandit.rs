@@ -1,18 +1,22 @@
-//! UCB1 bookkeeping for the look-back bandits in [`scout`](crate::scout) and
-//! [`chain`](crate::chain), and for the fault bandit in [`explore`](crate::explore).
+//! Factorized marginal UCB/PUCT bookkeeping for the look-back bandits in
+//! [`scout`](crate::scout) and [`chain`](crate::chain), and for the fault
+//! bandit in [`explore`](crate::explore).
 //!
-//! The look-back bandits score `(event, fault kind)` cells the same way, so the selection
-//! rule, the look-back spread and the reward shaping live here once. Every
-//! draw comes from the caller's seeded [`Rng`], so arm choice stays a pure
-//! function of `(seed, outcomes)`.
+//! Instead of giving every untried `(event, fault)` cell an infinite priority
+//! (`UNTRIED_SCORE = 1e6`) that prevents exploitation whenever the probe budget
+//! is smaller than `events * faults`, [`Cells`] pools empirical reward across
+//! marginal statistics (event template, event instance, fault kind, and target
+//! role) with Empirical-Bayes shrinkage and a finite marginal exploration bonus
+//! weighted by template rarity. Every draw comes from the caller's seeded
+//! [`Rng`], so arm choice stays a pure function of `(seed, outcomes)`.
 use crate::{faults::FaultKind, signals::NoveltyScore, triage_failure, Failure, FailureClass, Rng};
 use seedbox_driver::driver::MachineId;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Exploration constant of the UCB1 confidence term.
+/// Exploration constant of the UCB confidence term.
 const EXPLORATION: f64 = 1.4;
-/// Score given to an untried arm so every cell is sampled once first.
-const UNTRIED_SCORE: f64 = 1e6;
+/// Empirical-Bayes prior mean for an unobserved marginal or cell.
+const PRIOR_MEAN: f64 = 1.0;
 /// Reward for a probe that produced a failure signature nobody has seen.
 const NEW_SIGNATURE_REWARD: f64 = 5.0;
 /// Reward for a probe that repeated a signature this cell already found.
@@ -20,7 +24,60 @@ const REPEAT_SIGNATURE_REWARD: f64 = 1.5;
 /// Hits per cell beyond which repeats stop earning reward.
 const MAX_REWARDED_HITS: usize = 2;
 
-/// One bandit arm: a `(event, fault kind)` cell's accumulated outcomes.
+/// Whether a fault targets the machine that emitted the triggering event or a
+/// distinct running peer replica (e.g. a quiet follower).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TargetRole {
+    EventSelf,
+    PeerReplica,
+}
+
+impl TargetRole {
+    fn index(self) -> usize {
+        match self {
+            Self::EventSelf => 0,
+            Self::PeerReplica => 1,
+        }
+    }
+}
+
+/// Fault physics: point/fail-stop/freeze faults act at a single instant and
+/// should strike at or into an active transition window rather than 30-50ms
+/// before the operation begins.
+pub(crate) fn is_point_or_freeze_fault(kind: FaultKind) -> bool {
+    matches!(
+        kind,
+        FaultKind::Crash
+            | FaultKind::CrashRecovery
+            | FaultKind::CrashPrefix
+            | FaultKind::CrashSuffix
+            | FaultKind::CrashDropWindow
+            | FaultKind::CrashTear4k
+            | FaultKind::Stop
+            | FaultKind::Pause
+            | FaultKind::FreezeProcess
+            | FaultKind::DropConn
+    )
+}
+
+/// Structural metadata attached to each look-back cell for marginal pooling,
+/// rarity weighting, fault-physics timing, and target-role selection.
+#[derive(Clone, Debug)]
+pub(crate) struct CellMeta {
+    pub event_id: usize,
+    pub template: String,
+    pub fault: Option<FaultKind>,
+    pub exact: bool,
+    pub has_machine: bool,
+}
+
+/// Empirical-Bayes shrunk mean with pseudo-count `1.0`.
+fn shrunk_mean(stat: Option<&(usize, f64)>, prior: f64) -> f64 {
+    let (n, sum) = stat.copied().unwrap_or((0, 0.0));
+    (sum + prior) / (n as f64 + 1.0)
+}
+
+/// One bandit arm: a cell or marginal factor's accumulated outcomes.
 #[derive(Clone, Debug)]
 pub(crate) struct Arm {
     /// Rewarded failures found through this cell.
@@ -29,6 +86,11 @@ pub(crate) struct Arm {
     pub attempts: usize,
     /// Look-back offset that last paid off, used to centre the next draw.
     pub best_lead_ns: u64,
+    /// Signed timing offset relative to `event.at` that last paid off.
+    pub best_offset_ns: Option<i64>,
+    /// Highest net novelty observed so far on this arm (used to avoid locking
+    /// onto an unremarkable first pull's timing offset when `hits == 0`).
+    pub best_novelty: f64,
 }
 
 impl Arm {
@@ -38,6 +100,8 @@ impl Arm {
             reward_sum: 0.0,
             attempts: 0,
             best_lead_ns: base_lead_ns,
+            best_offset_ns: None,
+            best_novelty: 0.0,
         }
     }
 }
@@ -68,27 +132,35 @@ impl Finding {
 }
 
 impl Arm {
-    /// Add one attempt worth `novelty` that ended in `finding`. Returns whether
-    /// the finding earned a reward.
-    fn credit(&mut self, novelty: f64, finding: Finding) -> bool {
+    /// Add one attempt worth `novelty` that ended in `finding`, scaled by
+    /// `share` (`1.0 / k` for `k`-fault steps). Returns the total reward added
+    /// and whether the finding itself earned a signature reward.
+    fn credit_scaled(&mut self, novelty: f64, finding: Finding, share: f64) -> (f64, bool) {
         self.attempts += 1;
-        self.reward_sum += novelty;
-        let reward = match finding {
-            Finding::New => NEW_SIGNATURE_REWARD,
-            Finding::Repeat if self.hits < MAX_REWARDED_HITS => REPEAT_SIGNATURE_REWARD,
-            _ => return false,
+        let mut added = novelty * share;
+        let bug_reward = match finding {
+            Finding::New => Some(NEW_SIGNATURE_REWARD * share),
+            Finding::Repeat if self.hits < MAX_REWARDED_HITS => {
+                Some(REPEAT_SIGNATURE_REWARD * share)
+            }
+            _ => None,
         };
-        self.reward_sum += reward;
-        self.hits += 1;
-        true
+        let rewarded = if let Some(reward) = bug_reward {
+            added += reward;
+            self.hits += 1;
+            true
+        } else {
+            false
+        };
+        self.reward_sum += added;
+        (added, rewarded)
     }
 
-    fn ucb1(&self, ln_pulls: f64) -> f64 {
-        if self.attempts == 0 {
-            return UNTRIED_SCORE;
-        }
-        let attempts = self.attempts as f64;
-        self.reward_sum / attempts + EXPLORATION * (ln_pulls / attempts).sqrt()
+    /// Finite Empirical-Bayes UCB score (no `1e6` untried starvation).
+    fn ucb(&self, ln_pulls: f64) -> f64 {
+        let mean = (self.reward_sum + PRIOR_MEAN) / (self.attempts as f64 + 1.0);
+        let bonus = EXPLORATION * (ln_pulls / (1.0 + self.attempts as f64)).sqrt();
+        mean + bonus
     }
 }
 
@@ -111,8 +183,9 @@ impl FaultBandit {
         kinds: &[FaultKind],
         rng: &mut Rng,
     ) -> Vec<(MachineId, FaultKind)> {
-        let ln_pulls = (self.pulls.max(1) as f64 + 1.0).ln();
-        let score = |arm: Option<&Arm>| arm.map_or(UNTRIED_SCORE, |arm| arm.ucb1(ln_pulls));
+        let ln_pulls = ((self.pulls + 2) as f64).ln();
+        let untried_score = PRIOR_MEAN + EXPLORATION * ln_pulls.sqrt();
+        let score = |arm: Option<&Arm>| arm.map_or(untried_score, |arm| arm.ucb(ln_pulls));
         let mut faults = Vec::with_capacity(targets.len() * kinds.len());
         for target in targets {
             for kind in kinds {
@@ -125,7 +198,9 @@ impl FaultBandit {
         faults.into_iter().map(|(_, fault)| fault).collect()
     }
 
-    /// Credit one step to each fault it injected.
+    /// Credit one step to each fault it injected (PC-block novelty), splitting
+    /// credit `1 / k` across `k` co-injected faults.
+    #[cfg(test)]
     pub(crate) fn credit(
         &mut self,
         faults: &[(MachineId, FaultKind)],
@@ -133,25 +208,54 @@ impl FaultBandit {
         failure: Option<&Failure>,
     ) {
         let novelty = (1.0 + new_blocks as f64).ln();
+        self.credit_score(faults, novelty, failure);
+    }
+
+    /// Credit one step with combined net novelty and PC blocks, splitting
+    /// credit `1 / k` across `k` co-injected faults.
+    pub(crate) fn credit_novelty(
+        &mut self,
+        faults: &[(MachineId, FaultKind)],
+        score: &NoveltyScore,
+        new_blocks: usize,
+        failure: Option<&Failure>,
+    ) {
+        let net_signal = (score.score - score.repeated).max(0.0);
+        let novelty = (1.0 + net_signal + new_blocks as f64).ln();
+        self.credit_score(faults, novelty, failure);
+    }
+
+    fn credit_score(
+        &mut self,
+        faults: &[(MachineId, FaultKind)],
+        novelty: f64,
+        failure: Option<&Failure>,
+    ) {
+        if faults.is_empty() {
+            return;
+        }
+        let share = 1.0 / faults.len() as f64;
         let finding = Finding::of(failure, &mut self.seen_signatures);
         for &(target, kind) in faults {
             self.pulls += 1;
             let target = self.targets.entry(target).or_insert_with(|| Arm::new(0));
-            target.credit(novelty, finding);
+            target.credit_scaled(novelty, finding, share);
             let kind = self.kinds.entry(kind).or_insert_with(|| Arm::new(0));
-            kind.credit(novelty, finding);
+            kind.credit_scaled(novelty, finding, share);
         }
     }
 }
 
-/// Pick the next arm by UCB1, breaking ties with a small seeded jitter.
-fn pick_ucb1(arms: &[&Arm], total_pulls: usize, rng: &mut Rng) -> usize {
-    let ln_n = ((total_pulls.max(1) as f64) + 1.0).ln();
+/// Pick the next arm by finite Empirical-Bayes UCB, breaking ties with a small
+/// seeded jitter.
+#[cfg(test)]
+fn pick_ucb(arms: &[&Arm], total_pulls: usize, rng: &mut Rng) -> usize {
+    let ln_n = ((total_pulls + 2) as f64).ln();
     let mut best_idx = 0usize;
     let mut best_score = f64::NEG_INFINITY;
     for (idx, arm) in arms.iter().enumerate() {
         let jitter = (rng.next_u64() & 0xffff) as f64 / 65536.0 * 0.05;
-        let score = arm.ucb1(ln_n) + jitter;
+        let score = arm.ucb(ln_n) + jitter;
         if score > best_score {
             best_score = score;
             best_idx = idx;
@@ -169,6 +273,7 @@ fn warmup_lead_ns(base_lead_ns: u64, rng: &mut Rng) -> u64 {
 
 /// Draw a look-back offset around an arm's best known offset, narrowing once
 /// the cell has produced a hit.
+#[cfg(test)]
 fn focused_lead_ns(arm: &Arm, base_lead_ns: u64, rng: &mut Rng) -> u64 {
     let spread = if arm.hits > 0 {
         (base_lead_ns / 4).max(1)
@@ -181,74 +286,296 @@ fn focused_lead_ns(arm: &Arm, base_lead_ns: u64, rng: &mut Rng) -> u64 {
     )
 }
 
+/// Draw a signed timing offset relative to `event.at` (negative = before
+/// `event.at`, positive = into the active transition window after `event.at`).
+fn draw_offset_ns(
+    meta: &CellMeta,
+    kind: Option<FaultKind>,
+    best_offset_ns: Option<i64>,
+    hits: usize,
+    base_lead_ns: u64,
+    rng: &mut Rng,
+) -> i64 {
+    // Message links (`sent:*`, `acted:*`) have exact routing semantics at `event.at`.
+    if meta.exact && !meta.template.starts_with("break:") {
+        return 0;
+    }
+    // A machine held at a breakpoint refuses this fault, so it goes before.
+    let before_hit = meta.exact && kind.is_some_and(|k| !k.reaches_held_machine());
+    // Once a cell has a genuine hit, focus tightly around `best_offset_ns`.
+    // Before any hit, only center on the best-novelty offset half the time so
+    // an unremarkable first pull cannot lock out the rest of the timing window.
+    if let Some(best) = best_offset_ns {
+        if hits > 0 || rng.chance(1, 2) {
+            let spread = if hits > 0 {
+                (base_lead_ns / 4).max(1)
+            } else {
+                (base_lead_ns / 2).max(1)
+            };
+            let spread_i = spread.min(i64::MAX as u64) as i64;
+            let span = spread.saturating_mul(2);
+            let delta = rng.range_u64(0, span) as i64 - spread_i;
+            let candidate = best.saturating_add(delta);
+            return if before_hit {
+                let latest = (base_lead_ns / 4).clamp(1, i64::MAX as u64) as i64;
+                candidate.min(-latest)
+            } else if meta.exact {
+                candidate.max(0)
+            } else {
+                candidate
+            };
+        }
+    }
+    if meta.exact && !before_hit {
+        // Guest breakpoint (`break:*`): strike right at or shortly into the handler.
+        let hi = base_lead_ns / 3;
+        return rng.range_u64(0, hi).min(i64::MAX as u64) as i64;
+    }
+    if !before_hit && kind.is_some_and(is_point_or_freeze_fault) {
+        // Point/kill/freeze faults strike at or into the active transition
+        // window `[-(base_lead / 2), +(base_lead * 4 / 3)]`, scaling cleanly
+        // from nanosecond unit tests to 50ms real workloads.
+        let before = base_lead_ns / 2;
+        let after = base_lead_ns.saturating_mul(4) / 3;
+        let span = before.saturating_add(after);
+        let draw = rng.range_u64(0, span);
+        return (draw as i64).saturating_sub(before as i64);
+    }
+    // Sustained environmental faults start before `event.at` so the fault wraps
+    // the entire transition.
+    let lead = warmup_lead_ns(base_lead_ns, rng).min(i64::MAX as u64) as i64;
+    -lead
+}
+
 /// Credit one probe's outcome to `arm` and remember the failure signature.
 ///
-/// Novelty is log-scaled so high-volume signals cannot saturate the bandit.
-/// Expected fail-stop on injected EIO earns nothing, so budget stays on new
-/// bugs rather than on a node that correctly dies when its disk does.
+/// Net novelty (excluding repeated baseline features) is log-scaled so
+/// high-volume signals cannot saturate the bandit. Expected fail-stop on
+/// injected EIO earns nothing, so budget stays on new bugs rather than on a
+/// node that correctly dies when its disk does.
 fn record_outcome(
     arm: &mut Arm,
     score: &NoveltyScore,
     failure: Option<&Failure>,
     seen_signatures: &mut BTreeSet<String>,
     lead_ns: u64,
-) {
-    let novelty = (1.0 + score.score).ln() * 0.4;
-    let rewarded = arm.credit(novelty, Finding::of(failure, seen_signatures));
-    if rewarded || failure.is_none() && score.brand_new > 0 && arm.hits == 0 {
+) -> (f64, bool) {
+    let net_score = (score.score - score.repeated).max(0.0);
+    let novelty = (1.0 + net_score).ln() * 0.55;
+    let (added, rewarded) = arm.credit_scaled(novelty, Finding::of(failure, seen_signatures), 1.0);
+    if rewarded || (failure.is_none() && score.brand_new > 0 && arm.hits == 0) {
         arm.best_lead_ns = lead_ns;
     }
+    (added, rewarded)
 }
 
-/// What a look-back arm can aim at, each with its own bandit arm: an event and
-/// the fault to inject before it.
+struct CellEntry<T> {
+    item: T,
+    meta: CellMeta,
+    rarity_weight: f64,
+    arm: Arm,
+    role_attempts: [usize; 2],
+}
+
+/// What a look-back arm can aim at, scored by a factorized marginal UCB/PUCT
+/// model that pools reward across event templates, event instances, fault
+/// kinds, and target roles.
 pub(crate) struct Cells<T> {
-    cells: Vec<(T, Arm)>,
+    cells: Vec<CellEntry<T>>,
     base_lead_ns: u64,
-    /// How many probes take the cells in turn before the bandit chooses.
-    warmup: usize,
+    allow_peer_role: bool,
+    total_pulls: usize,
+    by_template: BTreeMap<String, (usize, f64)>,
+    by_event: BTreeMap<usize, (usize, f64)>,
+    by_fault: BTreeMap<FaultKind, (usize, f64)>,
+    by_role: BTreeMap<TargetRole, (usize, f64)>,
+    best_offset_by_pair: BTreeMap<(String, FaultKind), i64>,
 }
 
 impl<T: Copy> Cells<T> {
     /// Shuffled, because in table order a budget smaller than the table would
     /// never reach the last faults or the second event, whatever the seed.
-    pub fn new(mut items: Vec<T>, base_lead_ns: u64, probes: usize, rng: &mut Rng) -> Self {
+    pub fn new(mut items: Vec<T>, base_lead_ns: u64, _probes: usize, rng: &mut Rng) -> Self {
         rng.shuffle(&mut items);
+        let cells = items
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| CellEntry {
+                item,
+                meta: CellMeta {
+                    event_id: idx,
+                    template: "default".to_owned(),
+                    fault: None,
+                    exact: false,
+                    has_machine: false,
+                },
+                rarity_weight: 1.0,
+                arm: Arm::new(base_lead_ns),
+                role_attempts: [0, 0],
+            })
+            .collect();
         Self {
-            warmup: (probes / 3).max(1).min(items.len()),
-            cells: items
-                .into_iter()
-                .map(|item| (item, Arm::new(base_lead_ns)))
-                .collect(),
+            cells,
             base_lead_ns,
+            allow_peer_role: false,
+            total_pulls: 0,
+            by_template: BTreeMap::new(),
+            by_event: BTreeMap::new(),
+            by_fault: BTreeMap::new(),
+            by_role: BTreeMap::new(),
+            best_offset_by_pair: BTreeMap::new(),
+        }
+    }
+
+    /// Build a factorized cell table with event/fault metadata for marginal
+    /// pooling, inverse-sqrt template rarity weighting, fault-physics offsets,
+    /// and optional peer-replica role mixing.
+    pub fn with_meta(
+        mut items: Vec<(T, CellMeta)>,
+        base_lead_ns: u64,
+        allow_peer_role: bool,
+        rng: &mut Rng,
+    ) -> Self {
+        rng.shuffle(&mut items);
+        // Count distinct event instances per template so 50 `log:commit` events
+        // cannot drown out 1 `log:snapshot` or `break:*` event.
+        let mut events_by_template: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        for (_, meta) in &items {
+            events_by_template
+                .entry(meta.template.clone())
+                .or_default()
+                .insert(meta.event_id);
+        }
+        let cells = items
+            .into_iter()
+            .map(|(item, meta)| {
+                let count = events_by_template
+                    .get(&meta.template)
+                    .map_or(1, BTreeSet::len)
+                    .max(1) as f64;
+                CellEntry {
+                    item,
+                    meta,
+                    rarity_weight: 1.0 / count.sqrt(),
+                    arm: Arm::new(base_lead_ns),
+                    role_attempts: [0, 0],
+                }
+            })
+            .collect();
+        Self {
+            cells,
+            base_lead_ns,
+            allow_peer_role,
+            total_pulls: 0,
+            by_template: BTreeMap::new(),
+            by_event: BTreeMap::new(),
+            by_fault: BTreeMap::new(),
+            by_role: BTreeMap::new(),
+            best_offset_by_pair: BTreeMap::new(),
         }
     }
 
     pub fn get(&self, index: usize) -> Option<T> {
-        self.cells.get(index).map(|&(item, _)| item)
+        self.cells.get(index).map(|entry| entry.item)
     }
 
-    /// The cell for probe number `probe` and how far before its event to go
-    /// back. `None` once no cell is left.
-    pub fn choose(&self, probe: usize, rng: &mut Rng) -> Option<(usize, u64)> {
+    /// Score a `(cell, target_role)` candidate using the factorized marginal
+    /// PUCT objective.
+    fn score_factorized(&self, entry: &CellEntry<T>, role: TargetRole, ln_n: f64) -> f64 {
+        let tmpl_stat = self.by_template.get(&entry.meta.template);
+        let event_stat = self.by_event.get(&entry.meta.event_id);
+        let fault_stat = entry.meta.fault.and_then(|kind| self.by_fault.get(&kind));
+        let role_stat = self.by_role.get(&role);
+
+        let q_tmpl = shrunk_mean(tmpl_stat, PRIOR_MEAN);
+        let q_event = shrunk_mean(event_stat, PRIOR_MEAN);
+        let q_fault = shrunk_mean(fault_stat, PRIOR_MEAN);
+        let q_role = shrunk_mean(role_stat, PRIOR_MEAN);
+        let q_cell = shrunk_mean(
+            Some(&(entry.arm.attempts, entry.arm.reward_sum)),
+            PRIOR_MEAN,
+        );
+        let q = 0.30 * q_tmpl + 0.15 * q_event + 0.35 * q_fault + 0.10 * q_role + 0.10 * q_cell;
+
+        let n_tmpl = tmpl_stat.map_or(0, |s| s.0);
+        let n_event = event_stat.map_or(0, |s| s.0);
+        let n_fault = fault_stat.map_or(0, |s| s.0);
+        let n_role = role_stat.map_or(0, |s| s.0);
+        let n_cell = entry.role_attempts[role.index()];
+
+        let prior = (0.40 + 0.60 * entry.rarity_weight) * if entry.meta.exact { 1.15 } else { 1.0 };
+        let u_tmpl = 1.25 * prior * (ln_n / (1.0 + n_tmpl as f64)).sqrt();
+        let u_event = 0.80 * prior * (ln_n / (1.0 + n_event as f64)).sqrt();
+        let u_fault = 0.75 * (ln_n / (1.0 + n_fault as f64)).sqrt();
+        let u_cell = 0.35 * (ln_n / (1.0 + n_cell as f64)).sqrt();
+        let (u_role, role_bias) = if self.allow_peer_role
+            && entry.meta.has_machine
+            && entry.meta.fault.is_none_or(FaultKind::hits_target)
+        {
+            // Slight structural preference for `EventSelf` (~65/35 split at
+            // equal empirical reward) while ensuring quiet peers are explored.
+            let bias = match role {
+                TargetRole::EventSelf => 0.12,
+                TargetRole::PeerReplica => 0.0,
+            };
+            (0.45 * (ln_n / (1.0 + n_role as f64)).sqrt(), bias)
+        } else {
+            (0.0, 0.0)
+        };
+        q + u_tmpl + u_event + u_fault + u_cell + u_role + role_bias
+    }
+
+    /// Select the highest-scoring `(cell_index, signed_offset_ns, target_role)`
+    /// via the factorized marginal PUCT bandit.
+    pub fn choose_factorized(&self, rng: &mut Rng) -> Option<(usize, i64, TargetRole)> {
         if self.cells.is_empty() {
             return None;
         }
-        if probe < self.warmup {
-            return Some((
-                probe % self.cells.len(),
-                warmup_lead_ns(self.base_lead_ns, rng),
-            ));
+        let ln_n = ((self.total_pulls + 2) as f64).ln();
+        let mut best_idx = 0usize;
+        let mut best_role = TargetRole::EventSelf;
+        let mut best_score = f64::NEG_INFINITY;
+
+        for (idx, entry) in self.cells.iter().enumerate() {
+            let can_peer = self.allow_peer_role
+                && entry.meta.has_machine
+                && entry.meta.fault.is_none_or(FaultKind::hits_target);
+            let roles: &[TargetRole] = if can_peer {
+                &[TargetRole::EventSelf, TargetRole::PeerReplica]
+            } else {
+                &[TargetRole::EventSelf]
+            };
+            for &role in roles {
+                let jitter = (rng.next_u64() & 0xffff) as f64 / 65536.0 * 0.06;
+                let score = self.score_factorized(entry, role, ln_n) + jitter;
+                if score > best_score {
+                    best_score = score;
+                    best_idx = idx;
+                    best_role = role;
+                }
+            }
         }
-        let arms: Vec<&Arm> = self.cells.iter().map(|(_, arm)| arm).collect();
-        let index = pick_ucb1(&arms, probe, rng);
-        let lead_ns = focused_lead_ns(&self.cells[index].1, self.base_lead_ns, rng);
-        Some((index, lead_ns))
+
+        let chosen = &self.cells[best_idx];
+        let best_offset = chosen.arm.best_offset_ns.or_else(|| {
+            chosen.meta.fault.and_then(|kind| {
+                self.best_offset_by_pair
+                    .get(&(chosen.meta.template.clone(), kind))
+                    .copied()
+            })
+        });
+        let offset_ns = draw_offset_ns(
+            &chosen.meta,
+            chosen.meta.fault,
+            best_offset,
+            chosen.arm.hits,
+            self.base_lead_ns,
+            rng,
+        );
+        Some((best_idx, offset_ns, best_role))
     }
 
-    /// Drop a cell whose fault cannot be made where it aims. Left in, it would
-    /// stay untried for ever, and the bandit takes untried cells first: it would
-    /// pick nothing else.
+    /// Drop a cell whose fault cannot be made where it aims.
     pub fn remove(&mut self, index: usize) {
         self.cells.remove(index);
     }
@@ -261,13 +588,76 @@ impl<T: Copy> Cells<T> {
         seen_signatures: &mut BTreeSet<String>,
         lead_ns: u64,
     ) {
-        record_outcome(
-            &mut self.cells[index].1,
-            score,
-            failure,
-            seen_signatures,
-            lead_ns,
-        );
+        let entry = &mut self.cells[index];
+        let (reward, _) = record_outcome(&mut entry.arm, score, failure, seen_signatures, lead_ns);
+        self.total_pulls += 1;
+        entry.role_attempts[TargetRole::EventSelf.index()] += 1;
+        let upd = |slot: &mut (usize, f64)| {
+            slot.0 += 1;
+            slot.1 += reward;
+        };
+        upd(self
+            .by_template
+            .entry(entry.meta.template.clone())
+            .or_default());
+        upd(self.by_event.entry(entry.meta.event_id).or_default());
+        if let Some(kind) = entry.meta.fault {
+            upd(self.by_fault.entry(kind).or_default());
+        }
+        upd(self.by_role.entry(TargetRole::EventSelf).or_default());
+    }
+
+    /// Credit a factorized pull with its signed timing offset and target role,
+    /// pooling the observed reward into template, event, fault, and role
+    /// marginals.
+    pub fn credit_factorized(
+        &mut self,
+        index: usize,
+        role: TargetRole,
+        offset_ns: i64,
+        score: &NoveltyScore,
+        failure: Option<&Failure>,
+        seen_signatures: &mut BTreeSet<String>,
+    ) {
+        let entry = &mut self.cells[index];
+        let lead_equiv = if offset_ns < 0 {
+            offset_ns.unsigned_abs()
+        } else {
+            0
+        };
+        let (reward, rewarded) =
+            record_outcome(&mut entry.arm, score, failure, seen_signatures, lead_equiv);
+        let net_novelty = (score.score - score.repeated).max(0.0);
+        let new_best_novelty = failure.is_none()
+            && score.brand_new > 0
+            && entry.arm.hits == 0
+            && net_novelty > entry.arm.best_novelty;
+        if rewarded || new_best_novelty {
+            if new_best_novelty {
+                entry.arm.best_novelty = net_novelty;
+            }
+            entry.arm.best_offset_ns = Some(offset_ns);
+            if let Some(kind) = entry.meta.fault {
+                self.best_offset_by_pair
+                    .insert((entry.meta.template.clone(), kind), offset_ns);
+            }
+        }
+        self.total_pulls += 1;
+        entry.role_attempts[role.index()] += 1;
+
+        let upd = |slot: &mut (usize, f64)| {
+            slot.0 += 1;
+            slot.1 += reward;
+        };
+        upd(self
+            .by_template
+            .entry(entry.meta.template.clone())
+            .or_default());
+        upd(self.by_event.entry(entry.meta.event_id).or_default());
+        if let Some(kind) = entry.meta.fault {
+            upd(self.by_fault.entry(kind).or_default());
+        }
+        upd(self.by_role.entry(role).or_default());
     }
 }
 
@@ -284,16 +674,103 @@ mod tests {
     }
 
     #[test]
-    fn untried_arms_are_sampled_before_any_tried_arm() {
-        let tried = Arm {
-            hits: 3,
-            reward_sum: 90.0,
-            attempts: 3,
+    fn untried_arm_beats_cold_tried_arm_but_hot_arm_exploits_without_starvation() {
+        let cold = Arm {
+            hits: 0,
+            reward_sum: 0.0,
+            attempts: 2,
             best_lead_ns: 10,
+            best_offset_ns: None,
+            best_novelty: 0.0,
         };
         let fresh = Arm::new(10);
         let mut rng = Rng::new(4);
-        assert_eq!(pick_ucb1(&[&tried, &fresh], 3, &mut rng), 1);
+        assert_eq!(pick_ucb(&[&cold, &fresh], 2, &mut rng), 1);
+
+        // Unlike `UNTRIED_SCORE = 1e6`, a genuinely hitting arm can be
+        // exploited immediately even while untried cells remain.
+        let hot = Arm {
+            hits: 1,
+            reward_sum: NEW_SIGNATURE_REWARD + 2.0,
+            attempts: 1,
+            best_lead_ns: 10,
+            best_offset_ns: Some(-10),
+            best_novelty: 0.0,
+        };
+        assert_eq!(pick_ucb(&[&hot, &fresh], 4, &mut rng), 0);
+    }
+
+    #[test]
+    fn factorized_cells_exploit_winning_template_and_fault_when_budget_smaller_than_table() {
+        let faults = [
+            FaultKind::Crash,
+            FaultKind::Pause,
+            FaultKind::Partition,
+            FaultKind::DiskLatency,
+            FaultKind::ClockSkew,
+        ];
+        // 10 noisy `log:commit` events + 2 rare `log:compact` events = 60 cells,
+        // far larger than our 20-probe budget.
+        let mut items = Vec::new();
+        for event_id in 0..12 {
+            let template = if event_id < 10 {
+                "log:commit"
+            } else {
+                "log:compact"
+            };
+            for &kind in &faults {
+                items.push((
+                    (event_id, kind),
+                    CellMeta {
+                        event_id,
+                        template: template.to_owned(),
+                        fault: Some(kind),
+                        exact: false,
+                        has_machine: true,
+                    },
+                ));
+            }
+        }
+        let mut rng = Rng::new(7);
+        let mut cells = Cells::with_meta(items, 50_000_000, true, &mut rng);
+        let mut seen = BTreeSet::new();
+
+        // First pick must prefer the rare `log:compact` template over the 10
+        // frequent `log:commit` events.
+        let (first_idx, _, _) = cells.choose_factorized(&mut rng).unwrap();
+        let (first_ev, _) = cells.get(first_idx).unwrap();
+        assert!(
+            first_ev >= 10,
+            "rarity weighting should visit rare log:compact first, got event {first_ev}"
+        );
+
+        let mut compact_or_crash_picks = 0usize;
+        let mut peer_picks = 0usize;
+        for _ in 0..20 {
+            let (idx, offset, role) = cells.choose_factorized(&mut rng).unwrap();
+            let (ev, kind) = cells.get(idx).unwrap();
+            if role == TargetRole::PeerReplica {
+                peer_picks += 1;
+            }
+            let is_hot = ev >= 10 && kind == FaultKind::Crash;
+            if ev >= 10 || kind == FaultKind::Crash {
+                compact_or_crash_picks += 1;
+            }
+            let nov = if is_hot {
+                score(30.0, 12)
+            } else {
+                score(0.0, 0)
+            };
+            cells.credit_factorized(idx, role, offset, &nov, None, &mut seen);
+        }
+        assert!(
+            compact_or_crash_picks >= 6,
+            "factorized bandit should focus on hot template/fault within 20 probes (table=60), got {compact_or_crash_picks}"
+        );
+        assert!(
+            peer_picks >= 2,
+            "peer-replica role mixing must explore followers, got {peer_picks}"
+        );
     }
 
     #[test]
@@ -447,5 +924,84 @@ mod tests {
             arm.reward_sum,
             NEW_SIGNATURE_REWARD + REPEAT_SIGNATURE_REWARD
         );
+    }
+
+    #[test]
+    fn fault_bandit_divides_credit_across_co_injected_faults() {
+        let mut single = FaultBandit::default();
+        let mut paired = FaultBandit::default();
+        let f1 = (MachineId::at(1), FaultKind::Crash);
+        let f2 = (MachineId::at(2), FaultKind::Pause);
+        let s = score(10.0, 4);
+        single.credit_novelty(&[f1], &s, 5, None);
+        paired.credit_novelty(&[f1, f2], &s, 5, None);
+        let r_single = single.kinds[&FaultKind::Crash].reward_sum;
+        let r_paired_sum =
+            paired.kinds[&FaultKind::Crash].reward_sum + paired.kinds[&FaultKind::Pause].reward_sum;
+        assert!((r_single - r_paired_sum).abs() < 1e-9);
+    }
+
+    #[test]
+    fn point_fault_offsets_reach_into_active_phase_while_sustained_start_before() {
+        let meta = CellMeta {
+            event_id: 0,
+            template: "log:compact".into(),
+            fault: Some(FaultKind::Crash),
+            exact: false,
+            has_machine: true,
+        };
+        let mut rng = Rng::new(11);
+        let mut saw_positive = false;
+        for _ in 0..32 {
+            let off = draw_offset_ns(&meta, Some(FaultKind::Crash), None, 0, 50_000_000, &mut rng);
+            if off > 0 {
+                saw_positive = true;
+            }
+            assert!(off <= 70_000_000, "unexpectedly far positive offset: {off}");
+        }
+        assert!(
+            saw_positive,
+            "point faults must sample positive in-phase offsets"
+        );
+
+        for _ in 0..32 {
+            let off = draw_offset_ns(
+                &meta,
+                Some(FaultKind::Partition),
+                None,
+                0,
+                50_000_000,
+                &mut rng,
+            );
+            assert!(
+                off < 0,
+                "sustained faults must start before event.at, got {off}"
+            );
+        }
+
+        let bp = CellMeta {
+            event_id: 1,
+            template: "break:apply_fence".into(),
+            fault: Some(FaultKind::Crash),
+            exact: true,
+            has_machine: true,
+        };
+        for _ in 0..16 {
+            let off = draw_offset_ns(&bp, Some(FaultKind::Crash), None, 0, 50_000_000, &mut rng);
+            assert!(
+                (0..=17_000_000).contains(&off),
+                "breakpoint offset should stay in [0, lead/3], got {off}"
+            );
+            // A held machine refuses these, wherever the last good offset was.
+            for kind in [FaultKind::Pause, FaultKind::DiskEio, FaultKind::CrashPrefix] {
+                for (best, hits) in [(None, 0), (Some(0), 0), (Some(5_000_000), 1)] {
+                    let off = draw_offset_ns(&bp, Some(kind), best, hits, 50_000_000, &mut rng);
+                    assert!(
+                        off < 0,
+                        "{kind:?} must start before the breakpoint, got {off}"
+                    );
+                }
+            }
+        }
     }
 }

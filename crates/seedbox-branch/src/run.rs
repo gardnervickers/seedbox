@@ -10,6 +10,10 @@ use std::time::Duration;
 /// the Driver settles work due then, but not indefinitely.
 const STALL_LIMIT: u32 = 2;
 
+type TraceWatch<'a> = (u64, &'a mut dyn FnMut(&Trace, usize) -> bool);
+/// Rewound [`Run`] together with an opportunistically cached intermediate [`Branch`].
+pub type RewoundWithCache<M, S> = (Run<M>, Option<Branch<S>>);
+
 /// Why [`Run::advance`] returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -133,6 +137,18 @@ where
             .with_barrier(|barrier| barrier.take_coverage())?)
     }
 
+    /// Observe native execution evidence for one machine at the current
+    /// barrier (including its post-loss surviving disk digest once crashed).
+    /// Advances no time, runs no code, and changes no Driver policy or RNG.
+    pub fn execution_evidence(
+        &mut self,
+        id: seedbox_driver::driver::MachineId,
+    ) -> Result<Option<seedbox_machine::machine::ExecutionEvidence>, Error<M::Error>> {
+        Ok(self
+            .driver
+            .with_barrier(|barrier| barrier.execution_evidence(id))?)
+    }
+
     /// Record every frame sent from here on, also in runs restored from
     /// branches saved later. It is only watched: the run is the same.
     pub fn record_frames(&mut self) {
@@ -183,7 +199,7 @@ where
     /// handed to the Driver there and takes effect, at `until`, when the run
     /// goes on.
     pub fn advance(&mut self, until: Timestamp) -> Result<Stop, Error<M::Error>> {
-        self.advance_watching(until, None, |_, _| false)
+        self.advance_loop(until, None)
     }
 
     /// [`Self::advance`], asking `watch` every `stride` of simulated time
@@ -202,7 +218,17 @@ where
     ) -> Result<Stop, Error<M::Error>> {
         let stride = stride.unwrap_or_else(|| self.driver.quantum());
         let stride = u64::try_from(stride.as_nanos()).unwrap_or(u64::MAX).max(1);
-        let mut look = self.now.as_nanos().saturating_add(stride);
+        self.advance_loop(until, Some((stride, &mut watch)))
+    }
+
+    fn advance_loop(
+        &mut self,
+        until: Timestamp,
+        mut watch: Option<TraceWatch<'_>>,
+    ) -> Result<Stop, Error<M::Error>> {
+        let mut look = watch
+            .as_ref()
+            .map(|(stride, _)| self.now.as_nanos().saturating_add(*stride));
         let mut first = self.trace.len();
         let mut stalled = 0;
         let mut delivered = false;
@@ -214,11 +240,10 @@ where
             if self.now >= until {
                 return Ok(Stop::Reached);
             }
-            let upto = self
-                .program
-                .next_at()
-                .map_or(until, |at| at.min(until))
-                .min(Timestamp::from_nanos(look));
+            let mut upto = self.program.next_at().map_or(until, |at| at.min(until));
+            if let Some(look_ns) = look {
+                upto = upto.min(Timestamp::from_nanos(look_ns));
+            }
             // Time moves toward the bound also while every machine is idle:
             // the next input, the watch or the caller is waiting there.
             let outcome = self.driver.step_toward_external(upto)?;
@@ -246,12 +271,14 @@ where
             }
             self.now = at;
             delivered = self.deliver_due()?;
-            if at.as_nanos() >= look {
-                if watch(&self.trace, first) {
-                    return Ok(Stop::Watched);
+            if let (Some((stride, watch_fn)), Some(look_ns)) = (watch.as_mut(), look.as_mut()) {
+                if at.as_nanos() >= *look_ns {
+                    if watch_fn(&self.trace, first) {
+                        return Ok(Stop::Watched);
+                    }
+                    first = self.trace.len();
+                    *look_ns = look_ns.saturating_add(*stride);
                 }
-                first = self.trace.len();
-                look = look.saturating_add(stride);
             }
         }
     }
@@ -303,10 +330,13 @@ where
 
     /// Save this point. The run continues; the branch can be restored any
     /// number of times, in any order.
-    pub fn save(&mut self) -> Result<Branch<M::Snapshot>, Error<M::Error>> {
+    pub fn save(&mut self) -> Result<Branch<M::Snapshot>, Error<M::Error>>
+    where
+        M::Snapshot: Send,
+    {
         Ok(Branch {
             at: self.now,
-            checkpoint: self.driver.checkpoint()?,
+            checkpoint: self.driver.checkpoint_parallel()?,
             program: self.program.clone(),
             trace: self.trace.fork(),
             missed: self.missed.clone(),
@@ -450,6 +480,79 @@ impl<S> Branch<S> {
         if let Stop::Finished(_) = run.advance(until)? {
             run.replace_pending(Vec::new())?;
         }
+        self.verify_rewind(history, &mut run, until)?;
+        run.take_frames();
+        Ok(run)
+    }
+
+    /// Like [`Self::rewind`], opportunistically saving an intermediate checkpoint
+    /// at `cache_at` (`self.at < cache_at <= until`) during the replay.
+    ///
+    /// If saving the intermediate checkpoint fails (for example when the snapshot
+    /// store is full), the replay still succeeds and returns `None` for the cached
+    /// branch. Only saves if the run reaches `cache_at` without finishing early.
+    pub fn rewind_caching<M>(
+        &self,
+        history: History<'_>,
+        cache_at: Timestamp,
+        until: Timestamp,
+        world: &mut impl Restore<M>,
+    ) -> Result<RewoundWithCache<M, S>, Error<M::Error>>
+    where
+        M: Machine<Snapshot = S> + Send + 'static,
+        M::Context: 'static,
+        M::Error: Send + 'static,
+        S: Send,
+    {
+        if cache_at <= self.at || cache_at > until {
+            return Ok((self.rewind(history, until, world)?, None));
+        }
+        let delivered = self.program.delivered().len();
+        if until < self.at
+            || !self.program.begins(history.program)
+            || self.trace.len() > history.trace.len()
+        {
+            return Err(Error::NotOnHistory);
+        }
+        let between: Vec<Input> = history.program.delivered()[delivered..]
+            .iter()
+            .chain(history.program.pending())
+            .filter(|input| input.at <= until)
+            .cloned()
+            .collect();
+        let mut run = self.restore(world)?;
+        run.replace_pending(between)?;
+        let cached = match run.advance(cache_at)? {
+            Stop::Finished(_) => {
+                run.replace_pending(Vec::new())?;
+                None
+            }
+            _ => {
+                let saved = run.save().ok();
+                if cache_at < until {
+                    if let Stop::Finished(_) = run.advance(until)? {
+                        run.replace_pending(Vec::new())?;
+                    }
+                }
+                saved
+            }
+        };
+        self.verify_rewind(history, &mut run, until)?;
+        run.take_frames();
+        Ok((run, cached))
+    }
+
+    fn verify_rewind<M>(
+        &self,
+        history: History<'_>,
+        run: &mut Run<M>,
+        until: Timestamp,
+    ) -> Result<(), Error<M::Error>>
+    where
+        M: Machine<Snapshot = S> + Send + 'static,
+        M::Context: 'static,
+        M::Error: Send + 'static,
+    {
         // Records stamped before this are all in the replay's trace; later
         // ones may still be held by its Driver.
         let frontier = run
@@ -479,8 +582,7 @@ impl<S> Branch<S> {
                 return Err(Error::diverged(Some(missing), None));
             }
         }
-        run.take_frames();
-        Ok(run)
+        Ok(())
     }
 }
 

@@ -5,6 +5,7 @@
 use crate::{
     coverage::{Guidance, Pc},
     events::{happenings, What},
+    faults::FaultKind,
 };
 use seedbox_branch::Trace;
 use seedbox_driver::driver::{MachineId, WorldView};
@@ -157,13 +158,14 @@ pub fn extract_features(trace: &Trace, from: usize, view: Option<&WorldView>) ->
         let Some((tag, text)) = happening.what.identity() else {
             continue;
         };
-        let hash = hash_feature(tag, happening.on(), &text);
+        let machine = happening.on();
+        let hash = hash_feature(tag, machine, &text);
         features.insert(hash);
         let c = counts.entry(hash).or_insert(0);
         *c = c.saturating_add(1);
         // 2-gram transition sequence per machine captures ordering differences
         // (e.g. restore -> local snapshot vs local snapshot -> restore).
-        if let Some(prev) = prev_per_machine.insert(happening.machine, hash) {
+        if let Some(prev) = prev_per_machine.insert(machine, hash) {
             if prev != hash {
                 features.insert(hash_pair(prev, hash));
             }
@@ -219,6 +221,7 @@ pub struct Novelty {
     counts: BTreeMap<u64, u32>,
     watermarks: BTreeMap<String, i64>,
     wire_edges: BTreeSet<(u16, u8)>,
+    delta_wire_edges: BTreeSet<(u16, u8)>,
     seen_edge_ids: BTreeSet<u16>,
     pcs: BTreeSet<Pc>,
 }
@@ -258,6 +261,33 @@ impl Novelty {
     /// Count this application code as seen, scoring nothing for it.
     pub fn prime_pcs(&mut self, pcs: impl IntoIterator<Item = Pc>) {
         self.pcs.extend(pcs);
+    }
+
+    /// Prime wire-protocol edges, branch-delta buckets, and residual footprint
+    /// watermarks from an unfaulted baseline run so routine clean-run traffic
+    /// does not score as fault novelty on the first probe.
+    pub fn prime_wire_footprint(&mut self, fp: &seedbox_driver::driver::WorldFootprint) {
+        for &(edge_id, bucket) in &fp.wire_edges {
+            self.seen_edge_ids.insert(edge_id);
+            self.wire_edges.insert((edge_id, bucket));
+            for delta_bucket in 1..=bucket {
+                self.delta_wire_edges.insert((edge_id, delta_bucket));
+            }
+        }
+        let dropped = fp.total_dropped.min(i64::MAX as u64) as i64;
+        for (name, val) in [
+            ("fp:open_conns", fp.open_connections as i64),
+            ("fp:in_flight", fp.in_flight_frames as i64),
+            ("fp:dropped", dropped),
+            ("fp:tx_imbalance_log2", tx_imbalance_log2(fp)),
+        ] {
+            if val > 0 {
+                let entry = self.watermarks.entry(name.to_owned()).or_insert(val);
+                if val > *entry {
+                    *entry = val;
+                }
+            }
+        }
     }
 
     /// Number of distinct AFL-style wire-protocol edges observed.
@@ -321,6 +351,24 @@ impl Novelty {
         footprint: Option<&seedbox_driver::driver::WorldFootprint>,
         pcs: &[Pc],
     ) -> GuidedScore {
+        self.observe_guided_with_parent(guide, features, metrics, footprint, None, pcs)
+    }
+
+    /// Record every signal and score the ones `guide` uses.
+    ///
+    /// When `parent_footprint` is provided, wire-protocol edge coverage,
+    /// dropped frames, and per-machine TX imbalance are scored by their branch
+    /// delta relative to the parent checkpoint rather than cumulative boot
+    /// counts since `t = 0`.
+    pub fn observe_guided_with_parent(
+        &mut self,
+        guide: Guidance,
+        features: &BTreeSet<u64>,
+        metrics: &BTreeMap<String, i64>,
+        footprint: Option<&seedbox_driver::driver::WorldFootprint>,
+        parent_footprint: Option<&seedbox_driver::driver::WorldFootprint>,
+        pcs: &[Pc],
+    ) -> GuidedScore {
         let logs = self.observe(features);
         let mut log_new = logs.brand_new;
         let mut wire_new = 0;
@@ -352,29 +400,59 @@ impl Novelty {
                     res.add(bonus);
                 }
             };
-            for &(edge_id, bucket) in &fp.wire_edges {
-                if self.seen_edge_ids.insert(edge_id) {
-                    self.wire_edges.insert((edge_id, bucket));
-                    found(2.0);
-                } else if self.wire_edges.insert((edge_id, bucket)) {
-                    found(0.5);
+            let active_wire_edges = if let Some(parent) = parent_footprint {
+                let parent_edges: BTreeMap<u16, u8> = parent.wire_edges.iter().copied().collect();
+                let mut changed = 0usize;
+                for &(edge_id, bucket) in &fp.wire_edges {
+                    let prev = parent_edges.get(&edge_id).copied().unwrap_or(0);
+                    if bucket > prev {
+                        changed += 1;
+                        let delta_bucket = bucket - prev;
+                        if self.seen_edge_ids.insert(edge_id) {
+                            self.wire_edges.insert((edge_id, bucket));
+                            self.delta_wire_edges.insert((edge_id, delta_bucket));
+                            found(2.0);
+                        } else if self.delta_wire_edges.insert((edge_id, delta_bucket)) {
+                            self.wire_edges.insert((edge_id, bucket));
+                            found(0.5);
+                        }
+                    }
                 }
-            }
+                changed
+            } else {
+                for &(edge_id, bucket) in &fp.wire_edges {
+                    if self.seen_edge_ids.insert(edge_id) {
+                        self.wire_edges.insert((edge_id, bucket));
+                        found(2.0);
+                    } else if self.wire_edges.insert((edge_id, bucket)) {
+                        found(0.5);
+                    }
+                }
+                fp.wire_edges.len()
+            };
             // Post-heal residual footprint IJON watermarks. A count of zero is
             // no state worth reaching.
-            let dropped = fp.total_dropped.min(i64::MAX as u64) as i64;
+            let dropped = parent_footprint
+                .map_or(fp.total_dropped, |parent| {
+                    fp.total_dropped.saturating_sub(parent.total_dropped)
+                })
+                .min(i64::MAX as u64) as i64;
+            let imbalance = parent_footprint.map_or_else(
+                || tx_imbalance_log2(fp),
+                |parent| delta_tx_imbalance_log2(fp, parent),
+            );
             for (name, val, bonus) in [
                 ("fp:open_conns", fp.open_connections as i64, 3.0),
                 ("fp:in_flight", fp.in_flight_frames as i64, 3.0),
                 ("fp:dropped", dropped, 2.0),
-                ("fp:tx_imbalance_log2", tx_imbalance_log2(fp), 3.0),
+                ("fp:tx_imbalance_log2", imbalance, 3.0),
             ] {
                 if val > 0 && watermark(name, val) {
                     found(bonus);
                 }
             }
             if guide.uses_wire() {
-                res.total_features += fp.wire_edges.len();
+                res.total_features += active_wire_edges;
             }
         }
 
@@ -410,15 +488,34 @@ impl NoveltyScore {
     }
 }
 
-/// How far apart the busiest and quietest services' sent packets are, as a
-/// power of two so that tiny jitter does not spam watermarks.
+/// How many times as many packets the busiest service sent as the quietest, as
+/// a power of two so that tiny jitter does not spam watermarks. A ratio, so that
+/// a short branch compares with the long clean run that primed the watermark.
 fn tx_imbalance_log2(fp: &seedbox_driver::driver::WorldFootprint) -> i64 {
     // The oracle is first.
     let services = fp.per_machine_sent.get(1..).unwrap_or_default();
-    let (Some(min), Some(max)) = (services.iter().min(), services.iter().max()) else {
+    imbalance_log2(services.iter().copied())
+}
+
+fn imbalance_log2(sent: impl Iterator<Item = u64> + Clone) -> i64 {
+    let (Some(min), Some(max)) = (sent.clone().min(), sent.max()) else {
         return 0;
     };
-    i64::from(u64::BITS - (max - min).leading_zeros())
+    i64::from((max.saturating_add(1) / min.saturating_add(1)).ilog2())
+}
+
+/// Branch-delta TX imbalance across non-oracle services relative to `parent`.
+fn delta_tx_imbalance_log2(
+    fp: &seedbox_driver::driver::WorldFootprint,
+    parent: &seedbox_driver::driver::WorldFootprint,
+) -> i64 {
+    let services = fp.per_machine_sent.get(1..).unwrap_or_default();
+    let parent_services = parent.per_machine_sent.get(1..).unwrap_or_default();
+    imbalance_log2(
+        services.iter().enumerate().map(|(idx, &sent)| {
+            sent.saturating_sub(parent_services.get(idx).copied().unwrap_or(0))
+        }),
+    )
 }
 
 /// An interesting moment observed on a scout run that warrants rewinding to
@@ -430,6 +527,19 @@ pub struct InterestingEvent {
     pub reason: String,
     /// Whether a fault belongs at this very moment, not some time before it.
     pub exact: bool,
+}
+
+impl InterestingEvent {
+    /// Whether a machine is held at a breakpoint from this moment on.
+    pub(crate) fn is_break(&self) -> bool {
+        self.reason.starts_with("break:")
+    }
+
+    /// Whether `kind` belongs at this very moment. One that a held machine
+    /// refuses has to land before the breakpoint it is aimed at.
+    pub(crate) fn exact_for(&self, kind: FaultKind) -> bool {
+        self.exact && (!self.is_break() || kind.reaches_held_machine())
+    }
 }
 
 /// Configurable detector for interesting events in a [`Trace`].
@@ -448,9 +558,13 @@ pub struct Detector {
 impl Default for Detector {
     fn default() -> Self {
         Self {
+            // Order rare structural transitions ahead of generic high-frequency
+            // terms (`commit`, `raft`) so lines like "raft: starting snapshot"
+            // classify under their specific category rather than cooling down
+            // under generic `log:raft`.
             keywords: [
-                "leader", "elect", "raft", "quorum", "commit", "snapshot", "compact", "rebalanc",
-                "failover", "recover", "panic", "fatal", "timeout", "error",
+                "snapshot", "compact", "rebalanc", "failover", "recover", "panic", "fatal",
+                "elect", "leader", "quorum", "timeout", "error", "commit", "raft",
             ]
             .into_iter()
             .map(str::to_owned)
@@ -463,10 +577,10 @@ impl Default for Detector {
 
 impl Detector {
     /// Scan `trace` from index `from` and return interesting events in
-    /// chronological order, deduplicated per machine by `cooldown_ns`.
+    /// chronological order, deduplicated per `(machine, reason)` by `cooldown_ns`.
     pub fn detect(&self, trace: &Trace, from: usize) -> Vec<InterestingEvent> {
         let mut events = Vec::new();
-        let mut last_at: BTreeMap<Option<MachineId>, u64> = BTreeMap::new();
+        let mut last_at: BTreeMap<(Option<MachineId>, String), u64> = BTreeMap::new();
         let lowered_keywords: Vec<(&str, String)> = self
             .keywords
             .iter()
@@ -477,30 +591,34 @@ impl Detector {
             if at_ns < self.after_ns {
                 continue;
             }
-            let reason = match happening.what {
-                What::Reached { name, .. } => Some(format!("break:{name}")),
-                What::Changed(change) => Some(format!("transition:{change:?}")),
+            let (reason, exact) = match happening.what {
+                What::Reached { name, .. } => (format!("break:{name}"), true),
+                What::Changed(change) => (format!("transition:{change:?}"), false),
                 What::Said(text) => {
                     let lower = text.to_ascii_lowercase();
-                    lowered_keywords
+                    let Some((kw, _)) = lowered_keywords
                         .iter()
                         .find(|(_, kw_lower)| lower.contains(kw_lower.as_str()))
-                        .map(|(kw, _)| format!("log:{kw}"))
+                    else {
+                        continue;
+                    };
+                    (format!("log:{kw}"), false)
                 }
-                What::Exited(code) => Some(format!("exit:{code}")),
-                What::Ready => None,
+                What::Exited(code) => (format!("exit:{code}"), false),
+                What::Ready => continue,
             };
-            let Some(reason) = reason else { continue };
-            let prev = last_at.get(&happening.machine).copied();
+            let machine = happening.on();
+            let key = (machine, reason.clone());
+            let prev = last_at.get(&key).copied();
             if prev.is_some_and(|p| at_ns.saturating_sub(p) < self.cooldown_ns) {
                 continue;
             }
-            last_at.insert(happening.machine, at_ns);
+            last_at.insert(key, at_ns);
             events.push(InterestingEvent {
                 at: happening.at,
-                machine: happening.machine,
+                machine,
                 reason,
-                exact: false,
+                exact,
             });
         }
         events
@@ -633,5 +751,171 @@ mod tests {
         assert_eq!(events.len(), 2, "{events:?}");
         assert_eq!(events[0].reason, "log:Leader");
         assert_eq!(events[1].reason, "log:SnapShot");
+    }
+
+    #[test]
+    fn detector_preserves_breakpoint_machine_and_uses_per_category_cooldown() {
+        use seedbox_driver::{
+            driver::{Event, EventKind, MachineResponse, Position},
+            pv::{Response, Stream},
+        };
+
+        let pos = |ns| Position {
+            boundary_index: 0,
+            completed_quanta: 0,
+            at: Timestamp::from_nanos(ns),
+        };
+        let line = |seq, machine, ns, bytes: &[u8]| Event {
+            sequence: seq,
+            at: Timestamp::from_nanos(ns),
+            position: pos(ns),
+            kind: EventKind::Output(MachineResponse {
+                machine,
+                boot: 0,
+                at: Timestamp::from_nanos(ns),
+                payload: Response::ApplicationOutput {
+                    stream: Stream::Stdout,
+                    bytes: bytes.to_vec(),
+                },
+            }),
+        };
+        let brk = |seq, machine, ns, name: &str| Event {
+            sequence: seq,
+            at: Timestamp::from_nanos(ns),
+            position: pos(ns),
+            kind: EventKind::BreakHit {
+                machine,
+                boot: 0,
+                name: name.to_owned(),
+                break_id: seq as u32,
+            },
+        };
+
+        let m1 = MachineId::at(1);
+        let m2 = MachineId::at(2);
+        let mut trace = Trace::default();
+        trace.take([
+            line(1, m1, 100_000_000, b"commit applied idx=1\n"),
+            // Distinct category 20ms later on the same machine must NOT be masked.
+            line(2, m1, 120_000_000, b"raft: starting snapshot transfer\n"),
+            // Guest BreakHit on m2 (record.machine is None, Happening::on() is Some(m2)).
+            brk(3, m2, 130_000_000, "apply_fence"),
+            // Duplicate `log:commit` 40ms after the first IS cooled down.
+            line(4, m1, 140_000_000, b"commit applied idx=2\n"),
+            // Another BreakHit on m1 50ms after `log:commit` is NOT masked.
+            brk(5, m1, 150_000_000, "wal_flush"),
+        ]);
+
+        let events = Detector::default().detect(&trace, 0);
+        let summary: Vec<_> = events
+            .iter()
+            .map(|e| (e.at.as_nanos(), e.machine, e.reason.as_str(), e.exact))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (100_000_000, Some(m1), "log:commit", false),
+                (120_000_000, Some(m1), "log:snapshot", false),
+                (130_000_000, Some(m2), "break:apply_fence", true),
+                (150_000_000, Some(m1), "break:wal_flush", true),
+            ]
+        );
+
+        // Verify BreakHit participates in per-machine 2-gram feature tracking
+        // under `happening.on()` (so ordering of log + breakpoint on m2 differs).
+        let mut trace_ab = Trace::default();
+        trace_ab.take([
+            line(1, m2, 100, b"alpha step\n"),
+            brk(2, m2, 200, "apply_fence"),
+        ]);
+        let mut trace_ba = Trace::default();
+        trace_ba.take([
+            brk(1, m2, 100, "apply_fence"),
+            line(2, m2, 200, b"alpha step\n"),
+        ]);
+        assert_ne!(
+            extract_features(&trace_ab, 0, None),
+            extract_features(&trace_ba, 0, None),
+            "breakpoint must join per-machine 2-grams via Happening::on()"
+        );
+    }
+
+    #[test]
+    fn clean_primed_delta_wire_scoring_ignores_baseline_and_rewards_branch_deltas() {
+        use seedbox_driver::driver::WorldFootprint;
+
+        let empty_f = BTreeSet::new();
+        let empty_m = BTreeMap::new();
+        let clean_end = WorldFootprint {
+            open_connections: 3,
+            in_flight_frames: 1,
+            total_delivered: 120,
+            total_dropped: 0,
+            per_machine_sent: vec![10, 50, 48],
+            wire_edges: vec![(0x100, 4), (0x200, 2)],
+            ..WorldFootprint::default()
+        };
+
+        let mut nov = Novelty::new();
+        let _ = nov.observe_guided(Guidance::All, &empty_f, &empty_m, Some(&clean_end), &[]);
+        nov.prime_wire_footprint(&clean_end);
+
+        // Probe #1 rewinds to a checkpoint where edge 0x100 was at bucket 2,
+        // and during the probe advances routinely to bucket 3 (delta=1 <= clean bucket 4).
+        let parent_cp = WorldFootprint {
+            open_connections: 2,
+            in_flight_frames: 1,
+            total_delivered: 40,
+            total_dropped: 0,
+            per_machine_sent: vec![4, 20, 19],
+            wire_edges: vec![(0x100, 2), (0x200, 2)],
+            ..WorldFootprint::default()
+        };
+        let probe1_routine = WorldFootprint {
+            open_connections: 3,
+            in_flight_frames: 1,
+            total_delivered: 70,
+            total_dropped: 0,
+            per_machine_sent: vec![6, 32, 31],
+            wire_edges: vec![(0x100, 3), (0x200, 2)],
+            ..WorldFootprint::default()
+        };
+        let g1 = nov.observe_guided_with_parent(
+            Guidance::LogAndWire,
+            &empty_f,
+            &empty_m,
+            Some(&probe1_routine),
+            Some(&parent_cp),
+            &[],
+        );
+        assert_eq!(
+            g1.wire_new, 0,
+            "clean-primed baseline wire traffic must not leak into Probe #1"
+        );
+        assert_eq!(g1.score.brand_new, 0);
+
+        // Probe #2 triggers a genuinely new wire edge + branch drop relative to parent.
+        let probe2_faulted = WorldFootprint {
+            open_connections: 3,
+            in_flight_frames: 1,
+            total_delivered: 75,
+            total_dropped: 2,
+            per_machine_sent: vec![6, 60, 20],
+            wire_edges: vec![(0x100, 3), (0x200, 2), (0x999, 1)],
+            ..WorldFootprint::default()
+        };
+        let g2 = nov.observe_guided_with_parent(
+            Guidance::LogAndWire,
+            &empty_f,
+            &empty_m,
+            Some(&probe2_faulted),
+            Some(&parent_cp),
+            &[],
+        );
+        assert!(
+            g2.wire_new >= 3,
+            "new wire edge, dropped delta, and TX imbalance delta must score: {g2:?}"
+        );
+        assert_eq!(nov.unique_wire_edges(), 3);
     }
 }
