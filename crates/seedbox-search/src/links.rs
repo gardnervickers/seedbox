@@ -150,6 +150,12 @@ pub struct Link {
 
 /// The kind of service `name` is one of: its name without the number or letter
 /// that tells members apart.
+pub(crate) fn service_kind(name: &str) -> &str {
+    kind(name)
+}
+
+/// The kind of service `name` is one of: its name without the number or letter
+/// that tells members apart.
 fn kind(name: &str) -> &str {
     let separators = ['-', '_', '.'];
     let numbered = name.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -396,6 +402,21 @@ impl LinkBook {
             new: self.kinds.len() - known,
             new_members: self.members.len() - known_members,
         }
+    }
+
+    /// How many distinct links have been seen, which is the next one's number.
+    pub(crate) fn known(&self) -> usize {
+        self.kinds.len()
+    }
+
+    /// The text of those of `links` numbered `first` or later. A search numbers
+    /// links as it meets them, so only their text means the same in another.
+    pub(crate) fn texts_from(&self, first: usize, links: &BTreeSet<usize>) -> BTreeSet<&str> {
+        self.kinds
+            .iter()
+            .filter(|(_, number)| **number >= first && links.contains(number))
+            .map(|(text, _)| text.as_str())
+            .collect()
     }
 
     /// Each distinct link by number: between kinds of service, and between the

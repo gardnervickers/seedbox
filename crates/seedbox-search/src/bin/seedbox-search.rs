@@ -1,6 +1,7 @@
 use clap::{Args, Parser, Subcommand};
 use seedbox_oracle::{elle, linearizability};
 use seedbox_search::{
+    atlas::AtlasConfig,
     bisect::Window,
     chain::ChainConfig,
     coverage::{CoverageConfig, CoverageTracker, Guidance},
@@ -17,8 +18,8 @@ use seedbox_search::{
     repro::{Judging, SweepParam},
     runner::{
         bench_rewind, bisect_project_reproducer, check_project_oracles, crash_sweep_project,
-        replay_project_reproducer, run_project_chain, run_project_explore, run_project_plain,
-        run_project_scout, shrink_project_reproducer, sweep_project_reproducer,
+        replay_project_reproducer, run_project_atlas, run_project_chain, run_project_explore,
+        run_project_plain, run_project_scout, shrink_project_reproducer, sweep_project_reproducer,
         verify_fix_reproducer, ColdReplayResult, FixVerdict, ProjectInputs, Show, SweepPoint,
     },
     scout::{ScoutConfig, ScoutReport},
@@ -512,6 +513,17 @@ enum Command {
         #[arg(long, default_value_t = 3000)]
         recovery_window_ms: u64,
     },
+    /// Run unified Atlas causal state-abstracted branching search on a real project.
+    Atlas {
+        #[command(flatten)]
+        args: ProbeArgs,
+        /// Maximum causal fault depth (1 = depth-1 only, 3 = up to 3-fault cascades).
+        #[arg(long, default_value_t = 3)]
+        max_depth: usize,
+        /// Maximum co-resident CoW trajectories (including the clean spine).
+        #[arg(long, default_value_t = 8)]
+        max_trajectories: usize,
+    },
     /// Run novelty-guided multiverse tree search on a real project.
     Explore {
         #[command(flatten)]
@@ -570,7 +582,7 @@ enum Command {
     Hunt {
         #[command(flatten)]
         common: CommonArgs,
-        /// Comma-separated arms (plain,scout,reallocate,chain,explore,explore-pc-bandit) or "portfolio".
+        /// Comma-separated arms (plain,scout,reallocate,chain,explore,explore-pc-bandit,atlas,atlas-shared,crash-sweep) or "portfolio" / "atlas-portfolio".
         #[arg(long, default_value = "portfolio")]
         arms: String,
         /// Comma-separated seeds or range (e.g. "1,2,3" or "1..=3").
@@ -644,6 +656,9 @@ enum Command {
         /// Disable automatic delta-debugging shrinkage inside each task.
         #[arg(long)]
         no_auto_shrink: bool,
+        /// Probes per deterministic synchronization epoch for `atlas-shared` lanes.
+        #[arg(long, default_value_t = 4)]
+        sync_epoch_probes: usize,
         #[command(flatten)]
         oracles: OracleArgs,
     },
@@ -997,6 +1012,38 @@ fn chain_config(
     }
 }
 
+/// Build the unified `Atlas` configuration from the shared probe arguments.
+fn atlas_config(
+    scout: ScoutConfig,
+    max_depth: usize,
+    max_trajectories: usize,
+) -> Result<AtlasConfig, String> {
+    if max_depth == 0 {
+        return Err("--max-depth must be at least 1".to_owned());
+    }
+    if max_trajectories == 0 {
+        return Err("--max-trajectories must be at least 1".to_owned());
+    }
+    Ok(AtlasConfig {
+        seed: scout.seed,
+        horizon: scout.horizon,
+        checkpoint_interval: scout.checkpoint_interval,
+        lead_time: scout.lead_time,
+        fault_duration: scout.fault_duration,
+        probe_window: scout.probe_window,
+        max_probes: scout.max_probes,
+        max_depth,
+        max_trajectories,
+        faults: scout.faults,
+        detector: scout.detector,
+        stop_on_first_failure: scout.stop_on_first_failure,
+        auto_shrink: scout.auto_shrink,
+        coverage: scout.coverage,
+        judging: scout.judging,
+        ..AtlasConfig::default()
+    })
+}
+
 /// How one swept point came out. A point that never reached a verdict has not
 /// passed: calling it `PASS` is how an undecided candidate reads as a fix.
 fn point_status(point: &SweepPoint) -> &'static str {
@@ -1231,6 +1278,62 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                 write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)
             })
         }),
+        Command::Atlas {
+            args,
+            max_depth,
+            max_trajectories,
+        } => args.to_config("atlas", false).and_then(|scout_cfg| {
+            let cfg = atlas_config(scout_cfg, max_depth, max_trajectories)?;
+            run_project_atlas(
+                &args.common.inputs()?,
+                &cfg,
+                args.verify_cold,
+                args.reproducer.as_deref(),
+            )
+            .and_then(|(r, cold, prep)| {
+                out!(
+                    "arm=atlas prepare={:.1}ms scout={:.1}ms search={:.1}ms checkpoints={} triggers={} promoted={} evicted={} states={} disk_deduped={} probes={} decided={} features={} failures={} shrunk={}{}",
+                    prep.as_secs_f64() * 1e3,
+                    r.scout_wall.as_secs_f64() * 1e3,
+                    r.search_wall.as_secs_f64() * 1e3,
+                    r.checkpoints_taken,
+                    r.triggers_extracted,
+                    r.trajectories_promoted,
+                    r.trajectories_evicted,
+                    r.abstract_states_seen,
+                    r.crash_modes_deduped,
+                    r.outcome.probes.len(),
+                    r.outcome.decided(),
+                    r.outcome.unique_features,
+                    r.outcome.failures.len(),
+                    r.outcome.shrunk.len(),
+                    coverage_fields(&cfg.coverage, &r.outcome.coverage),
+                );
+                for (i, p) in r.outcome.probes.iter().enumerate() {
+                    out!(
+                        "  probe #{:02} [d{}]: @{:.3}s ({}) {} decided={} failed={} new_feat={} wall={:.1}ms",
+                        i + 1,
+                        p.depth,
+                        p.rewind_to.as_nanos() as f64 / 1e9,
+                        p.event.reason,
+                        p.fault_label,
+                        p.verdict.decided,
+                        p.failed(),
+                        p.verdict.brand_new,
+                        p.verdict.elapsed.as_secs_f64() * 1e3,
+                    );
+                }
+                for f in r.outcome.failures.iter().take(3) {
+                    print_failure("FAILURE", f)?;
+                }
+                for s in &r.outcome.shrunk {
+                    print_shrunk(s)?;
+                }
+                print_cold(cold.as_ref())?;
+                write_coverage(args.coverage_out.as_deref(), &r.outcome.coverage)?;
+                r.error.map_or(Ok(()), |e| Err(format!("atlas stopped early: {e}")))
+            })
+        }),
         Command::Explore {
             common,
             oracles,
@@ -1336,6 +1439,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
             max_faults_per_step,
             stop_on_first_failure,
             no_auto_shrink,
+            sync_epoch_probes,
             oracles,
         } => HuntArm::parse_list(&arms)
             .and_then(|arm_list| {
@@ -1348,14 +1452,24 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                                 for a campaign without faults"
                         .to_owned());
                 }
+                if sync_epoch_probes == 0 {
+                    return Err("--sync-epoch-probes must be at least 1".to_owned());
+                }
                 let uses = |arms: &[HuntArm]| arm_list.iter().any(|arm| arms.contains(arm));
                 if pc_bandit && !uses(&[HuntArm::Explore]) {
                     return Err("--pc-bandit does nothing without the `explore` arm".into());
                 }
-                if pc_triggers > 0 && !uses(&[HuntArm::Scout, HuntArm::Reallocate, HuntArm::Chain])
+                if pc_triggers > 0
+                    && !uses(&[
+                        HuntArm::Scout,
+                        HuntArm::Reallocate,
+                        HuntArm::Chain,
+                        HuntArm::Atlas,
+                        HuntArm::AtlasShared,
+                    ])
                 {
                     return Err(
-                        "--pc-triggers does nothing without `scout`, `reallocate` or `chain`"
+                        "--pc-triggers does nothing without `scout`, `reallocate`, `chain`, `atlas` or `atlas-shared`"
                             .into(),
                     );
                 }
@@ -1415,6 +1529,7 @@ fn run(command: Command, exit: &mut u8) -> Result<(), String> {
                     max_faults_per_step,
                     stop_on_first_failure,
                     auto_shrink: !no_auto_shrink,
+                    sync_epoch_probes,
                     judging: Judging {
                         ready_timeout: Duration::from_secs(ready_timeout_s),
                         finish_break,
@@ -2290,11 +2405,13 @@ mod tests {
                 max_faults_per_step,
                 stop_on_first_failure,
                 no_auto_shrink,
+                sync_epoch_probes,
                 ..
             } => {
                 assert_eq!(max_faults_per_step, 2);
                 assert!(!stop_on_first_failure);
                 assert!(!no_auto_shrink);
+                assert_eq!(sync_epoch_probes, 4);
             }
             _ => panic!("expected Command::Hunt"),
         }
@@ -2348,6 +2465,7 @@ mod tests {
             "scout",
             "reallocate",
             "chain",
+            "atlas",
             "hunt",
             "crash-sweep",
         ] {
@@ -2395,5 +2513,59 @@ mod tests {
             err.contains("--checkpoint-interval-ms"),
             "bisect: unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn atlas_cli_flags_parse_with_defaults_and_validate_bounds() {
+        let cli = Cli::try_parse_from([
+            "seedbox-search",
+            "atlas",
+            "proj",
+            "--engine",
+            "bin",
+            "--runtime",
+            "rt.tar.gz",
+            "--cache",
+            "cache",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Atlas {
+                args,
+                max_depth,
+                max_trajectories,
+            } => {
+                assert_eq!(max_depth, 3);
+                assert_eq!(max_trajectories, 8);
+                let scout = args.to_config("atlas", false).unwrap();
+                let cfg = atlas_config(scout.clone(), max_depth, max_trajectories).unwrap();
+                assert_eq!(cfg.max_depth, 3);
+                assert_eq!(cfg.max_trajectories, 8);
+                assert_eq!(cfg.judging, scout.judging);
+                assert!(atlas_config(scout.clone(), 0, 8).is_err());
+                assert!(atlas_config(scout, 3, 0).is_err());
+            }
+            _ => panic!("expected Command::Atlas"),
+        }
+
+        let bad_sync = Cli::try_parse_from([
+            "seedbox-search",
+            "hunt",
+            "nonexistent-project",
+            "--engine",
+            "bin",
+            "--runtime",
+            "rt.tar.gz",
+            "--cache",
+            "cache",
+            "--arms",
+            "atlas-portfolio",
+            "--sync-epoch-probes",
+            "0",
+        ])
+        .unwrap();
+        let mut exit = EXIT_OK;
+        let err = run(bad_sync.command, &mut exit).expect_err("sync_epoch_probes=0");
+        assert!(err.contains("--sync-epoch-probes"), "{err}");
     }
 }

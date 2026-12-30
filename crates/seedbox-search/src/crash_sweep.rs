@@ -7,7 +7,8 @@
 //! from the nearest CoW checkpoint in one tight loop.
 use crate::{
     add_duration,
-    faults::{build_crash_disk_span, build_crash_recovery_disk_span, running_targets},
+    faults::{build_crash_disk_span, build_crash_recovery_disk_span, running_targets, FaultKind},
+    first_hit::{FirstHit, FirstHitClock},
     repro::Judging,
     search::{
         checkpoint_before_index, finished_cleanly, is_store_full, is_transient_invalid_checkpoint,
@@ -40,6 +41,10 @@ pub struct CrashSweepConfig {
     pub double_crash: bool,
     /// Structured crash modes to sweep at every `(timestamp, target)` point.
     pub modes: Vec<CrashDiskMode>,
+    /// The most forks to run. Each point gets its share of them, starting with
+    /// the mode after the last one tried. `None` runs every mode at every point.
+    pub max_probes: Option<usize>,
+    pub stop_on_first_failure: bool,
     /// How every attempt reaches a verdict. Shrinking and any saved reproducer
     /// re-judge a finding with the same value.
     pub judging: Judging,
@@ -59,6 +64,8 @@ impl Default for CrashSweepConfig {
             crash_duration: Duration::from_millis(40),
             double_crash: true,
             modes: default_crash_modes(),
+            max_probes: None,
+            stop_on_first_failure: false,
         }
     }
 }
@@ -112,17 +119,43 @@ pub struct CrashSweepHit {
 }
 
 /// One forked world: which timestamp, target and mode it crashed with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct CrashSweepProbe {
     pub at: Timestamp,
     pub target: MachineId,
     pub mode: CrashDiskMode,
     pub double_crash: bool,
     pub failed: bool,
+    pub rewind_to: Timestamp,
+    /// Where it was judged, whether that reached a verdict, and the signature of
+    /// any failure.
+    pub until: Timestamp,
+    pub decided: bool,
+    pub signature: Option<String>,
+    pub wall: Duration,
+}
+
+/// The fault a fork makes, as other arms name it.
+pub fn crash_kind(mode: CrashDiskMode, double_crash: bool) -> FaultKind {
+    if double_crash {
+        return FaultKind::CrashRecovery;
+    }
+    match mode {
+        CrashDiskMode::AllLost => FaultKind::Crash,
+        CrashDiskMode::PrefixPermille { .. } => FaultKind::CrashPrefix,
+        CrashDiskMode::SuffixPermille { .. } => FaultKind::CrashSuffix,
+        CrashDiskMode::DropWindowPermille { .. } => FaultKind::CrashDropWindow,
+        CrashDiskMode::Tear4k { .. } => FaultKind::CrashTear4k,
+    }
 }
 
 #[derive(Debug)]
 pub struct CrashSweepReport {
+    pub ready_at: Timestamp,
+    /// How the run without a crash came out.
+    pub scout_end: Timestamp,
+    pub scout_decided: bool,
+    pub first_hit: Option<FirstHit>,
     pub scout_wall: Duration,
     pub checkpoints_taken: usize,
     pub probes_run: usize,
@@ -576,6 +609,7 @@ pub fn crash_sweep<M: World>(
         )));
     }
     let scout_end = scout.now();
+    let scout_decided = finished_cleanly(&scout);
     let scout_wall = scout_started.elapsed();
     let (scout_program, scout_trace) = scout.into_parts();
     let scout_history = seedbox_branch::History {
@@ -596,8 +630,17 @@ pub fn crash_sweep<M: World>(
     let mut target_hits: BTreeMap<MachineId, usize> = BTreeMap::new();
     let mut stateless_targets: BTreeSet<MachineId> = BTreeSet::new();
     let mut seq = 0usize;
+    let mut hits = FirstHitClock::new(total_started);
+    // The modes tried so far, over all points.
+    let mut turns = 0usize;
 
-    for (pt_idx, &crash_at) in points.iter().enumerate() {
+    'points: for (pt_idx, &crash_at) in points.iter().enumerate() {
+        let left = (config.max_probes).map(|max| max.saturating_sub(probes_run));
+        if left == Some(0) {
+            break;
+        }
+        // Whatever a point leaves over goes to the later ones.
+        let last_here = left.map(|left| probes_run + left.div_ceil(points.len() - pt_idx));
         let rewind_to = sub_duration(crash_at, Duration::from_millis(5)).max(ready_at);
         // Crash points are strictly chronological: checkpoints strictly earlier
         // than this point's anchor will never be needed again, so drop them now
@@ -681,6 +724,10 @@ pub fn crash_sweep<M: World>(
             drop(first_run);
             continue;
         }
+        if last_here.is_some() {
+            let first = turns % tasks.len();
+            tasks.rotate_left(first);
+        }
 
         // Save a temporary point-local checkpoint right at `rewind_to` so every
         // subsequent mode at this timestamp restores in O(1) without replaying
@@ -711,6 +758,10 @@ pub fn crash_sweep<M: World>(
         let mut stateless_double_done = false;
 
         for (mode, is_double, span) in tasks {
+            if last_here.is_some_and(|last| probes_run >= last) {
+                break;
+            }
+            turns += 1;
             if target_is_stateless
                 && ((is_double && stateless_double_done) || (!is_double && stateless_single_done))
             {
@@ -792,6 +843,11 @@ pub fn crash_sweep<M: World>(
                 mode,
                 double_crash: is_double,
                 failed: false,
+                rewind_to,
+                until,
+                decided: false,
+                signature: None,
+                wall: Duration::ZERO,
             });
             let _ = branch.advance(until)?;
             let observed_at = branch.now();
@@ -800,12 +856,18 @@ pub fn crash_sweep<M: World>(
                 judged: judging.judge_unfinished(&mut branch)?,
             };
             let maybe_fail = judging.detect_at(&mut branch, observation)?.0;
+            let probe = &mut probes[probe_idx];
+            probe.until = branch.now();
+            probe.wall = t0.elapsed();
             if maybe_fail.is_some() || finished_cleanly(&branch) {
+                probe.decided = true;
                 decided += 1;
             }
             if let Some(failure) = maybe_fail {
-                probes[probe_idx].failed = true;
+                probe.failed = true;
+                hits.record(probe_idx + 1, &failure);
                 let triage = triage_failure(&failure);
+                probe.signature = Some(triage.signature.clone());
                 let lbl = if is_double {
                     format!("{}+double", mode_label(mode))
                 } else {
@@ -834,6 +896,9 @@ pub fn crash_sweep<M: World>(
                         until,
                         wall: t0.elapsed(),
                     });
+                    if config.stop_on_first_failure {
+                        break 'points;
+                    }
                     continue;
                 }
             }
@@ -851,6 +916,10 @@ pub fn crash_sweep<M: World>(
     }
 
     Ok(CrashSweepReport {
+        ready_at,
+        scout_end,
+        scout_decided,
+        first_hit: hits.first(),
         scout_wall,
         checkpoints_taken,
         probes_run,

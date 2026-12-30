@@ -13,20 +13,29 @@
 //!    `bucket-*.json` reproducers plus `report.json`.
 use crate::{
     add_duration,
+    atlas::{
+        is_structured_crash_disk, run_atlas, AtlasConfig, FactorizedPosterior, Lanes,
+        SharedCampaignMemory, ATLAS_SHARED_GROUP,
+    },
     chain::{run_chain, ChainConfig},
-    coverage::CoverageConfig,
+    coverage::{CoverageConfig, CoverageTracker},
+    crash_sweep::{
+        crash_kind, crash_sweep, default_crash_modes, mode_label, CrashSweepConfig,
+        CrashSweepReport,
+    },
     explore::{explore, ExploreConfig},
     faults::FaultKind,
     general_oracles::{
         advance_capturing_quiet_branch, probe_quiet_window, quiet_measurement_gap, CleanBaseline,
         QuietWindowReport, ReadyMark,
     },
-    outcome::{FaultTally, Outcome},
+    links::{LinkBook, Linked},
+    outcome::{FaultTally, Outcome, ProbeRecord, Verdict},
     repro::{Judging, Reproducer},
     runner::{boot_run, verify_cold_replay, PreparedProject, ProjectInputs, SessionRestore},
     scout::{run_plain, run_scout, ScoutConfig},
     shrink::ShrinkReport,
-    signals::Detector,
+    signals::{Detector, InterestingEvent},
     triage_failure, wait_ready, Failure, FailureClass, FailureTriage, Observation, Readiness,
     World,
 };
@@ -35,10 +44,10 @@ use seedbox_driver::driver::WorldFootprint;
 use seedbox_machine::machine::{ExitReason, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -52,6 +61,9 @@ pub enum HuntArm {
     Chain,
     Explore,
     ExplorePcBandit,
+    Atlas,
+    AtlasShared,
+    CrashSweep,
 }
 
 impl HuntArm {
@@ -65,6 +77,14 @@ impl HuntArm {
                 Self::Plain,
             ]);
         }
+        if trimmed.eq_ignore_ascii_case("atlas-portfolio") {
+            return Ok(vec![
+                Self::AtlasShared,
+                Self::AtlasShared,
+                Self::AtlasShared,
+                Self::CrashSweep,
+            ]);
+        }
         let mut out = Vec::new();
         for tok in trimmed.split(',') {
             let arm = match tok.trim().to_ascii_lowercase().as_str() {
@@ -75,6 +95,9 @@ impl HuntArm {
                 "chain" | "depth2" | "lookback-tree" => Self::Chain,
                 "explore" | "explore-random" | "tree" => Self::Explore,
                 "explore-pc-bandit" | "pc-bandit" => Self::ExplorePcBandit,
+                "atlas" => Self::Atlas,
+                "atlas-shared" | "atlas_shared" => Self::AtlasShared,
+                "crash-sweep" | "crash_sweep" => Self::CrashSweep,
                 other => return Err(format!("unknown hunt arm `{other}`")),
             };
             out.push(arm);
@@ -93,6 +116,9 @@ impl HuntArm {
             Self::Chain => "chain",
             Self::Explore => "explore",
             Self::ExplorePcBandit => "explore-pc-bandit",
+            Self::Atlas => "atlas",
+            Self::AtlasShared => "atlas-shared",
+            Self::CrashSweep => "crash-sweep",
         }
     }
 }
@@ -125,6 +151,8 @@ pub struct HuntConfig {
     pub stop_on_first_failure: bool,
     /// Automatically minimize discovered failures within each task.
     pub auto_shrink: bool,
+    /// Probes per deterministic synchronization epoch for `atlas-shared` lanes.
+    pub sync_epoch_probes: usize,
     /// How every lane, the preflight controls and the bucket verification reach
     /// a verdict. The clean control fills in the baseline, so a campaign that
     /// skips preflight has no baseline-backed oracle.
@@ -576,51 +604,72 @@ pub fn run_hunt(base_inputs: &ProjectInputs, config: &HuntConfig) -> Result<Hunt
         detector.keywords = kws.clone();
     }
 
-    // Build work queue of (arm, seed) tasks.
-    let mut queue: Vec<(HuntArm, u64)> = Vec::new();
-    for &seed in &config.seeds {
-        for &arm in &config.arms {
-            queue.push((arm, seed));
-        }
-    }
-
-    let lanes = config.lanes.max(1).min(queue.len().max(1));
-    let work_queue = Mutex::new(std::collections::VecDeque::from(queue));
+    // Groups of `AtlasShared` tasks run one after another, each starting from
+    // what the last learned, beside the independent tasks. All of them take
+    // turns in `lanes` places, which so decides nothing but speed.
+    let (shared_seeds, independent_queue) = partition_hunt_tasks(&config.arms, &config.seeds);
+    let total_tasks = shared_seeds.len() + independent_queue.len();
+    let lanes = config.lanes.max(1).min(total_tasks.max(1));
     let tasks_out: Mutex<Vec<TaskSummary>> = Mutex::new(Vec::new());
     let found_out: Mutex<Vec<FoundItem>> = Mutex::new(Vec::new());
 
+    let places = Arc::new(Lanes::new(lanes));
+    let run_task = |arm: HuntArm, seed: u64, shared: Option<(Arc<SharedCampaignMemory>, usize)>| {
+        let task_start = Instant::now();
+        let res = run_single_task(
+            &prepared,
+            arm,
+            seed,
+            horizon,
+            probe_window,
+            &detector,
+            config,
+            &judging,
+            shared,
+        );
+        match res {
+            Ok((summary, items)) => {
+                tasks_out.lock().unwrap().push(summary);
+                found_out.lock().unwrap().extend(items);
+            }
+            Err(err) => {
+                tasks_out.lock().unwrap().push(TaskSummary {
+                    wall_ms: task_start.elapsed().as_secs_f64() * 1e3,
+                    error: Some(err),
+                    ..TaskSummary::new(arm, seed)
+                });
+            }
+        }
+    };
+    let ind_lanes = lanes.min(independent_queue.len());
+    let work_queue = Mutex::new(std::collections::VecDeque::from(independent_queue));
     std::thread::scope(|scope| {
-        for _ in 0..lanes {
-            scope.spawn(|| loop {
-                let next = {
-                    let mut q = work_queue.lock().unwrap();
-                    q.pop_front()
-                };
-                let Some((arm, seed)) = next else { break };
-                let task_start = Instant::now();
-                let res = run_single_task(
-                    &prepared,
-                    arm,
-                    seed,
-                    horizon,
-                    probe_window,
-                    &detector,
-                    config,
-                    &judging,
+        let (run_task, places, work_queue) = (&run_task, &places, &work_queue);
+        scope.spawn(move || {
+            let mut carried_posterior = FactorizedPosterior::default();
+            for group in plan_atlas_shared_groups(&shared_seeds) {
+                let shared = Arc::new(
+                    SharedCampaignMemory::from_posterior(group.len(), carried_posterior)
+                        .sharing(Arc::clone(places)),
                 );
-                match res {
-                    Ok((summary, items)) => {
-                        tasks_out.lock().unwrap().push(summary);
-                        found_out.lock().unwrap().extend(items);
-                    }
-                    Err(err) => {
-                        tasks_out.lock().unwrap().push(TaskSummary {
-                            wall_ms: task_start.elapsed().as_secs_f64() * 1e3,
-                            error: Some(err),
-                            ..TaskSummary::new(arm, seed)
+                std::thread::scope(|scope| {
+                    for (slot, seed) in group {
+                        let shared = Arc::clone(&shared);
+                        scope.spawn(move || {
+                            let _place = places.enter();
+                            run_task(HuntArm::AtlasShared, seed, Some((shared, slot)));
                         });
                     }
-                }
+                });
+                carried_posterior = (*shared.snapshot()).clone();
+            }
+        });
+        for _ in 0..ind_lanes {
+            scope.spawn(move || loop {
+                let next = work_queue.lock().unwrap().pop_front();
+                let Some((arm, seed)) = next else { break };
+                let _place = places.enter();
+                run_task(arm, seed, None);
             });
         }
     });
@@ -784,6 +833,9 @@ fn chain_arm_config(
 /// Scope coverage recording per arm so non-PC arms do not pay ARM64
 /// PC-coverage SMCCC overhead when run alongside `explore-pc-bandit`.
 fn task_coverage(coverage: &CoverageConfig, arm: HuntArm) -> CoverageConfig {
+    if arm == HuntArm::CrashSweep {
+        return CoverageConfig::default();
+    }
     let mut cov = coverage.clone();
     if arm == HuntArm::ExplorePcBandit {
         cov.bandit = true;
@@ -792,6 +844,104 @@ fn task_coverage(coverage: &CoverageConfig, arm: HuntArm) -> CoverageConfig {
         cov.machines.clear();
     }
     cov
+}
+
+/// Partition `arms × seeds` into unique-seed `AtlasShared` tasks and
+/// independent tasks while preserving deterministic ordering.
+fn partition_hunt_tasks(arms: &[HuntArm], seeds: &[u64]) -> (Vec<u64>, Vec<(HuntArm, u64)>) {
+    let mut shared_seeds = Vec::new();
+    let mut used_shared_seeds: BTreeSet<u64> = BTreeSet::new();
+    let mut independent = Vec::new();
+    for &seed in seeds {
+        for &arm in arms {
+            if arm == HuntArm::AtlasShared {
+                let mut eff = seed;
+                while !used_shared_seeds.insert(eff) {
+                    eff = eff.wrapping_add(1);
+                }
+                shared_seeds.push(eff);
+            } else {
+                independent.push((arm, seed));
+            }
+        }
+    }
+    (shared_seeds, independent)
+}
+
+/// Group `AtlasShared` seeds, with the slot of each in its group.
+fn plan_atlas_shared_groups(shared_seeds: &[u64]) -> Vec<Vec<(usize, u64)>> {
+    shared_seeds
+        .chunks(ATLAS_SHARED_GROUP)
+        .map(|chunk| chunk.iter().copied().enumerate().collect())
+        .collect()
+}
+
+/// Build the unified `Atlas` (or `Atlas-Shared`) configuration for one lane.
+fn atlas_arm_config(
+    config: &HuntConfig,
+    arm: HuntArm,
+    lane: LaneSizing,
+    detector: &Detector,
+    judging: &Judging,
+    shared: Option<(Arc<SharedCampaignMemory>, usize)>,
+) -> AtlasConfig {
+    let (shared_mem, lane_slot) = match shared {
+        Some((mem, slot)) => (Some(mem), slot),
+        None => (None, 0),
+    };
+    AtlasConfig {
+        seed: lane.seed,
+        horizon: lane.horizon,
+        checkpoint_interval: config.checkpoint_interval,
+        lead_time: config.lead_time,
+        fault_duration: config.fault_duration,
+        probe_window: lane.probe_window,
+        max_probes: config.probes_per_task,
+        faults: config.faults.clone(),
+        detector: detector.clone(),
+        stop_on_first_failure: config.stop_on_first_failure,
+        auto_shrink: config.auto_shrink,
+        coverage: task_coverage(&config.coverage, arm),
+        judging: judging.clone(),
+        sync_epoch_probes: config.sync_epoch_probes.max(1),
+        shared: shared_mem,
+        lane_slot,
+        ..AtlasConfig::default()
+    }
+}
+
+/// Build the structured crash-sweep configuration for one lane.
+///
+/// It sweeps the crash modes that `--faults` names, or every one when that only
+/// says that a crash is allowed: `clean` leaves the modes to this arm.
+fn crash_sweep_arm_config(
+    config: &HuntConfig,
+    lane: LaneSizing,
+    judging: &Judging,
+) -> CrashSweepConfig {
+    let allowed = |kind| config.faults.contains(&kind);
+    let mut modes = default_crash_modes();
+    if config
+        .faults
+        .iter()
+        .any(|&kind| is_structured_crash_disk(kind))
+    {
+        modes.retain(|&mode| allowed(crash_kind(mode, false)));
+    } else if !allowed(FaultKind::Crash) && !allowed(FaultKind::CrashRecovery) {
+        modes.clear();
+    }
+    CrashSweepConfig {
+        horizon: lane.horizon,
+        probe_window: lane.probe_window,
+        checkpoint_interval: config.checkpoint_interval,
+        crash_points: (config.probes_per_task / 4).clamp(2, 6),
+        crash_duration: Duration::from_millis(40),
+        double_crash: allowed(FaultKind::CrashRecovery),
+        modes,
+        max_probes: Some(config.probes_per_task),
+        stop_on_first_failure: config.stop_on_first_failure,
+        judging: judging.clone(),
+    }
 }
 
 /// Build the multiverse-explore configuration for one lane.
@@ -860,6 +1010,74 @@ fn found_items(
         .collect()
 }
 
+/// A crash sweep in the terms of the other arms. It measures nothing that could
+/// be new.
+fn crash_sweep_outcome(report: CrashSweepReport) -> Outcome {
+    let verdict = |until, decided, failure, elapsed| Verdict {
+        until,
+        decided,
+        failure,
+        score: 0.0,
+        brand_new: 0,
+        log_new: 0,
+        wire_new: 0,
+        linked: Linked::default(),
+        code_new: 0,
+        kept: false,
+        elapsed,
+    };
+    let event = |at, machine, reason: &str| InterestingEvent {
+        at,
+        machine,
+        reason: reason.to_owned(),
+        exact: machine.is_some(),
+    };
+    let mut probes = vec![ProbeRecord {
+        step: 0,
+        parent: 0,
+        depth: 0,
+        event: event(report.ready_at, None, "baseline"),
+        rewind_to: report.ready_at,
+        faults: Vec::new(),
+        fault_label: "none".into(),
+        verdict: verdict(
+            report.scout_end,
+            report.scout_decided,
+            None,
+            report.scout_wall,
+        ),
+    }];
+    probes.extend(report.probes.into_iter().enumerate().map(|(i, probe)| {
+        let again = if probe.double_crash { "+double" } else { "" };
+        ProbeRecord {
+            step: i + 1,
+            parent: 0,
+            depth: 1,
+            event: event(probe.at, Some(probe.target), "crash-point"),
+            rewind_to: probe.rewind_to,
+            faults: vec![(probe.target, crash_kind(probe.mode, probe.double_crash))],
+            fault_label: format!(
+                "crash-disk(m{},{}{again})",
+                probe.target.index(),
+                mode_label(probe.mode)
+            ),
+            verdict: verdict(probe.until, probe.decided, probe.signature, probe.wall),
+        }
+    }));
+    Outcome {
+        ready_at: report.ready_at,
+        probes,
+        unique_features: 0,
+        links: LinkBook::default(),
+        coverage: CoverageTracker::default(),
+        failures: (report.unique_hits.into_iter())
+            .map(|hit| hit.failure)
+            .collect(),
+        shrunk: Vec::new(),
+        first_hit: report.first_hit,
+    }
+}
+
 fn write_task_files(
     config: &HuntConfig,
     arm: HuntArm,
@@ -889,11 +1107,22 @@ fn run_single_task(
     detector: &Detector,
     config: &HuntConfig,
     judging: &Judging,
+    shared: Option<(Arc<SharedCampaignMemory>, usize)>,
 ) -> Result<(TaskSummary, Vec<FoundItem>), String> {
     let started = Instant::now();
-    let (mut session, _lane_dir) = prepared.open_session(seed)?;
-    task_coverage(&config.coverage, arm).enable(&mut session)?;
-    let run = boot_run(&session)?;
+    // Ensure a failed session setup/boot still departs its shared barrier slot.
+    let shared_slot = shared.as_ref().map(|(mem, slot)| (Arc::clone(mem), *slot));
+    let depart_on_err = |err: String| {
+        if let Some((mem, slot)) = &shared_slot {
+            mem.depart(*slot);
+        }
+        err
+    };
+    let (mut session, _lane_dir) = prepared.open_session(seed).map_err(depart_on_err)?;
+    task_coverage(&config.coverage, arm)
+        .enable(&mut session)
+        .map_err(depart_on_err)?;
+    let run = boot_run(&session).map_err(depart_on_err)?;
     let services = session.service_names();
     let mut restorer = SessionRestore(&mut session);
     let lane = LaneSizing {
@@ -903,6 +1132,7 @@ fn run_single_task(
     };
 
     let world = &mut restorer;
+    let mut stopped_early = None;
     let outcome: Outcome = match arm {
         HuntArm::Plain => {
             let cfg = scout_arm_config(config, arm, lane, detector, judging);
@@ -920,10 +1150,23 @@ fn run_single_task(
             let cfg = explore_arm_config(config, arm, lane, judging);
             explore(run, world, &cfg).map(|report| report.outcome)
         }
+        HuntArm::Atlas | HuntArm::AtlasShared => {
+            let cfg = atlas_arm_config(config, arm, lane, detector, judging, shared);
+            run_atlas(run, world, &cfg).map(|report| {
+                stopped_early = report.error;
+                report.outcome
+            })
+        }
+        HuntArm::CrashSweep => {
+            let cfg = crash_sweep_arm_config(config, lane, judging);
+            crash_sweep(run, world, &cfg).map(crash_sweep_outcome)
+        }
     }
     .map_err(|e| format!("{}: {e}", arm.as_str()))?;
     // The findings stand even if these cannot be written.
-    let error = write_task_files(config, arm, seed, &outcome, &services).err();
+    let error = write_task_files(config, arm, seed, &outcome, &services)
+        .err()
+        .or(stopped_early);
     let mut summary = TaskSummary {
         attempts: outcome.probes.len(),
         decided: outcome.decided(),
@@ -1059,6 +1302,7 @@ pub fn parse_seeds(spec: &str) -> Result<Vec<u64>, String> {
 mod tests {
     use super::*;
     use crate::{FailureKind, FailureTriage};
+    use seedbox_driver::pv::CrashDiskMode;
     use seedbox_machine::machine::Timestamp;
 
     fn found(arm: HuntArm, seed: u64, at_ns: u64, sig: &str, shrunk: Option<usize>) -> FoundItem {
@@ -1178,6 +1422,7 @@ mod tests {
             max_faults_per_step: 2,
             stop_on_first_failure: false,
             auto_shrink: true,
+            sync_epoch_probes: 4,
             judging: Judging {
                 ready_timeout: Duration::from_secs(15),
                 finish_break: Some("done".into()),
@@ -1282,6 +1527,35 @@ mod tests {
         assert_eq!(
             HuntArm::parse_list("all").unwrap(),
             HuntArm::parse_list("portfolio").unwrap()
+        );
+        assert_eq!(
+            HuntArm::parse_list("atlas-portfolio").unwrap(),
+            vec![
+                HuntArm::AtlasShared,
+                HuntArm::AtlasShared,
+                HuntArm::AtlasShared,
+                HuntArm::CrashSweep,
+            ]
+        );
+        assert_eq!(
+            HuntArm::parse_list("atlas,atlas-shared,crash-sweep").unwrap(),
+            vec![HuntArm::Atlas, HuntArm::AtlasShared, HuntArm::CrashSweep]
+        );
+        for arm in [HuntArm::Atlas, HuntArm::AtlasShared, HuntArm::CrashSweep] {
+            assert_eq!(serde_json::to_value(arm).unwrap(), arm.as_str());
+            assert_eq!(HuntArm::parse_list(arm.as_str()).unwrap(), vec![arm]);
+        }
+
+        let (shared_seeds, independent) =
+            partition_hunt_tasks(&HuntArm::parse_list("atlas-portfolio").unwrap(), &[1, 2]);
+        assert_eq!(shared_seeds, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            independent,
+            vec![(HuntArm::CrashSweep, 1), (HuntArm::CrashSweep, 2)]
+        );
+        assert_eq!(
+            plan_atlas_shared_groups(&shared_seeds),
+            [[(0, 1), (1, 2), (2, 3)], [(0, 4), (1, 5), (2, 6)]]
         );
         assert_eq!(
             HuntArm::parse_list(
@@ -1438,5 +1712,36 @@ mod tests {
                 .expect("baseline-backed control without readiness must report unmeasured");
             assert!(gap.contains("ready"), "{gap}");
         }
+    }
+
+    /// It runs no more probes than any other arm, and only faults it is given.
+    #[test]
+    fn a_crash_sweep_follows_the_campaign() {
+        let sweep = |faults: &[FaultKind]| {
+            let config = HuntConfig {
+                faults: faults.to_vec(),
+                stop_on_first_failure: true,
+                ..campaign()
+            };
+            let lane = LaneSizing {
+                seed: 1,
+                horizon: Duration::from_secs(1),
+                probe_window: Duration::from_secs(1),
+            };
+            let cfg = crash_sweep_arm_config(&config, lane, &config.judging);
+            assert_eq!(cfg.max_probes, Some(config.probes_per_task));
+            assert!(cfg.stop_on_first_failure);
+            (cfg.modes, cfg.double_crash)
+        };
+        assert_eq!(sweep(&[]), (vec![], false));
+        assert_eq!(sweep(&[FaultKind::Pause]), (vec![], false));
+        assert_eq!(sweep(&[FaultKind::Crash]), (default_crash_modes(), false));
+        assert_eq!(sweep(&FaultKind::clean_db()), (default_crash_modes(), true));
+        let (modes, double) = sweep(&[FaultKind::CrashTear4k, FaultKind::Crash]);
+        assert!(!double);
+        assert!(modes
+            .iter()
+            .all(|&m| matches!(m, CrashDiskMode::AllLost | CrashDiskMode::Tear4k { .. })));
+        assert_eq!(modes.len(), 3);
     }
 }

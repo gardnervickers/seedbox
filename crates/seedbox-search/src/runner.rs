@@ -3,6 +3,7 @@
 //! parameter sweeps.
 use crate::{
     add_duration,
+    atlas::{run_atlas, AtlasConfig, AtlasReport},
     bisect::{bisect_point_of_no_return, BisectConfig, BisectReport},
     chain::{run_chain, ChainConfig, ChainReport},
     coverage::{CoverageConfig, CoverageTracker},
@@ -1130,6 +1131,25 @@ pub fn run_project_explore(
         verify_cold,
         save_reproducer,
         |run, world| explore(run, world, config).map_err(|e| format!("explore: {e}")),
+        |report| &report.outcome,
+    )
+}
+
+/// Run unified `Atlas` causal state-abstracted branching search on a real
+/// prepared project.
+pub fn run_project_atlas(
+    inputs: &ProjectInputs,
+    config: &AtlasConfig,
+    verify_cold: bool,
+    save_reproducer: Option<&Path>,
+) -> Result<(AtlasReport, Option<ColdReplayResult>, Duration), String> {
+    run_project_arm(
+        inputs,
+        &config.coverage,
+        &config.judging,
+        verify_cold,
+        save_reproducer,
+        |run, world| run_atlas(run, world, config).map_err(|e| format!("atlas: {e}")),
         |report| &report.outcome,
     )
 }

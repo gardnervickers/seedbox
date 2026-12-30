@@ -8,6 +8,8 @@
 //!
 //! Search arms, each of which judges the worlds it builds:
 //!
+//! - [`atlas`]: unified causal state-abstracted branching search (`Atlas` and
+//!   deterministic multi-lane `Atlas-Shared`).
 //! - [`scout`]: Scout-and-Rewind and its informed-plain and reallocating
 //!   variants — run a baseline with sparse checkpoints, rewind to just before
 //!   interesting events, inject targeted faults, and judge.
@@ -33,6 +35,7 @@
 //! - [`runner`]: host runner connecting real prepared `seedbox.yaml` projects
 //!   to in-place PV snapshot rewind, and every reproducer tool.
 
+pub mod atlas;
 pub(crate) mod bandit;
 pub mod bisect;
 pub mod chain;
