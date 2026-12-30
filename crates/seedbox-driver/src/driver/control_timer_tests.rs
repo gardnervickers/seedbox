@@ -69,6 +69,7 @@ fn settlement_retires_its_deadline_without_deleting_other_policy_or_external_wor
             .into(),
         )])
         .unwrap();
+    assert_eq!(driver.execution.events.len(), 1);
     let events = &driver.execution.events[&at(100)];
     assert_eq!(events.len(), 2);
     assert!(matches!(

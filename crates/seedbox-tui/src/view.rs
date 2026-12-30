@@ -767,9 +767,11 @@ fn simulation(frame: &mut Frame, app: &App, focus: &Focus, area: Rect, now: Inst
         // Focusing links expands them over the side panels.
         links(frame, app, focus, side, None);
     } else if wide {
-        let machine_rows = (present.len() as u16 + 3).clamp(4, side.height / 2);
+        let max_machine = side.height / 2;
+        let machine_rows = (present.len() as u16 + 3).clamp(4.min(max_machine), max_machine);
         // Faults take what their rows need; links fill the rest of the side.
-        let fault_rows = (fault_entries(&activity) as u16 + 2).clamp(5, side.height / 3);
+        let max_fault = side.height / 3;
+        let fault_rows = (fault_entries(&activity) as u16 + 2).clamp(5.min(max_fault), max_fault);
         let [faults_area, links_area, machines_area] = Layout::vertical([
             Constraint::Length(fault_rows),
             Constraint::Min(4),
@@ -2299,6 +2301,7 @@ fn faults(
         .unwrap_or(0);
     let start = selected_entry.saturating_sub(height.saturating_sub(2));
     let action_width = 10;
+    let max_when = width / 2;
     let when_width = entries
         .iter()
         .filter_map(|entry| match entry {
@@ -2307,7 +2310,7 @@ fn faults(
         })
         .max()
         .unwrap_or(10)
-        .clamp(8, width / 2);
+        .clamp(8.min(max_when), max_when);
     let target_width = width.saturating_sub(2 + action_width + when_width + 1);
     let mut lines = Vec::new();
     for (offset, entry) in entries.iter().skip(start).take(height).enumerate() {
@@ -4534,6 +4537,395 @@ mod tests {
             assert_eq!(tile.contains("throttle t1 · 2.0s"), !healed, "{tile}");
             assert!(tile.contains("clock_skew c1 · 2.0s"), "{tile}");
             assert_eq!(rect.height, if healed { 6 } else { 7 });
+        }
+    }
+
+    #[test]
+    fn narrow_faults_panel_renders_without_panicking() {
+        let mut app = app(&["api", "db"]);
+        let mut w = world(&["api", "db"]);
+        w.revision = 2;
+        w.simulated_time_ns = 2_000_000_000;
+        w.faults.push(FaultState {
+            input_key: None,
+            id: 1,
+            action: "partition".into(),
+            machine: None,
+            status: FaultStatus::Applied,
+            applied_time_ns: Some(1_000_000_000),
+            plan: Some(serde_json::json!({"action":"partition","handle":"p1","left":["api"],"right":["db"]})),
+            active: true,
+            counts: None,
+        });
+        app.apply(Update::World(w));
+        app.panel = Panel::Faults;
+        for width in 34..=37 {
+            let text = render_at(&app, width, 24);
+            assert!(text.contains("ACTIVE"), "width {width}:\n{text}");
+            assert!(text.contains("partition"), "width {width}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn screens_and_overlays_render_at_narrow_and_small_sizes() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use seedbox_api::{
+            ComparisonStatus, FaultCatalogue, FaultCategory, FaultDescriptor, FaultPreview,
+            FaultPreviewLink, PlaybackObservation, PlaybackStatus, PreparationStage,
+            RateMeasurement, SimulationComparison, Stage, StageTiming, TimelineEntry,
+            TimelineOrigin,
+        };
+
+        let widths = [0, 1, 2, 4, 7, 12, 16, 33, 34, 35, 36, 37, 38, 80, 130, 160];
+        let heights = [0, 1, 2, 3, 5, 12, 24, 34, 36, 40];
+
+        let make_rich_sim = || {
+            let mut app = app(&["α-node", "β-node", "γ-node", "oracle"]);
+            let mut w1 = world(&["α-node", "β-node", "γ-node", "oracle"]);
+            w1.revision = 2;
+            w1.simulated_time_ns = 1_000_000_000;
+            app.apply(Update::World(w1));
+
+            let mut w = world(&["α-node", "β-node", "γ-node", "oracle"]);
+            w.revision = 3;
+            w.simulated_time_ns = 3_000_000_000;
+            w.links[0].partitioned_by = Some("p-αβ".into());
+            w.links[0].counters.scheduled = 200;
+            w.links[0].counters.partition_dropped = 80;
+            w.links[1].shaped_by = Some("s-βγ".into());
+            w.links[1].policy.loss_ppm = 150_000;
+            w.links[1].counters.scheduled = 500;
+            w.links[1].counters.bytes = 120_000;
+            w.links[1].counters.loss_dropped = 20;
+            w.faults.push(FaultState {
+                input_key: None,
+                id: 1,
+                action: "partition".into(),
+                machine: None,
+                status: FaultStatus::Applied,
+                applied_time_ns: Some(1_000_000_000),
+                plan: Some(serde_json::json!({"action":"partition","handle":"p-αβ","left":["α-node"],"right":["β-node"]})),
+                active: true,
+                counts: None,
+            });
+            w.faults.push(FaultState {
+                input_key: None,
+                id: 2,
+                action: "shape".into(),
+                machine: None,
+                status: FaultStatus::Applied,
+                applied_time_ns: Some(1_500_000_000),
+                plan: Some(serde_json::json!({"action":"shape","handle":"s-βγ","from":["β-node"],"to":["γ-node"]})),
+                active: false,
+                counts: None,
+            });
+            app.apply(Update::World(w));
+            app.apply(Update::Frames(FrameDelivery::Frames {
+                sequence: 1,
+                simulated_time_ns: 3_000_000_000,
+                frames: vec![WireFrame {
+                    from: "α-node".into(),
+                    to: "β-node".into(),
+                    bytes: 512,
+                    sent_ns: 2_900_000_000,
+                    due_ns: Some(3_100_000_000),
+                    fate: FrameFate::Scheduled,
+                }],
+            }));
+            app.apply(Update::Log(
+                "k7m2p9qx".parse().unwrap(),
+                LogDelivery::Entry {
+                    sequence: 1,
+                    entry: LogEntry::Bytes {
+                        machine: "α-node".into(),
+                        incarnation: 0,
+                        simulated_time_ns: 2_000_000_000,
+                        stream: LogStream::Stdout,
+                        bytes: "hello 世界 café 🚀 line\n".as_bytes().to_vec(),
+                    },
+                },
+            ));
+            app.apply(Update::Log(
+                "k7m2p9qx".parse().unwrap(),
+                LogDelivery::Entry {
+                    sequence: 2,
+                    entry: LogEntry::Bytes {
+                        machine: "oracle".into(),
+                        incarnation: 0,
+                        simulated_time_ns: 2_100_000_000,
+                        stream: LogStream::Stderr,
+                        bytes: "oracle 检查 ok\n".as_bytes().to_vec(),
+                    },
+                },
+            ));
+            app.apply(Update::Event(EventDelivery::Event {
+                sequence: 1,
+                observation: SimulationEvent {
+                    simulation: "k7m2p9qx".parse().unwrap(),
+                    revision: 3,
+                    simulated_time_ns: Some(2_200_000_000),
+                    position: None,
+                    event: EventKind::MachineReady {
+                        machine: "α-node".into(),
+                        incarnation: 0,
+                    },
+                },
+            }));
+            app.apply(Update::Timeline(seedbox_api::FaultTimeline {
+                simulation: "k7m2p9qx".parse().unwrap(),
+                entries: vec![
+                    TimelineEntry {
+                        id: "fault-1".into(),
+                        at_ns: 1_000_000_000,
+                        action: serde_json::json!({"action":"partition","handle":"p-αβ","left":["α-node"],"right":["β-node"]}),
+                        origin: TimelineOrigin::Recorded,
+                        position: None,
+                        fault_id: Some(1),
+                    },
+                    TimelineEntry {
+                        id: "program:heal".into(),
+                        at_ns: 5_000_000_000,
+                        action: serde_json::json!({"action":"heal","handle":"p-αβ"}),
+                        origin: TimelineOrigin::Program,
+                        position: None,
+                        fault_id: None,
+                    },
+                ],
+            }));
+            let focus = app.focus.as_mut().unwrap();
+            focus.selected = None;
+            focus.checkpoints.push(crate::model::Checkpoint {
+                name: "ckpt-α".into(),
+                at_ns: 2_000_000_000,
+            });
+            focus.achieved.push_back(1.25);
+            focus.achieved.push_back(2.5);
+            app.apply(Update::Playback(PlaybackObservation {
+                state: PlaybackStatus {
+                    position: Default::default(),
+                    rate: PlaybackRate::Unlimited,
+                    achieved_rate: Some(RateMeasurement {
+                        simulated_time_ns: 2_000_000_000,
+                        wall_time_ns: std::num::NonZeroU64::new(1_000_000_000).unwrap(),
+                    }),
+                    stepping: false,
+                    before_next_fault: false,
+                    terminal: false,
+                    application_ready: true,
+                },
+                age_ns: 0,
+            }));
+            app
+        };
+
+        let mut scenarios: Vec<App> = Vec::new();
+        for panel in [
+            Panel::Faults,
+            Panel::Machines,
+            Panel::Links,
+            Panel::Logs,
+            Panel::Oracle,
+        ] {
+            let mut a = make_rich_sim();
+            a.panel = panel;
+            a.details = true;
+            scenarios.push(a);
+        }
+
+        let mut events_help = make_rich_sim();
+        events_help.events_tab = true;
+        events_help.connected = false;
+        events_help.help = true;
+        scenarios.push(events_help);
+
+        let mut no_world = App::new(Some("k7m2p9qx".parse().unwrap()));
+        no_world.timeline_name = Some("新名字".into());
+        scenarios.push(no_world);
+
+        let mut inspector_zoomed = make_rich_sim();
+        inspector_zoomed.inspector = Some(crate::model::Inspector {
+            title: "inject".into(),
+            request: "{\"action\":\"partition\"}".into(),
+            result: "rejected".into(),
+            ok: false,
+            at: Instant::now(),
+        });
+        inspector_zoomed.zoom = 2;
+        scenarios.push(inspector_zoomed);
+
+        let mut editing = make_rich_sim();
+        let catalogue = FaultCatalogue {
+            simulation: "k7m2p9qx".parse().unwrap(),
+            faults: vec![FaultDescriptor {
+                category: FaultCategory::Network,
+                name: "partition".into(),
+                title: "Partition ✂".into(),
+                description: "Split machines across two sides of a network partition".into(),
+                schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["machine"],
+                    "properties": {
+                        "action": {"const": "partition"},
+                        "machine": {"type": "string", "enum": ["α-node", "β-node"], "description": "Target machine"}
+                    }
+                }),
+            }],
+        };
+        let mut picker = make_rich_sim();
+        picker.fault_form = Some(crate::fault_form::FaultForm::new(catalogue.clone()));
+        scenarios.push(picker);
+
+        let mut form = crate::fault_form::FaultForm::new(catalogue);
+        form.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        form.accept_preview(
+            serde_json::json!({"action": "partition"}),
+            1,
+            Ok(FaultPreview {
+                simulation: "k7m2p9qx".parse().unwrap(),
+                category: FaultCategory::Network,
+                machines: vec!["α-node".into()],
+                links: vec![FaultPreviewLink {
+                    from: "α-node".into(),
+                    to: "β-node".into(),
+                }],
+                expected_effect: "Cuts traffic between α-node and β-node".into(),
+                observations: vec!["α-node is ready".into()],
+                preconditions: vec!["both machines exist".into()],
+                limitations: vec!["none".into()],
+                revision: 3,
+                simulated_time_ns: 3_000_000_000,
+            }),
+        );
+        form.set_error("server rejected");
+        editing.fault_form = Some(form);
+        scenarios.push(editing);
+
+        let mut preparing = crate::model::tests::booting_app(PlaybackRate::Unlimited);
+        preparing
+            .focus
+            .as_mut()
+            .unwrap()
+            .preparation
+            .insert("α-node".into(), PreparationStage::Guest);
+        preparing
+            .focus
+            .as_mut()
+            .unwrap()
+            .resource
+            .as_mut()
+            .unwrap()
+            .status
+            .phase = Phase::Preparing;
+        scenarios.push(preparing);
+
+        let mut queued = crate::model::tests::booting_app(PlaybackRate::Paused);
+        queued
+            .focus
+            .as_mut()
+            .unwrap()
+            .resource
+            .as_mut()
+            .unwrap()
+            .status
+            .phase = Phase::Queued;
+        scenarios.push(queued);
+
+        let mut cat = App::new(None);
+        let mut status = seedbox_api::SimulationStatus {
+            phase: Phase::Completed,
+            simulated_time_ns: 5_000_000_000,
+            ..Default::default()
+        };
+        status.stage_timings.insert(
+            Stage::Executing,
+            StageTiming {
+                elapsed_wall_ns: 1_500_000_000,
+                complete: true,
+            },
+        );
+        let s1 = SimulationSummary {
+            metadata: seedbox_api::Metadata {
+                name: "项目-α".into(),
+                labels: Default::default(),
+                annotations: Default::default(),
+                id: "aaaaaaaa".parse().unwrap(),
+                revision: 1,
+                created_at_unix_ms: 1,
+                deletion_requested_at_unix_ms: None,
+                parent: None,
+                checkpoint: None,
+            },
+            status: status.clone(),
+            oracle: "oracle".into(),
+        };
+        let mut annotations = std::collections::BTreeMap::new();
+        annotations.insert("derived-from".into(), "aaaaaaaa".into());
+        annotations.insert("derivation".into(), "edited".into());
+        let s2 = SimulationSummary {
+            metadata: seedbox_api::Metadata {
+                name: "项目-α".into(),
+                labels: Default::default(),
+                annotations,
+                id: "bbbbbbbb".parse().unwrap(),
+                revision: 1,
+                created_at_unix_ms: 2,
+                deletion_requested_at_unix_ms: None,
+                parent: Some("aaaaaaaa".parse().unwrap()),
+                checkpoint: None,
+            },
+            status,
+            oracle: "oracle".into(),
+        };
+        cat.apply(Update::List(vec![s1, s2]));
+        cat.list_selected = 1;
+        cat.apply(Update::Preview(
+            "aaaaaaaa".parse().unwrap(),
+            Some(Box::new(world(&["α-node", "oracle"]))),
+            vec![TimelineEntry {
+                id: "f1".into(),
+                at_ns: 1_000_000_000,
+                action: serde_json::json!({"action":"partition","handle":"p1","left":["α-node"],"right":["oracle"]}),
+                origin: TimelineOrigin::Recorded,
+                position: None,
+                fault_id: Some(1),
+            }],
+        ));
+        cat.apply(Update::Preview(
+            "bbbbbbbb".parse().unwrap(),
+            Some(Box::new(world(&["α-node", "oracle"]))),
+            vec![TimelineEntry {
+                id: "f2".into(),
+                at_ns: 2_000_000_000,
+                action: serde_json::json!({"action":"crash","machine":"α-node"}),
+                origin: TimelineOrigin::Recorded,
+                position: None,
+                fault_id: Some(2),
+            }],
+        ));
+        cat.comparison = Some(SimulationComparison {
+            baseline: "aaaaaaaa".parse().unwrap(),
+            simulation: "bbbbbbbb".parse().unwrap(),
+            status: ComparisonStatus::Match,
+            outcome_matches: true,
+            witness_matches: Some(true),
+            full_state_matches: Some(true),
+            fault_history_matches: true,
+        });
+        cat.details = true;
+        scenarios.push(cat);
+
+        let mut timeline = make_rich_sim();
+        timeline.screen = Screen::Timeline;
+        timeline.details = true;
+        scenarios.push(timeline);
+
+        for app in &scenarios {
+            for &w in &widths {
+                for &h in &heights {
+                    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+                    terminal.draw(|frame| draw(frame, app)).unwrap();
+                }
+            }
         }
     }
 }
