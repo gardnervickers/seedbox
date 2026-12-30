@@ -10,7 +10,10 @@ use crate::{
 };
 use bollard::{
     models::BuildInfoAux,
-    query_parameters::{BuildImageOptionsBuilder, CreateImageOptionsBuilder},
+    query_parameters::{
+        BuildImageOptionsBuilder, CreateImageOptionsBuilder, ExportImageOptions,
+        InspectImageOptions,
+    },
     Docker,
 };
 use futures_util::{Stream, StreamExt};
@@ -100,6 +103,19 @@ impl BuildProgress {
         })
     }
 }
+/// The value of the image API's `platform` query.
+fn platform_query(architecture: Architecture) -> String {
+    serde_json::json!({"os": "linux", "architecture": architecture.oci_name()}).to_string()
+}
+/// A pulled or built image.
+struct Resolved {
+    /// The client, at the API version the engine speaks.
+    docker: Docker,
+    /// Immutable reference.
+    image: String,
+    /// The platform to ask for, if the engine takes one.
+    platform: Option<String>,
+}
 impl ContainerTransport {
     fn check(&self) -> Result<()> {
         if self.cancellation.is_cancelled() {
@@ -117,14 +133,13 @@ impl ContainerTransport {
             }
         }
     }
-    /// Pull or build the service's image; returns the engine client and the
-    /// image's immutable reference.
+    /// Pull or build the service's image.
     async fn resolve(
         &self,
         service: &Service,
         directory: &Path,
         architecture: Architecture,
-    ) -> Result<(Docker, String)> {
+    ) -> Result<Resolved> {
         self.check()?;
         let docker = self.docker.clone().negotiate_version().await.map_err(|error| Error::Setup(format!(
             "cannot connect to a Docker-compatible engine: {error}; start Docker or Podman, or set DOCKER_HOST to its API socket")))?;
@@ -134,71 +149,68 @@ impl ContainerTransport {
             .unwrap_or_default()
             .iter()
             .any(|component| component.name == "Podman Engine");
-        // Bollard's image helpers do not yet expose Docker's platform query.
-        // Select the requested platform explicitly for multi-platform image stores.
-        let docker = if podman {
-            docker
-        } else {
-            let platform = format!(
-                "%7B%22os%22:%22linux%22,%22architecture%22:%22{}%22%7D",
-                architecture.oci_name()
-            );
-            docker.with_request_modifier(move |mut request| {
-                let path = request.uri().path();
-                if path.contains("/images/") && (path.ends_with("/json") || path.ends_with("/get"))
-                {
-                    *request.uri_mut() = format!("{}?platform={platform}", request.uri())
-                        .parse()
-                        .expect("valid image URI with percent-encoded platform");
-                }
-                request
+        // Select the requested platform explicitly for Docker's multi-platform
+        // image stores.
+        let platform = (!podman).then(|| platform_query(architecture));
+        let inspect = || {
+            platform.clone().map(|platform| InspectImageOptions {
+                platform: Some(platform),
+                ..Default::default()
             })
         };
         let image = match &service.source {
-            ImageSource::Registry { reference } => match docker.inspect_image(reference).await {
-                Ok(info)
-                    if info.os.as_deref() == Some("linux")
-                        && info.architecture.as_deref() == Some(architecture.oci_name()) =>
-                {
-                    (self.progress)(&format!("using local image {reference}"));
-                    immutable_reference(info)?
-                }
-                // Docker's containerd store can return an incomplete inspect
-                // record for a platform that has not been pulled yet.
-                Ok(_)
-                | Err(bollard::errors::Error::JsonDataError { .. })
-                | Err(bollard::errors::Error::DockerResponseServerError {
-                    status_code: 404, ..
-                }) => {
-                    (self.progress)(&format!(
-                        "pulling {reference} for {}",
-                        architecture.platform()
-                    ));
-                    let mut pull = docker.create_image(
-                        Some(
-                            CreateImageOptionsBuilder::default()
-                                .from_image(reference)
-                                .platform(architecture.platform())
-                                .build(),
-                        ),
-                        None,
-                        None,
-                    );
-                    while let Some(event) = self.next(&mut pull).await? {
-                        let event = event.map_err(setup)?;
-                        if let Some(error) = event.error_detail {
-                            return Err(setup(
-                                error.message.unwrap_or_else(|| "image pull failed".into()),
-                            ));
-                        }
-                        if let Some(status) = event.status {
-                            (self.progress)(&status);
-                        }
+            ImageSource::Registry { reference } => {
+                match docker.inspect_image(reference, inspect()).await {
+                    Ok(info)
+                        if info.os.as_deref() == Some("linux")
+                            && info.architecture.as_deref() == Some(architecture.oci_name()) =>
+                    {
+                        (self.progress)(&format!("using local image {reference}"));
+                        immutable_reference(info)?
                     }
-                    immutable_reference(docker.inspect_image(reference).await.map_err(setup)?)?
+                    // Docker's containerd store can return an incomplete inspect
+                    // record for a platform that has not been pulled yet.
+                    Ok(_)
+                    | Err(bollard::errors::Error::JsonDataError { .. })
+                    | Err(bollard::errors::Error::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    }) => {
+                        (self.progress)(&format!(
+                            "pulling {reference} for {}",
+                            architecture.platform()
+                        ));
+                        let mut pull = docker.create_image(
+                            Some(
+                                CreateImageOptionsBuilder::default()
+                                    .from_image(reference)
+                                    .platform(architecture.platform())
+                                    .build(),
+                            ),
+                            None,
+                            None,
+                        );
+                        while let Some(event) = self.next(&mut pull).await? {
+                            let event = event.map_err(setup)?;
+                            if let Some(error) = event.error_detail {
+                                return Err(setup(
+                                    error.message.unwrap_or_else(|| "image pull failed".into()),
+                                ));
+                            }
+                            if let Some(status) = event.status {
+                                (self.progress)(&status);
+                            }
+                        }
+                        immutable_reference(
+                            docker
+                                .inspect_image(reference, inspect())
+                                .await
+                                .map_err(setup)?,
+                        )?
+                    }
+                    Err(error) => return Err(setup(error)),
                 }
-                Err(error) => return Err(setup(error)),
-            },
+            }
             ImageSource::Build {
                 context,
                 dockerfile,
@@ -249,23 +261,31 @@ impl ContainerTransport {
             }
         };
         self.check()?;
-        let info = docker.inspect_image(&image).await.map_err(setup)?;
+        let info = docker
+            .inspect_image(&image, inspect())
+            .await
+            .map_err(setup)?;
         if info.os.as_deref() != Some("linux")
             || info.architecture.as_deref() != Some(architecture.oci_name())
         {
             return Err(setup(format!("image must be {}", architecture.platform())));
         }
-        Ok((docker, image))
+        Ok(Resolved {
+            docker,
+            image,
+            platform,
+        })
     }
-    async fn export(
-        &self,
-        docker: &Docker,
-        image: &str,
-        directory: &Path,
-    ) -> Result<serde_json::Value> {
+    async fn export(&self, resolved: &Resolved, directory: &Path) -> Result<serde_json::Value> {
         self.check()?;
         (self.progress)("exporting image layers");
-        let mut stream = docker.export_image(image);
+        let options = resolved
+            .platform
+            .clone()
+            .map(|platform| ExportImageOptions {
+                platform: Some(vec![platform]),
+            });
+        let mut stream = resolved.docker.export_image(&resolved.image, options);
         let archive = directory.join("image.tar");
         let mut file = tokio::fs::File::create(&archive).await?;
         let mut size = 0u64;
@@ -306,11 +326,11 @@ impl ImageTransport for ContainerTransport {
             .enable_all()
             .build()
             .map_err(setup)?;
-        let (docker, image) = runtime.block_on(self.resolve(service, directory, architecture))?;
+        let resolved = runtime.block_on(self.resolve(service, directory, architecture))?;
         let record = self
             .export_cache
             .as_ref()
-            .map(|engine| export_record(engine, architecture, &image));
+            .map(|engine| export_record(engine, architecture, &resolved.image));
         let (config_bytes, layer, view) = match record
             .as_ref()
             .and_then(|record| cached_export(store, record))
@@ -320,7 +340,7 @@ impl ImageTransport for ContainerTransport {
                 (config_bytes, layer, Some(view))
             }
             None => {
-                let mut config = runtime.block_on(self.export(&docker, &image, directory))?;
+                let mut config = runtime.block_on(self.export(&resolved, directory))?;
                 let layer = store.put_file(&directory.join("filesystem.tar"))?;
                 // This is an OCI-shaped snapshot of the engine's resolved filesystem,
                 // not a claim to be the registry's original layered manifest.
@@ -804,6 +824,79 @@ mod tests {
             let requests = server.join().unwrap();
             assert!(requests.iter().all(|request| request.starts_with("GET ")));
         }
+    }
+
+    /// Docker ends every progress message with CRLF, and may send a message and
+    /// its CRLF in separate chunks.
+    #[test]
+    fn a_line_ending_in_its_own_chunk_ends_the_progress_stream() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut pulled = false;
+            loop {
+                let (mut connection, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(connection.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let (status, chunks): (_, &[&str]) = if request.contains("/version ") {
+                    ("200 OK", &[r#"{"ApiVersion":"1.44","Version":"test"}"#])
+                } else if request.contains("/images/create?") {
+                    pulled = true;
+                    ("200 OK", &[r#"{"status":"pulled"}"#, "\r\n"])
+                } else if pulled {
+                    (
+                        "200 OK",
+                        &[r#"{"Id":"sha256:test","Os":"linux","Architecture":"amd64"}"#],
+                    )
+                } else {
+                    ("404 Not Found", &[r#"{"message":"No such image"}"#])
+                };
+                write!(connection, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+                for chunk in chunks {
+                    write!(connection, "{:x}\r\n{chunk}\r\n", chunk.len()).unwrap();
+                }
+                write!(connection, "0\r\n\r\n").unwrap();
+                // The second inspection after the pull is the last request.
+                if pulled && request.contains("/json?") && request.contains("sha256") {
+                    return;
+                }
+            }
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let simulation = crate::config::parse(
+            "name: fixture\nmachines: {}\noracle: {image: example/app}\n",
+            &directory.path().join("seedbox.yaml"),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let transport = ContainerTransport {
+            docker: Docker::connect_with_http(
+                &format!("http://{address}"),
+                10,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .unwrap(),
+            cancellation: CancellationToken::default(),
+            progress: |_| {},
+            export_cache: None,
+        };
+        let resolved = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(transport.resolve(
+                &simulation.services["oracle"],
+                directory.path(),
+                Architecture::Amd64,
+            ))
+            .unwrap();
+        assert_eq!(resolved.image, "sha256:test");
+        server.join().unwrap();
     }
 
     #[test]

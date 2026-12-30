@@ -490,9 +490,12 @@ impl FaultForm {
             _ => area.y + 1,
         };
         let height = (area.y + area.height).saturating_sub(top + 1).min(28);
+        self.hitboxes.borrow_mut().clear();
+        if width == 0 || height == 0 {
+            return;
+        }
         let mut modal = Rect::new(area.x + (area.width - width) / 2, top, width, height);
         let text_width = usize::from(width.saturating_sub(4));
-        self.hitboxes.borrow_mut().clear();
         let mut lines = Vec::new();
         if !self.editing {
             lines.push(Line::from(vec![
@@ -813,7 +816,7 @@ impl FaultForm {
             ),
             modal,
         );
-        if self.editing {
+        if self.editing && modal.height >= 3 && modal.width >= 3 {
             let button = Rect::new(
                 modal.x + 1,
                 modal.y + modal.height.saturating_sub(2),
@@ -1589,6 +1592,34 @@ mod tests {
         assert!(validate(&json!({"$ref":"future"}), &json!("x"), "fault")
             .expect_err("unsupported")
             .contains("Unsupported"));
+    }
+
+    #[test]
+    fn draws_without_panicking_on_tiny_terminals() {
+        let mut picker = FaultForm::new(catalogue(
+            json!({"type":"object","required":["machine"],"properties":{"action":{"const":"stop"},"machine":{"type":"string","enum":["alpha","beta"]}}}),
+        ));
+        let mut editing = FaultForm::new(picker.catalogue.clone());
+        editing.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let mut reviewing = FaultForm::new(picker.catalogue.clone());
+        reviewing.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        reviewing.input(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        reviewing.set_error("invalid");
+
+        for form in [&mut picker, &mut editing, &mut reviewing] {
+            for w in 0..=12 {
+                for h in 0..=10 {
+                    for map_bottom in [None, Some(0), Some(3)] {
+                        let mut terminal =
+                            ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))
+                                .unwrap();
+                        terminal
+                            .draw(|frame| form.draw(frame, frame.area(), map_bottom))
+                            .unwrap();
+                    }
+                }
+            }
+        }
     }
 }
 

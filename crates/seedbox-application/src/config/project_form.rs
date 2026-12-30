@@ -31,6 +31,9 @@ pub fn validate_project(simulation: &Simulation) -> Result<()> {
     {
         return invalid("$.network", "project networks set only their latency");
     }
+    if network.latency_ns == 0 {
+        return invalid("$.network", "project network latency must be positive");
+    }
     let oracle = || "oracle".to_owned();
     for (unexpressible, setting) in [
         (simulation.schedule != Schedule::default(), "schedule"),
@@ -216,7 +219,7 @@ mod tests {
             edit(simulation.services.get_mut("app").unwrap());
             simulation
         };
-        let cases: [(&str, Simulation); 16] = [
+        let cases: [(&str, Simulation); 17] = [
             ("$.services.oracle", {
                 let mut s = simulation.clone();
                 s.services.remove("oracle");
@@ -286,6 +289,11 @@ mod tests {
             ("$.network", {
                 let mut s = simulation.clone();
                 s.network.jitter_ns = 1;
+                s
+            }),
+            ("$.network", {
+                let mut s = simulation.clone();
+                s.network.latency_ns = 0;
                 s
             }),
             ("$.schedule", {

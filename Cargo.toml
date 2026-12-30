@@ -26,7 +26,7 @@ seedbox-driver-execution = { path = "crates/seedbox-driver-execution" }
 seedbox-driver = { path = "crates/seedbox-driver" }
 seedbox-branch = { path = "crates/seedbox-branch" }
 seedbox-search = { path = "crates/seedbox-search" }
-bollard = { version = "0.21", features = ["buildkit", "chrono"] }
+bollard = { version = "0.22", features = ["buildkit", "chrono"] }
 hex = "0.4"
 # DWARF reading for guest kernel inspection tests.
 gimli = { version = "0.31", default-features = false, features = ["read", "std"] }

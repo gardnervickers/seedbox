@@ -80,6 +80,30 @@ static void floating_point(void)
     puts(trapped ? "FP trap recovered" : "SKIP FP trap (FPCR.DZE unavailable)");
 }
 
+__asm__(".pushsection .text.landing,\"ax\"\n"
+        ".balign 4\n"
+        "landing: adr x0, .\n"
+        "br x9\n"
+        ".popsection\n");
+extern const uint32_t landing[];
+
+/* A branch ignores the top byte of a user address, and the PC it leaves
+ * does not have it. */
+static void tagged_branches(void)
+{
+    for (unsigned long tag = 0; tag < 256; tag += 85) {
+        unsigned long target = (uintptr_t)landing | tag << 56, pc[3];
+#define BRANCH(insn, out) \
+    __asm__ volatile("adr x9, 1f\n" insn " %1\n1: mov %0, x0" \
+                     : "=r"(out) : "r"(target) : "x0", "x9", "x30")
+        BRANCH("br", pc[0]);
+        BRANCH("blr", pc[1]);
+        BRANCH("ret", pc[2]);
+        for (int i = 0; i < 3; i++)
+            check(pc[i] == (uintptr_t)landing);
+    }
+}
+
 /* Enter the main or last instruction in the other implementation's format.
  * Linux must rewind by one or two original words and re-execute the prologue.
  * Its C flag proves the restart. Dispatch borrows all three copy operands. */
@@ -238,6 +262,9 @@ int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
     system_registers();
+#if defined(__aarch64__)
+    tagged_branches();
+#endif
     if (argc == 2) {
         check(geteuid() == 1000 && translated() == (argv[1][0] == '1'));
         check(open(argv[0], O_RDONLY) == -1 && errno == EACCES);
